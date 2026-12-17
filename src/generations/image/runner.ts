@@ -8,7 +8,11 @@ import type {
 import type { ProviderService } from '../../providers/service.ts';
 import { isRetryableSceneFailure } from '../../providers/scene-routing.ts';
 import { readGenerationReferences } from '../reference-reads.ts';
-import { imageReferencesWithinBudget, isImageDriver } from './contracts.ts';
+import {
+  IMAGE_REFERENCE_UNSUPPORTED_MESSAGE,
+  imageReferencesWithinBudget,
+  isImageDriver,
+} from './contracts.ts';
 import type { ImageAssetRef, ImageProviderKind } from './contracts.ts';
 import {
   createRoutedImageProtocol,
@@ -286,7 +290,12 @@ export function createGenerationRunner(
       (input.operation ?? 'generate') === 'generate' &&
       sources.length
     ) {
-      await store.terminal(row, 'rejected', 'IMAGE_INPUT_INVALID');
+      await store.terminal(
+        row,
+        'rejected',
+        'IMAGE_INPUT_INVALID',
+        IMAGE_REFERENCE_UNSUPPORTED_MESSAGE,
+      );
       return;
     }
     try {
@@ -295,7 +304,12 @@ export function createGenerationRunner(
       await readGenerationReferences([...distinct.values()], (ref) => reader(ref, bounded));
     } catch (error) {
       if (!(error instanceof Error) || error.message !== 'IMAGE_INPUT_INVALID') throw error;
-      await store.terminal(row, 'rejected', 'IMAGE_INPUT_INVALID');
+      await store.terminal(
+        row,
+        'rejected',
+        'IMAGE_INPUT_INVALID',
+        '参考图片文件内容与格式不匹配或已损坏，请重新上传',
+      );
       return;
     }
     let upstreamInput = input;
@@ -308,7 +322,12 @@ export function createGenerationRunner(
         input.prompt,
       ).catch(() => null);
       if (!prepared) {
-        await store.terminal(row, 'rejected', 'IMAGE_INPUT_INVALID');
+        await store.terminal(
+          row,
+          'rejected',
+          'IMAGE_INPUT_INVALID',
+          '编辑蒙版或原图尺寸无效，请重新绘制蒙版后重试',
+        );
         return;
       }
       inpaint = prepared.context;

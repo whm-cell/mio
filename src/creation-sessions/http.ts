@@ -53,8 +53,8 @@ export function createCreationHandler(
   const allowed = new Set(origins);
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const requestId = startHttpResponse(response);
-    const fail = (status: number, code: string) =>
-      writeApiError(response, status, { code, message: code, requestId }, 'application/json');
+    const fail = (status: number, code: string, message = code) =>
+      writeApiError(response, status, { code, message, requestId }, 'application/json');
     const send = (body: unknown, status = 200) => {
       response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
     };
@@ -87,11 +87,10 @@ export function createCreationHandler(
       if (Object.keys(body).length) return fail(400, 'BODY_INVALID');
       return send(await service.remove(owner, route.id));
     } catch (error) {
-      if (error instanceof HttpError)
-        return fail(
-          error.status,
-          error.code === 'REQUEST_CONFLICT' ? 'IDEMPOTENCY_CONFLICT' : error.code,
-        );
+      if (error instanceof HttpError) {
+        const code = error.code === 'REQUEST_CONFLICT' ? 'IDEMPOTENCY_CONFLICT' : error.code;
+        return fail(error.status, code, error.publicMessage ?? code);
+      }
       log.error('CREATION_REQUEST_FAILED', { requestId });
       fail(503, 'CREATION_UNAVAILABLE');
     }

@@ -24,8 +24,61 @@ describe('video request contract', () => {
     const prompt = '😀'.repeat(VIDEO_MAX_PROMPT_CODEPOINTS);
     expect(request({ mode: 'text_to_video', prompt }).parameters.prompt).toBe(prompt);
     expect(() => request({ mode: 'text_to_video', prompt: `${prompt}😀` })).toThrowError(
-      expect.objectContaining({ code: 'VIDEO_INPUT_INVALID' }),
+      expect.objectContaining({
+        code: 'VIDEO_INPUT_INVALID',
+        publicMessage:
+          '视频提示词共 5001 字，超出单次最高 5000 字上限（当前所选模型上限可能更低，请精简后重试）',
+      }),
     );
+  });
+
+  it('explains missing or mixed media for each video mode', () => {
+    const image = { assetId: randomUUID() };
+    const subject = { name: '船长', images: [image] };
+    for (const [parameters, publicMessage] of [
+      [{ mode: 'first_frame' }, '首帧生视频需要 1 张首帧图，且不能同时传入尾帧或参考素材'],
+      [{ mode: 'last_frame' }, '尾帧生视频需要 1 张尾帧图，且不能同时传入首帧或参考素材'],
+      [
+        { mode: 'start_end', firstFrame: image },
+        '首尾帧生视频需要同时提供首帧和尾帧图片，且不能同时传入其他参考素材',
+      ],
+      [{ mode: 'text_to_video', references: [image] }, '文生视频模式不支持传入首尾帧或参考素材'],
+      [{ mode: 'full', lastFrame: image }, '全能参考模式仅支持参考素材，不能同时传入首尾帧或主体'],
+      [
+        { mode: 'reference_subjects', subjects: [] },
+        '参考主体模式需要提供主体参考图，且不能同时传入首尾帧或其他参考素材',
+      ],
+      [
+        { mode: 'reference_subjects', subjects: [subject, { ...subject, name: ' 船长 ' }] },
+        '参考主体名称不能重复',
+      ],
+      [
+        { mode: 'reference_subjects', subjects: [{ ...subject, images: [] }] },
+        '每个参考主体至少需要 1 张参考图',
+      ],
+      [
+        {
+          mode: 'reference_subjects',
+          subjects: Array.from({ length: 17 }, (_, i) => ({ ...subject, name: String(i) })),
+        },
+        '参考主体数量（17 个）超出上限（最多 16 个）',
+      ],
+      [
+        {
+          mode: 'reference_subjects',
+          subjects: [{ ...subject, images: Array.from({ length: 17 }, () => image) }],
+        },
+        '单个主体参考图数量（17 张）超出上限（最多 16 张）',
+      ],
+      [
+        { mode: 'video_ref', references: [image] },
+        '当前模式至少需要 1 个参考视频，且不能同时传入首尾帧或主体',
+      ],
+      [{ mode: 'video_edit' }, '当前模式至少需要 1 个参考视频，且不能同时传入首尾帧或主体'],
+    ] as const)
+      expect(() => request({ ...parameters, prompt: '航行' })).toThrowError(
+        expect.objectContaining({ status: 400, code: 'VIDEO_INPUT_INVALID', publicMessage }),
+      );
   });
 
   it('rejects unknown fields and mode-specific input residue', () => {
@@ -93,7 +146,25 @@ describe('video request contract', () => {
         prompt: 'hello',
         references: [...references, { assetId: randomUUID(), mediaType: 'image' }],
       }),
-    ).toThrowError(expect.objectContaining({ code: 'VIDEO_INPUT_INVALID' }));
+    ).toThrowError(
+      expect.objectContaining({
+        code: 'VIDEO_INPUT_INVALID',
+        publicMessage: '参考素材总数（17 个）超出上限（最多 16 个）',
+      }),
+    );
+    expect(() =>
+      request({
+        mode: 'first_frame',
+        prompt: 'hello',
+        references,
+        firstFrame: { assetId: randomUUID() },
+      }),
+    ).toThrowError(
+      expect.objectContaining({
+        code: 'VIDEO_INPUT_INVALID',
+        publicMessage: '参考素材总数（17 个）超出上限（最多 16 个）',
+      }),
+    );
 
     const requestId = randomUUID();
     const parameters = { mode: 'full', prompt: 'hello', references: references.slice(0, 2) };

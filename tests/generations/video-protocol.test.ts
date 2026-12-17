@@ -170,12 +170,18 @@ describe('bounded OneLink video protocol', () => {
         'doubao-seedance-2-0',
         fetcher,
       );
-    for (const limits of [{ maxImages: 1 }, { maxVideos: 1 }, { maxInputs: 3 }, { maxVideos: 0 }]) {
+    for (const [limits, publicMessage] of [
+      [{ maxImages: 1 }, '参考图片数量（2）超出当前模型上限（最多 1）'],
+      [{ maxVideos: 1 }, '参考视频数量（2）超出当前模型上限（最多 1）'],
+      [{ maxInputs: 3 }, '参考素材数量（4）超出当前模型上限（最多 3）'],
+      [{ maxVideos: 0 }, undefined],
+    ] as const) {
       await expect(
         protocol(limits).submit(media, refs, key, signal, certificates),
       ).resolves.toEqual({
         state: 'rejected',
         code: 'VIDEO_INPUT_INVALID',
+        ...(publicMessage ? { publicMessage } : {}),
       });
     }
     expect(fetcher).not.toHaveBeenCalled();
@@ -404,7 +410,11 @@ describe('bounded OneLink video protocol', () => {
         fetcher.mockClear();
         const result = await protocol.submit(testInput, {}, key, signal);
         if (!canOverride && generateAudio === false) {
-          expect(result).toEqual({ state: 'rejected', code: 'VIDEO_INPUT_INVALID' });
+          expect(result).toEqual({
+            state: 'rejected',
+            code: 'VIDEO_INPUT_INVALID',
+            publicMessage: '当前模型不支持生成音频',
+          });
           expect(fetcher).not.toHaveBeenCalled();
           continue;
         }
@@ -801,6 +811,7 @@ describe('bounded OneLink video protocol', () => {
     expect(await protocol.submit({ ...input, prompt: prompt + '😀' }, refs, key, signal)).toEqual({
       state: 'rejected',
       code: 'VIDEO_INPUT_INVALID',
+      publicMessage: `视频提示词共 ${[...expected].length + 1} 字，超出当前模型 ${[...expected].length} 字上限，请精简后重试`,
     });
     expect(fetcher).not.toHaveBeenCalled();
     expect(await protocol.submit(input, refs, key, signal)).toEqual({

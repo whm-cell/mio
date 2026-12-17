@@ -187,8 +187,17 @@ const SUBJECT_FIELDS = new Set(['name', 'images']);
 const SHOT_FIELDS = new Set(['prompt', 'durationSeconds']);
 const MULTIFRAME_FIELDS = new Set(['prompt', 'keyImage', 'durationSeconds']);
 
-function invalid(): never {
-  throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
+function invalid(publicMessage?: string): never {
+  throw new GenerationError(
+    HTTP_STATUS.BAD_REQUEST,
+    'VIDEO_INPUT_INVALID',
+    undefined,
+    publicMessage ? { publicMessage } : undefined,
+  );
+}
+
+function tooManyInputs(total: number): never {
+  return invalid(`参考素材总数（${total} 个）超出上限（最多 ${VIDEO_MAX_INPUT_ITEMS} 个）`);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -208,7 +217,7 @@ function text(value: unknown, maxBytes: number): value is string {
   );
 }
 
-function codepointCount(value: string): number {
+export function videoPromptCodepoints(value: string): number {
   let count = 0;
   for (let offset = 0; offset < value.length; count++) {
     offset += value.codePointAt(offset)! > 0xffff ? 2 : 1;
@@ -227,11 +236,22 @@ function boundedDuration(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }
 
-export function decodeVideoPrompt(value: unknown, preserveDisplay = false): string {
-  if (!text(value, 20_000)) return invalid();
+export function decodeVideoPrompt(
+  value: unknown,
+  source: 'submit' | 'display' | 'reserved' = 'submit',
+): string {
+  if (typeof value !== 'string' || !value.isWellFormed() || value.includes('\0')) return invalid();
+  const preserveDisplay = source === 'display';
   const prompt = preserveDisplay ? value : value.trim();
-  if ((!preserveDisplay && !prompt) || codepointCount(prompt) > VIDEO_MAX_PROMPT_CODEPOINTS)
-    return invalid();
+  if (!preserveDisplay && !prompt)
+    return invalid(source === 'reserved' ? undefined : '请填写视频提示词或连接包含文本的上游节点');
+  const count = videoPromptCodepoints(prompt);
+  if (Buffer.byteLength(prompt, 'utf8') > 20_000 || count > VIDEO_MAX_PROMPT_CODEPOINTS)
+    return invalid(
+      source === 'reserved'
+        ? undefined
+        : `视频提示词共 ${count} 字，超出单次最高 ${VIDEO_MAX_PROMPT_CODEPOINTS} 字上限（当前所选模型上限可能更低，请精简后重试）`,
+    );
   return prompt;
 }
 
@@ -262,11 +282,9 @@ function decodeParameters(
   const firstFrame = value.firstFrame === undefined ? undefined : assetReference(value.firstFrame);
   const lastFrame = value.lastFrame === undefined ? undefined : assetReference(value.lastFrame);
   const references = value.references;
-  if (
-    references !== undefined &&
-    (!Array.isArray(references) || references.length > VIDEO_MAX_INPUT_ITEMS)
-  )
-    return invalid();
+  if (references !== undefined && !Array.isArray(references)) return invalid();
+  if (references && references.length > VIDEO_MAX_INPUT_ITEMS)
+    return tooManyInputs(references.length);
   const decodedReferences = references?.flatMap((entry, index) => {
     if (!isPlainObject(entry)) return invalid();
     if (certified && 'materialId' in entry) {
@@ -303,28 +321,28 @@ function decodeParameters(
     throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_MATERIAL_MODE_UNSUPPORTED');
 
   const subjects = value.subjects;
-  if (
-    subjects !== undefined &&
-    (!Array.isArray(subjects) || subjects.length > VIDEO_MAX_INPUT_ITEMS)
-  )
-    return invalid();
+  if (subjects !== undefined && !Array.isArray(subjects)) return invalid();
+  if (subjects && subjects.length > VIDEO_MAX_INPUT_ITEMS)
+    return invalid(
+      `参考主体数量（${subjects.length} 个）超出上限（最多 ${VIDEO_MAX_INPUT_ITEMS} 个）`,
+    );
   const decodedSubjects = subjects?.map((entry) => {
     if (!isPlainObject(entry)) return invalid();
     exactFields(entry, SUBJECT_FIELDS);
     if (!text(entry.name, 128) || !entry.name.trim()) return invalid();
-    if (
-      !Array.isArray(entry.images) ||
-      entry.images.length < 1 ||
-      entry.images.length > VIDEO_MAX_INPUT_ITEMS
-    )
-      return invalid();
+    if (!Array.isArray(entry.images)) return invalid();
+    if (!entry.images.length) return invalid('每个参考主体至少需要 1 张参考图');
+    if (entry.images.length > VIDEO_MAX_INPUT_ITEMS)
+      return invalid(
+        `单个主体参考图数量（${entry.images.length} 张）超出上限（最多 ${VIDEO_MAX_INPUT_ITEMS} 张）`,
+      );
     return { name: entry.name.trim(), images: entry.images.map(assetReference) };
   });
   if (
     decodedSubjects &&
     new Set(decodedSubjects.map((subject) => subject.name)).size !== decodedSubjects.length
   )
-    return invalid();
+    return invalid('参考主体名称不能重复');
 
   const shots = value.shots;
   if (shots !== undefined && (!Array.isArray(shots) || shots.length > VIDEO_MAX_INPUT_ITEMS))
@@ -333,7 +351,10 @@ function decodeParameters(
     if (!isPlainObject(entry)) return invalid();
     exactFields(entry, SHOT_FIELDS);
     if (!boundedDuration(entry.durationSeconds)) return invalid();
-    return { prompt: decodeVideoPrompt(entry.prompt), durationSeconds: entry.durationSeconds };
+    return {
+      prompt: decodeVideoPrompt(entry.prompt, 'reserved'),
+      durationSeconds: entry.durationSeconds,
+    };
   });
 
   const segments = value.multiframeSegments;
@@ -347,7 +368,7 @@ function decodeParameters(
     exactFields(entry, MULTIFRAME_FIELDS);
     if (!boundedDuration(entry.durationSeconds)) return invalid();
     return {
-      prompt: decodeVideoPrompt(entry.prompt),
+      prompt: decodeVideoPrompt(entry.prompt, 'reserved'),
       keyImage: assetReference(entry.keyImage),
       durationSeconds: entry.durationSeconds,
     };
@@ -367,45 +388,34 @@ function decodeParameters(
     (certified?.length ?? 0) +
     (decodedSubjects?.reduce((total, subject) => total + subject.images.length, 0) ?? 0) +
     (decodedSegments?.length ?? 0);
-  if (totalInputs > VIDEO_MAX_INPUT_ITEMS) return invalid();
+  if (hasShots && (!value.multiShot || !['text_to_video', 'first_frame'].includes(mode)))
+    return invalid();
+  if (value.multiShot && !['text_to_video', 'first_frame'].includes(mode)) return invalid();
+  if (hasSegments && mode !== 'multiframe') return invalid();
+  if (totalInputs > VIDEO_MAX_INPUT_ITEMS) return tooManyInputs(totalInputs);
 
-  if (
-    mode === 'first_frame' &&
-    (!firstFrame || lastFrame || hasReferences || hasSubjects || hasSegments)
-  )
-    return invalid();
-  if (
-    mode === 'last_frame' &&
-    (!lastFrame || firstFrame || hasReferences || hasSubjects || hasSegments)
-  )
-    return invalid();
-  if (
-    mode === 'start_end' &&
-    (!firstFrame || !lastFrame || hasReferences || hasSubjects || hasSegments)
-  )
-    return invalid();
-  if (mode === 'text_to_video' && (hasFrames || hasReferences || hasSubjects || hasSegments))
-    return invalid();
-  if (
-    mode === 'reference_subjects' &&
-    (!hasSubjects || hasFrames || hasReferences || hasShots || hasSegments)
-  )
-    return invalid();
-  if (mode === 'full' && (hasFrames || hasSubjects || hasShots || hasSegments)) return invalid();
+  if (mode === 'first_frame' && (!firstFrame || lastFrame || hasReferences || hasSubjects))
+    return invalid('首帧生视频需要 1 张首帧图，且不能同时传入尾帧或参考素材');
+  if (mode === 'last_frame' && (!lastFrame || firstFrame || hasReferences || hasSubjects))
+    return invalid('尾帧生视频需要 1 张尾帧图，且不能同时传入首帧或参考素材');
+  if (mode === 'start_end' && (!firstFrame || !lastFrame || hasReferences || hasSubjects))
+    return invalid('首尾帧生视频需要同时提供首帧和尾帧图片，且不能同时传入其他参考素材');
+  if (mode === 'text_to_video' && (hasFrames || hasReferences || hasSubjects))
+    return invalid('文生视频模式不支持传入首尾帧或参考素材');
+  if (mode === 'reference_subjects' && (!hasSubjects || hasFrames || hasReferences))
+    return invalid('参考主体模式需要提供主体参考图，且不能同时传入首尾帧或其他参考素材');
+  if (mode === 'full' && (hasFrames || hasSubjects))
+    return invalid('全能参考模式仅支持参考素材，不能同时传入首尾帧或主体');
   if (
     (mode === 'video_ref' || mode === 'video_edit') &&
-    (!hasVideoReference || hasFrames || hasSubjects || hasShots || hasSegments)
+    (!hasVideoReference || hasFrames || hasSubjects)
   )
-    return invalid();
+    return invalid('当前模式至少需要 1 个参考视频，且不能同时传入首尾帧或主体');
   if (
     mode === 'multiframe' &&
     (!hasSegments || hasFrames || hasReferences || hasSubjects || hasShots || value.multiShot)
   )
     return invalid();
-  if (hasShots && (!value.multiShot || !['text_to_video', 'first_frame'].includes(mode)))
-    return invalid();
-  if (value.multiShot && !['text_to_video', 'first_frame'].includes(mode)) return invalid();
-
   const durationTotal =
     (decodedShots?.reduce((total, shot) => total + shot.durationSeconds, 0) ?? 0) +
     (decodedSegments?.reduce((total, segment) => total + segment.durationSeconds, 0) ?? 0);

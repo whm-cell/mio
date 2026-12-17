@@ -126,11 +126,12 @@ function requireCertifiedSlotCapacity(
   if (!certifiedImages && !certifiedVideos)
     throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_MATERIAL_MODE_UNSUPPORTED');
   // Certified slots are only admitted in full mode, which takes references alone.
-  if (
-    slots.length + (request.parameters.references?.length ?? 0) >
-    route.paramSpec.parameters!.maxInputs
-  )
-    throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
+  const total = slots.length + (request.parameters.references?.length ?? 0);
+  const { maxInputs } = route.paramSpec.parameters!;
+  if (total > maxInputs)
+    throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID', undefined, {
+      publicMessage: `参考素材总数（${total} 个）超出当前模型上限（最多 ${maxInputs} 个）`,
+    });
 }
 
 function routeSnapshot(snapshot: VideoAdmissionSnapshot): Record<string, unknown> {

@@ -179,7 +179,10 @@ export async function prepareVideo(
     typeof authored === 'string' && authored.trim() ? authored : null,
     sources,
   );
-  if (!displayPrompt.trim()) invalidBody();
+  if (!displayPrompt.trim())
+    throw new CanvasError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID', undefined, {
+      publicMessage: '请填写视频提示词或连接包含文本的上游节点',
+    });
   const parameters = mergeVideoReferences(input.parameters, bound);
   const request: VideoBusinessCreateRequest = {
     requestId: executionId,
@@ -218,7 +221,10 @@ export async function prepareMedia(
   if (input.operation === 'audio.generate') {
     const { voiceRef, text, parameters } = input.parameters;
     const transcript = joinedText(text, sources);
-    if (!transcript.trim()) invalidBody();
+    if (!transcript.trim())
+      throw new CanvasError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID', undefined, {
+        publicMessage: '请输入配音文案或连接包含文本的上游节点',
+      });
     return {
       prepared: {
         operation: 'audio.generate',

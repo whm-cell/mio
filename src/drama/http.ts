@@ -2258,7 +2258,10 @@ export function createDramaHandler(
         return fail(error.status, error.code, error.message);
       if (error instanceof DramaError && error.code === 'SHOT_VOICE_MODEL_MISMATCH')
         return fail(error.status, error.code, error.message);
-      if (error instanceof HttpError) return fail(error.status, error.code);
+      if (error instanceof HttpError) {
+        const { code, message } = error.toPublicError();
+        return fail(error.status, code, message);
+      }
       const pg = error as { code?: string; constraint?: string; message?: string };
       if (
         pg.code === '23505' &&

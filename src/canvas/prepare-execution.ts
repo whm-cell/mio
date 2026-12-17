@@ -68,7 +68,14 @@ export async function readExecutionSources(
   return rows.map(
     ({ resultId, oversized, nodeId, nodeType, outputVersion, text, assetId, materialId }) => {
       if (oversized)
-        throw new CanvasError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'CANVAS_EXECUTION_SNAPSHOT_TOO_LARGE');
+        throw new CanvasError(
+          HTTP_STATUS.PAYLOAD_TOO_LARGE,
+          'CANVAS_EXECUTION_SNAPSHOT_TOO_LARGE',
+          undefined,
+          {
+            publicMessage: '关联的上游文本总大小超出 2MB 上限，请减少连线或精简文本',
+          },
+        );
       if (resultId === null)
         throw new CanvasError(HTTP_STATUS.CONFLICT, 'UPSTREAM_RESULT_REQUIRED');
       return { resultId, nodeId, nodeType, outputVersion, text, assetId, materialId };

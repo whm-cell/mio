@@ -7,7 +7,9 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   IMAGE_DRIVERS,
   isValidImageAssetObjectKey,
-  validateImageInputByRoute,
+  diagnoseImageInputByRoute,
+  diagnoseImagePrompt,
+  diagnoseImageScalarParameters,
   validateImageRouteConfig,
   type ImageDriver,
   type ImageInput,
@@ -960,7 +962,9 @@ describe('Routed vendor image protocols', () => {
     };
     const protocol = createRoutedImageProtocol(route, 'edit', transport, read);
     const parameters = { ...input, operation: 'edit', image, mask, n: 1, quality: 'high' } as const;
-    expect(validateImageInputByRoute({ ...parameters, aspect_ratio: '9:16' }, route)).toBe(false);
+    expect(diagnoseImageInputByRoute({ ...parameters, aspect_ratio: '9:16' }, route)).toBe(
+      '当前图片模型不支持画面比例 9:16',
+    );
     expect(read).not.toHaveBeenCalled();
     expect(transport).not.toHaveBeenCalled();
     const result = await protocol.submit(
@@ -1092,7 +1096,9 @@ describe('Routed vendor image protocols', () => {
         key,
       ),
     ).toEqual({ state: 'returned', images: [{ base64: 'YWJj' }] });
-    expect(validateImageInputByRoute({ ...input, aspect_ratio: '9:16' }, route)).toBe(false);
+    expect(diagnoseImageInputByRoute({ ...input, aspect_ratio: '9:16' }, route)).toBe(
+      '当前图片模型不支持画面比例 9:16',
+    );
     expect(transport).toHaveBeenCalledOnce();
     const [url, request] = transport.mock.calls[0]!;
     expect(url).toBe('https://api.onelinkai.cloud/v1/images/generations');
@@ -1343,8 +1349,8 @@ describe('Routed vendor image protocols', () => {
     const request = { model: 'doubao-seedream-4.0', prompt: 'asynchronous image', async: true };
     const frozen = { ...request, size: '2K' };
     expect(validateImageRouteConfig(route)).toBe(true);
-    expect(validateImageInputByRoute(request, route)).toBe(true);
-    expect(validateImageInputByRoute(frozen, route)).toBe(true);
+    expect(diagnoseImageInputByRoute(request, route)).toBeNull();
+    expect(diagnoseImageInputByRoute(frozen, route)).toBeNull();
     const upstreamTaskId = 'original-task';
     const submitted = { state: 'submitted', upstreamTaskId } as const;
     const processing = { state: 'processing', upstreamTaskId } as const;
@@ -1386,18 +1392,16 @@ describe('Routed vendor image protocols', () => {
 
   it('rejects unsupported Volcengine parameters at the input boundary and unknown drivers at dispatch', () => {
     const transport = vi.fn<typeof fetch>();
-    for (const extra of [
-      { n: 2 },
-      { size: '2048x2048' },
-      { output_format: 'png' },
-      { quality: 'low' },
-      { background: 'transparent' },
-      { moderation: 'auto' },
-      { user: 'caller' },
-    ])
-      expect(
-        validateImageInputByRoute({ ...input, ...extra } as typeof input, SEEDREAM_ROUTE),
-      ).toBe(false);
+    for (const [extra, message] of [
+      [{ n: 2 }, '生成张数需在 1 至 1 张之间'],
+      [{ size: '2048x2048' }, '当前图片模型不支持尺寸 2048x2048'],
+      [{ output_format: 'png' }, '当前图片模型不支持输出格式 png'],
+      [{ quality: 'low' }, '当前图片模型不支持画质 low'],
+      [{ background: 'transparent' }, '当前图片模型不支持背景设置 transparent'],
+      [{ moderation: 'auto' }, '当前图片模型不支持内容审查级别 auto'],
+      [{ user: 'caller' }, ''],
+    ] as const)
+      expect(diagnoseImageInputByRoute({ ...input, ...extra }, SEEDREAM_ROUTE)).toBe(message);
     expect(() =>
       createRoutedImageProtocol(
         { ...SEEDREAM_ROUTE, driver: 'seedream-unknown' as ImageDriver },
@@ -1446,19 +1450,70 @@ describe('Routed vendor image protocols', () => {
     expect(transport).toHaveBeenCalledOnce();
   });
 
-  it('rejects invalid or untrusted request fields at the input boundary', () => {
-    for (const extra of [
-      { n: 11 },
-      { n: 1.5 },
-      { size: '4000x2160' },
-      { output_format: 'jpeg', background: 'transparent' },
-      { owner: 'other' },
-      { output_compression: 50 },
-    ]) {
-      expect(validateImageInputByRoute({ ...input, ...extra } as typeof input, GPT_ROUTE)).toBe(
-        false,
+  it('keeps protocol problems private and explains correctable size, count and encoding conflicts', () => {
+    for (const [extra, message] of [
+      [{ n: 11 }, '生成张数需在 1 至 10 张之间'],
+      [{ n: 1.5 }, '生成张数需在 1 至 10 张之间'],
+      [{ size: '4000x2160' }, '当前图片模型不支持尺寸 4000x2160'],
+      [
+        { output_format: 'jpeg', background: 'transparent' },
+        '透明背景不支持 JPEG 输出格式，请改选 PNG 或 WebP',
+      ],
+      [{ owner: 'other' }, ''],
+      [{ model: '' }, ''],
+      [{ async: 'yes' }, ''],
+      [{ quality: false }, ''],
+      [{ n: 'one' }, ''],
+      [{ prompt: null }, ''],
+      [
+        { output_compression: 50 },
+        '当前图片模型或输出格式不支持设置压缩率（仅 JPEG/WebP 支持 0–100）',
+      ],
+    ] as const)
+      expect(diagnoseImageInputByRoute({ ...input, ...extra } as ImageInput, GPT_ROUTE)).toBe(
+        message,
       );
-    }
+    expect(diagnoseImageScalarParameters({ n: 1, async: true }, VIDU_ROUTE)).toBe(
+      '当前图片模型仅支持单次生成 1 张图片',
+    );
+    expect(diagnoseImageScalarParameters({ operation: 'edit' }, SEEDREAM_ROUTE)).toBe(
+      '当前图片模型不支持所选操作类型',
+    );
+    expect(diagnoseImagePrompt('  ')).toBe('请输入图片提示词');
+    expect(diagnoseImagePrompt('字'.repeat(32_000))).toBeNull();
+    expect(diagnoseImageInputByRoute({ ...input, prompt: '字'.repeat(32_001) }, GPT_ROUTE)).toBe(
+      '图片提示词共 32001 字，超出最高 32000 字上限，请精简后重试',
+    );
+  });
+
+  it('reports reference counts, duplicate assets, mask and expansion requirements without exposing asset keys', () => {
+    const image = expandInput.images![0]!;
+    const edit = { ...input, operation: 'edit' } as const;
+    expect(diagnoseImageInputByRoute(edit, GPT_ROUTE)).toBe('图片编辑至少需要 1 张原图');
+    expect(diagnoseImageInputByRoute({ ...edit, images: [image, image] }, GPT_ROUTE)).toBe(
+      '参考图片不能重复选择同一素材',
+    );
+    expect(diagnoseImageInputByRoute({ ...input, images: [image] }, GPT_ROUTE)).toBe(
+      '当前图片模型不支持带参考图生图，请切换模型或移除参考图',
+    );
+    expect(diagnoseImageInputByRoute({ ...input, images: [image] }, SEEDREAM_ROUTE)).toBe(
+      '参考图片数量（1 张）超出当前模型上限（最多 0 张）',
+    );
+    expect(diagnoseImageInputByRoute({ ...input, mask: image }, GPT_ROUTE)).toBe(
+      '当前图片模型不支持蒙版局部重绘',
+    );
+    expect(diagnoseImageInputByRoute({ ...edit, image, mask: image }, GPT_ROUTE)).toBe(
+      '局部重绘蒙版必须为 PNG 格式',
+    );
+    expect(
+      diagnoseImageInputByRoute({ ...edit, image: { ...image, assetId: 'bad' } }, GPT_ROUTE),
+    ).toBe('');
+    expect(
+      diagnoseImageInputByRoute(
+        { ...expandInput, geometry: { left: 0, right: 0, top: 0, bottom: 0 } },
+        KLING_EXPAND_ROUTE,
+      ),
+    ).toBe('当前图片模型不支持扩图或扩图边距设置无效');
   });
 
   it('keeps connection loss unknown without retry or raw error disclosure', async () => {
@@ -1708,8 +1763,8 @@ describe('Routed vendor image protocols', () => {
       expect(validateImageRouteConfig(route)).toBe(true);
     }
     expect(
-      validateImageInputByRoute(input, { ...GPT_ROUTE, driver: 'unknown' as ImageDriver }),
-    ).toBe(false);
+      diagnoseImageInputByRoute(input, { ...GPT_ROUTE, driver: 'unknown' as ImageDriver }),
+    ).toBe('');
     const transport = vi.fn<typeof fetch>();
     await expect(
       createRoutedImageProtocol(VIDU_ROUTE, 'generate', transport).submit(
@@ -1728,14 +1783,14 @@ describe('Routed vendor image protocols', () => {
 
   it('validates minimal Kling async generate inputs by route and rejects unsupported parameters', () => {
     const validBase = { model: 'image-kling-v3', prompt: 'a blue square', async: true as const };
-    expect(validateImageInputByRoute(validBase, KLING_MINIMAL_ROUTE)).toBe(true);
-    expect(validateImageInputByRoute({ ...validBase, n: 1 }, KLING_MINIMAL_ROUTE)).toBe(true);
+    expect(diagnoseImageInputByRoute(validBase, KLING_MINIMAL_ROUTE)).toBeNull();
+    expect(diagnoseImageInputByRoute({ ...validBase, n: 1 }, KLING_MINIMAL_ROUTE)).toBeNull();
     expect(
-      validateImageInputByRoute(
+      diagnoseImageInputByRoute(
         { ...validBase, operation: 'generate' as const },
         KLING_MINIMAL_ROUTE,
       ),
-    ).toBe(true);
+    ).toBeNull();
     const ref = {
       assetId: '00000000-0000-4000-8000-000000000001',
       key: 'mio/raw/00000000-0000-4000-8000-000000000001/00000000-0000-4000-8000-000000000002',
@@ -1767,7 +1822,7 @@ describe('Routed vendor image protocols', () => {
       { ...validBase, mask: ref },
       { ...validBase, geometry: { left: 16, top: 0, right: 0, bottom: 0 } },
     ]) {
-      expect(validateImageInputByRoute(invalid, noSizeRoute)).toBe(false);
+      expect(diagnoseImageInputByRoute(invalid, noSizeRoute)).toBeTypeOf('string');
     }
   });
 
@@ -1805,7 +1860,7 @@ describe('Routed vendor image protocols', () => {
         new Response(new Uint8Array(source), { headers: { 'Content-Type': 'image/jpeg' } }),
       );
     };
-    expect(validateImageInputByRoute(expandInput, KLING_EXPAND_ROUTE)).toBe(true);
+    expect(diagnoseImageInputByRoute(expandInput, KLING_EXPAND_ROUTE)).toBeNull();
     const submitted = await testKlingExpand(transport, read, download).submitAsync(
       expandInput,
       key,
@@ -1870,12 +1925,14 @@ describe('Routed vendor image protocols', () => {
       await expect(protocol.submitAsync({ ...expandInput, geometry }, key)).resolves.toEqual({
         state: 'rejected',
         code: 'IMAGE_INPUT_INVALID',
+        publicMessage: '扩图尺寸或比例超出当前模型允许范围，请调整扩图边距',
       });
     }
     read.mockResolvedValueOnce(Buffer.from('not an image'));
     await expect(protocol.submitAsync(expandInput, key)).resolves.toEqual({
       state: 'rejected',
       code: 'IMAGE_INPUT_INVALID',
+      publicMessage: '扩图尺寸或比例超出当前模型允许范围，请调整扩图边距',
     });
     expect(transport).not.toHaveBeenCalled();
   });
@@ -2804,36 +2861,36 @@ it('resolves resolutionSizeMap tiers to wire pixels for OpenAI/Volcengine and lo
   };
   expect(validateImageRouteConfig(gptMatrixRoute)).toBe(true);
   expect(
-    validateImageInputByRoute(
+    diagnoseImageInputByRoute(
       { model: 'gpt-image-2', prompt: 'hi', size: '2K', aspect_ratio: '16:9' },
       gptMatrixRoute,
     ),
-  ).toBe(true);
+  ).toBeNull();
   // OpenAI fail-fast: bare tier without aspect_ratio is rejected
   expect(
-    validateImageInputByRoute({ model: 'gpt-image-2', prompt: 'hi', size: '2K' }, gptMatrixRoute),
-  ).toBe(false);
+    diagnoseImageInputByRoute({ model: 'gpt-image-2', prompt: 'hi', size: '2K' }, gptMatrixRoute),
+  ).toBe('当前图片模型不支持该分辨率与比例组合');
   // Unmapped pair (4K only has 9:16) is rejected
   expect(
-    validateImageInputByRoute(
+    diagnoseImageInputByRoute(
       { model: 'gpt-image-2', prompt: 'hi', size: '4K', aspect_ratio: '16:9' },
       gptMatrixRoute,
     ),
-  ).toBe(false);
+  ).toBe('当前图片模型不支持该分辨率与比例组合');
   // Conflicting custom pixel + aspect_ratio is rejected
   expect(
-    validateImageInputByRoute(
+    diagnoseImageInputByRoute(
       { model: 'gpt-image-2', prompt: 'hi', size: '2048x2048', aspect_ratio: '16:9' },
       gptMatrixRoute,
     ),
-  ).toBe(false);
+  ).toBe('当前图片模型不支持该分辨率与比例组合');
   // Direct custom pixel without aspect_ratio still allowed
   expect(
-    validateImageInputByRoute(
+    diagnoseImageInputByRoute(
       { model: 'gpt-image-2', prompt: 'hi', size: '2048x2048' },
       gptMatrixRoute,
     ),
-  ).toBe(true);
+  ).toBeNull();
 
   const openaiBodies: { url: string; body: unknown }[] = [];
   const openaiTransport = vi.fn<typeof fetch>().mockImplementation(async (url, init) => {
@@ -2907,11 +2964,11 @@ it('resolves resolutionSizeMap tiers to wire pixels for OpenAI/Volcengine and lo
   };
   expect(validateImageRouteConfig(seedreamMatrixRoute)).toBe(true);
   expect(
-    validateImageInputByRoute(
+    diagnoseImageInputByRoute(
       { model: 'doubao-seedream-5-0-pro-260628', prompt: 'bare', size: '2K' },
       seedreamMatrixRoute,
     ),
-  ).toBe(true);
+  ).toBeNull();
   const volcBodies: Record<string, unknown>[] = [];
   const volcTransport = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
     volcBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);

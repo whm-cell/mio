@@ -5,11 +5,22 @@ import { createId, isUuidV4 } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { epochMs } from '@mio/foundation/time';
 import {
+  DUPLICATE_IMAGE_REFERENCE_MESSAGE,
   IMAGE_GEOMETRY_EDGES,
+  IMAGE_GEOMETRY_INVALID_MESSAGE,
+  IMAGE_MASK_UNSUPPORTED_MESSAGE,
+  IMAGE_MASK_PNG_REQUIRED_MESSAGE,
+  IMAGE_OPERATION_UNSUPPORTED_MESSAGE,
+  IMAGE_REFERENCE_UNSUPPORTED_MESSAGE,
+  IMAGE_SOURCE_REQUIRED_MESSAGE,
+  SINGLE_IMAGE_ONLY_MESSAGE,
   IMAGE_MAX_MESSAGE_BYTES,
   KLING_EXPAND_PATHS,
   WORKBENCH_IMAGE_PARAMETER_KEYS,
-  imagePromptWithinBudget,
+  diagnoseImagePrompt,
+  diagnoseImageReferenceCount,
+  diagnoseImageRouteParameters,
+  diagnoseImageScalarParameters,
   canonicalImageRouteConfig,
   canonicalImageValue,
   isImageDriver,
@@ -18,9 +29,7 @@ import {
   isValidImageAssetObjectKey,
   imageReferencesWithinBudget,
   resolveImageWireSize,
-  validImageGeometry,
-  validateImageInputByRoute,
-  validateImageScalarParameters,
+  diagnoseImageGeometry,
   validateImageRouteConfig,
 } from './contracts.ts';
 import type {
@@ -78,8 +87,13 @@ const parameterKinds = {
 
 const workbenchParameterKeys = new Set<string>(WORKBENCH_IMAGE_PARAMETER_KEYS);
 
-function inputError(): never {
-  throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'IMAGE_INPUT_INVALID');
+function inputError(publicMessage?: string): never {
+  throw new GenerationError(
+    HTTP_STATUS.BAD_REQUEST,
+    'IMAGE_INPUT_INVALID',
+    undefined,
+    publicMessage ? { publicMessage } : undefined,
+  );
 }
 
 function validateRequest(
@@ -89,14 +103,7 @@ function validateRequest(
   workbench: boolean,
   smartUpscale: boolean,
 ) {
-  if (
-    !isUuidV4(requestId) ||
-    typeof modelRef !== 'string' ||
-    !parameters ||
-    typeof parameters.prompt !== 'string' ||
-    !imagePromptWithinBudget(parameters.prompt)
-  )
-    inputError();
+  if (!isUuidV4(requestId) || typeof modelRef !== 'string' || !parameters) inputError();
   // Check the input shape before hashing. Routing and asset checks still run
   // only after looking for an already admitted request.
   let replayOnly = false;
@@ -115,12 +122,15 @@ function validateRequest(
     }
     const kind = parameterKinds[key as keyof ImageRequestParameters];
     if (kind === 'geometry') {
-      if (!validImageGeometry(value)) inputError();
+      const issue = diagnoseImageGeometry(value);
+      if (issue !== null) inputError(workbench ? undefined : issue);
     } else if (kind === 'assetIds') {
       if (!Array.isArray(value) || value.some((id: unknown) => typeof id !== 'string'))
         inputError();
     } else if (typeof value !== kind) inputError();
   }
+  const promptError = diagnoseImagePrompt(parameters.prompt);
+  if (promptError !== null) inputError(replayOnly ? undefined : promptError);
   return replayOnly;
 }
 
@@ -337,7 +347,7 @@ function toolParameters(
   };
 }
 
-function references(parameters: ImageRequestParameters, workbench = false) {
+function references(parameters: ImageRequestParameters, workbench = false, singleSource = false) {
   // Bare references leave the operation open until the route is known.
   let operation = parameters.operation ?? undefined;
   if (operation === undefined) {
@@ -351,13 +361,6 @@ function references(parameters: ImageRequestParameters, workbench = false) {
       operation = 'generate';
   }
   if (
-    (operation === 'generate' &&
-      (parameters.maskAssetId !== undefined || parameters.geometry !== undefined)) ||
-    ((operation === 'edit' || operation === 'outpaint') &&
-      parameters.imageAssetId === undefined &&
-      parameters.imageAssetIds === undefined) ||
-    (operation === 'outpaint' && parameters.geometry === undefined) ||
-    (operation !== 'outpaint' && parameters.geometry !== undefined) ||
     (operation !== undefined && !['generate', 'edit', 'outpaint'].includes(operation)) ||
     (parameters.imageAssetId !== undefined && parameters.imageAssetIds !== undefined) ||
     (parameters.maskAssetId !== undefined && !isUuidV4(parameters.maskAssetId))
@@ -366,13 +369,17 @@ function references(parameters: ImageRequestParameters, workbench = false) {
   const ids =
     parameters.imageAssetIds ??
     (parameters.imageAssetId !== undefined ? [parameters.imageAssetId] : []);
-  if (
-    !Array.isArray(ids) ||
-    ids.some((id) => typeof id !== 'string') ||
-    new Set(ids).size !== ids.length ||
-    (operation !== 'generate' && ids.length < 1)
-  )
-    inputError();
+  if (singleSource) {
+    if (ids.length !== 1) inputError('当前场景需要选择 1 张原图');
+    if (!isUuidV4(ids[0]!)) inputError();
+  }
+  if (new Set(ids).size !== ids.length)
+    inputError(ids.every(isUuidV4) ? DUPLICATE_IMAGE_REFERENCE_MESSAGE : undefined);
+  if (operation !== 'generate' && ids.length < 1) inputError(IMAGE_SOURCE_REQUIRED_MESSAGE);
+  if (operation === 'generate' && parameters.maskAssetId !== undefined)
+    inputError(IMAGE_MASK_UNSUPPORTED_MESSAGE);
+  if ((operation === 'outpaint') !== (parameters.geometry !== undefined))
+    inputError(IMAGE_GEOMETRY_INVALID_MESSAGE);
   return { operation, ids };
 }
 
@@ -400,22 +407,34 @@ function capability(
         (parameters.async !== true || image.async?.operations.includes('edit') === true),
       route.paramSpec.allowGenerateReferences && image?.modes.includes('generate') === true,
     );
-  if (
-    (operation === 'generate' &&
-      imageCount > 0 &&
-      (!route.paramSpec.allowGenerateReferences || !image?.references)) ||
-    ((operation === 'edit' || operation === 'outpaint') &&
-      (!route.paramSpec.supportedOperations.includes(operation) ||
-        !image?.modes.includes(operation))) ||
-    (imageCount > 0 &&
-      (!image?.references ||
-        imageCount > image.references.maxImages ||
-        imageCount > route.paramSpec.maxReferenceImages)) ||
-    (operation === 'outpaint' && (!image?.geometry || !route.paramSpec.allowOutpaintGeometry)) ||
-    (parameters.async === true && (!image?.async || !image.async.operations.includes(operation))) ||
-    (parameters.maskAssetId !== undefined && (!image?.mask || !route.paramSpec.allowMaskPng))
-  )
+  const spec = route.paramSpec;
+  const referenceError = diagnoseImageReferenceCount(
+    imageCount,
+    Math.min(image?.references?.maxImages ?? 0, spec.maxReferenceImages),
+  );
+  let unsupported: string | undefined;
+  if (parameters.async === true && !image?.async?.operations.includes(operation))
     throw new GenerationError(HTTP_STATUS.CONFLICT, 'IMAGE_OPERATION_UNSUPPORTED');
+  if (
+    operation === 'generate' &&
+    imageCount > 0 &&
+    (!spec.allowGenerateReferences || !image?.references)
+  )
+    unsupported = IMAGE_REFERENCE_UNSUPPORTED_MESSAGE;
+  else if (
+    (operation === 'edit' || operation === 'outpaint') &&
+    (!spec.supportedOperations.includes(operation) || !image?.modes.includes(operation))
+  )
+    unsupported = IMAGE_OPERATION_UNSUPPORTED_MESSAGE;
+  else if (referenceError) unsupported = referenceError;
+  else if (operation === 'outpaint' && (!image?.geometry || !spec.allowOutpaintGeometry))
+    unsupported = IMAGE_GEOMETRY_INVALID_MESSAGE;
+  else if (parameters.maskAssetId !== undefined && (!image?.mask || !spec.allowMaskPng))
+    unsupported = IMAGE_MASK_UNSUPPORTED_MESSAGE;
+  if (unsupported)
+    throw new GenerationError(HTTP_STATUS.CONFLICT, 'IMAGE_OPERATION_UNSUPPORTED', undefined, {
+      publicMessage: unsupported,
+    });
   const frozen = canonicalImageRouteConfig({
     ...route,
     effectiveWatermark: route.paramSpec.allowWatermarkOverride
@@ -431,7 +450,7 @@ function withRouteDefaults<T extends Pick<ImageRequestParameters, 'async' | 'n'>
 ): T {
   const parameters = { ...intent };
   if (route.paramSpec.allowExplicitN === false && parameters.n !== undefined) {
-    if (parameters.n !== 1) inputError();
+    if (parameters.n !== 1) inputError(SINGLE_IMAGE_ONLY_MESSAGE);
     delete parameters.n;
   }
   if (route.requiresAsync && parameters.async === undefined) parameters.async = true;
@@ -447,7 +466,7 @@ function normalizeImageSize(
   input: Pick<ImageInput, 'size' | 'aspect_ratio'>,
   route: ImageRouteConfig,
   operation: ImageOperation,
-): boolean {
+): string | null {
   const resolutionMap = route.paramSpec.resolutionSizeMap ?? null;
   const defaultSize = route.requestDefaults.defaultSize;
   if (
@@ -474,8 +493,8 @@ function normalizeImageSize(
     input.aspect_ratio !== undefined &&
     resolveImageWireSize(route, input).sendAspectRatio
   )
-    return false;
-  return true;
+    return '当前图片编辑模型不支持所选画面比例';
+  return null;
 }
 
 export function preflightBusinessImageRoute(
@@ -492,11 +511,10 @@ export function preflightBusinessImageRoute(
     snapshot.defaultImageWatermark,
     snapshot.providerKind,
   );
-  if (
-    !normalizeImageSize(normalized, route, operation) ||
-    !validateImageScalarParameters({ ...normalized, operation }, route)
-  )
-    inputError();
+  const issue =
+    normalizeImageSize(normalized, route, operation) ??
+    diagnoseImageScalarParameters({ ...normalized, operation }, route);
+  if (issue !== null) inputError(issue);
 }
 
 function compileImageInput(
@@ -505,7 +523,7 @@ function compileImageInput(
   parameters: ImageRequestParameters,
   images: ImageAssetRef[],
   mask: ImageAssetRef | undefined,
-): ImageInput | undefined {
+): ImageInput | string {
   const { imageAssetId, imageAssetIds, maskAssetId, geometry, ...rest } = parameters;
   void imageAssetIds;
   void maskAssetId;
@@ -525,9 +543,10 @@ function compileImageInput(
         ? { operation, images }
         : {}),
   };
-  if (!normalizeImageSize(input, route, operation)) return undefined;
+  const issue =
+    normalizeImageSize(input, route, operation) ?? diagnoseImageRouteParameters(input, route);
+  if (issue !== null) return issue;
   const defaultSize = route.requestDefaults.defaultSize;
-  if (!validateImageInputByRoute(input, route)) return undefined;
   if (
     route.driver === 'volcengine-ark-images' &&
     input.size === undefined &&
@@ -549,10 +568,13 @@ async function inputAsset(
     !asset.raw_key.startsWith(
       asset.asset_kind === 'derived' ? 'mio/derived/' : 'mio/raw/' + id + '/',
     ) ||
-    !isValidImageAssetObjectKey(id, asset.raw_key, asset.content_type) ||
-    (mask && asset.content_type !== 'image/png')
+    !isValidImageAssetObjectKey(id, asset.raw_key, asset.content_type)
   )
     throw new GenerationError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+  if (mask && asset.content_type !== 'image/png')
+    throw new GenerationError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND', undefined, {
+      publicMessage: IMAGE_MASK_PNG_REQUIRED_MESSAGE,
+    });
   const size = Number(asset.size_bytes);
   if (!Number.isSafeInteger(size) || size < 1)
     throw new GenerationError(HTTP_STATUS.CONFLICT, 'ASSET_SIZE_MISMATCH');
@@ -625,32 +647,29 @@ export function createGenerationAdmission(
     const replayOnly =
       persist === undefined &&
       validateRequest(requestId, routeIdentity, intent, workbench && !outpaint, smartUpscale);
-    const sceneReferences = smartUpscale || outpaint ? references(intent) : undefined;
-    if (sceneReferences && (sceneReferences.ids.length !== 1 || !isUuidV4(sceneReferences.ids[0]!)))
-      inputError();
-    if (
-      smartUpscale &&
-      (!isSmartUpscaleSize(intent.size) ||
+    if (smartUpscale) {
+      if (
         ['maskAssetId', 'geometry', 'operation', 'async', 'n'].some((key) =>
           Object.hasOwn(intent, key),
-        ))
-    )
-      inputError();
-    if (
-      outpaint &&
-      (intent.geometry === undefined ||
+        )
+      )
+        inputError();
+      if (!isSmartUpscaleSize(intent.size)) inputError('智能超清仅支持指定分辨率档位');
+    }
+    if (outpaint) {
+      if (
         Object.keys(intent).some(
           (key) => !['prompt', 'imageAssetId', 'imageAssetIds', 'geometry'].includes(key),
-        ))
-    )
-      inputError();
-    if (
-      target.kind === 'scene' &&
-      target.sceneKey === 'image.inpaint' &&
-      (intent.maskAssetId === undefined ||
-        (intent.operation !== undefined && intent.operation !== 'edit'))
-    )
-      inputError();
+        )
+      )
+        inputError();
+      if (intent.geometry === undefined) inputError(IMAGE_GEOMETRY_INVALID_MESSAGE);
+    }
+    const sceneReferences = smartUpscale || outpaint ? references(intent, false, true) : undefined;
+    if (target.kind === 'scene' && target.sceneKey === 'image.inpaint') {
+      if (intent.operation !== undefined && intent.operation !== 'edit') inputError();
+      if (intent.maskAssetId === undefined) inputError('局部重绘需要提供编辑蒙版');
+    }
     tool?.signal.throwIfAborted();
     if (
       replayOnly &&
@@ -795,7 +814,7 @@ export function createGenerationAdmission(
       });
       if (routeCandidates.length === 0)
         throw new GenerationError(HTTP_STATUS.CONFLICT, 'IMAGE_OPERATION_UNSUPPORTED');
-      if (ids.some((id) => !isUuidV4(id))) inputError();
+      if (!sceneReferences && ids.some((id) => !isUuidV4(id))) inputError();
       const maskId = parameters.maskAssetId;
       const assetIds = [...new Set(maskId === undefined ? ids : [...ids, maskId])];
       const assets = await store.imageInputs(actor.userId, assetIds);
@@ -809,7 +828,7 @@ export function createGenerationAdmission(
               const allowed: readonly string[] = resolved.route.paramSpec.allowedInputImageTypes!;
               return ids.every((id) => allowed.includes(assets.get(id)!.content_type));
             });
-      if (!compatible.length) inputError();
+      if (!compatible.length) inputError('参考图片格式不受当前模型支持');
       const gcUnavailable = (key: string) => store.assetKeyUnavailable(actor.userId, key);
       const refs = new Map(
         (
@@ -829,9 +848,9 @@ export function createGenerationAdmission(
           candidate;
         const { route } = resolved;
         const input = compileImageInput(modelId, resolved, options, images, mask);
-        if (!input) {
+        if (typeof input === 'string') {
           if (scene) continue;
-          inputError();
+          inputError(input);
         }
         const async = input.async ? capabilityMetadata.image?.async : undefined;
         const modelRef =

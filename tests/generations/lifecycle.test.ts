@@ -436,6 +436,7 @@ it('keeps legacy OpenAI jobs for generate and edit while rejecting generate with
     expect(await service.getImage(f.actor, blocked.jobId)).toMatchObject({
       status: 'rejected',
       errorCode: 'IMAGE_INPUT_INVALID',
+      errorMessage: '当前图片模型不支持带参考图生图，请切换模型或移除参考图',
     });
     expect(submitting.mock.calls.map(([row]) => row.id)).not.toContain(blocked.jobId);
     await vi.waitFor(
@@ -719,6 +720,7 @@ it.each(['later reference', 'mask'] as const)(
       expect(await service.getImage(f.actor, job.jobId)).toMatchObject({
         status: 'rejected',
         errorCode: 'IMAGE_INPUT_INVALID',
+        errorMessage: '参考图片文件内容与格式不匹配或已损坏，请重新上传',
       });
       const reads = vi.mocked(f.objects.readImage!).mock.calls.map(([key]) => key);
       expect(reads).toEqual([source.key, mislabeled.key]);

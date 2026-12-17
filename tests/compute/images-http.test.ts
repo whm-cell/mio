@@ -70,11 +70,57 @@ it('preserves HTTP paths, closed input, Origin checks, preflight and single sess
     for (const invalid of invalidShapes) {
       const response = await post({ ...input, parameters: { ...input.parameters, ...invalid } });
       expect(response.status).toBe(400);
-      expect(await response.json()).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
+      expect(await response.json()).toMatchObject({
+        error: { code: 'IMAGE_INPUT_INVALID', message: 'IMAGE_INPUT_INVALID' },
+      });
+    }
+    for (const [prompt, message] of [
+      ['  ', '请输入图片提示词'],
+      ['图'.repeat(32_001), '图片提示词共 32001 字，超出最高 32000 字上限，请精简后重试'],
+    ] as const) {
+      const response = await post({ ...input, parameters: { prompt } });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({
+        error: {
+          code: 'IMAGE_INPUT_INVALID',
+          message,
+          requestId: response.headers.get('x-request-id'),
+        },
+      });
     }
     expect(readPrevious).not.toHaveBeenCalled();
     expect(readRoute).not.toHaveBeenCalled();
     expect(readAsset).not.toHaveBeenCalled();
+    const duplicate = randomUUID();
+    for (const [extra, message] of [
+      [{ imageAssetIds: ['invalid-id'] }, 'IMAGE_INPUT_INVALID'],
+      [{ imageAssetIds: ['invalid-id', 'invalid-id'] }, 'IMAGE_INPUT_INVALID'],
+      [{ imageAssetIds: [duplicate, duplicate] }, '参考图片不能重复选择同一素材'],
+      [{ size: '7K' }, '当前图片模型不支持尺寸 7K'],
+      [{ n: 11 }, '生成张数需在 1 至 10 张之间'],
+    ] as const) {
+      const response = await post({ ...input, parameters: { ...input.parameters, ...extra } });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({
+        error: { code: 'IMAGE_INPUT_INVALID', message },
+      });
+    }
+    const overLimit = await post({
+      ...input,
+      parameters: {
+        ...input.parameters,
+        imageAssetIds: Array.from({ length: 17 }, () => randomUUID()),
+      },
+    });
+    expect(overLimit.status).toBe(409);
+    expect(await overLimit.json()).toMatchObject({
+      error: {
+        code: 'IMAGE_OPERATION_UNSUPPORTED',
+        message: '参考图片数量（17 张）超出当前模型上限（最多 16 张）',
+      },
+    });
+    expect(readAsset).not.toHaveBeenCalledWith(f.actor.userId, expect.arrayContaining([duplicate]));
+    expect(f.transport).not.toHaveBeenCalled();
     identity.mockClear();
     const accepted = await post(input);
     expect(accepted.status).toBe(202);

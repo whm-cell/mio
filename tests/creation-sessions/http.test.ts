@@ -3,14 +3,14 @@ import { expect, it, vi } from 'vitest';
 import { parseSubmission } from '../../src/creation-sessions/input.ts';
 import { creationFixture } from './fixture.ts';
 
-async function rejected(response: Response, status: number, code?: string) {
+async function rejected(response: Response, status: number, code?: string, message = code) {
   const payload = await response.json();
   expect(response.status, JSON.stringify(payload)).toBe(status);
   expect(response.headers.get('cache-control')).toBe('no-store');
   expect(payload).toEqual({
     error: {
       code: code === undefined ? expect.any(String) : code,
-      message: expect.any(String),
+      message: message ?? expect.any(String),
       requestId: response.headers.get('x-request-id'),
     },
   });
@@ -35,7 +35,6 @@ it('authenticates the owner, requires JSON and exact Origin, and rejects unknown
   await rejected(await post({ origin: 'https://workbench.invalid' }), 415, 'JSON_REQUIRED');
   for (const input of [
     { ...body, extra: true },
-    { ...body, sessionId: 'no' },
     { ...body, kind: 'image.inpaint' },
     { ...body, input: { ...body.input, requestId: randomUUID() } },
     { ...body, input: { ...body.input, parameters: { prompt: 'test', aspect_ratio: '1:1' } } },
@@ -52,6 +51,27 @@ it('authenticates the owner, requires JSON and exact Origin, and rejects unknown
     { ...body, kind: 'audio.generate', input: { ...f.audioInput, parameters: { unknown: 1 } } },
   ])
     await rejected(await f.call('/turns', input), 400);
+  await rejected(
+    await f.call('/turns', {
+      ...body,
+      kind: 'video.generate',
+      input: { ...f.videoInput, parameters: { ...f.videoInput.parameters, prompt: '   ' } },
+    }),
+    400,
+    'VIDEO_INPUT_INVALID',
+    '请填写视频提示词或连接包含文本的上游节点',
+  );
+  await rejected(
+    await f.call('/turns', {
+      ...body,
+      kind: 'audio.generate',
+      input: { ...f.audioInput, text: '' },
+    }),
+    400,
+    'AUDIO_TEXT_INVALID',
+    '请输入配音文案',
+  );
+  await rejected(await f.call('/turns', { ...body, sessionId: 'no' }), 400, 'BODY_INVALID');
   const id = randomUUID();
   const path = '/sessions/' + id;
   await rejected(await f.call(path, { title: '' }, 'PATCH'), 400);

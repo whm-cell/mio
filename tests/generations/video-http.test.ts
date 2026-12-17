@@ -808,6 +808,91 @@ it.each(['mp4', 'attached-cover', 'truncated-mp4', 'corrupt-mp4', 'mov', '3gp'] 
   },
 );
 
+it('reports global and Seedance prompt limits over authenticated HTTP before any asset work', async () => {
+  const f = await assetHttpFixture({ providerModelIds: ['doubao-seedance-2-0'] });
+  try {
+    const view: VideoCapabilitiesView = await (await f.capabilities()).json();
+    for (const [prompt, message] of [
+      ['  ', '请填写视频提示词或连接包含文本的上游节点'],
+      [
+        '海'.repeat(5462),
+        '视频提示词共 5462 字，超出单次最高 5000 字上限（当前所选模型上限可能更低，请精简后重试）',
+      ],
+      [
+        '海'.repeat(6668),
+        '视频提示词共 6668 字，超出单次最高 5000 字上限（当前所选模型上限可能更低，请精简后重试）',
+      ],
+      ['🌊'.repeat(3500), '视频提示词共 3500 字，超出当前模型 3000 字上限，请精简后重试'],
+    ] as const) {
+      const response = await f.postRequest({
+        ...f.request([]),
+        parameters: { mode: 'text_to_video', prompt },
+        expectedCapabilitiesVersion: view.capabilitiesVersion,
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({
+        error: {
+          code: 'VIDEO_INPUT_INVALID',
+          message,
+          requestId: response.headers.get('x-request-id'),
+        },
+      });
+    }
+    expect(f.objects.head).not.toHaveBeenCalled();
+    expect(f.upstream).not.toHaveBeenCalled();
+    expect((await f.pool.query('SELECT id FROM mio_video_jobs')).rows).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
+
+it('returns only the existing code for malformed and reserved video fields', async () => {
+  const f = await assetHttpFixture({ workbenchPath: true });
+  try {
+    for (const patch of [
+      { unknown: true },
+      { prompt: 123 },
+      { prompt: 'x\0y' },
+      { prompt: '\ud800' },
+      { references: [{ assetId: 'invalid' }] },
+      { references: [{ assetId: randomUUID(), role: 'unknown' }] },
+      { audioType: 'voice' },
+      { multiShot: false },
+      { shots: [] },
+      { multiframeSegments: [] },
+      { shots: [{ prompt: '', durationSeconds: 1 }] },
+      {
+        multiframeSegments: [
+          { prompt: '海'.repeat(5001), keyImage: { assetId: randomUUID() }, durationSeconds: 1 },
+        ],
+      },
+      { shots: [{ prompt: 'shot', durationSeconds: 1 }] },
+      {
+        multiframeSegments: [
+          { prompt: 'frame', keyImage: { assetId: randomUUID() }, durationSeconds: 1 },
+        ],
+      },
+    ]) {
+      const request = f.request([]);
+      Object.assign(request.parameters, patch);
+      const response = await f.postRequest(request);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({
+        error: {
+          code: 'VIDEO_INPUT_INVALID',
+          message: 'VIDEO_INPUT_INVALID',
+          requestId: expect.any(String),
+        },
+      });
+    }
+    expect(f.objects.head).not.toHaveBeenCalled();
+    expect(f.upstream).not.toHaveBeenCalled();
+    expect((await f.pool.query('SELECT id FROM mio_video_jobs')).rows).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
+
 it('rejects excess certified total slots in both admission paths before any upstream lookup', async () => {
   const f = await assetHttpFixture({
     withCertifiedMaterial: true,
@@ -821,7 +906,8 @@ it('rejects excess certified total slots in both admission paths before any upst
     f.setMaterialStatus('offline');
     const direct = await f.postRequest(request);
     expect(direct.status).toBe(400);
-    expect(await direct.json()).toMatchObject({ error: { code: 'VIDEO_INPUT_INVALID' } });
+    const message = '参考素材总数（2 个）超出当前模型上限（最多 1 个）';
+    expect(await direct.json()).toMatchObject({ error: { code: 'VIDEO_INPUT_INVALID', message } });
     await expect(
       f.service.preflightForBusiness(actor, [
         {
@@ -834,7 +920,7 @@ it('rejects excess certified total slots in both admission paths before any upst
           },
         },
       ]),
-    ).rejects.toMatchObject({ status: 400, code: 'VIDEO_INPUT_INVALID' });
+    ).rejects.toMatchObject({ status: 400, code: 'VIDEO_INPUT_INVALID', publicMessage: message });
     expect(f.materialLookups).toEqual([]);
     expect(f.upstream).not.toHaveBeenCalled();
     expect((await f.pool.query('SELECT material_id FROM mio_material_references')).rows).toEqual(
@@ -2397,15 +2483,20 @@ describe('video asset admission over HTTP', () => {
           ...f.request([{ assetId: image.assetId }, ...references]),
           expectedCapabilitiesVersion: view.capabilitiesVersion,
         });
-      for (const [mediaType, contentType] of [
-        ['image', 'image/webp'],
-        ['video', 'video/mp4'],
-        ['audio', 'audio/mpeg'],
+      for (const [mediaType, contentType, label] of [
+        ['image', 'image/webp', '图片'],
+        ['video', 'video/mp4', '视频'],
+        ['audio', 'audio/mpeg', '音频'],
       ] as const) {
         const blocked = await f.addAsset(actor.userId, 'ready', contentType);
         const response = await post([{ assetId: blocked.assetId, mediaType }]);
         expect(response.status).toBe(400);
-        expect(await response.json()).toMatchObject({ error: { code: 'VIDEO_INPUT_INVALID' } });
+        expect(await response.json()).toMatchObject({
+          error: {
+            code: 'VIDEO_INPUT_INVALID',
+            message: `参考${label}格式（${contentType}）不受当前模型支持`,
+          },
+        });
       }
       const other = await f.addAsset(randomUUID(), 'ready', 'image/webp');
       expect((await post([{ assetId: other.assetId }])).status).toBe(404);
@@ -2730,7 +2821,11 @@ describe('video asset admission over HTTP', () => {
       const oneByte = await f.addAsset(actor.userId, 'ready', 'image/png', true, Buffer.from([0]));
       const tiny = await f.post([{ assetId: oneByte.assetId }]);
       expect(tiny.status).toBe(400);
-      expect(await tiny.json()).toMatchObject({ error: { code: 'VIDEO_INPUT_INVALID' } });
+      const imageError = {
+        code: 'VIDEO_INPUT_INVALID',
+        message: '参考图片文件内容与格式不匹配或已损坏，请重新上传',
+      };
+      expect(await tiny.json()).toMatchObject({ error: imageError });
       expect(requests.splice(0)).toEqual([
         { method: 'HEAD', key: oneByte.key, range: undefined, etag: undefined },
       ]);
@@ -2745,12 +2840,29 @@ describe('video asset admission over HTTP', () => {
       ]);
       const invalid = await f.post([{ assetId: fake.assetId }]);
       expect(invalid.status).toBe(400);
-      expect(await invalid.json()).toMatchObject({ error: { code: 'VIDEO_INPUT_INVALID' } });
+      expect(await invalid.json()).toMatchObject({ error: imageError });
+      const wrongAudio = await f.addAsset(actor.userId, 'ready', 'audio/wav', true, png);
+      const sound = await f.post([
+        { assetId: image.assetId },
+        { assetId: wrongAudio.assetId, mediaType: 'audio' },
+      ]);
+      expect(sound.status).toBe(400);
+      expect(await sound.json()).toMatchObject({
+        error: {
+          code: 'VIDEO_INPUT_INVALID',
+          message: '参考音频文件内容与格式不匹配或已损坏，请重新上传',
+        },
+      });
       for (const kind of ['mov', '3gp'] as const) {
         const wrong = await f.addAsset(actor.userId, 'ready', 'video/mp4', true, videos.get(kind)!);
         const response = await f.post([{ assetId: wrong.assetId, mediaType: 'video' }]);
         expect(response.status).toBe(400);
-        expect(await response.json()).toMatchObject({ error: { code: 'VIDEO_INPUT_INVALID' } });
+        expect(await response.json()).toMatchObject({
+          error: {
+            code: 'VIDEO_INPUT_INVALID',
+            message: '参考视频文件内容与格式不匹配或已损坏，请重新上传',
+          },
+        });
       }
       for (const [status, expected, code] of [
         [412, 409, 'VIDEO_INPUT_CHANGED'],
@@ -2838,17 +2950,27 @@ describe('video asset admission over HTTP', () => {
       const missing = await f.addAsset();
       f.heads.delete(missing.key);
       f.heads.set(derived.key, { ...derived.head, etag: 'replaced-etag' });
-      const rejected = async (reference: VideoAssetReference, status: number, code: string) => {
+      const rejected = async (
+        reference: VideoAssetReference,
+        status: number,
+        code: string,
+        message = code,
+      ) => {
         const response = await f.post([reference]);
         expect(response.status).toBe(status);
         expect(await response.json()).toEqual({
-          error: { code, message: code, requestId: expect.any(String) },
+          error: { code, message, requestId: expect.any(String) },
         });
       };
       await rejected({ assetId: randomUUID() }, 404, 'ASSET_NOT_FOUND');
       await rejected({ assetId: outside.assetId }, 404, 'ASSET_NOT_FOUND');
       await rejected({ assetId: pending.assetId }, 404, 'ASSET_NOT_FOUND');
-      await rejected({ assetId: original.assetId, mediaType: 'video' }, 400, 'VIDEO_INPUT_INVALID');
+      await rejected(
+        { assetId: original.assetId, mediaType: 'video' },
+        400,
+        'VIDEO_INPUT_INVALID',
+        '参考视频格式（image/png）不受当前模型支持',
+      );
       expect(f.objects.head).not.toHaveBeenCalled();
       await rejected({ assetId: missing.assetId }, 409, 'VIDEO_INPUT_CHANGED');
       await rejected({ assetId: derived.assetId, mediaType: 'video' }, 409, 'VIDEO_INPUT_CHANGED');

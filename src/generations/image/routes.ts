@@ -5,8 +5,18 @@ export const IMAGE_MAX_PROMPT_CHARACTERS = 32_000;
 export const IMAGE_MAX_QUERIES = 200;
 
 export function imagePromptWithinBudget(prompt: string): boolean {
-  return prompt.trim().length > 0 && prompt.length <= IMAGE_MAX_PROMPT_CHARACTERS;
+  return prompt.length <= IMAGE_MAX_PROMPT_CHARACTERS && prompt.trim().length > 0;
 }
+
+/** Null accepts the input. An empty diagnostic rejects malformed protocol data privately. */
+export function diagnoseImagePrompt(prompt: unknown): string | null {
+  if (typeof prompt !== 'string') return '';
+  if (imagePromptWithinBudget(prompt)) return null;
+  return prompt.length > IMAGE_MAX_PROMPT_CHARACTERS && prompt.trim()
+    ? `图片提示词共 ${prompt.length} 字，超出最高 ${IMAGE_MAX_PROMPT_CHARACTERS} 字上限，请精简后重试`
+    : '请输入图片提示词';
+}
+
 export type ImageOperation = (typeof IMAGE_OPERATIONS)[number];
 
 export const IMAGE_GEOMETRY_EDGES = ['left', 'top', 'right', 'bottom'] as const;
@@ -639,7 +649,7 @@ export function isValidImageAssetObjectKey(
   return derivedMatch !== null && contentType === `image/${derivedMatch[1]}`;
 }
 
-function validImageAssetRef(value: unknown, mask = false): value is ImageAssetRef {
+function validImageAssetRef(value: unknown): value is ImageAssetRef {
   if (!isRecord(value) || Object.keys(value).length !== 5) return false;
   return (
     typeof value.assetId === 'string' &&
@@ -651,19 +661,34 @@ function validImageAssetRef(value: unknown, mask = false): value is ImageAssetRe
     typeof value.etag === 'string' &&
     value.etag.length > 0 &&
     value.etag.length <= 256 &&
-    !/[\x00-\x1f\x7f]/.test(value.etag) &&
-    (!mask || value.contentType === 'image/png')
+    !/[\x00-\x1f\x7f]/.test(value.etag)
+  );
+}
+
+function imageMargins(value: unknown) {
+  if (!isRecord(value) || Object.keys(value).length !== IMAGE_GEOMETRY_EDGES.length) return;
+  const margins = IMAGE_GEOMETRY_EDGES.map((edge) =>
+    Object.hasOwn(value, edge) ? value[edge] : undefined,
+  );
+  return margins.every((item) => typeof item === 'number') ? margins : undefined;
+}
+
+function validMargins(margins: readonly number[]): boolean {
+  return (
+    margins.every((item) => Number.isSafeInteger(item) && item >= 0) &&
+    margins.some((item) => item > 0)
   );
 }
 
 export function validImageGeometry(value: unknown): value is ImageGeometry {
-  if (!isRecord(value) || Object.keys(value).length !== IMAGE_GEOMETRY_EDGES.length) return false;
-  if (IMAGE_GEOMETRY_EDGES.some((edge) => !Object.hasOwn(value, edge))) return false;
-  const values = IMAGE_GEOMETRY_EDGES.map((edge) => value[edge]);
-  return (
-    values.every((item) => Number.isSafeInteger(item) && Number(item) >= 0) &&
-    values.some((item) => Number(item) > 0)
-  );
+  const margins = imageMargins(value);
+  return margins !== undefined && validMargins(margins);
+}
+
+export function diagnoseImageGeometry(value: unknown): string | null {
+  const margins = imageMargins(value);
+  if (!margins) return '';
+  return validMargins(margins) ? null : IMAGE_GEOMETRY_INVALID_MESSAGE;
 }
 
 function validCustomImageDimensions(size: string): boolean {
@@ -683,115 +708,160 @@ function validCustomImageDimensions(size: string): boolean {
   );
 }
 
-export function validateImageInputByRoute(input: ImageInput, route: ImageRouteConfig): boolean {
-  if (!isImageDriver(route.driver)) return false;
-  if (
-    !isRecord(input) ||
-    !hasOnlyFields(input as unknown as Record<string, unknown>, IMAGE_INPUT_FIELDS)
-  )
-    return false;
+export const DUPLICATE_IMAGE_REFERENCE_MESSAGE = '参考图片不能重复选择同一素材';
+export const IMAGE_REFERENCE_UNSUPPORTED_MESSAGE =
+  '当前图片模型不支持带参考图生图，请切换模型或移除参考图';
+export const IMAGE_SOURCE_REQUIRED_MESSAGE = '图片编辑至少需要 1 张原图';
+export const IMAGE_MASK_UNSUPPORTED_MESSAGE = '当前图片模型不支持蒙版局部重绘';
+export const IMAGE_MASK_PNG_REQUIRED_MESSAGE = '局部重绘蒙版必须为 PNG 格式';
+export const IMAGE_GEOMETRY_INVALID_MESSAGE = '当前图片模型不支持扩图或扩图边距设置无效';
+export const IMAGE_OPERATION_UNSUPPORTED_MESSAGE = '当前图片模型不支持所选操作类型';
+export const SINGLE_IMAGE_ONLY_MESSAGE = '当前图片模型仅支持单次生成 1 张图片';
+
+export function diagnoseImageReferenceCount(count: number, maximum: number): string | null {
+  return count > maximum
+    ? `参考图片数量（${count} 张）超出当前模型上限（最多 ${maximum} 张）`
+    : null;
+}
+
+/** A complete input may not have gone through request decoding or owner-scoped asset resolution. */
+export function diagnoseImageInputByRoute(
+  input: ImageInput,
+  route: ImageRouteConfig,
+): string | null {
+  if (!isImageDriver(route.driver) || !isRecord(input) || !hasOnlyFields(input, IMAGE_INPUT_FIELDS))
+    return '';
+  if (input.image !== undefined && input.images !== undefined) return '';
+  if (input.image !== undefined && !validImageAssetRef(input.image)) return '';
+  if (input.images !== undefined) {
+    if (
+      !Array.isArray(input.images) ||
+      (!input.images.length && input.operation !== 'edit' && input.operation !== 'outpaint') ||
+      input.images.some((item) => !validImageAssetRef(item))
+    )
+      return '';
+    if (new Set(input.images.map((item) => item.assetId)).size !== input.images.length)
+      return DUPLICATE_IMAGE_REFERENCE_MESSAGE;
+  }
+  if (input.mask !== undefined && !validImageAssetRef(input.mask)) return '';
+  if (input.geometry !== undefined) {
+    const issue = diagnoseImageGeometry(input.geometry);
+    if (issue !== null) return issue;
+  }
+  const promptError = diagnoseImagePrompt(input.prompt);
+  if (promptError !== null) return promptError;
+  const count = input.images?.length ?? (input.image ? 1 : 0);
+  return (
+    diagnoseImageReferenceCount(count, route.paramSpec.maxReferenceImages) ??
+    diagnoseImageRouteParameters(input, route)
+  );
+}
+
+/** Admission has already checked the prompt, reference identities, limits and geometry. */
+export function diagnoseImageRouteParameters(
+  input: ImageInput,
+  route: ImageRouteConfig,
+): string | null {
   if (
     typeof input.model !== 'string' ||
     !input.model.trim() ||
     input.model.length > 256 ||
-    /[\x00-\x1f\x7f]/.test(input.model) ||
-    typeof input.prompt !== 'string' ||
-    !imagePromptWithinBudget(input.prompt)
+    /[\x00-\x1f\x7f]/.test(input.model)
   )
-    return false;
+    return '';
   const operation = input.operation ?? 'generate';
   const spec = route.paramSpec;
-  if (input.image !== undefined && input.images !== undefined) return false;
-  if (input.image !== undefined && !validImageAssetRef(input.image)) return false;
-  if (
-    input.images !== undefined &&
-    (!Array.isArray(input.images) ||
-      input.images.length < 1 ||
-      input.images.some((item) => !validImageAssetRef(item)) ||
-      new Set(input.images.map((item) => item.assetId)).size !== input.images.length)
-  )
-    return false;
-  const refs = input.images ?? (input.image ? [input.image] : []);
-  if (refs.length > spec.maxReferenceImages) return false;
+  const hasImages = Boolean(input.image || input.images?.length);
   if (
     operation === 'generate' &&
     (input.image !== undefined ||
-      input.mask !== undefined ||
-      input.geometry !== undefined ||
-      (refs.length > 0 && (route.driver === 'openai-images' || !spec.allowGenerateReferences)))
+      (hasImages && (route.driver === 'openai-images' || !spec.allowGenerateReferences)))
   )
-    return false;
-  if ((operation === 'edit' || operation === 'outpaint') && refs.length < 1) return false;
+    return IMAGE_REFERENCE_UNSUPPORTED_MESSAGE;
+  if ((operation === 'edit' || operation === 'outpaint') && !hasImages)
+    return IMAGE_SOURCE_REQUIRED_MESSAGE;
+  if (input.mask !== undefined) {
+    if (operation === 'generate' || !spec.allowMaskPng) return IMAGE_MASK_UNSUPPORTED_MESSAGE;
+    if (input.mask.contentType !== 'image/png') return IMAGE_MASK_PNG_REQUIRED_MESSAGE;
+  }
   if (
-    input.mask !== undefined &&
-    (operation === 'generate' || !spec.allowMaskPng || !validImageAssetRef(input.mask, true))
+    operation === 'outpaint'
+      ? !spec.allowOutpaintGeometry || input.geometry === undefined
+      : input.geometry !== undefined
   )
-    return false;
-  if (
-    operation === 'outpaint' &&
-    (!spec.allowOutpaintGeometry ||
-      input.geometry === undefined ||
-      !validImageGeometry(input.geometry))
-  )
-    return false;
-  if (operation !== 'outpaint' && input.geometry !== undefined) return false;
-  return validateImageScalarParameters(input, route);
+    return IMAGE_GEOMETRY_INVALID_MESSAGE;
+  return diagnoseImageScalarParameters(input, route);
 }
 
-export function validateImageScalarParameters(
+export function diagnoseImageScalarParameters(
   input: Omit<ImageInput, 'model' | 'prompt'>,
   route: ImageRouteConfig,
-): boolean {
-  if (input.async !== undefined && typeof input.async !== 'boolean') return false;
-  const operation = input.operation ?? 'generate';
+): string | null {
+  if (!isRecord(input)) return '';
   const spec = route.paramSpec;
-  if (!spec.supportedOperations.includes(operation)) return false;
-  if (route.requiresAsync && input.async !== true) return false;
+  if (
+    (input.async !== undefined && typeof input.async !== 'boolean') ||
+    (input.operation !== undefined && typeof input.operation !== 'string') ||
+    (input.n !== undefined && typeof input.n !== 'number') ||
+    (input.output_compression !== undefined && typeof input.output_compression !== 'number') ||
+    (input.size !== undefined && typeof input.size !== 'string') ||
+    (input.aspect_ratio !== undefined && typeof input.aspect_ratio !== 'string') ||
+    (input.quality !== undefined && typeof input.quality !== 'string') ||
+    (input.background !== undefined && typeof input.background !== 'string') ||
+    (input.moderation !== undefined && typeof input.moderation !== 'string') ||
+    (input.output_format !== undefined && typeof input.output_format !== 'string') ||
+    (input.user !== undefined &&
+      (!spec.allowUserField ||
+        typeof input.user !== 'string' ||
+        input.user.length > 256 ||
+        /[\x00-\x1f\x7f]/.test(input.user)))
+  )
+    return '';
+  const operation = input.operation ?? 'generate';
+  if (!spec.supportedOperations.includes(operation)) return IMAGE_OPERATION_UNSUPPORTED_MESSAGE;
+  if (route.requiresAsync && input.async !== true) return '';
   if (!route.requiresAsync && input.async !== undefined) {
-    if (spec.async === null) return false;
-    if (input.async === true && !spec.async.operations.includes(operation)) return false;
+    if (spec.async === null) return '';
+    if (input.async === true && !spec.async.operations.includes(operation)) return '';
   }
-  if (
-    input.n !== undefined &&
-    (spec.allowExplicitN === false ||
-      !Number.isInteger(input.n) ||
-      input.n < 1 ||
-      input.n > spec.maxN)
-  )
-    return false;
-  const resolutionMap = spec.resolutionSizeMap ?? null;
+  if (input.n !== undefined) {
+    if (spec.allowExplicitN === false) return SINGLE_IMAGE_ONLY_MESSAGE;
+    if (!Number.isInteger(input.n) || input.n < 1 || input.n > spec.maxN)
+      return `生成张数需在 1 至 ${spec.maxN} 张之间`;
+  }
+  const resolutionMap = spec.resolutionSizeMap;
+  const incompatibleResolution = '当前图片模型不支持该分辨率与比例组合';
   if (input.size !== undefined) {
-    if (typeof input.size !== 'string') return false;
-    const inEnum = spec.allowedSizes !== null && spec.allowedSizes.includes(input.size);
+    const inEnum = spec.allowedSizes?.includes(input.size);
     const inCustom = spec.allowCustomDimensions && validCustomImageDimensions(input.size);
-    if (!inEnum && !inCustom) return false;
-    if (resolutionMap && !inEnum && inCustom && input.aspect_ratio !== undefined) return false;
+    if (!inEnum && !inCustom) return `当前图片模型不支持尺寸 ${input.size}`;
+    if (resolutionMap && !inEnum && inCustom && input.aspect_ratio !== undefined)
+      return incompatibleResolution;
   }
-  if (
-    input.aspect_ratio !== undefined &&
-    (typeof input.aspect_ratio !== 'string' ||
-      !spec.allowedAspectRatios.includes(input.aspect_ratio))
-  )
-    return false;
+  if (input.aspect_ratio !== undefined && !spec.allowedAspectRatios.includes(input.aspect_ratio))
+    return `当前图片模型不支持画面比例 ${input.aspect_ratio}`;
   if (resolutionMap) {
     if (input.size !== undefined && Object.hasOwn(resolutionMap, input.size)) {
       if (input.aspect_ratio !== undefined) {
-        if (!Object.hasOwn(resolutionMap[input.size]!, input.aspect_ratio)) return false;
+        if (!Object.hasOwn(resolutionMap[input.size]!, input.aspect_ratio))
+          return incompatibleResolution;
       } else if (route.driver !== 'volcengine-ark-images') {
-        return false;
+        return incompatibleResolution;
       }
     } else if (input.size === undefined && input.aspect_ratio !== undefined) {
-      return false;
+      return incompatibleResolution;
     }
   }
-  if (input.quality !== undefined && !spec.allowedQualities.includes(input.quality)) return false;
+  if (input.quality !== undefined && !spec.allowedQualities.includes(input.quality))
+    return `当前图片模型不支持画质 ${input.quality}`;
   if (input.background !== undefined && !spec.allowedBackgrounds.includes(input.background))
-    return false;
+    return `当前图片模型不支持背景设置 ${input.background}`;
   if (input.moderation !== undefined && !spec.allowedModerations.includes(input.moderation))
-    return false;
+    return `当前图片模型不支持内容审查级别 ${input.moderation}`;
   if (input.output_format !== undefined && !spec.allowedOutputFormats.includes(input.output_format))
-    return false;
-  if (input.background === 'transparent' && input.output_format === 'jpeg') return false;
+    return `当前图片模型不支持输出格式 ${input.output_format}`;
+  if (input.background === 'transparent' && input.output_format === 'jpeg')
+    return '透明背景不支持 JPEG 输出格式，请改选 PNG 或 WebP';
   if (
     input.output_compression !== undefined &&
     (!spec.allowOutputCompression ||
@@ -800,14 +870,8 @@ export function validateImageScalarParameters(
       input.output_compression > 100 ||
       !['jpeg', 'webp'].includes(input.output_format ?? 'png'))
   )
-    return false;
-  return (
-    input.user === undefined ||
-    (Boolean(spec.allowUserField) &&
-      typeof input.user === 'string' &&
-      input.user.length <= 256 &&
-      !/[\x00-\x1f\x7f]/.test(input.user))
-  );
+    return '当前图片模型或输出格式不支持设置压缩率（仅 JPEG/WebP 支持 0–100）';
+  return null;
 }
 
 export function canonicalImageValue(value: unknown): unknown {

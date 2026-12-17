@@ -349,7 +349,7 @@ function liveVideoRouteError(route: VideoRouteConfig, model?: string): string | 
       (supportedModes.includes('full') &&
         !parameters.maxImages &&
         !parameters.maxVideos &&
-        (parameters.referenceAudioRequiresVisual || !parameters.maxAudios)) ||
+        !parameters.maxAudios) ||
       (supportedModes.includes('first_frame') && !parameters.maxImages) ||
       (supportedModes.includes('start_end') &&
         (parameters.maxImages < 2 || parameters.maxInputs < 2)) ||

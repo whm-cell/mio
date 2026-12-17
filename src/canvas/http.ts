@@ -50,6 +50,7 @@ import type { CanvasService } from './service.ts';
 
 type Body = Readonly<Record<string, unknown>>;
 const MAX_PROJECT_IMPORT_REQUEST_BYTES = 32 * 1024;
+const MAX_RESULT_REQUEST_BYTES = 256 * 1024;
 type Route =
   | { kind: 'projects' | 'canvases'; methods: readonly ['GET', 'POST'] }
   | { kind: 'project' | 'canvas'; id: string; methods: readonly ['GET', 'PATCH', 'DELETE'] }
@@ -610,7 +611,9 @@ export function createCanvasHandler(
             ? MAX_PROJECT_IMPORT_REQUEST_BYTES
             : target.kind === 'canvasOrder' || (target.kind === 'canvas' && method === 'PATCH')
               ? MAX_DOCUMENT_REQUEST_BYTES
-              : 8192;
+              : target.kind === 'results' && method === 'POST'
+                ? MAX_RESULT_REQUEST_BYTES
+                : 8192;
         const body = await readJsonBody(request, limit, true);
         result = await write(service, actor.userId, method, target, body);
       }

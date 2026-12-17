@@ -197,8 +197,17 @@ export function createAssetLibraryService(
       const byId = new Map(all.map((asset) => [asset.id, asset]));
       const availableAssets = new Set(assets.map((asset) => asset.id));
       const materialById = new Map(materials.map((item) => [item.id, item]));
-      const present = (asset: ResolvableAsset) => ({
-        available: true as const,
+      // A canvas grant can resolve media without revealing the other owner's filename.
+      const present = (
+        asset: ResolvableAsset,
+      ): ReturnType<typeof preview> & {
+        available: true;
+        assetId: string;
+        filename?: string;
+        contentType: string;
+        size: number;
+      } => ({
+        available: true,
         assetId: asset.id,
         filename: asset.filename,
         contentType: asset.content_type,

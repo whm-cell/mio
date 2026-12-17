@@ -403,7 +403,9 @@ it('clones to a new recipient project and manages independent holds after share 
   expect(await physicalUsage()).toEqual(initialUsage);
   expect((await f.pool.query('SELECT id FROM mio_assets')).rowCount).toBe(2);
   expect((await f.pool.query('SELECT id FROM mio_asset_history')).rowCount).toBe(0);
-  expect((await (await receive(canvasId)).json()).assets).toMatchObject(
+  const grantedAssets = (await (await receive(canvasId)).json()).assets;
+  for (const grant of grantedAssets) expect(grant).not.toHaveProperty('filename');
+  expect(grantedAssets).toMatchObject(
     [assetId, separate].map((id) => ({
       assetId: id,
       available: true,

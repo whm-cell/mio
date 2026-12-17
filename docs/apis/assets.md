@@ -142,7 +142,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 输入：无查询参数，仅 `{assetIds,materialIds?,canvasId?,dramaProjectId?,historyId?,turnId?}`。`assetIds` 必填数组（可空），`materialIds` 省略时为空。两数组总数为 1..200，每个数组内的重复 ID 返回 400，ID 均为 UUID v4。`canvasId`、`dramaProjectId`、`historyId`、`turnId` 至多提供一个，且必须为 UUID v4。未知字段和旧参数别名不兼容。
 
-成功：200 `{assets,materials}`，分别保持各自输入顺序。可用资产为 `{assetId,available:true,filename,contentType,size,...预览结构}`，`filename` 为原件文件名，`size` 为原件字节数。缺失、他人、无合法来源、非 ready 或已被 GC 认领的资产一律 `{assetId,available:false}`，不返回归属详情。选材（无上下文）须存在本人的活动历史、活动个人库持有或有效认证素材；只有回收批次或旧 `asset` 引导持有不能用于新选材。以 `canvasId` 或 `dramaProjectId` 重开须存在该账号和该上下文对应的已保存作品持有，即使来源历史已回收或 purged 也可重签；另一张未绑定作品不能借旧 assetId 重开。
+成功：200 `{assets,materials}`，分别保持各自输入顺序。可用资产为 `{assetId,available:true,filename,contentType,size,...预览结构}`，`filename` 为原件文件名，`size` 为原件字节数。仅凭跨账号画布授权访问时省略原作者的文件名。缺失、他人、无合法来源、非 ready 或已被 GC 认领的资产一律 `{assetId,available:false}`，不返回归属详情。选材（无上下文）须存在本人的活动历史、活动个人库持有或有效认证素材；只有回收批次或旧 `asset` 引导持有不能用于新选材。以 `canvasId` 或 `dramaProjectId` 重开须存在该账号和该上下文对应的已保存作品持有，即使来源历史已回收或 purged 也可重签；另一张未绑定作品不能借旧 assetId 重开。
 
 工作台重新编辑以 `historyId` 重签本人活动工作台历史实际采用的输入资产，要求该历史与该资产之间存在 `history_input` 持有。其他来源、回收中、已清除、他人或不存在的历史均按输入逐项返回 `{assetId,available:false}`。恢复后可再重签，返回的原 `assetId` 可以重新提交生成。认证素材项仍核对当前归属和有效状态。
 

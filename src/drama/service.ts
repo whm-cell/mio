@@ -48,6 +48,8 @@ import type {
   CandidateEditInput,
 } from './subject-contracts.ts';
 import type { AssetLibraryService } from '../asset-library/service.ts';
+import type { OverviewMediaQuery } from './contracts.ts';
+import type { createAudioStore } from '../audio/jobs/store.ts';
 import type { DramaImportKind } from '../asset-library/project-files.ts';
 import type { ScriptImportInput } from './script-imports.ts';
 import type { HistoryQuery } from '../asset-library/contracts.ts';
@@ -67,6 +69,7 @@ export interface DramaPorts {
   readonly images?: () => DramaImages | undefined;
   readonly subjectImageConcurrency?: () => number;
   readonly audio?: () => DramaAudio | undefined;
+  readonly speechRecords?: () => ReturnType<typeof createAudioStore>['speechRecords'] | undefined;
   readonly voiceReferenceAssets?: () => VoiceReferenceAssetLookup | undefined;
   readonly videos?: () => DramaVideos | undefined;
   readonly media?: () => DramaMedia | undefined;
@@ -236,6 +239,27 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
   wake();
   return {
     run,
+    overviewMedia(ownerId: string, id: string, input: OverviewMediaQuery) {
+      return run(async (current) => {
+        const page = await current.projects.overviewMedia(ownerId, id, input);
+        const recordIds = page.items.flatMap((item) =>
+          'recordId' in item && item.recordId ? [item.recordId] : [],
+        );
+        const records = recordIds.length
+          ? await ports.speechRecords?.()?.(ownerId, recordIds)
+          : undefined;
+        const items = page.items.map((item) => {
+          if (!('recordId' in item)) return item;
+          const { recordId, ...clip } = item;
+          const record = recordId && records?.get(recordId);
+          if (!record || record.assetId !== clip.assetId || record.voiceRef !== clip.voiceRef)
+            return clip;
+          const { voiceSnapshot, modelRef, parameters, completedAt } = record;
+          return { ...clip, voiceSnapshot, modelRef, parameters, completedAt };
+        });
+        return { items, nextCursor: page.nextCursor };
+      });
+    },
     wake,
     resolveContext,
     dialogue(actor: ProviderPrincipal, projectId: string, modelRef?: string) {

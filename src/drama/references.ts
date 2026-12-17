@@ -23,7 +23,7 @@ export interface DramaReference {
   readonly position: DramaAssetPosition;
   readonly assetIds: readonly string[];
 }
-function positionId(position: DramaAssetPosition): string {
+export function positionId(position: DramaAssetPosition): string {
   if (position.kind === 'cover') return 'cover';
   return `${position.episodeId === undefined ? '' : `episode/${position.episodeId}/`}${position.kind}/${position.id}`;
 }

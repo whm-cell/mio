@@ -763,3 +763,195 @@ it('projects only script presence for overview using the same trim semantics as 
     ]);
   }
 });
+
+it('pages only current shots, keeps empty positions and scopes continuation to owner, project, section and episode', async () => {
+  const p = await project(),
+    e = await episode(p.id),
+    other = await episode(p.id, 2);
+  const base = `/api/v1/drama-projects/${p.id}/overview/media`;
+  const url = base + '?section=storyboards&episodeId=' + e.id + '&limit=1';
+  await error(await call(url, undefined, 'GET', f.other.cookie), 404, 'PROJECT_NOT_FOUND');
+  await error(await call(url, undefined, 'GET', ''), 401, 'UNAUTHORIZED');
+  for (const q of [
+    '',
+    'section=x',
+    'section=audio&section=exports',
+    'section=audio&episodeId=' + e.id,
+    'section=exports&limit=11',
+    'section=exports&limit=0',
+    'section=storyboards&episodeId=x',
+    'section=audio&cursor=bad',
+    'section=audio&extra=1',
+  ])
+    await error(await call(base + '?' + q), 400, 'QUERY_INVALID');
+  const owner = f.owner.userId;
+  const [shot, empty] = [randomUUID(), randomUUID()];
+  const asset = await f.asset(),
+    candidate = randomUUID();
+  await f.pool.query(
+    `WITH sets AS (
+      INSERT INTO mio_drama_storyboard_sets(owner_id,project_id,episode_id,version,is_current)
+      VALUES ($1,$2,$3,1,false),($1,$2,$3,2,true),($1,$2,$4,1,true)
+      RETURNING *
+    )
+    INSERT INTO mio_drama_shots(id,owner_id,project_id,set_id,sort_order,shot_number,description,framing,camera_motion,angle,composition,lighting,ambient_sound,dialogues,duration_seconds)
+    SELECT CASE WHEN version=2 THEN CASE n WHEN 1 THEN $5::uuid ELSE $6::uuid END ELSE gen_random_uuid() END,
+    owner_id,project_id,id,n-1,n,'','','','','','','','[]',4 FROM sets CROSS JOIN generate_series(1,2) n`,
+    [owner, p.id, e.id, other.id, shot, empty],
+  );
+  const generation = {
+    modelName: '原模型',
+    completedAt: '2026-01-01T00:00:00.000Z',
+    references: [],
+  };
+  await f.pool.query(
+    `INSERT INTO mio_drama_shot_candidates(id,owner_id,project_id,shot_id,asset_id,media_type,source,display_prompt,generation_snapshot)
+    VALUES($1,$2,$3,$4,$5,'image','generated','用户词',$6)`,
+    [candidate, owner, p.id, shot, asset, generation],
+  );
+  await f.pool.query('UPDATE mio_drama_shots SET final_image_candidate_id=$2 WHERE id=$1', [
+    shot,
+    candidate,
+  ]);
+  const resource = {
+    kind: 'business_reference',
+    context: { type: 'drama_project', id: p.id },
+    assetId: asset,
+  };
+  const first = await json<{ nextCursor: string }>(await call(url));
+  expect(first).toMatchObject({
+    items: [
+      {
+        id: shot,
+        episodeId: e.id,
+        shotNumber: 1,
+        sortOrder: 0,
+        name: expect.any(String),
+        finalizedMedia: {
+          candidateId: candidate,
+          assetId: asset,
+          mediaType: 'image',
+          displayPrompt: '用户词',
+          createdAt: expect.any(String),
+          generation,
+          resource: { ...resource, positionId: `episode/${e.id}/shot-candidate/${shot}` },
+        },
+      },
+    ],
+    nextCursor: expect.any(String),
+  });
+  const next = url + '&cursor=' + first.nextCursor;
+  expect(await json(await call(next))).toMatchObject({
+    items: [{ id: empty, finalizedMedia: null }],
+    nextCursor: null,
+  });
+  await error(await call(next, undefined, 'GET', f.other.cookie), 400, 'QUERY_INVALID');
+  for (const invalid of [
+    next.replace(e.id, other.id),
+    next.replace(p.id, (await project()).id),
+    next.replace('&episodeId=' + e.id, ''),
+    base + '?section=audio&cursor=' + first.nextCursor,
+    next + '!',
+  ])
+    await error(await call(invalid), 400, 'QUERY_INVALID');
+  expect(
+    (await json<{ items: unknown[] }>(await call(base + '?section=storyboards'))).items,
+  ).toHaveLength(4);
+
+  const voice = randomUUID(),
+    record = randomUUID(),
+    job = randomUUID(),
+    clip = randomUUID(),
+    clip2 = randomUUID(),
+    otherAsset = await f.asset();
+  await f.pool.query(
+    `INSERT INTO mio_drama_shot_audio_clips(id,owner_id,project_id,shot_id,asset_id,dialogue_index,voice_ref,transcript,duration_ms,speed)
+    VALUES($1,$2,$3,$4,$5,0,$6,'台词',1234,1.2),($7,$2,$3,$4,$8,1,$6,'另一句',1500,NULL)`,
+    [clip, owner, p.id, shot, asset, voice, clip2, otherAsset],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_audio_jobs(id,owner_id,request_id,digest,kind,status,input,admission,output_asset_id,output_key)
+    VALUES($1,$2,gen_random_uuid(),'digest','tts','ready','{}','{}',$3,'fixture')`,
+    [job, owner, asset],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_audio_records(id,job_id,owner_id,asset_id,kind,text,parameters,voice_ref,voice_snapshot,model_ref,duration_ms,format,completed_at)
+    VALUES($1,$2,$3,$4,'tts','台词','{"pitch":0,"volume":1,"format":"mp3"}',$5,'{"name":"云","source":"system","private":"hidden"}','model',1234,'mp3',now())`,
+    [record, job, owner, asset, voice],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+    VALUES($1,$2,'audio_record',$3),($1,$4,'audio_record',$3)`,
+    [owner, asset, record, otherAsset],
+  );
+  const audio = base + '?section=audio&limit=1';
+  const page = await json<{ nextCursor: string }>(await call(audio));
+  expect(page).toMatchObject({
+    items: [
+      {
+        id: clip,
+        shotId: shot,
+        episodeId: e.id,
+        transcript: '台词',
+        durationMs: 1234,
+        speed: 1.2,
+        voiceRef: voice,
+        mediaType: 'audio',
+        voiceSnapshot: { name: '云', source: 'system' },
+        parameters: { pitch: 0, volume: 1 },
+        modelRef: 'model',
+        completedAt: expect.any(String),
+        resource: { ...resource, positionId: `episode/${e.id}/shot-audio/${shot}` },
+      },
+    ],
+  });
+  expect(JSON.stringify(page)).not.toMatch(/hidden|recordId|format/);
+  const last = await json<{ items: unknown[] }>(await call(audio + '&cursor=' + page.nextCursor));
+  expect(last).toMatchObject({ items: [{ id: clip2, transcript: '另一句' }], nextCursor: null });
+  expect(last.items[0]).not.toHaveProperty('voiceSnapshot');
+  await error(
+    await call(base + '?section=exports&cursor=' + page.nextCursor),
+    400,
+    'QUERY_INVALID',
+  );
+});
+
+it('orders successful films by exact completion time and render ID and reads the frozen name', async () => {
+  const p = await project(),
+    e = await episode(p.id),
+    asset = await f.asset();
+  const composition = randomUUID();
+  const { rows } = await f.pool.query<{ id: string }>(
+    `INSERT INTO mio_drama_composition_renders(id,owner_id,project_id,episode_id,composition_id,base_revision,version,
+    request_id,native_request_id,snapshot,asset_id,state,completed_at)
+    SELECT gen_random_uuid(),$1,$2,$3,$4,1,n,gen_random_uuid(),gen_random_uuid(),'{"business":{"sourceSnapshot":{"name":"片名"}}}',$5,
+    CASE n WHEN 3 THEN 'failed' ELSE 'succeeded' END,now() FROM generate_series(1,3) n RETURNING id`,
+    [f.owner.userId, p.id, e.id, composition, asset],
+  );
+  const [first, second] = rows
+    .slice(0, 2)
+    .map((r) => r.id)
+    .sort()
+    .reverse();
+  const path = `/api/v1/drama-projects/${p.id}/overview/media?section=exports&limit=1`;
+  const page = await json<{ nextCursor: string }>(await call(path));
+  expect(page).toMatchObject({
+    items: [
+      {
+        id: first,
+        compositionId: composition,
+        assetId: asset,
+        episodeId: e.id,
+        mediaType: 'video',
+        completedAt: expect.any(String),
+        versionName: expect.stringMatching(/^V[12]$/),
+        name: '片名',
+        resource: { kind: 'business_reference', positionId: `episode/${e.id}/render/${first}` },
+      },
+    ],
+  });
+  expect(await json(await call(path + '&cursor=' + page.nextCursor))).toMatchObject({
+    items: [{ id: second }],
+    nextCursor: null,
+  });
+});

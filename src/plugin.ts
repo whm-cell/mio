@@ -1361,6 +1361,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           images: () => generations,
           ...(admin ? { subjectImageConcurrency: admin.getSubjectImageConcurrency } : {}),
           audio: () => audio,
+          speechRecords: () => onelinkProviders?.audioStore.speechRecords,
           voiceReferenceAssets: () => onelinkProviders?.audioStore.voiceReferenceAssets,
           videos: () =>
             videoGenerations && providers && generationConfig?.videoEnabled && computeConfig

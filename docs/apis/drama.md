@@ -123,6 +123,22 @@
 
 副作用：单接口只读进度与资产摘要，不建立持有、不生成历史、不签 URL、不进行媒体写入或在途任务结算。
 
+## GET /api/v1/drama-projects/{id}/overview/media
+
+身份：项目所有者，归档仍可读。
+
+输入：必填 `section=storyboards|audio|exports`。仅 storyboards 可选 `episodeId`，省略时按集号跨集排列。可选 `limit=1..10`（默认 10）和 `cursor`，游标仅用于本人、原项目、原分类及相同分集筛选。
+
+成功：200 `{items,nextCursor}`，末页游标为 null。返回的 `resource` 是[下载与保存](assets.md#post-apiv1downloadsresolve)使用的 `{kind:"business_reference",context:{type:"drama_project",id:项目ID},positionId,assetId}`，位置以 `episode/{episodeId}/` 开头，原件授权仍以实际持有为准。
+
+- storyboards 按当前版本集号、镜头顺序返回 `{id,episodeId,shotNumber,sortOrder,name,finalizedMedia}`。id 为镜头 ID。未定稿的 finalizedMedia 为 null，已定稿为 `{candidateId,assetId,mediaType,displayPrompt,createdAt,generation,resource}`，位置后缀 `shot-candidate/{shotId}`。
+- audio 按当前版本集号、镜头顺序、对白序号及片段 ID 返回 `{id,assetId,episodeId,shotId,dialogueIndex,durationMs,name,mediaType:"audio",transcript,voiceRef,speed,resource}`。位置后缀 `shot-audio/{shotId}`。本人唯一配音记录和原件、音色一致时补 `voiceSnapshot.{name,source}`、`modelRef`、`parameters.{pitch,volume}`、`completedAt`。旧记录的参数或完成时间可空。
+- exports 仅返回仍有对应分集的成功渲染，按完成时间及渲染 ID 降序。每项为 `{id,compositionId,episodeId,assetId,version,name,versionName,mediaType:"video",completedAt,resource}`，取渲染快照中的工程名，版本展示为 V 加版本号，位置后缀 `render/{renderId}`。
+
+错误：非法查询或游标返回 400 QUERY_INVALID，项目不存在或不属于本人返回 404 PROJECT_NOT_FOUND。
+
+副作用：只读，不签发 URL，不写入持有或结算任务。
+
 ## GET /api/v1/drama-projects/{id}/episodes
 
 身份：项目所有者。

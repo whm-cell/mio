@@ -191,6 +191,22 @@ export function createAudioStore(
     assetOutbox: createAudioAssetOutbox(query, transaction),
     owned,
     request,
+    async speechRecords(owner: string, recordIds: readonly string[]) {
+      const { rows } = await query<
+        Pick<AudioRecordRow, 'recordId' | 'assetId' | 'voiceRef' | 'voiceSnapshot' | 'modelRef'> & {
+          parameters: Pick<AudioParameters, 'pitch' | 'volume'> | null;
+          completedAt: Date | null;
+        }
+      >(
+        `SELECT id AS "recordId",asset_id AS "assetId",voice_ref AS "voiceRef",model_ref AS "modelRef",
+          jsonb_build_object('name',voice_snapshot->'name','source',voice_snapshot->'source') AS "voiceSnapshot",
+          CASE WHEN parameters IS NOT NULL THEN jsonb_build_object('pitch',parameters->'pitch','volume',parameters->'volume') END AS parameters,
+          completed_at AS "completedAt"
+        FROM mio_audio_records WHERE owner_id=$1 AND kind='tts' AND id=ANY($2::uuid[])`,
+        [owner, recordIds],
+      );
+      return new Map(rows.map((row) => [row.recordId, row]));
+    },
     async voiceReferenceAssets(owner: string, voiceRefs: readonly string[]) {
       const voices = new Map<string, VoiceReferenceAsset>();
       if (voiceRefs.length === 0) return voices;

@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS mio_image_jobs (
   created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(owner_id,request_id)
 );
 ALTER TABLE mio_image_jobs ADD COLUMN IF NOT EXISTS error_code text;
+ALTER TABLE mio_image_jobs ADD COLUMN IF NOT EXISTS error_message text;
 ALTER TABLE mio_image_jobs ADD COLUMN IF NOT EXISTS active_recovery_id uuid;
 ALTER TABLE mio_image_jobs ADD COLUMN IF NOT EXISTS active_recovery_seq integer NOT NULL DEFAULT 0;
 ALTER TABLE mio_image_jobs ADD COLUMN IF NOT EXISTS upstream_task_id text;
@@ -73,6 +74,7 @@ CREATE TABLE IF NOT EXISTS mio_video_jobs (
   completed_at timestamptz,
   UNIQUE(owner_id,request_id)
 );
+ALTER TABLE mio_video_jobs ADD COLUMN IF NOT EXISTS error_message text;
 CREATE INDEX IF NOT EXISTS mio_video_jobs_active_owner ON mio_video_jobs(state,owner_id)
   WHERE state IN ('accepted','submitted','processing','materializing');
 CREATE INDEX IF NOT EXISTS mio_video_jobs_owner_created ON mio_video_jobs(owner_id,created_at DESC,id DESC);
@@ -127,14 +129,14 @@ export async function checkGenerationSchema(database: Pick<Pool, 'query'>): Prom
   await checkAssetLibrarySchema(database);
   await database.query('SELECT asset_kind FROM mio_assets LIMIT 0');
   await database.query(
-    'SELECT id,owner_id,request_id,input_hash,command,admitted,error_code,state,created_at,active_recovery_id,active_recovery_seq,upstream_task_id,query_attempt,async_max_queries,async_deadline,next_query_at,route_snapshot FROM mio_image_jobs LIMIT 0',
+    'SELECT id,owner_id,request_id,input_hash,command,admitted,error_code,error_message,state,created_at,active_recovery_id,active_recovery_seq,upstream_task_id,query_attempt,async_max_queries,async_deadline,next_query_at,route_snapshot FROM mio_image_jobs LIMIT 0',
   );
   await database.query('SELECT job_id,output_index,asset_id FROM mio_image_outputs LIMIT 0');
   await database.query(
     'SELECT job_id,phase,claim_id,snapshot,checkpoint,updated_at FROM mio_image_executions LIMIT 0',
   );
   await database.query(
-    'SELECT id,owner_id,request_id,input_hash,command,admitted,route_snapshot,state,error_code,cancellation_requested,cancellation_supported,cancellation_status,created_at,updated_at,completed_at FROM mio_video_jobs LIMIT 0',
+    'SELECT id,owner_id,request_id,input_hash,command,admitted,route_snapshot,state,error_code,error_message,cancellation_requested,cancellation_supported,cancellation_status,created_at,updated_at,completed_at FROM mio_video_jobs LIMIT 0',
   );
   await database.query(
     'SELECT job_id,phase,claim_id,snapshot,upstream_task_id,query_attempt,async_max_queries,async_deadline,next_query_at,checkpoint,storage_failed,updated_at FROM mio_video_executions LIMIT 0',

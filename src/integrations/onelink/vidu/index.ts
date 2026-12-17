@@ -2,6 +2,7 @@ import type { ImageRouteConfig } from '../../../generations/image/contracts.ts';
 import { ASYNC_TASK_ID, createImageRequestTarget } from '../../outbound/image.ts';
 import { ONELINK_ORIGIN } from '../models.ts';
 import { withPublicHttps } from '../../outbound/http.ts';
+import { sanitizePublicMessage } from '../../outbound/public-error.ts';
 import {
   ASYNC_QUERY_FAILED,
   ASYNC_QUERY_RETRY,
@@ -55,9 +56,9 @@ export function createRoutedViduImageProtocol(
           headers: target.headers(apiKey, 'application/json'),
           body: JSON.stringify(body),
         });
-        const parsed = await readAsyncJson(response);
+        const parsed = await readAsyncJson(response, signal);
         const payload = parsed.payload;
-        if (!response.ok) return rejectAsyncSubmissionHttp(response, payload);
+        if (!response.ok) return rejectAsyncSubmissionHttp(response, payload, apiKey);
         const taskId = payload?.task_id;
         const taskIdPresent = typeof taskId === 'string' && ASYNC_TASK_ID.test(taskId);
         const errorCategory: AsyncImageErrorCategory = parsed.malformed
@@ -107,8 +108,13 @@ export function createRoutedViduImageProtocol(
           return observeAsyncImageQuery(ASYNC_QUERY_UNKNOWN, diagnostics);
         if (VIDU_IN_FLIGHT_STATES.has(state))
           return observeAsyncImageQuery({ state: 'processing', upstreamTaskId }, diagnostics);
-        if (VIDU_FAILED_STATES.has(state))
-          return observeAsyncImageQuery(ASYNC_QUERY_FAILED, diagnostics);
+        if (VIDU_FAILED_STATES.has(state)) {
+          const publicMessage = sanitizePublicMessage(payload.message, [apiKey]);
+          return observeAsyncImageQuery(
+            { ...ASYNC_QUERY_FAILED, ...(publicMessage && { publicMessage }) },
+            diagnostics,
+          );
+        }
         if (state !== 'success') return observeAsyncImageQuery(ASYNC_QUERY_UNKNOWN, diagnostics);
         const outcome = await readAsyncQueryImages(
           payload.creations,

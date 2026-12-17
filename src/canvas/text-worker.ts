@@ -48,11 +48,13 @@ async function runText(
   const finish = (
     status: CanvasExecutionStatus,
     errorCode: string | null,
+    errorMessage: string | null = null,
     outputs: readonly ExecutionOutput[] = [],
   ) =>
     settleExecution(store, row, {
       status,
       errorCode,
+      errorMessage,
       outputs,
       downstreamId: null,
       canRecover: false,
@@ -100,7 +102,7 @@ async function runText(
     const result = await dispatched.result;
     if (result.status === 'succeeded') {
       return isStorableText(result.value)
-        ? finish('succeeded', null, [{ index: 0, text: result.value }])
+        ? finish('succeeded', null, null, [{ index: 0, text: result.value }])
         : finish('failed', 'MODEL_OUTPUT_INVALID');
     }
     if (result.status === 'cancelled')
@@ -108,13 +110,19 @@ async function runText(
         task.userCancelled ? 'cancelled' : 'unknown',
         task.userCancelled ? null : 'CANVAS_TEXT_INTERRUPTED',
       );
-    return finish(result.status, result.error);
+    return finish(
+      result.status,
+      result.error,
+      result.status === 'failed' ? result.errorMessage : null,
+    );
   } catch (error) {
     if (task.userCancelled) return finish('cancelled', null);
     if (stop.aborted && !began) return deferExecution(store, row, 0);
-    if (isProviderDispatchPolicyError(error)) return finish('failed', error.code);
-    if (!began && error instanceof HttpError && error.status < HTTP_STATUS.SERVICE_UNAVAILABLE)
-      return finish('failed', error.code);
+    if (
+      isProviderDispatchPolicyError(error) ||
+      (!began && error instanceof HttpError && error.status < HTTP_STATUS.SERVICE_UNAVAILABLE)
+    )
+      return finish('failed', error.code, error.publicMessage ?? null);
     if (began) return finish('unknown', 'CANVAS_TEXT_INTERRUPTED');
     return finish('failed', 'CANVAS_TEXT_UNAVAILABLE');
   }

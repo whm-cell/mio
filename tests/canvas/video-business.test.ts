@@ -302,6 +302,57 @@ async function nativeCanvasFixture(materialType: 'image' | 'video' = 'image') {
   };
 }
 
+it.each([
+  ['  作品涉及版权，\n请更换素材  ', '作品涉及版权， 请更换素材'],
+  ['拒绝 fixture-key', null],
+])(
+  'persists a safe video failure on both private canvas reads after reopening %#',
+  async (raw, expected) => {
+    const f = await nativeCanvasFixture();
+    f.transport.mockResolvedValueOnce(Response.json({ error: { message: raw } }, { status: 400 }));
+    const response = await f.api.request(f.executionURL, 'POST', {
+      requestId: randomUUID(),
+      nodeId: 'textOnly',
+      operation: 'video.generate',
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      modelRef,
+      expectedCapabilitiesVersion: capabilities,
+      parameters: { mode: 'full' },
+    });
+    expect(response.status).toBe(202);
+    const { executionId } = await response.json();
+    const worker = startCanvasMediaExecutions(f.api.store, f.ports);
+    const expectedFailure = {
+      executionId,
+      status: 'failed',
+      errorCode: 'VIDEO_REJECTED',
+      errorMessage: expected,
+    };
+    const detail = f.executionURL + '/' + executionId;
+    try {
+      await expect
+        .poll(async () => (await f.native.findByRequest(f.actor, executionId))?.state, {
+          timeout: 6000,
+        })
+        .toBe('accepted');
+      await f.advanceVideo();
+      await expect
+        .poll(async () => (await f.api.request(detail)).json(), { timeout: 6000 })
+        .toMatchObject(expectedFailure);
+    } finally {
+      await worker.close();
+    }
+    const reopened = await serveCanvas(f.database.url, f.actor, f.otherId, false);
+    expect(await (await reopened.request(detail)).json()).toMatchObject(expectedFailure);
+    expect((await (await reopened.request(f.executionURL)).json()).items).toMatchObject([
+      expectedFailure,
+    ]);
+    expect((await reopened.request(detail, 'GET', undefined, 'bob')).status).toBe(404);
+    expect(f.transport).toHaveBeenCalledOnce();
+  },
+);
+
 it.each([{}, { references: [] }])(
   'admits full mode with only linked text and sends a text-only Ark payload for %j',
   async (parameters) => {

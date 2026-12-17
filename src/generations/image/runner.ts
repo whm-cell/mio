@@ -399,7 +399,12 @@ export function createGenerationRunner(
           return;
         }
       }
-      await store.terminal(row, expiredBeforeSend ? 'rejected' : result.state, errorCode);
+      await store.terminal(
+        row,
+        expiredBeforeSend ? 'rejected' : result.state,
+        errorCode,
+        !expiredBeforeSend && result.state === 'rejected' ? result.publicMessage : undefined,
+      );
     }
   };
   const expired = (row: GenerationExecution) => {

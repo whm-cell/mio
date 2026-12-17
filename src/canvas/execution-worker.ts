@@ -50,6 +50,7 @@ function imageOutcome(
     downstreamId: job.jobId,
     outputs: job.outputs,
     errorCode: job.status === 'partial' && !readable ? 'IMAGE_NO_OUTPUTS' : job.errorCode,
+    errorMessage: status === 'failed' ? job.errorMessage : null,
     ...recovery,
   };
 }
@@ -156,6 +157,7 @@ export function startExecutionReconciler(
         outcome.outputs.length === 0 &&
         outcome.canRecover === row.can_recover &&
         outcome.errorCode === row.error_code &&
+        (outcome.errorMessage ?? null) === row.error_message &&
         (outcome.recoveryUntil?.getTime() ?? null) === (row.recovery_until?.getTime() ?? null)
       ) {
         await deferExecution(store, row, wokenDownstreamIds.delete(id) ? 0 : 1);
@@ -183,6 +185,7 @@ export function startExecutionReconciler(
           downstreamId: id,
           outputs: [],
           errorCode: error.code,
+          errorMessage: error.publicMessage ?? null,
           canRecover: false,
           recoveryUntil: null,
         });

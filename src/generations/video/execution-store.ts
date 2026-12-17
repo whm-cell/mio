@@ -323,7 +323,7 @@ export class VideoExecutionStore {
       const waiting = changed.rows[0]!.phase === 'waiting';
       if (waiting || submitting)
         await client.query(
-          `UPDATE mio_video_jobs SET state=$2,error_code=$3,
+          `UPDATE mio_video_jobs SET state=$2,error_code=$3,error_message=NULL,
             completed_at=CASE WHEN $2='submitted' THEN NULL ELSE now() END,updated_at=now()
            WHERE id=$1`,
           [
@@ -376,7 +376,7 @@ export class VideoExecutionStore {
       if (changed.rowCount)
         await client.query(
           `UPDATE mio_video_jobs
-           SET state=$2,error_code=$3,updated_at=now() WHERE id=$1`,
+           SET state=$2,error_code=$3,error_message=NULL,updated_at=now() WHERE id=$1`,
           [row.id, code ? 'submitted' : 'processing', code],
         );
     });
@@ -401,7 +401,7 @@ export class VideoExecutionStore {
       if (changed.rowCount)
         await client.query(
           `UPDATE mio_video_jobs
-        SET state='materializing',error_code=NULL,updated_at=now() WHERE id=$1`,
+        SET state='materializing',error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1`,
           [row.id],
         );
       return Boolean(changed.rowCount);
@@ -472,7 +472,7 @@ export class VideoExecutionStore {
       ), settled AS (
         UPDATE mio_video_executions e SET ${terminalExecutionSet}
         FROM locked_job j WHERE e.job_id=j.id RETURNING e.job_id
-      ) UPDATE mio_video_jobs j SET state=$3,error_code=$4,completed_at=now(),updated_at=now()
+      ) UPDATE mio_video_jobs j SET state=$3,error_code=$4,error_message=NULL,completed_at=now(),updated_at=now()
         FROM settled e WHERE j.id=e.job_id
         RETURNING j.owner_id,(j.command?'certifiedImages') AS has_materials`,
       values: [row.id, row.claim_id, state, code],
@@ -495,6 +495,7 @@ export class VideoExecutionStore {
     state: VideoJobState,
     code: string | null,
     signal?: AbortSignal,
+    errorMessage?: string,
   ): Promise<boolean> {
     const saved = await transaction(
       this.pool,
@@ -506,9 +507,9 @@ export class VideoExecutionStore {
         );
         if (!changed.rowCount) return false;
         const { rows } = await client.query<{ owner_id: string; has_materials: boolean }>(
-          `UPDATE mio_video_jobs SET state=$2,error_code=$3,completed_at=now(),updated_at=now()
+          `UPDATE mio_video_jobs SET state=$2,error_code=$3,error_message=$4,completed_at=now(),updated_at=now()
             WHERE id=$1 RETURNING owner_id,(command?'certifiedImages') AS has_materials`,
-          [row.id, state, code],
+          [row.id, state, code, errorMessage ?? null],
         );
         const job = rows[0]!;
         if (job.has_materials && state !== 'unknown' && code !== 'VIDEO_QUERY_LIMIT')

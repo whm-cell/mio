@@ -107,6 +107,30 @@ function body(fetcher: ReturnType<typeof transport>) {
 }
 
 describe('custom video protocol over a frozen endpoint', () => {
+  it('keeps custom HTTP 421 details private without changing POST or GET disposition', async () => {
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () =>
+        Response.json({ message: 'gateway detail' }, { status: 421 }),
+      );
+    const protocol = createVideoProtocol(
+      route('volcengine-ark-videos'),
+      'vendor/ark-model',
+      fetcher,
+      endpoint,
+    );
+    expect(await protocol.submit(parameters('text_to_video'), {}, key, signal)).toStrictEqual({
+      state: 'unknown',
+      code: 'VIDEO_SUBMISSION_UNKNOWN',
+    });
+    expect(await protocol.query('original', key, signal)).toStrictEqual({
+      state: 'failed',
+      code: 'VIDEO_REJECTED',
+      httpStatus: 421,
+    });
+    expect(fetcher.mock.calls.map(([, options]) => options?.method)).toEqual(['POST', 'GET']);
+  });
+
   it('uses Ark relative paths and ordinary references without materials', async () => {
     const fetcher = transport({ id: 'ark-1' }, { id: 'ark-1', status: 'running' });
     const protocol = createVideoProtocol(

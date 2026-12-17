@@ -413,6 +413,30 @@ describe.each(profiles)('stateless prompt SDK boundary (%s)', (profile) => {
     },
   );
 
+  it('keeps the public diagnostic on a failed text result only, preserving overflow detection', async () => {
+    const f = fixture(profile, () =>
+      Response.json(
+        {
+          error: { code: 'context_length_exceeded', message: '  输入过长\n请缩短  ' },
+        },
+        { status: 400 },
+      ),
+    );
+    const result = await f.runtime.executeTextPrompt({
+      ...f.request,
+      input: { system, prompt: 'text' },
+    });
+    expect(result).toMatchObject({
+      status: 'failed',
+      error: 'MODEL_CONTEXT_OVERFLOW',
+      errorMessage: '输入过长 请缩短',
+    });
+    expect(JSON.stringify(result.observations)).not.toContain('输入过长');
+    expect(JSON.stringify(vi.mocked(f.request.observe).mock.calls)).not.toContain('输入过长');
+    expect(f.requests).toHaveLength(1);
+    await f.runtime.close();
+  });
+
   it.each([401, 402, 429, 504, 'overflow'] as const)(
     'sanitizes rejection %s, with one dispatch, zero repair and zero verification',
     async (code) => {

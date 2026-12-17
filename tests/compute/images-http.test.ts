@@ -87,15 +87,28 @@ it('preserves HTTP paths, closed input, Origin checks, preflight and single sess
     const view = await (await fetch(base + '/' + job.jobId)).json();
     expect(view.assetIds).toHaveLength(1);
     expect(view.recoverable).toBe(false);
+    expect(view.errorMessage).toBeNull();
     expect(Object.keys(view).sort()).toEqual([
       'assetIds',
       'errorCode',
+      'errorMessage',
       'jobId',
       'outputs',
       'recoverable',
       'requestedCount',
       'status',
     ]);
+    f.transport.mockResolvedValueOnce(
+      Response.json({ error: { message: '  版权限制\n请更换图片  ' } }, { status: 422 }),
+    );
+    const denied = await (await post({ ...input, requestId: randomUUID() })).json();
+    await expect
+      .poll(async () => (await fetch(base + '/' + denied.jobId)).json())
+      .toMatchObject({
+        status: 'rejected',
+        errorCode: 'IMAGE_REJECTED',
+        errorMessage: '版权限制 请更换图片',
+      });
     expect(
       (
         await fetch(base + '/' + job.jobId + '/recover', {

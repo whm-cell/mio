@@ -643,6 +643,7 @@ it('keeps sparse output indexes, uses the checkpoint recovery path, and does not
     expect(await get(unknown.executionId)).toMatchObject({
       canRecover: false,
       errorCode: 'IMAGE_SUBMISSION_UNKNOWN',
+      errorMessage: null,
     });
     expect(
       (
@@ -661,6 +662,7 @@ it('keeps sparse output indexes, uses the checkpoint recovery path, and does not
     expect(await get(empty.executionId)).toMatchObject({
       outputs: [],
       errorCode: 'IMAGE_NO_OUTPUTS',
+      errorMessage: null,
     });
 
     f.transport.mockResolvedValueOnce(
@@ -1118,84 +1120,95 @@ it('uses stored slot order, delegates a PNG mask, and records a client transform
   }
 }, 18000);
 
-it('recovers an image with a durable upstream identity through query only', async () => {
-  const f = await generationFixture();
-  let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
-  const firstQuery = Promise.withResolvers<void>();
-  try {
-    f.asyncTransport.query.mockImplementationOnce(async () => {
-      await firstQuery.promise;
-      return { state: 'failed', code: 'IMAGE_QUERY_FAILED' };
-    });
-    const images = await f.start();
-    api = await serveCanvas(f.database.url, f.actor, randomUUID(), false, undefined, images);
-    const { firstCanvasId } = await api.project();
-    const canvas = 'canvases/' + firstCanvasId;
-    const executions = canvas + '/executions';
-    const reference = await f.addImageSource();
-    await f.pool.query("UPDATE mio_assets SET staging_key='mio/staging/'||id WHERE id=$1", [
-      reference.assetId,
-    ]);
-    expect(
-      (
-        await api.request(canvas, 'PATCH', {
-          requestId: randomUUID(),
-          baseRevision: 0,
-          document: document([node('image', 'image', { assetId: reference.assetId })]),
-        })
-      ).status,
-    ).toBe(200);
-    const response = await api.request(executions, 'POST', {
-      requestId: randomUUID(),
-      nodeId: 'image',
-      baseRevision: 1,
-      expectedOutputVersion: 0,
-      operation: 'image.generate',
-      modelRef: f.asyncModelRef,
-      parameters: { prompt: '只查询原任务', imageAssetIds: [reference.assetId] },
-    });
-    expect(response.status).toBe(202);
-    const accepted = await response.json();
-    const detail = async () => (await api!.request(executions + '/' + accepted.executionId)).json();
-    await expect.poll(async () => (await detail()).status).toBe('running');
-    await expect.poll(() => f.asyncTransport.query.mock.calls.length, { timeout: 6000 }).toBe(1);
-    await api.stopExecutions();
-    firstQuery.resolve();
-    await expect
-      .poll(async () => (await f.pool.query('SELECT state FROM mio_image_jobs')).rows[0]?.state)
-      .toBe('failed');
-    // Both persisted states are recoverable when the existing upstream task and query budget survive.
-    await f.pool.query(
-      "UPDATE mio_image_jobs SET state='unknown' WHERE upstream_task_id IS NOT NULL",
-    );
-    const worker = startCanvasExecutions(api.store, images);
+it.each(['failed', 'unknown'] as const)(
+  'recovers a %s image with a durable upstream identity through query only',
+  async (state) => {
+    const f = await generationFixture();
+    let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
+    const firstQuery = Promise.withResolvers<void>();
     try {
-      await expect.poll(async () => (await detail()).status, { timeout: 6000 }).toBe('unknown');
-      expect((await detail()).canRecover).toBe(true);
-      const recovering = await api.request(
-        executions + '/' + accepted.executionId + '/recover',
-        'POST',
-        {
-          requestId: randomUUID(),
-        },
-      );
-      expect(recovering.status).toBe(202);
-      await expect.poll(async () => (await detail()).status, { timeout: 6000 }).toBe('succeeded');
-      expect(f.asyncTransport.submit).toHaveBeenCalledTimes(1);
-      expect(f.asyncTransport.submit.mock.calls[0]![0].images).toMatchObject([
-        { assetId: reference.assetId },
+      f.asyncTransport.query.mockImplementationOnce(async () => {
+        await firstQuery.promise;
+        return { state: 'failed', code: 'IMAGE_QUERY_FAILED', publicMessage: '上游处理失败' };
+      });
+      const images = await f.start();
+      api = await serveCanvas(f.database.url, f.actor, randomUUID(), false, undefined, images);
+      const { firstCanvasId } = await api.project();
+      const canvas = 'canvases/' + firstCanvasId;
+      const executions = canvas + '/executions';
+      const reference = await f.addImageSource();
+      await f.pool.query("UPDATE mio_assets SET staging_key='mio/staging/'||id WHERE id=$1", [
+        reference.assetId,
       ]);
-      expect(f.asyncTransport.query).toHaveBeenCalledTimes(2);
-      expect(f.asyncTransport.query.mock.calls[1]![2]).toBe('original-upstream-task');
+      expect(
+        (
+          await api.request(canvas, 'PATCH', {
+            requestId: randomUUID(),
+            baseRevision: 0,
+            document: document([node('image', 'image', { assetId: reference.assetId })]),
+          })
+        ).status,
+      ).toBe(200);
+      const response = await api.request(executions, 'POST', {
+        requestId: randomUUID(),
+        nodeId: 'image',
+        baseRevision: 1,
+        expectedOutputVersion: 0,
+        operation: 'image.generate',
+        modelRef: f.asyncModelRef,
+        parameters: { prompt: '只查询原任务', imageAssetIds: [reference.assetId] },
+      });
+      expect(response.status).toBe(202);
+      const accepted = await response.json();
+      const detail = async () =>
+        (await api!.request(executions + '/' + accepted.executionId)).json();
+      await expect.poll(async () => (await detail()).status).toBe('running');
+      await expect.poll(() => f.asyncTransport.query.mock.calls.length, { timeout: 6000 }).toBe(1);
+      await api.stopExecutions();
+      firstQuery.resolve();
+      await expect
+        .poll(async () => (await f.pool.query('SELECT state FROM mio_image_jobs')).rows[0]?.state)
+        .toBe('failed');
+      // Both persisted states are recoverable when the existing upstream task and query budget survive.
+      if (state === 'unknown')
+        await f.pool.query(
+          "UPDATE mio_image_jobs SET state='unknown',error_message=NULL WHERE upstream_task_id IS NOT NULL",
+        );
+      const worker = startCanvasExecutions(api.store, images);
+      try {
+        await expect.poll(async () => (await detail()).status, { timeout: 6000 }).toBe(state);
+        expect(await detail()).toMatchObject({
+          canRecover: true,
+          errorMessage: state === 'failed' ? '上游处理失败' : null,
+        });
+        const recovering = await api.request(
+          executions + '/' + accepted.executionId + '/recover',
+          'POST',
+          {
+            requestId: randomUUID(),
+          },
+        );
+        expect(recovering.status).toBe(202);
+        expect(await recovering.json()).toMatchObject({ errorCode: null, errorMessage: null });
+        await expect.poll(async () => (await detail()).status, { timeout: 6000 }).toBe('succeeded');
+        expect((await detail()).errorMessage).toBeNull();
+        expect(f.asyncTransport.submit).toHaveBeenCalledTimes(1);
+        expect(f.asyncTransport.submit.mock.calls[0]![0].images).toMatchObject([
+          { assetId: reference.assetId },
+        ]);
+        expect(f.asyncTransport.query).toHaveBeenCalledTimes(2);
+        expect(f.asyncTransport.query.mock.calls[1]![2]).toBe('original-upstream-task');
+      } finally {
+        await worker.close();
+      }
     } finally {
-      await worker.close();
+      firstQuery.resolve();
+      await api?.stopExecutions();
+      await f.close();
     }
-  } finally {
-    firstQuery.resolve();
-    await api?.stopExecutions();
-    await f.close();
-  }
-}, 18000);
+  },
+  18000,
+);
 
 it('matches a lost native image receipt by hash and rejects another request with the same key', async () => {
   const f = await generationFixture();

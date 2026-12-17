@@ -189,6 +189,7 @@ export interface ExecutionRow {
   readonly recovery_checkpoint:
     ImageRecoveryCheckpoint | { readonly nativeRevision: string } | null;
   readonly error_code: string | null;
+  readonly error_message: string | null;
   readonly cancel_requested: boolean;
   readonly text_abort_cause: 'user' | 'shutdown' | null;
   readonly model_observation: ModelObservation | null;

@@ -67,6 +67,7 @@ export interface AudioJobView {
   kind: AudioOperation;
   status: AudioJobStatus;
   errorCode: string | null;
+  errorMessage: string | null;
   recordId: string | null;
   voiceRef: string | null;
   text: string;

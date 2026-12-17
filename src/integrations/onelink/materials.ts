@@ -2,6 +2,7 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { MaterialError } from '../../materials/contracts.ts';
 import type { MaterialAuthUpstream } from '../../materials/auth-contracts.ts';
 import type { MaterialUpstream, UpstreamMaterial } from '../../materials/contracts.ts';
+import { sanitizePublicMessage } from '../outbound/public-error.ts';
 import { ONELINK_ORIGIN } from './models.ts';
 import type { ModelTransport } from './models.ts';
 
@@ -28,23 +29,6 @@ export function isOnelinkMaterialAssetId(value: unknown): value is string {
 }
 const record = (value: unknown): value is Record<string, unknown> =>
   Boolean(value && typeof value === 'object' && !Array.isArray(value));
-function sanitizePublicMessage(raw: unknown, secrets: readonly string[]): string | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const text = raw.replace(/[\x00-\x08\x0e-\x1f\x7f-\x9f]/g, '').replace(/\s+/g, ' ');
-  if (
-    secrets.some((secret) => secret && (raw.includes(secret) || text.includes(secret))) ||
-    /bearer\s+|<!doctype|<html\b/i.test(text) ||
-    /(?:asset|group)-\d{14}-[a-z0-9]{5}/i.test(text) ||
-    /[?&](?:[\w-]+-)?(?:sign(?:ature)?|token)=/i.test(text)
-  )
-    return undefined;
-  const message = text.trim();
-  if (!message) return undefined;
-  const limit = 300;
-  // At most two UTF-16 units per code point, plus one to detect truncation.
-  const characters = Array.from(message.slice(0, limit * 2 + 1));
-  return characters.length > limit ? characters.slice(0, limit).join('') + '…' : message;
-}
 function invalid(): never {
   throw new MaterialUpstreamError(
     HTTP_STATUS.SERVICE_UNAVAILABLE,

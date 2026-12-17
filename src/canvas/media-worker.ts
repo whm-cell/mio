@@ -70,6 +70,7 @@ function videoOutcome(job: VideoJobView): ExecutionOutcome {
     downstreamId: job.id,
     outputs: status === 'succeeded' || status === 'partial' ? outputs : [],
     errorCode: job.error?.code ?? (status === 'failed' ? 'VIDEO_NO_OUTPUTS' : null),
+    errorMessage: job.error?.message ?? null,
     canRecover: job.recovery.available,
     ...noDeadline,
   };
@@ -98,6 +99,7 @@ function audioOutcome(job: AudioJobView): ExecutionOutcome {
           }))
         : [],
     errorCode: job.errorCode ?? (status === 'failed' ? 'AUDIO_NO_OUTPUTS' : null),
+    errorMessage: job.errorMessage,
     canRecover: job.recoverable,
     ...noDeadline,
   };

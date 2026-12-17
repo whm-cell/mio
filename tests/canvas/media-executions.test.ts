@@ -47,6 +47,7 @@ it('freezes exact narration and ordered typed video inputs, resumes only known a
     kind: 'tts',
     status: 'materializing',
     errorCode: 'AUDIO_STORAGE_PENDING',
+    errorMessage: null,
     recordId: null,
     voiceRef: voice,
     text: spoken,
@@ -103,7 +104,7 @@ it('freezes exact narration and ordered typed video inputs, resumes only known a
       completedAt: null,
       effectiveParameters: decodeBusinessVideo(request).request.parameters,
       inputSnapshot: [],
-      error: output ? null : { code: 'VIDEO_SUBMIT_UNKNOWN' },
+      error: output ? null : { code: 'VIDEO_SUBMIT_UNKNOWN', message: null },
       outputs: output
         ? [
             {
@@ -139,7 +140,9 @@ it('freezes exact narration and ordered typed video inputs, resumes only known a
       get: async (_actor, id) => jobs.get(id)!,
       recover: recoverVideo,
       preflightForBusiness: async () => {
-        throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_NOT_ACTIVE');
+        throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_NOT_ACTIVE', 'private diagnostic', {
+          publicMessage: '请重新认证素材',
+        });
       },
       reserveForBusiness: vi.fn(async () => {
         throw new Error('unverified reservation');
@@ -343,8 +346,34 @@ it('freezes exact narration and ordered typed video inputs, resumes only known a
     request('cert-video', 'video.generate', { mode: 'full', prompt: '认证素材' }, caps),
   );
   expect(blocked.status).toBe(409);
-  expect((await blocked.json()).error.code).toBe('MATERIAL_NOT_ACTIVE');
+  expect((await blocked.json()).error).toEqual({
+    code: 'MATERIAL_NOT_ACTIVE',
+    message: '请重新认证素材',
+    requestId: expect.any(String),
+  });
   expect(createVideo).toHaveBeenCalledTimes(2);
+  createAudio.mockResolvedValueOnce({
+    created: true,
+    job: {
+      ...audio,
+      jobId: randomUUID(),
+      status: 'failed',
+      errorCode: 'AUDIO_UPSTREAM_REJECTED',
+      errorMessage: '音色不可用',
+      assetIds: [],
+      outputs: [],
+    },
+  });
+  const refused = await start(
+    request('voice', 'audio.generate', { voiceRef: voice }, { expectedOutputVersion: 1 }),
+  );
+  await expect
+    .poll(() => get(refused.executionId))
+    .toMatchObject({
+      status: 'failed',
+      errorCode: 'AUDIO_UPSTREAM_REJECTED',
+      errorMessage: '音色不可用',
+    });
   expect(
     (
       await f.pool.query(

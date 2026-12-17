@@ -29,6 +29,7 @@ interface VideoJobRow {
   command: VideoJobCommand;
   state: VideoJobView['state'];
   error_code: string | null;
+  error_message: string | null;
   cancellation_requested: boolean;
   cancellation_supported: boolean;
   cancellation_status: VideoJobView['cancellation']['status'];
@@ -170,7 +171,7 @@ export class VideoGenerationStore {
         );
         signal?.throwIfAborted();
         await client.query(
-          `UPDATE mio_video_jobs SET state='materializing',error_code=NULL,
+          `UPDATE mio_video_jobs SET state='materializing',error_code=NULL,error_message=NULL,
           completed_at=NULL,updated_at=now() WHERE id=$1`,
           [jobId],
         );
@@ -251,7 +252,7 @@ export class VideoGenerationStore {
   async get(ownerId: string, jobId: string): Promise<VideoJobView> {
     const row = (
       await this.pool.query<VideoJobRow>(
-        `SELECT j.id,j.request_id,j.command,j.state,j.error_code,
+        `SELECT j.id,j.request_id,j.command,j.state,j.error_code,j.error_message,
           j.cancellation_requested,j.cancellation_supported,j.cancellation_status,
           e.phase,e.checkpoint,
           j.created_at,j.updated_at,j.completed_at,
@@ -309,7 +310,7 @@ export class VideoGenerationStore {
         durationSeconds: output.durationMs === null ? null : output.durationMs / 1000,
         hasAudio: output.hasAudio,
       })),
-      error: row.error_code ? { code: row.error_code } : null,
+      error: row.error_code ? { code: row.error_code, message: row.error_message } : null,
       cancellation: {
         requested: row.cancellation_requested,
         supported: row.cancellation_supported,

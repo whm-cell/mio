@@ -140,7 +140,7 @@ export async function submitOpenAiImage(
       body,
     });
     extractRequestId(response, apiKey, observation);
-    if (!response.ok) return await rejectSyncHttp(response, observation);
+    if (!response.ok) return await rejectSyncHttp(response, observation, apiKey, bounded);
     const payload = await readSyncJsonPayload(response);
     if (!Array.isArray(payload.data) || payload.data.length > (input.n ?? 1))
       throw new Error('IMAGE_DATA_INVALID');

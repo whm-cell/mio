@@ -2,7 +2,7 @@
 
 ## 本域共同约定
 
-私有画布接口使用本人 Mio 登录 Cookie，分享链接提供匿名只读入口。所有写入要求认证已允许的精确 Origin 和 JSON，并在读取请求体前完成单次会话鉴权。响应设置 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 和 `X-Request-Id`。错误为 `{error:{code,message,requestId}}`，其中请求标识由服务端生成。
+私有画布接口使用本人 Mio 登录 Cookie，分享链接提供匿名只读入口。所有写入要求认证已允许的精确 Origin 和 JSON，并在读取请求体前完成单次会话鉴权。响应设置 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 和 `X-Request-Id`。错误为 `{error:{code,message,requestId}}`，其中请求标识由服务端生成。本人鉴权通过后，`message` 优先使用明确允许公开的错误说明，缺少说明时等于 `code`。匿名分享快照和分享资产签名两个入口即使收到登录 Cookie，也始终返回 `message = code`，不提供执行错误详情。
 
 写入正文必须含小写 UUIDv4 `requestId`。同一账号在同一路径和方法下用相同输入重试时，返回原成功响应。相同标识对应不同输入返回 409 `REQUEST_CONFLICT`。重放检查先于修订号或输出版本检查。项目、画布、结果、媒体和认证素材用各自 UUIDv4 标识。节点用区分大小写的客户端标识，1 至 128 字符，首字符为字母或数字，其余可用字母、数字、下划线、点、连字符或冒号。
 
@@ -23,6 +23,8 @@
 新增媒体引用需本人已确认的画布直传、活动生成历史、活动个人库条目、已持有该媒体的本画布，或有效本人认证素材。画布只能登记与当前节点类型匹配的结果，认证素材使用本地 `materialId`。媒体用[资产批量解析](assets.md#post-apiv1assetsresolve)重签。带 `canvasId` 时，只有这个画布持久持有的资产与认证素材会返回可用项，包括归档画布和保留的节点批次。无对应持有或无权访问的 ID 逐项返回 `available:false`。结果登记直接建立精确持有，切换结果保持整个批次历史。节点删除或清空独立输入位置在成功保存中释放对应持有。归档后的画布继续保留媒体。
 
 ### 部署与迁移
+
+升级到支持执行错误说明的版本时，重启前先在 Provider 库完成音频任务迁移（`pnpm providers:migrate --apply`），在 Media 库完成生成任务迁移（`pnpm generations:migrate --apply`）及下述画布迁移。四张表新增的 `error_message text` 允许为空，历史行不回填。启动检查会拒绝已安装但缺列的表。
 
 先完成 [资产库迁移](../integrations/postgres.md)，再从服务工作区运行下列命令。命令使用已在进程环境中提供的 `MIO_ASSETS_DATABASE_URL`。
 
@@ -360,9 +362,9 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 普通生成和无蒙版编辑传 `modelRef`。文本以已选正文或请求提示词提供。参考输入可使用 `imageAssetId` 或 `imageAssetIds`。路由参数采用 `async,n,background,moderation,quality,size,aspectRatio,outputFormat,outputCompression,user`，取值和能力由图片服务准入决定。新图片执行在现有快照中保存模型或场景目标，历史仅保存 `modelRef` 的在途执行仍沿原模型运行。
 
-成功：202 执行视图。远端操作初始阶段为 `queued`，浏览器变换在媒体验证和事务提交后返回 `succeeded`。执行视图包含 `executionId,canvasId,nodeId,operation,status,usedInputs,displayPrompt,outputs,errorCode,canCancel,canRecover,createdAt,updatedAt`。输出中 `index` 保留底层序号，成功结果含 `resultId` 及 `assetId` 或 `text`。配音输出同时含 `assetId` 与 `transcript`。视频编辑同时返回 `targetNodeId`。
+成功：202 执行视图。远端操作初始阶段为 `queued`，浏览器变换在媒体验证和事务提交后返回 `succeeded`。执行视图包含 `executionId,canvasId,nodeId,operation,status,usedInputs,displayPrompt,outputs,errorCode,errorMessage,canCancel,canRecover,createdAt,updatedAt`。输出中 `index` 保留底层序号，成功结果含 `resultId` 及 `assetId` 或 `text`。配音输出同时含 `assetId` 与 `transcript`。视频编辑同时返回 `targetNodeId`。
 
-错误：非法字段、结构或同步可识别的参数错误返回 400。资源、引用或账号权限不匹配沿用本域 404。版本冲突、归档或缺少已选上游结果返回 409。所需原生服务未配置时返回 503。含认证素材的视频在受理前同步核对路由和模式，能力版本过期时返回 409 `VIDEO_CAPABILITIES_STALE`。已受理后的路由、模型能力或运行错误通过执行状态与 `errorCode` 查询。
+错误：非法字段、结构或同步可识别的参数错误返回 400。资源、引用或账号权限不匹配沿用本域 404。版本冲突、归档或缺少已选上游结果返回 409。所需原生服务未配置时返回 503。含认证素材的视频在受理前同步核对路由和模式，能力版本过期时返回 409 `VIDEO_CAPABILITIES_STALE`。已受理后的路由、模型能力或运行错误通过执行状态、`errorCode` 和 `errorMessage` 查询。
 
 蒙版编辑、智能超清和扩图在写入新执行前检查场景。本人账号未配置返回 404 `PROVIDER_NOT_CONFIGURED`。账号禁用、凭据被拒、场景未启用或无合格模型分别返回 409 `PROVIDER_DISABLED`、`PROVIDER_AUTH_REJECTED`、`SCENE_NOT_ENABLED`、`SCENE_MODEL_UNAVAILABLE`。已受理请求继续按同一 `requestId` 重放。
 
@@ -374,7 +376,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 输入：画布 UUIDv4，可选 `limit`、`cursor`。
 
-成功：200 `{items,nextCursor}`，执行按受理次序倒序。每页最多 4,000 个上游输入标识，超出该页预算可用游标接着读，列表保留 `usedInputs` 与输出的 `index,resultId,assetId` 等标识。视图反映 `queued`、`running`、`succeeded`、`partial`、`failed`、`unknown` 或 `cancelled`。
+成功：200 `{items,nextCursor}`，执行按受理次序倒序。每页最多 4,000 个上游输入标识，超出该页预算可用游标接着读，列表保留 `errorCode`、`errorMessage`、`usedInputs` 与输出的 `index,resultId,assetId` 等标识。视图反映 `queued`、`running`、`succeeded`、`partial`、`failed`、`unknown` 或 `cancelled`。
 
 错误：404 `CANVAS_NOT_FOUND`，游标非法返回 400 `QUERY_INVALID`。
 
@@ -387,6 +389,10 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 输入：画布 UUIDv4 和执行 UUIDv4。
 
 成功：200 单个执行视图。
+
+列表和详情均返回 `errorMessage: string | null`。图片、视频、文本和配音在确认拒绝或终态失败时，可提供经过清洗的供应商说明。供应商说明在折叠空白后最多保留 300 个 Unicode 码点，超出追加 `…`。命中已知密钥或规定的敏感格式（如 Bearer 凭据、签名查询参数或上游素材标识）时整条丢弃。执行阶段的确定性 HTTP 错误也可提供公开说明。客户端应按纯文本展示。没有可用说明时返回 `null`，客户端可按 `errorCode` 显示本地提示。状态判断仍以状态和错误码为准。
+
+提交结果未知、等待重试、取消和成功均不保留供应商说明。进入恢复流程或改为新的本地错误时清除旧说明。文本的 `modelObservation` 不含此字段。
 
 错误：404 `EXECUTION_NOT_FOUND`。
 

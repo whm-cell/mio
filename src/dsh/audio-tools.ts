@@ -7,6 +7,7 @@ import { defineTool, isPlainJsonRecord, ToolArgsError } from '@deepseek-ai/dsh-t
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { AudioJobView, AudioParameters } from '../audio/contracts.ts';
 import type {
+  ConversationAudioJobView,
   ConversationAudioToolName,
   ConversationAudioTools,
   ConversationAudioTurn,
@@ -124,7 +125,7 @@ function validParameters(value: unknown): value is AudioParameters | null {
 /** Exact allowlist for both native durable history and live SSE. URLs and credentials cannot pass. */
 export function parseAudioJobPresentationMeta(
   meta: unknown,
-): { tool: ConversationAudioToolName; job: AudioJobView } | null {
+): { tool: ConversationAudioToolName; job: ConversationAudioJobView } | null {
   if (
     !isPlainJsonRecord(meta) ||
     Object.keys(meta).length !== 3 ||
@@ -208,7 +209,9 @@ export function parseAudioJobPresentationMeta(
     },
   };
 }
-function safeJob(job: AudioJobView): AudioJobView {
+function safeJob(native: AudioJobView): ConversationAudioJobView {
+  const job: Partial<AudioJobView> = { ...native };
+  delete job.errorMessage;
   const parsed = parseAudioJobPresentationMeta({
     kind: 'mio.audio-job',
     tool: 'get_audio_job',

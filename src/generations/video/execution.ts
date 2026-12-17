@@ -132,7 +132,9 @@ export class VideoProtocolRouteInvalid extends Error {
 }
 
 export type VideoSubmitResult =
-  { state: 'submitted'; upstreamTaskId: string } | { state: 'rejected' | 'unknown'; code: string };
+  | { state: 'submitted'; upstreamTaskId: string }
+  | { state: 'rejected'; code: string; publicMessage?: string }
+  | { state: 'unknown'; code: string };
 export const VIDEO_QUERY_RETRY_CODES = [
   'VIDEO_QUERY_AUTH',
   'VIDEO_QUERY_RATE_LIMITED',
@@ -157,7 +159,7 @@ export type VideoQueryResult =
       code: 'VIDEO_QUERY_IDENTITY_INVALID' | 'VIDEO_QUERY_STATUS_UNKNOWN';
     })
   | (VideoQueryDiagnostics & { state: 'retry'; code: VideoQueryRetryCode })
-  | (VideoQueryDiagnostics & { state: 'failed'; code: string });
+  | (VideoQueryDiagnostics & { state: 'failed'; code: string; publicMessage?: string });
 export interface VideoProtocol {
   submit(
     parameters: VideoRequestParameters,

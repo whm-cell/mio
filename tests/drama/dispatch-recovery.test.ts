@@ -112,6 +112,7 @@ function imageJob(status: ImageJob['status'], assetId?: string) {
     jobId: randomUUID(),
     status,
     errorCode: null,
+    errorMessage: null,
     requestedCount: 1,
     recoverable: false,
     assetIds: assetId === undefined ? [] : [assetId],

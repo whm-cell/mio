@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { Pool } from 'pg';
 import { authDatabase } from '../support/auth-database.ts';
+import { audioSchemaSQL, checkAudioSchema } from '../../src/audio/jobs/schema.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { AssetStore } from '../../src/assets/store.ts';
@@ -65,6 +66,17 @@ afterAll(async () => {
   await database?.close();
   await assetDatabase?.close();
 });
+it('requires the audio error column and its text OID before accepting the provider schema', async () => {
+  await pool.query('ALTER TABLE mio_audio_jobs DROP COLUMN error_message');
+  await expect(checkAudioSchema(pool)).rejects.toThrow('error_message');
+  await pool.query(audioSchemaSQL);
+  await checkAudioSchema(pool);
+  await pool.query('ALTER TABLE mio_audio_jobs ALTER COLUMN error_message TYPE varchar');
+  await expect(checkAudioSchema(pool)).rejects.toThrow('incompatible audio task columns');
+  await pool.query('ALTER TABLE mio_audio_jobs ALTER COLUMN error_message TYPE text');
+  await checkAudioSchema(pool);
+});
+
 async function fixture(
   modelId = 'audio-job-' + randomUUID(),
   allowedSampleTypes = ['audio/mpeg', 'audio/wav', 'audio/mp4'],
@@ -533,12 +545,14 @@ it('recovers upload and publication failure using the saved output without anoth
     (await pool.query('SELECT * FROM mio_audio_creation_outbox WHERE job_id=$1', [job.jobId]))
       .rowCount,
   ).toBe(0);
+  await pool.query("UPDATE mio_audio_jobs SET error_message='stale' WHERE id=$1", [job.jobId]);
   f.failUpload(false);
   f.failPublish(true);
   await f.jobs.recover(f.actor, job.jobId);
   await vi.waitFor(async () =>
     expect((await f.jobs.get(f.actor, job.jobId)).recoverable).toBe(true),
   );
+  expect((await f.jobs.get(f.actor, job.jobId)).errorMessage).toBeNull();
   const registered = f.publishAudio.mock.calls[0]![0];
   expect(await f.assets.owned(registered.assetId, f.actor.userId)).toMatchObject({
     state: 'ready',
@@ -1474,28 +1488,47 @@ it('preserves a confirmed clone without an audition as terminal, without publish
   expect(f.submit).toHaveBeenCalledOnce();
 });
 
-it('classifies a business error in HTTP 200 as a known supplier rejection', async () => {
-  const f = await fixture();
-  const once = vi.fn(async () => Response.json({ base_resp: { status_code: 1001 } }));
-  f.submit.mockImplementationOnce((admission, key, input, signal) =>
-    submitAudio(admission, key, input, signal, once),
-  );
-  const { job } = await f.jobs.create(f.actor, f.body);
-  expect(await f.settled(job.jobId, 'failed')).toMatchObject({
-    errorCode: 'AUDIO_UPSTREAM_REJECTED',
-    recordId: null,
-    recoverable: false,
-  });
-  expect(
-    (
-      await pool.query('SELECT event_kind FROM mio_audio_creation_outbox WHERE job_id=$1', [
-        job.jobId,
-      ])
-    ).rows,
-  ).toEqual([{ event_kind: 'failed' }]);
-  expect(once).toHaveBeenCalledOnce();
-  expect(f.publishAudio).not.toHaveBeenCalled();
-});
+it.each([
+  [200, '  声音\n不可用 ', '声音 不可用'],
+  [200, 'Bearer credential', null],
+  [202, 'not a final acknowledgement', null],
+  [401, 'synthetic-audio-key', null],
+  [400, '配音内容不符合规范', '配音内容不符合规范'],
+  [422, '?token=private', null],
+] as const)(
+  'persists only the public reason for a confirmed audio rejection %s %#',
+  async (status, message, expected) => {
+    const f = await fixture();
+    const once = vi.fn(async () =>
+      Response.json(
+        status < 300
+          ? { base_resp: { status_code: 1001, status_msg: message } }
+          : { error: { message } },
+        { status },
+      ),
+    );
+    f.submit.mockImplementationOnce((admission, key, input, signal) =>
+      submitAudio(admission, key, input, signal, once),
+    );
+    const { job } = await f.jobs.create(f.actor, f.body);
+    expect(await f.settled(job.jobId, 'failed')).toMatchObject({
+      errorCode: 'AUDIO_UPSTREAM_REJECTED',
+      errorMessage: expected,
+      recordId: null,
+      recoverable: false,
+    });
+    expect(
+      (
+        await pool.query('SELECT event_kind FROM mio_audio_creation_outbox WHERE job_id=$1', [
+          job.jobId,
+        ])
+      ).rows,
+    ).toEqual([{ event_kind: 'failed' }]);
+    expect((await f.baseStore.owned(f.actor.userId, job.jobId)).error_message).toBe(expected);
+    expect(once).toHaveBeenCalledOnce();
+    expect(f.publishAudio).not.toHaveBeenCalled();
+  },
+);
 
 it('closes fresh clone admission when the exact route is disabled during asset HEAD', async () => {
   const f = await fixture();

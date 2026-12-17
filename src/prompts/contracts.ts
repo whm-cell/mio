@@ -91,6 +91,7 @@ export type PromptModelResult =
   | {
       readonly status: 'failed';
       readonly error: ModelFailure;
+      readonly errorMessage?: string;
       readonly observation?: ModelObservation;
     }
   | { readonly status: 'cancelled'; readonly observation?: ModelObservation }

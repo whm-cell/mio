@@ -40,8 +40,8 @@ export function createAudioHandler(
   const generationEnabled = Boolean(jobs);
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const requestId = startHttpResponse(response);
-    const fail = (status: number, code: string) =>
-      writeApiError(response, status, { code, message: code, requestId }, 'application/json');
+    const fail = (status: number, code: string, message = code) =>
+      writeApiError(response, status, { code, message, requestId }, 'application/json');
     try {
       const origin = request.headers.origin;
       if (origin !== undefined && !allowed.has(origin))
@@ -171,12 +171,16 @@ export function createAudioHandler(
         await service.voices.favorite(actor.userId, match![1]!, body.favorite, generationEnabled),
       );
     } catch (error) {
-      return error instanceof AudioError ||
+      if (
+        error instanceof AudioError ||
         error instanceof VoiceError ||
         error instanceof ProviderError ||
         error instanceof RequestBodyError
-        ? fail(error.status, error.code)
-        : fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VOICE_UNAVAILABLE');
+      ) {
+        const { code, message } = error.toPublicError();
+        return fail(error.status, code, message);
+      }
+      return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VOICE_UNAVAILABLE');
     }
   };
 }

@@ -168,6 +168,7 @@ it('freezes exact narration and ordered typed video inputs, resumes only known a
     ...document([
       node('text', 'text'),
       node('voice', 'audio'),
+      node('emptyVoice', 'audio'),
       node('image', 'image'),
       node('video', 'video'),
       node('last', 'image'),
@@ -225,6 +226,16 @@ it('freezes exact narration and ordered typed video inputs, resumes only known a
     return response.json();
   }
   const get = async (id: string) => (await api.request(root + '/' + id)).json();
+  const empty = await api.request(
+    root,
+    'POST',
+    request('emptyVoice', 'audio.generate', { voiceRef: voice, text: ' ' }),
+  );
+  expect(empty.status).toBe(400);
+  expect(await empty.json()).toMatchObject({
+    error: { code: 'BODY_INVALID', message: '请输入配音文案或连接包含文本的上游节点' },
+  });
+  expect(createAudio).not.toHaveBeenCalled();
   const narration = await start(
     request('voice', 'audio.generate', { voiceRef: voice, parameters: { format: 'mp3' } }),
   );

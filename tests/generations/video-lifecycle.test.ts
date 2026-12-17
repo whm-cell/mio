@@ -1281,6 +1281,29 @@ it.each(['rotated', 'disabled', 'asset-changed', 'unchanged', 'legacy', 'legacy-
   },
 );
 
+it('preserves a frozen command validation reason on the rejected job without posting', async () => {
+  const f = await fixture();
+  const transport = vi.fn<typeof fetch>();
+  const run = f.runner({ protocol: createVideoProtocol, transport });
+  // Simulate a previously admitted command incompatible with its frozen four-second route.
+  await f.pool.query(
+    "UPDATE mio_video_jobs SET command=jsonb_set(command,'{request,parameters,durationSeconds}','8') WHERE id=$1",
+    [f.job.jobId],
+  );
+  await run(await f.next());
+  const message = '当前模型不支持 8 秒时长（可选：4 秒）';
+  expect(await f.durableState()).toMatchObject({
+    state: 'rejected',
+    error_code: 'VIDEO_INPUT_INVALID',
+    error_message: message,
+  });
+  expect(await f.store.get(f.actor.userId, f.job.jobId)).toMatchObject({
+    state: 'rejected',
+    error: { code: 'VIDEO_INPUT_INVALID', message },
+  });
+  expect(transport).not.toHaveBeenCalled();
+});
+
 it('rejects before submission when its receipt directory is already unusable', async () => {
   const f = await fixture();
   const submissions = join(f.directory, 'video-submissions');

@@ -935,7 +935,13 @@ it('preflights shot and episode scalars once, replays before lookup and settles 
     cookie,
   );
   expect(invalid.status).toBe(400);
-  expect(await invalid.json()).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
+  expect(await invalid.json()).toEqual({
+    error: {
+      code: 'IMAGE_INPUT_INVALID',
+      message: '当前图片模型不支持该分辨率与比例组合',
+      requestId: invalid.headers.get('x-request-id'),
+    },
+  });
   const batch = await submit(episode, {
     requestId: randomUUID(),
     baseRevision,

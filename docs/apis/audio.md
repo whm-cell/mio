@@ -6,7 +6,7 @@
 
 ## 本域共同约定
 
-完整启用认证与 providers 后注册。身份来自登录 Cookie 的 Authentication.identity，服务 Bearer 不替代用户。所有响应带 no-store、nosniff 和服务端请求 ID。错误为 {error:{code,message,requestId}}，不透传供应商原始响应、异常、Key 或数据库信息。
+完整启用认证与 providers 后注册。身份来自登录 Cookie 的 Authentication.identity，服务 Bearer 不替代用户。所有响应带 no-store、nosniff 和服务端请求 ID。错误为 `{error:{code,message,requestId}}`。鉴权后有可公开的校验或拒绝原因时，`message` 返回具体说明，否则等于 `code`。不透传供应商原始响应、异常、Key 或数据库信息。
 
 写入要求精确允许 Origin。带正文的写入使用 application/json，读取正文前完成单次会话鉴权。删除音色使用无正文请求，单次鉴权即放行。GET 若提供 Origin 也须允许。OPTIONS 无需登录但须允许 Origin，返回 204 和实际支持的方法。JSON 上限 160 KiB、期限 10 秒，拒绝额外字段。未知路径 404 NOT_FOUND、错误方法 405 METHOD_NOT_ALLOWED、错误媒体类型 415 JSON_REQUIRED。未登录 401 UNAUTHORIZED，Origin 缺失/不允许分别 403 ORIGIN_REQUIRED/ORIGIN_DENIED，正文/查询错误 400 BODY_INVALID/QUERY_INVALID。正文读取错误沿[请求原语](index.md#运行时公共能力)。
 
@@ -102,7 +102,7 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 
 成功：新任务返回 202，相同 owner/requestId 及相同输入语义复用并返回 200。省略参数和提供该任务冻结的默认值等价。统一任务视图为 {jobId,kind,status,errorCode,errorMessage,recordId,voiceRef,text,parameters,recoverable,cancelRequested,assetIds,outputs}。克隆另含 upstreamConfirmed，表示已持久化确切的上游创建事实。kind 为 tts/clone，status 为 queued/submitted/materializing/unknown/ready/failed/cancelled。outputs 仅在 ready 时提供 {index,assetId,durationMs,format}，时长来自完整解码。三个 ID 各自独立，不返回凭据、对象键或永久下载地址。
 
-本人音频任务视图增加 `errorMessage: string | null`。提交被明确拒绝且任务结算为 `failed` 时，可返回经过清洗的上游说明。无可用说明、提交结果未知、可恢复的物化失败、取消、恢复及成功均返回 `null`。DSH 对话工具和会话历史保持原有字段。
+本人音频任务视图增加 `errorMessage: string | null`。任务结算为 `failed` 时，可返回样本校验的公开原因或经过清洗的上游拒绝说明。无可用说明、提交结果未知、可恢复的物化失败、取消、恢复及成功均返回 `null`。DSH 对话工具和会话历史保持原有字段。
 
 错误：共同错误。异输入 409 REQUEST_CONFLICT，超额 429 AUDIO_CONCURRENCY_LIMIT，模型、音色或参数资格不满足时沿具体错误。非 ready 的本人克隆音色返回 409 VOICE_UNAVAILABLE。原回执查询先于模型、Key 等可变化检查。两次同键请求均进入预检时，预检失败会重新查同键回执；存在相同语义的回执则复用，无回执保留原错误。
 

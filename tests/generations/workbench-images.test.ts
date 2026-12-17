@@ -702,7 +702,9 @@ it.each([
         parameters: { ...snapshot.parameters, n: 2 },
       });
       expect(tooMany.status).toBe(400);
-      expect(await tooMany.json()).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
+      expect(await tooMany.json()).toMatchObject({
+        error: { code: 'IMAGE_INPUT_INVALID', message: '当前图片模型仅支持单次生成 1 张图片' },
+      });
       if (declaredMaxN === 2) {
         await expect(
           f.generation.createImage(
@@ -760,7 +762,9 @@ it('rejects incompatible owned references before HEAD but conceals missing and f
   ] as const) {
     const response = await f.call(imagePath, body([...ids]));
     expect(response.status).toBe(status);
-    expect(await response.json()).toMatchObject({ error: { code } });
+    expect(await response.json()).toMatchObject({
+      error: { code, message: status === 400 ? '参考图片格式不受当前模型支持' : code },
+    });
   }
   expect(f.objects.head).not.toHaveBeenCalled();
   expect(f.transport).not.toHaveBeenCalled();
@@ -802,7 +806,9 @@ it('keeps protocol fields out of new workbench requests and performs no provider
       parameters: { prompt: 'closed request', ...extra },
     });
     expect(response.status).toBe(400);
-    expect(await response.json()).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
+    expect(await response.json()).toMatchObject({
+      error: { code: 'IMAGE_INPUT_INVALID', message: 'IMAGE_INPUT_INVALID' },
+    });
   }
   expect(provider).not.toHaveBeenCalled();
   expect(imageInputs).not.toHaveBeenCalled();
@@ -864,6 +870,41 @@ it('automatically submits and polls Kling references with the saved query bounds
     image: f.bytes.toString('base64'),
   });
 }, 15000);
+
+it('explains scene source, tier and geometry problems but keeps bad identifiers and shapes private', async () => {
+  const f = await fixture();
+  const sceneKey = 'image.smart_upscale';
+  const outpaint = 'image.outpaint';
+  const imageAssetId = randomUUID();
+  for (const [scene, extra, message] of [
+    [sceneKey, { size: '2K' }, '当前场景需要选择 1 张原图'],
+    [sceneKey, { imageAssetId, size: '8K' }, '智能超清仅支持指定分辨率档位'],
+    [sceneKey, { imageAssetId: 'bad-id', size: '2K' }, 'IMAGE_INPUT_INVALID'],
+    [outpaint, { geometry: { left: 1, right: 0, top: 0, bottom: 0 } }, '当前场景需要选择 1 张原图'],
+    [
+      outpaint,
+      { imageAssetId, geometry: { left: -1, right: 0, top: 0, bottom: 0 } },
+      '当前图片模型不支持扩图或扩图边距设置无效',
+    ],
+    [
+      outpaint,
+      { imageAssetId, geometry: { left: '1', right: 0, top: 0, bottom: 0 } },
+      'IMAGE_INPUT_INVALID',
+    ],
+  ] as const) {
+    const response = await f.call(imagePath, {
+      requestId: randomUUID(),
+      sceneKey: scene,
+      parameters: { prompt: 'fixture', ...extra },
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      error: { code: 'IMAGE_INPUT_INVALID', message },
+    });
+  }
+  expect(f.objects.head).not.toHaveBeenCalled();
+  expect(f.transport).not.toHaveBeenCalled();
+});
 
 it('rejects unencodable scenes without a job and sends geometry after switching to ordinary OpenAI', async () => {
   const f = await fixture(undefined, true);
@@ -1181,7 +1222,9 @@ it('defaults an OpenAI tier to square only when its map provides that ratio', as
     parameters: { prompt: 'missing square mapping', size: '4K' },
   });
   expect(missingRatio.status).toBe(400);
-  expect(await missingRatio.json()).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
+  expect(await missingRatio.json()).toMatchObject({
+    error: { code: 'IMAGE_INPUT_INVALID', message: '当前图片模型不支持该分辨率与比例组合' },
+  });
   expect(f.transport).not.toHaveBeenCalled();
 
   const parameters = { prompt: 'default square', size: '2K' };

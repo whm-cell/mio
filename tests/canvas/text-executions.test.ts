@@ -671,9 +671,20 @@ it('applies the admitted context budget and will not rebind a queued text execut
       requestId: randomUUID(),
       parameters: { prompt: 'a'.repeat(2048) },
     };
+    const empty = await api.request(path, 'POST', { ...req, parameters: { prompt: '  ' } });
+    expect(empty.status).toBe(400);
+    expect(await empty.json()).toMatchObject({
+      error: { code: 'BODY_INVALID', message: '请输入文本提示词或连接包含内容的上游文本节点' },
+    });
     const oversized = await api.request(path, 'POST', req);
     expect(oversized.status).toBe(400);
-    expect((await oversized.json()).error.code).toBe('CANVAS_TEXT_BUDGET_EXCEEDED');
+    expect(await oversized.json()).toMatchObject({
+      error: {
+        code: 'CANVAS_TEXT_BUDGET_EXCEEDED',
+        message:
+          '输入内容（含上游文本）预计约 512 tokens，超出当前模型剩余上下文上限（约 47 tokens），请精简后重试',
+      },
+    });
     const smaller = await api.request(path, 'POST', { ...req, parameters: { prompt: 'new text' } });
     const accepted = await smaller.json();
     expect(smaller.status).toBe(202);

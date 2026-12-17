@@ -88,18 +88,39 @@ export function audioText(
   value: unknown,
   maxPoints = AUDIO_TEXT_POINTS,
   maxBytes = AUDIO_TEXT_BYTES,
+  label = '配音文案',
 ): string {
-  if (
-    typeof value !== 'string' ||
-    !value.isWellFormed() ||
-    !value.trim() ||
-    Array.from(value).length > maxPoints ||
-    Buffer.byteLength(value) > maxBytes ||
-    /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value)
-  )
-    throw new AudioError(400, 'AUDIO_TEXT_INVALID');
+  if (typeof value !== 'string' || !value.isWellFormed())
+    throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_TEXT_INVALID');
+  if (!value.trim())
+    throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_TEXT_INVALID', undefined, {
+      publicMessage: `请输入${label}`,
+    });
+  const points = Array.from(value).length;
+  if (points > maxPoints)
+    throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_TEXT_INVALID', undefined, {
+      publicMessage: `${label}共 ${points} 字，超出当前模型 ${maxPoints} 字上限，请精简后重试`,
+    });
+  if (Buffer.byteLength(value) > maxBytes)
+    throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_TEXT_INVALID', undefined, {
+      publicMessage: `${label}体积超出当前模型上限，请精简后重试`,
+    });
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value))
+    throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_TEXT_INVALID', undefined, {
+      publicMessage: `${label}包含不支持的控制字符，请清理后重试`,
+    });
   return value;
 }
+
+function invalidParameters(publicMessage?: string): never {
+  throw new AudioError(
+    HTTP_STATUS.BAD_REQUEST,
+    'AUDIO_PARAMETERS_INVALID',
+    undefined,
+    publicMessage ? { publicMessage } : undefined,
+  );
+}
+
 export function audioParameters(
   raw: Record<string, unknown>,
   capabilities: AudioCapabilities,
@@ -108,54 +129,54 @@ export function audioParameters(
   for (const key of ['speed', 'volume', 'pitch'] as const) {
     const range = capabilities[key],
       entry = raw[key] === undefined ? range.default : raw[key];
-    if (
-      typeof entry !== 'number' ||
-      !Number.isFinite(entry) ||
-      entry < range.min ||
-      entry > range.max ||
-      (key === 'pitch' && !Number.isInteger(entry))
-    )
-      throw new AudioError(400, 'AUDIO_PARAMETERS_INVALID');
+    if (typeof entry !== 'number' || !Number.isFinite(entry)) invalidParameters();
+    if (entry < range.min || entry > range.max) {
+      const label = { speed: '语速', volume: '音量', pitch: '音调' }[key];
+      invalidParameters(`${label}超出当前模型允许范围（${range.min} ~ ${range.max}）`);
+    }
+    if (key === 'pitch' && !Number.isInteger(entry))
+      invalidParameters(`音调需为当前模型允许范围内的整数（${range.min} ~ ${range.max}）`);
     result[key] = entry;
   }
   const format = raw.format === undefined ? capabilities.defaultFormat : raw.format;
+  if (typeof format !== 'string')
+    throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_FORMAT_INVALID');
   if (!capabilities.formats.includes(format as AudioFormat))
-    throw new AudioError(400, 'AUDIO_FORMAT_INVALID');
+    throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_FORMAT_INVALID', undefined, {
+      publicMessage: `当前配音模型不支持输出格式 ${format}（可选：${capabilities.formats.join('、')}）`,
+    });
   result.format = format as AudioFormat;
   if (raw.emotion !== undefined) {
-    if (typeof raw.emotion !== 'string' || !capabilities.emotions?.includes(raw.emotion))
-      throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_PARAMETERS_INVALID');
+    if (typeof raw.emotion !== 'string') invalidParameters();
+    if (!capabilities.emotions?.includes(raw.emotion))
+      invalidParameters('当前配音模型不支持所选情绪');
     result.emotion = raw.emotion;
   }
   if (raw.voiceModify !== undefined) {
     const settings = raw.voiceModify;
-    const spec = capabilities.voiceModify;
-    if (
-      !spec ||
-      !spec.formats.includes(result.format) ||
-      !settings ||
-      typeof settings !== 'object' ||
-      Array.isArray(settings)
-    )
-      throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_PARAMETERS_INVALID');
-    const effects: NonNullable<AudioParameters['voiceModify']> = {};
-    const numeric = ['pitch', 'intensity', 'timbre'] as const;
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) invalidParameters();
     const entries = Object.entries(settings);
-    if (!entries.length) throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_PARAMETERS_INVALID');
+    if (!entries.length) invalidParameters();
+    const spec = capabilities.voiceModify?.formats.includes(result.format)
+      ? capabilities.voiceModify
+      : null;
+    const effects: NonNullable<AudioParameters['voiceModify']> = {};
+    const unsupported = '当前配音模型或输出格式不支持音色调节';
+    const outOfRange = '音色调节参数超出当前模型允许范围';
     for (const [key, value] of entries) {
-      if (key === 'soundEffects' && typeof value === 'string' && spec.soundEffects.includes(value))
+      if (key === 'soundEffects') {
+        if (typeof value !== 'string') invalidParameters();
+        if (!spec) invalidParameters(unsupported);
+        if (!spec.soundEffects.includes(value)) invalidParameters(outOfRange);
         effects.soundEffects = value;
-      else if (numeric.some((field) => field === key)) {
-        const effect = key as (typeof numeric)[number];
-        if (
-          typeof value !== 'number' ||
-          !Number.isInteger(value) ||
-          value < spec[effect].min ||
-          value > spec[effect].max
-        )
-          throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_PARAMETERS_INVALID');
-        effects[effect] = value;
-      } else throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_PARAMETERS_INVALID');
+      } else {
+        if (key !== 'pitch' && key !== 'intensity' && key !== 'timbre') invalidParameters();
+        if (typeof value !== 'number') invalidParameters();
+        if (!spec) invalidParameters(unsupported);
+        if (!Number.isInteger(value) || value < spec[key].min || value > spec[key].max)
+          invalidParameters(outOfRange);
+        effects[key] = value;
+      }
     }
     result.voiceModify = effects;
   }

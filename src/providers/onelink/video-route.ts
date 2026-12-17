@@ -5,6 +5,7 @@ import {
   VIDEO_DRIVERS,
   VIDEO_MAX_PROMPT_CODEPOINTS,
   VIDEO_MODES,
+  videoPromptCodepoints,
 } from '../../generations/video/contracts.ts';
 import type {
   VideoDriver,
@@ -430,80 +431,95 @@ export function videoBusinessParameters(
   return input;
 }
 
-/** Only validation of a frozen submit command supplies the encoder default. */
-export function validateVideoParameters(
+/** null accepts the request. An empty reason rejects a protocol field without exposing it. */
+export function diagnoseVideoParameters(
   input: VideoRequestParameters,
   route: VideoRouteConfig,
   effectiveAudioDefault?: boolean,
-): boolean {
-  const spec = route.paramSpec.parameters;
-  if (!spec || !route.paramSpec.supportedModes.includes(input.mode)) return false;
-  const prompt = route.driver === 'happyhorse-videos' ? happyhorsePrompt(input) : input.prompt;
-  if (Array.from(prompt).length > spec.maxPromptCodepoints) return false;
+): string | null {
   if (
-    input.ratio !== undefined &&
-    (!spec.ratios.includes(input.ratio) ||
-      (route.driver === 'vidu-videos' && input.mode !== 'text_to_video'))
+    input.audioType !== undefined ||
+    input.multiShot !== undefined ||
+    input.shots !== undefined ||
+    input.multiframeSegments !== undefined
   )
-    return false;
-  if (input.resolution !== undefined && !spec.resolutions.includes(input.resolution)) return false;
-  if (spec.requiresResolution && input.resolution === undefined) return false;
+    return '';
+  let images = Number(Boolean(input.firstFrame)) + Number(Boolean(input.lastFrame));
+  let videos = 0;
+  let audios = 0;
+  for (const ref of input.references ?? []) {
+    const media = ref.mediaType ?? 'image';
+    if (ref.role !== undefined && ref.role !== `reference_${media}`) return '';
+    if (media === 'image') images++;
+    else if (media === 'video') videos++;
+    else audios++;
+  }
+  const spec = route.paramSpec.parameters;
+  if (!spec || !route.paramSpec.supportedModes.includes(input.mode))
+    return '当前模型不支持所选视频生成模式';
+  const prompt = route.driver === 'happyhorse-videos' ? happyhorsePrompt(input) : input.prompt;
+  const count = videoPromptCodepoints(prompt);
+  if (count > spec.maxPromptCodepoints)
+    return `视频提示词共 ${count} 字，超出当前模型 ${spec.maxPromptCodepoints} 字上限，请精简后重试`;
+  if (input.ratio !== undefined) {
+    if (route.driver === 'vidu-videos' && input.mode !== 'text_to_video')
+      return '当前模型的非文生视频模式不支持自定义画面比例';
+    if (!spec.ratios.includes(input.ratio))
+      return spec.ratios.length
+        ? `当前模型不支持画面比例 ${input.ratio}（可选：${spec.ratios.join('、')}）`
+        : '当前模型不支持自定义画面比例';
+  }
+  if (input.resolution !== undefined && !spec.resolutions.includes(input.resolution))
+    return spec.resolutions.length
+      ? `当前模型不支持清晰度 ${input.resolution}（可选：${spec.resolutions.join('、')}）`
+      : '当前模型不支持自定义清晰度';
+  if (spec.requiresResolution && input.resolution === undefined) return '当前模型需要指定清晰度';
   if (input.durationSeconds !== undefined && !spec.durations.includes(input.durationSeconds))
-    return false;
+    return spec.durations.length
+      ? `当前模型不支持 ${input.durationSeconds} 秒时长（可选：${spec.durations.join('、')} 秒）`
+      : '当前模型不支持自定义时长';
+  // Only a frozen submit command supplies the encoder default.
   if (
     input.generateAudio !== undefined &&
     !spec.generateAudio &&
     input.generateAudio !== effectiveAudioDefault
   )
-    return false;
-  if (input.watermark !== undefined && !spec.watermark) return false;
-  if (
-    input.audioType !== undefined ||
-    input.multiShot !== undefined ||
-    input.shots?.length ||
-    input.multiframeSegments?.length
-  )
-    return false;
+    return '当前模型不支持生成音频';
+  if (input.watermark !== undefined && !spec.watermark) return '当前模型不支持自定义水印开关';
   if (input.audioSetting !== undefined && !spec.audioSettings.includes(input.audioSetting))
-    return false;
-  if (
-    input.offPeak !== undefined &&
-    (!spec.offPeak || (input.offPeak && input.generateAudio !== true))
-  )
-    return false;
-  const refs = input.references ?? [];
-  let images = Number(Boolean(input.firstFrame)) + Number(Boolean(input.lastFrame));
-  let videos = 0;
-  let audios = 0;
-  for (const ref of refs) {
-    const media = ref.mediaType ?? 'image';
-    if (ref.role !== undefined && ref.role !== `reference_${media}`) return false;
-    if (media === 'image') images++;
-    else if (media === 'video') videos++;
-    else audios++;
-  }
+    return '当前模型不支持所选音频设置';
+  if (input.offPeak !== undefined && !spec.offPeak) return '当前模型不支持错峰模式';
+  if (input.offPeak && input.generateAudio !== true) return '开启错峰模式时需同时开启音频生成';
+
   const subjects = input.subjects ?? [];
+  if (subjects.length > spec.maxSubjects)
+    return `主体数量超出当前模型上限（最多 ${spec.maxSubjects} 个）`;
+  for (const subject of subjects) {
+    if (subject.images.length > spec.maxSubjectImages)
+      return `单个主体参考图数量超出上限（最多 ${spec.maxSubjectImages} 张）`;
+    images += subject.images.length;
+  }
+  if (route.driver === 'vidu-videos') {
+    const missing = missingViduMarkers(input);
+    if (missing.length) return `提示词中缺少主体引用标记（${missing.join('、')}）`;
+  }
+  if (images > spec.maxImages)
+    return `参考图片数量（${images}）超出当前模型上限（最多 ${spec.maxImages}）`;
+  if (videos > spec.maxVideos)
+    return `参考视频数量（${videos}）超出当前模型上限（最多 ${spec.maxVideos}）`;
+  if (audios > spec.maxAudios)
+    return `参考音频数量（${audios}）超出当前模型上限（最多 ${spec.maxAudios}）`;
+  const total = images + videos + audios;
+  if (total > spec.maxInputs)
+    return `参考素材数量（${total}）超出当前模型上限（最多 ${spec.maxInputs}）`;
+  if (spec.referenceAudioRequiresVisual && audios > 0 && images + videos === 0)
+    return '当前模型传入参考音频时，必须同时提供至少 1 张参考图或 1 个参考视频';
   if (
-    subjects.length > spec.maxSubjects ||
-    subjects.some((subject) => subject.images.length > spec.maxSubjectImages)
-  )
-    return false;
-  if (route.driver === 'vidu-videos' && missingViduMarkers(input).length) return false;
-  images += subjects.reduce((count, subject) => count + subject.images.length, 0);
-  if (
-    images > spec.maxImages ||
-    videos > spec.maxVideos ||
-    audios > spec.maxAudios ||
-    images + videos + audios > spec.maxInputs
-  )
-    return false;
-  if (spec.referenceAudioRequiresVisual && audios > 0 && images + videos === 0) return false;
-  if (
-    images + videos + audios > 0 &&
+    total > 0 &&
     input.durationSeconds !== undefined &&
     spec.referenceDurations.length > 0 &&
     !spec.referenceDurations.includes(input.durationSeconds)
   )
-    return false;
-  return true;
+    return `传入参考素材时，当前模型仅支持 ${spec.referenceDurations.join('、')} 秒时长`;
+  return null;
 }

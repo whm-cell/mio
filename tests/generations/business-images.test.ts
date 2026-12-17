@@ -4,7 +4,10 @@ import { generationFixture } from './fixture.ts';
 import { findFixtureRoute } from '../providers/fixtures/onelink-routes-fixture.ts';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { canonicalImageValue } from '../../src/generations/image/contracts.ts';
-import { createGenerationAdmission } from '../../src/generations/image/admission.ts';
+import {
+  createGenerationAdmission,
+  preflightBusinessImageRoute,
+} from '../../src/generations/image/admission.ts';
 import type { ImageBusinessHistory } from '../../src/generations/image/execution.ts';
 
 it('keeps trusted business prompts private, hashes metadata into replay, and preserves ordinary image behavior', async () => {
@@ -271,6 +274,39 @@ it.each([
     }
   },
 );
+
+it('diagnoses direct image requests and business preflight without submitting a generation', async () => {
+  const f = await generationFixture();
+  try {
+    const service = await f.start();
+    const snapshot = await f.provider.snapshotImage(f.actor, f.modelRef);
+    const error = { status: 400, code: 'IMAGE_INPUT_INVALID' };
+    expect(() => preflightBusinessImageRoute(snapshot, { aspect_ratio: '16:9' }, 1)).toThrow(
+      expect.objectContaining({ ...error, publicMessage: '当前图片编辑模型不支持所选画面比例' }),
+    );
+    const parameters = { background: 'transparent', output_format: 'jpeg' } as const;
+    const encoding = {
+      ...error,
+      publicMessage: '透明背景不支持 JPEG 输出格式，请改选 PNG 或 WebP',
+    };
+    expect(() => preflightBusinessImageRoute(snapshot, parameters, 0)).toThrow(
+      expect.objectContaining(encoding),
+    );
+    await expect(
+      service.createImage(f.actor, randomUUID(), f.modelRef, { prompt: 'fixture', ...parameters }),
+    ).rejects.toMatchObject(encoding);
+    await expect(
+      service.createImage(f.actor, randomUUID(), f.modelRef, {
+        prompt: 'fixture',
+        operation: 'edit',
+      }),
+    ).rejects.toMatchObject({ ...error, publicMessage: '图片编辑至少需要 1 张原图' });
+    expect(f.transport).not.toHaveBeenCalled();
+    expect((await f.pool.query('SELECT id FROM mio_image_jobs')).rows).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
 
 it('rejects unsupported references before asset reads and preserves explicit protocol operations', async () => {
   const f = await generationFixture('doubao-seedream-4.0');

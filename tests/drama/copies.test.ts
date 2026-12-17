@@ -332,6 +332,7 @@ async function generate(projectId: string, url: string, body: object) {
     status: 'completed',
     requestedCount: 1,
     errorCode: null,
+    errorMessage: null,
     recoverable: false,
     assetIds: [assetId],
     outputs: [{ index: 0, assetId }],

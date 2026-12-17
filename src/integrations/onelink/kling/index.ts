@@ -194,9 +194,7 @@ export function createRoutedKlingImageProtocol(
         if (KLING_IN_FLIGHT_STATUSES.has(status))
           return observeAsyncImageQuery({ state: 'processing', upstreamTaskId }, diagnostics);
         if (KLING_FAILED_STATUSES.has(status)) {
-          const publicMessage = sanitizePublicMessage(data.task_status_msg ?? payload.message, [
-            apiKey,
-          ]);
+          const publicMessage = sanitizePublicMessage(data.task_status_msg, [apiKey]);
           return observeAsyncImageQuery(
             { ...ASYNC_QUERY_FAILED, ...(publicMessage && { publicMessage }) },
             diagnostics,

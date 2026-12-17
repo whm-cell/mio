@@ -350,21 +350,21 @@ it.each([openAi, ark, kling, vidu])(
 it.each([kling, vidu])(
   'uses only the matched terminal task message on $driver queries',
   async (route) => {
-    const failure = (message: string, id = taskId) =>
+    const failure = (message: string | null | undefined, id = taskId) =>
       route === kling
         ? {
             code: 0,
             data: { task_id: id, task_status: 'failed', task_status_msg: message },
-            message: 'outer',
+            message: 'SUCCEED',
           }
         : { task_id: id, state: 'failed', message };
     const relay = await serveRelay([
       failure('内容不合规'),
       failure('unsafe ' + key),
       failure('wrong task', 'other'),
-      route === kling
-        ? { code: 0, data: { task_id: taskId, task_status: 'failed' }, message: 'outer' }
-        : { task_id: taskId, state: 'processing', message: 'in flight' },
+      ...(route === kling
+        ? [failure(undefined), failure(null)]
+        : [{ task_id: taskId, state: 'processing', message: 'in flight' }]),
     ]);
     const image = protocol(route, 'generate', {
       ...publicEndpoint,
@@ -384,13 +384,20 @@ it.each([kling, vidu])(
     const mismatch = await query(3);
     expect(mismatch.state).toBe('unknown');
     expect(mismatch).not.toHaveProperty('publicMessage');
-    const last = await query(4);
-    if (route === kling) expect(last).toMatchObject({ state: 'failed', publicMessage: 'outer' });
-    else {
+    if (route === kling) {
+      for (const attempt of [4, 5]) {
+        const failed = await query(attempt);
+        expect(failed).toMatchObject({ state: 'failed', code: 'IMAGE_QUERY_FAILED' });
+        expect(failed).not.toHaveProperty('publicMessage');
+      }
+    } else {
+      const last = await query(4);
       expect(last.state).toBe('processing');
       expect(last).not.toHaveProperty('publicMessage');
     }
-    expect(relay.requests.map(({ method }) => method)).toEqual(['GET', 'GET', 'GET', 'GET']);
+    expect(relay.requests.map(({ method }) => method)).toEqual(
+      Array(route === kling ? 5 : 4).fill('GET'),
+    );
   },
 );
 

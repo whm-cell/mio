@@ -150,6 +150,8 @@ it('L14: mixed resolve results conceal missing/other-owner IDs and do not create
   expect(resolved.assets[0]).toMatchObject({
     assetId: first.input.assetId,
     available: true,
+    filename: 'source.png',
+    size: 42,
     width: 100,
     height: 200,
   });
@@ -230,6 +232,8 @@ it('resolves valid local and remote-only materials without exposing supplier IDs
     materialId: local,
     available: true,
     assetId: first.input.assetId,
+    filename: 'source.png',
+    size: 42,
     previewUnavailable: false,
   });
   expect(result.materials[1]).toEqual({

@@ -200,6 +200,7 @@ export function createAssetLibraryService(
       const present = (asset: ResolvableAsset) => ({
         available: true as const,
         assetId: asset.id,
+        filename: asset.filename,
         contentType: asset.content_type,
         size: Number(asset.size_bytes),
         ...preview(asset, derivatives.get(asset.id) ?? [], asset.display_name ?? asset.filename),

@@ -78,6 +78,7 @@ export async function snapshotCustomVideo(
     catalogVersion: null,
     modelRef,
     modelId: model.rawModelId,
+    modelName: model.displayName,
     modelKey: model.modelKey,
     vendor: route.vendor,
     profile: route.driver,

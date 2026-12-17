@@ -10,6 +10,7 @@ import type {
 import type { createVideoGenerationService } from '../generations/video/service.ts';
 import type { TaskRow } from './script-contracts.ts';
 import type { MediaDispatch } from './shot-media-contracts.ts';
+import type { SubjectKind } from './subject-contracts.ts';
 
 export const SHOT_VIDEO_MODES = [
   'text_to_video',
@@ -82,7 +83,36 @@ export type DramaVideos = Pick<
   | 'get'
 >;
 
+export type ShotVideoReference = (
+  | { readonly assetId: string; readonly mediaType: 'image' | 'audio' | 'video' }
+  | { readonly materialId: string; readonly mediaType: 'image' }
+) & {
+  readonly role:
+    | 'first_frame'
+    | 'last_frame'
+    | 'reference_image'
+    | 'reference_audio'
+    | 'reference_video'
+    | SubjectKind;
+  readonly name?: string;
+};
+
+export interface ShotVideoGenerationSnapshot {
+  readonly mediaType: 'video';
+  readonly modelRef: string;
+  readonly modelName: string | null;
+  readonly mode: ShotVideoParameters['mode'];
+  readonly ratio: string | null;
+  readonly resolution: string | null;
+  readonly durationSeconds: number | null;
+  readonly generateAudio: boolean | null;
+  readonly completedAt: string | null;
+  readonly references: readonly ShotVideoReference[];
+}
+
 export interface ShotVideoTarget {
+  // Edits and previously queued tasks have no public input snapshot.
+  readonly generation?: Omit<ShotVideoGenerationSnapshot, 'completedAt'>;
   readonly shotId: string;
   readonly revision: number;
   readonly request: VideoBusinessCreateRequest | null;

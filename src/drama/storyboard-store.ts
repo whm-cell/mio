@@ -1,6 +1,7 @@
 import type { PoolClient } from 'pg';
 import { createId } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import type { MediaType } from '../asset-library/contracts.ts';
 import { DramaError } from './contracts.ts';
 import type { EpisodeRow } from './contracts.ts';
 import type { DramaDatabase } from './database.ts';
@@ -339,11 +340,12 @@ export class StoryboardStore {
 
   async syncCandidates(client: PoolClient, ownerId: string, shot: ShotIdentity): Promise<void> {
     // Distinct pairs preserve media checks even if an upload claims a different type for a held ID.
-    const { rows: assets } = await client.query<Pick<ShotCandidate, 'assetId' | 'mediaType'>>(
+    const { rows: assets } = await client.query<{ assetId: string; mediaType: MediaType }>(
       `SELECT asset_id AS "assetId",media_type AS "mediaType" FROM mio_drama_shot_candidates WHERE shot_id=$1
-       UNION SELECT (ref->>'assetId')::uuid,'image' FROM mio_drama_shot_candidates c
+       UNION SELECT (ref->>'assetId')::uuid,COALESCE(ref->>'mediaType','image')
+         FROM mio_drama_shot_candidates c
          CROSS JOIN LATERAL jsonb_array_elements(c.generation_snapshot->'references') ref
-         WHERE c.shot_id=$1`,
+         WHERE c.shot_id=$1 AND ref ? 'assetId'`,
       [shot.id],
     );
     await syncDramaReferences(

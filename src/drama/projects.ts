@@ -1,15 +1,29 @@
 import type { PoolClient } from 'pg';
 import { createId } from '@mio/foundation/identifiers';
-import type { ProjectCreate, ProjectPatch, ProjectQuery, ProjectRow } from './contracts.ts';
+import type {
+  OverviewMediaQuery,
+  ProjectCreate,
+  ProjectPatch,
+  ProjectQuery,
+  ProjectRow,
+} from './contracts.ts';
 import type { DramaDatabase } from './database.ts';
 import { checkRevision, projectColumns } from './database.ts';
 import type { EpisodeRow } from './contracts.ts';
-import { syncDramaReferences } from './references.ts';
+import type { ShotAudioClipRow, ShotCandidate } from './storyboard-contracts.ts';
+import { positionId, syncDramaReferences } from './references.ts';
 import type { SubjectKind } from './subject-contracts.ts';
 
 // PostgreSQL's default btrim only removes spaces; overview uses JavaScript trim semantics.
 const scriptWhitespace =
   ' \t\n\v\f\r\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF';
+
+const currentShots = `FROM mio_drama_storyboard_sets v JOIN mio_drama_episodes e ON e.id=v.episode_id
+  JOIN mio_drama_shots s ON s.set_id=v.id`;
+const currentProject = `v.owner_id=$1 AND e.project_id=$2 AND v.project_id=$2 AND v.is_current`;
+const successfulFilms = `FROM mio_drama_composition_renders r JOIN mio_drama_episodes e
+  ON e.id=r.episode_id AND e.owner_id=r.owner_id AND e.project_id=r.project_id
+  WHERE r.owner_id=$1 AND r.project_id=$2 AND r.state='succeeded'`;
 
 export class ProjectStore {
   private readonly db: DramaDatabase;
@@ -141,6 +155,129 @@ export class ProjectStore {
     });
   }
 
+  overviewMedia(ownerId: string, projectId: string, input: OverviewMediaQuery) {
+    return this.db.read(async (client) => {
+      await this.db.project(client, ownerId, projectId);
+      const { section, episodeId, limit, afterId } = input;
+      const resource = (
+        kind: 'shot-candidate' | 'shot-audio' | 'render',
+        episodeId: string,
+        id: string,
+        assetId: string,
+      ) => ({
+        kind: 'business_reference' as const,
+        assetId,
+        context: { type: 'drama_project' as const, id: projectId },
+        positionId: positionId({ kind, episodeId, id }),
+      });
+      const page = <T extends { id: string }>(rows: T[]) => ({
+        items: rows.slice(0, limit),
+        nextCursor:
+          rows.length > limit
+            ? Buffer.from(
+                JSON.stringify([ownerId, projectId, section, episodeId, rows[limit - 1]!.id]),
+              ).toString('base64url')
+            : null,
+      });
+      const values = [ownerId, projectId, afterId, limit + 1];
+      if (section === 'exports') {
+        const { rows } = await client.query<{
+          id: string;
+          compositionId: string;
+          episodeId: string;
+          assetId: string;
+          version: number;
+          name: string | null;
+          completedAt: Date;
+        }>(
+          `SELECT r.id,r.composition_id AS "compositionId",r.episode_id AS "episodeId",r.asset_id AS "assetId",
+             r.version,r.snapshot#>>'{business,sourceSnapshot,name}' AS name,r.completed_at AS "completedAt"
+           ${successfulFilms}
+             AND ($3::uuid IS NULL OR (r.completed_at,r.id)<(
+               SELECT r.completed_at,r.id ${successfulFilms} AND r.id=$3))
+           ORDER BY r.completed_at DESC,r.id DESC LIMIT $4`,
+          values,
+        );
+        return page(
+          rows.map((row) => ({
+            ...row,
+            versionName: `V${row.version}`,
+            mediaType: 'video',
+            resource: resource('render', row.episodeId, row.id, row.assetId),
+          })),
+        );
+      }
+      if (section === 'audio') {
+        const { rows } = await client.query<
+          Omit<ShotAudioClipRow, 'taskId' | 'outputIndex' | 'dialogueSpeed'> & {
+            episodeId: string;
+            name: string;
+            recordId: string | null;
+          }
+        >(
+          `WITH clips AS NOT MATERIALIZED (
+             SELECT a.id,a.asset_id AS "assetId",v.episode_id AS "episodeId",s.id AS "shotId",
+               a.dialogue_index AS "dialogueIndex",a.duration_ms AS "durationMs",a.voice_ref AS "voiceRef",a.speed,a.transcript,
+               e.episode_number,s.sort_order,s.shot_number
+             ${currentShots} JOIN mio_drama_shot_audio_clips a ON a.shot_id=s.id WHERE ${currentProject}
+           )
+           SELECT id,"assetId","episodeId","shotId","dialogueIndex","durationMs","voiceRef",speed,transcript,
+             format('第%s集 镜头%s 配音%s',episode_number,shot_number,"dialogueIndex"+1) AS name,
+             (SELECT min(holder_id) FROM mio_asset_holders WHERE owner_id=$1 AND asset_id="assetId"
+               AND holder_type='audio_record' HAVING count(*)=1) AS "recordId"
+           FROM clips WHERE $3::uuid IS NULL OR (episode_number,sort_order,"dialogueIndex",id)>
+             (SELECT episode_number,sort_order,"dialogueIndex",id FROM clips WHERE id=$3)
+           ORDER BY episode_number,sort_order,"dialogueIndex",id LIMIT $4`,
+          values,
+        );
+        return page(
+          rows.map((row) => ({
+            ...row,
+            mediaType: 'audio',
+            resource: resource('shot-audio', row.episodeId, row.shotId, row.assetId),
+          })),
+        );
+      }
+      const { rows } = await client.query<{
+        id: string;
+        episodeId: string;
+        shotNumber: number;
+        sortOrder: number;
+        name: string;
+        finalizedMedia:
+          | (Pick<
+              ShotCandidate,
+              'assetId' | 'mediaType' | 'displayPrompt' | 'createdAt' | 'generation'
+            > & { candidateId: string })
+          | null;
+      }>(
+        `WITH shots AS NOT MATERIALIZED (
+           SELECT s.id,v.episode_id AS "episodeId",s.shot_number AS "shotNumber",s.sort_order AS "sortOrder",e.episode_number,
+             coalesce(s.final_image_candidate_id,s.final_video_candidate_id) AS candidate
+           ${currentShots} WHERE ${currentProject} AND ($5::uuid IS NULL OR v.episode_id=$5)
+         )
+         SELECT s.id,"episodeId","shotNumber","sortOrder",format('第%s集 镜头%s',episode_number,"shotNumber") AS name,
+           CASE WHEN c.id IS NOT NULL THEN jsonb_build_object('candidateId',c.id,'assetId',c.asset_id,'mediaType',c.media_type,
+             'displayPrompt',c.display_prompt,'createdAt',to_char(c.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+             'generation',c.generation_snapshot) END AS "finalizedMedia"
+         FROM shots s LEFT JOIN mio_drama_shot_candidates c ON c.id=s.candidate
+         WHERE $3::uuid IS NULL OR (episode_number,"sortOrder")>
+           (SELECT episode_number,"sortOrder" FROM shots WHERE id=$3)
+         ORDER BY episode_number,"sortOrder" LIMIT $4`,
+        [...values, episodeId],
+      );
+      return page(
+        rows.map(({ finalizedMedia, ...shot }) => ({
+          ...shot,
+          finalizedMedia: finalizedMedia && {
+            ...finalizedMedia,
+            resource: resource('shot-candidate', shot.episodeId, shot.id, finalizedMedia.assetId),
+          },
+        })),
+      );
+    });
+  }
+
   overview(ownerId: string, id: string) {
     return this.db.read(async (client) => {
       const project = await this.db.project(client, ownerId, id);
@@ -179,11 +316,10 @@ export class ProjectStore {
       }>(
         `SELECT s.id AS "shotId",v.episode_id AS "episodeId",s.shot_number AS "shotNumber",
           s.sort_order AS "sortOrder",i.asset_id AS "imageAssetId",o.asset_id AS "videoAssetId"
-        FROM mio_drama_storyboard_sets v JOIN mio_drama_episodes e ON e.id=v.episode_id
-          JOIN mio_drama_shots s ON s.set_id=v.id
+        ${currentShots}
           LEFT JOIN mio_drama_shot_candidates i ON i.id=s.final_image_candidate_id
           LEFT JOIN mio_drama_shot_candidates o ON o.id=s.final_video_candidate_id
-        WHERE v.owner_id=$1 AND e.project_id=$2 AND v.project_id=$2 AND v.is_current ORDER BY e.episode_number,s.sort_order`,
+        WHERE ${currentProject} ORDER BY e.episode_number,s.sort_order`,
         [ownerId, id],
       );
       const audio = await client.query<{
@@ -196,9 +332,8 @@ export class ProjectStore {
       }>(
         `SELECT a.id AS "clipId",a.asset_id AS "assetId",v.episode_id AS "episodeId",
           s.id AS "shotId",a.dialogue_index AS "dialogueIndex",a.duration_ms AS "durationMs"
-        FROM mio_drama_storyboard_sets v JOIN mio_drama_episodes e ON e.id=v.episode_id
-          JOIN mio_drama_shots s ON s.set_id=v.id JOIN mio_drama_shot_audio_clips a ON a.shot_id=s.id
-        WHERE v.owner_id=$1 AND e.project_id=$2 AND v.project_id=$2 AND v.is_current ORDER BY e.episode_number,s.sort_order,a.dialogue_index,a.id`,
+        ${currentShots} JOIN mio_drama_shot_audio_clips a ON a.shot_id=s.id
+        WHERE ${currentProject} ORDER BY e.episode_number,s.sort_order,a.dialogue_index,a.id`,
         [ownerId, id],
       );
       const films = await client.query<{
@@ -211,9 +346,7 @@ export class ProjectStore {
       }>(
         `SELECT r.id AS "renderId",r.composition_id AS "compositionId",r.episode_id AS "episodeId",
           r.version,r.asset_id AS "assetId",r.completed_at AS "completedAt"
-         FROM mio_drama_composition_renders r JOIN mio_drama_episodes e
-         ON e.id=r.episode_id AND e.owner_id=r.owner_id AND e.project_id=r.project_id
-         WHERE r.owner_id=$1 AND r.project_id=$2 AND r.state='succeeded'
+         ${successfulFilms}
          ORDER BY r.completed_at DESC,r.id DESC`,
         [ownerId, id],
       );

@@ -1,5 +1,6 @@
 import { createId } from '@mio/foundation/identifiers';
 import type { PoolClient } from 'pg';
+import type { MediaType } from '../asset-library/contracts.ts';
 import type { CopySnapshot } from './contracts.ts';
 import type {
   ShotAudioClipRow,
@@ -98,10 +99,12 @@ export async function insertCopiedShotMedia(
 }
 
 function shotCandidateAssets(candidates: readonly ShotCandidate[]) {
-  const media = new Map<string, ShotCandidate['mediaType']>();
+  const media = new Map<string, MediaType>();
   for (const candidate of candidates) {
     media.set(candidate.assetId, candidate.mediaType);
-    for (const ref of candidate.generation?.references ?? []) media.set(ref.assetId, 'image');
+    for (const ref of candidate.generation?.references ?? []) {
+      if ('assetId' in ref) media.set(ref.assetId, 'mediaType' in ref ? ref.mediaType : 'image');
+    }
   }
   return Array.from(media, ([assetId, mediaType]) => ({ assetId, mediaType }));
 }

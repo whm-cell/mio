@@ -61,6 +61,12 @@ export interface ProjectQuery {
     readonly id: string;
   } | null;
 }
+export interface OverviewMediaQuery {
+  readonly section: 'storyboards' | 'audio' | 'exports';
+  readonly episodeId: string | null;
+  readonly limit: number;
+  readonly afterId: string | null;
+}
 export interface ProjectRow extends ProjectFields {
   readonly id: string;
   readonly ownerId: string;

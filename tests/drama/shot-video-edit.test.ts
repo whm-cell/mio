@@ -278,7 +278,12 @@ it('submits native 1080p edits for a held candidate, isolates the region and pre
     await json(await f.api(`${shotPath(s.shot.id)}/candidates`, undefined, s.native.owner.cookie)),
   ).toMatchObject({
     items: expect.arrayContaining([
-      expect.objectContaining({ id: candidateId, source: 'edited', displayPrompt: null }),
+      expect.objectContaining({
+        id: candidateId,
+        source: 'edited',
+        displayPrompt: null,
+        generation: null,
+      }),
     ]),
   });
   expect((await s.current()).finalVideoCandidateId).toBe(s.candidate.id);

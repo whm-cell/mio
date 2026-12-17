@@ -217,6 +217,20 @@ interface RecycleListRow extends Pick<RecycleBatch, 'id' | 'root_kind' | 'root_i
     displayName?: string;
   };
 }
+type RecycledHistory = Pick<
+  HistoryRow,
+  | 'asset_id'
+  | 'media_type'
+  | 'completed_at'
+  | 'display_prompt'
+  | 'transcript'
+  | 'width'
+  | 'height'
+  | 'duration_seconds'
+> & { readonly batch_id: string } & (
+    | { readonly raw_key: string; readonly content_type: string }
+    | { readonly raw_key: null; readonly content_type: null }
+  );
 type FrozenMember = { readonly batch_id: string; readonly member_id: string } & (
   | {
       readonly member_kind: 'history';
@@ -275,6 +289,29 @@ export class RecycleStore {
             ).toString('base64url')
           : null,
     };
+  }
+
+  /** Only the frozen output may be previewed, never an input from the source snapshot. */
+  async historyOutputs(ownerId: string, batchIds: readonly string[]) {
+    if (!batchIds.length) return [];
+    const { rows } = await this.pool.query<RecycledHistory>(
+      `SELECT b.id AS batch_id,h.asset_id,h.media_type,h.display_prompt,h.transcript,
+        to_char(h.completed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS completed_at,
+        h.width,h.height,h.duration_seconds,a.raw_key,a.content_type
+      FROM mio_recycle_batches b
+      JOIN mio_recycle_members m ON m.owner_id=b.owner_id AND m.batch_id=b.id
+        AND m.member_kind='history' AND m.member_id=b.root_id
+      JOIN mio_asset_history h ON h.owner_id=m.owner_id AND h.id=m.member_id
+        AND h.state='recycled' AND h.recycle_batch_id=m.batch_id AND h.asset_id=m.asset_id
+      LEFT JOIN mio_assets a ON a.owner_id=h.owner_id AND a.id=h.asset_id
+        AND b.expires_at>statement_timestamp() AND a.state='ready' AND a.raw_key IS NOT NULL
+        AND lower(a.content_type) LIKE h.media_type||'/%'
+        AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
+          AND gc.state IN ('pending','deleting','deleted'))
+      WHERE b.owner_id=$1 AND b.id=ANY($2::uuid[]) AND b.root_kind='history' AND b.state='open'`,
+      [ownerId, batchIds],
+    );
+    return rows;
   }
 
   restore(ownerId: string, input: RecycleSelection) {

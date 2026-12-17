@@ -1,5 +1,7 @@
 # Mio 统一资产库 PRD
 
+[变更索引](changes/index.md)
+
 **状态**　待评审。本文基于 2026-11-23 资产模块产品交接要求及已确认的各项收口决策，重写个人空间下的统一资产库业务规则、领域模型、引用保护与 U1–U5 后端开发安排，替代原“全部资产 + 收藏夹 + 仅清空回收站”草案。文中全部新增接口与存储模型均为候选，不在规划阶段提前改写现行 API 契约或已接受开发成果。本仓库为纯 TypeScript 后端插件服务，正式产品前端 UI 位于外部独立前端仓库（`miioo`），由跨仓联调承接；后端单元完成条件与前后端联合业务验收分别判定。任务状态与规划交付遵循[当前任务的生命周期](../../coordination.md#当前任务的生命周期)与[规划交付要求](../../coordination.md#规划交付要求)。[任务资料入口](../index.md) · [画布接口承接 PRD](../canvas-integration/prd.md) · [漫剧工作流 PRD](../drama-workflow/prd.md) · [旧数据迁移 PRD](../legacy-migration/prd.md) · [万联素材库 PRD](../onelink-material-library/prd.md)
 
 ## 1. 目标、四菜单与角色分工

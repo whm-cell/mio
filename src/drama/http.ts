@@ -17,6 +17,7 @@ import type {
   CopyInput,
   EpisodeCreate,
   EpisodePatch,
+  OverviewMediaQuery,
   ProjectCreate,
   ProjectFields,
   ProjectPatch,
@@ -595,6 +596,52 @@ function queryInput(params: URLSearchParams, ownerId: string): ProjectQuery {
     limit: limit === null ? 20 : Number(limit),
     cursor,
   };
+}
+
+function overviewMediaQuery(
+  params: URLSearchParams,
+  ownerId: string,
+  projectId: string,
+): OverviewMediaQuery {
+  const fail = (): never => {
+    throw new HttpError(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
+  };
+  const section = params.get('section');
+  const episodeId = params.get('episodeId');
+  const limit = params.get('limit') ?? '10';
+  if (
+    (section !== 'storyboards' && section !== 'audio' && section !== 'exports') ||
+    (episodeId !== null && (section !== 'storyboards' || !isUuidV4(episodeId))) ||
+    !/^(?:[1-9]|10)$/.test(limit) ||
+    [...params.keys()].some(
+      (key) =>
+        !['section', 'episodeId', 'limit', 'cursor'].includes(key) ||
+        params.getAll(key).length !== 1,
+    )
+  )
+    return fail();
+  const raw = params.get('cursor');
+  let afterId: string | null = null;
+  if (raw !== null) {
+    if (raw.length > 4096) return fail();
+    let value: unknown;
+    try {
+      value = JSON.parse(Buffer.from(raw, 'base64url').toString());
+    } catch {
+      return fail();
+    }
+    if (
+      !Array.isArray(value) ||
+      typeof value[4] !== 'string' ||
+      !isUuidV4(value[4]) ||
+      Buffer.from(JSON.stringify([ownerId, projectId, section, episodeId, value[4]])).toString(
+        'base64url',
+      ) !== raw
+    )
+      return fail();
+    afterId = value[4];
+  }
+  return { section, episodeId, limit: Number(limit), afterId };
 }
 
 function uuidList(value: unknown, max: number, allowEmpty = true): readonly string[] {
@@ -1530,6 +1577,7 @@ type Kind =
   | 'project'
   | 'copies'
   | 'overview'
+  | 'overview-media'
   | 'episodes'
   | 'episode'
   | 'script'
@@ -1746,7 +1794,7 @@ function route(path: string): Route | undefined {
     };
   }
   const nested = path.match(
-    /^\/api\/v1\/drama-projects\/([^/]+)\/(script(?:\/.*)?|storyboard-imports|tasks\/([^/]+)(\/episode-recovery)?)$/,
+    /^\/api\/v1\/drama-projects\/([^/]+)\/(script(?:\/.*)?|overview\/media|storyboard-imports|tasks\/([^/]+)(\/episode-recovery)?)$/,
   );
   if (nested?.[1] && isUuidV4(nested[1])) {
     const id = nested[1];
@@ -1756,6 +1804,7 @@ function route(path: string): Route | undefined {
         ? { kind: 'episode-recovery', id, childId: nested[3], methods: ['POST'] }
         : { kind: 'task', id, childId: nested[3], methods: ['GET'] };
     const routes: Readonly<Record<string, { kind: Kind; methods: readonly string[] }>> = {
+      'overview/media': { kind: 'overview-media', methods: ['GET'] },
       script: { kind: 'workspace', methods: ['GET'] },
       'script/text': { kind: 'workspace-text', methods: ['PUT'] },
       'script/sources': { kind: 'script-sources', methods: ['POST'] },
@@ -2076,6 +2125,8 @@ async function dispatch(
       return service.run((store) => store.projects.archive(ownerId, id, deleteInput(body)));
     case 'copies':
       return service.createCopy(ownerId, id, copyInput(body));
+    case 'overview-media':
+      return service.overviewMedia(ownerId, id, overviewMediaQuery(url.searchParams, ownerId, id));
     case 'overview':
       return service.run((store) => store.projects.overview(ownerId, id));
     case 'episodes':
@@ -2140,7 +2191,9 @@ export function createDramaHandler(
       if (
         !(
           method === 'GET' &&
-          ['projects', 'subjects', 'subject-history', 'shot-history'].includes(selected.kind)
+          ['projects', 'subjects', 'subject-history', 'shot-history', 'overview-media'].includes(
+            selected.kind,
+          )
         ) &&
         url.search
       )

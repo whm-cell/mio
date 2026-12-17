@@ -144,3 +144,24 @@ it('restricts turnId to held inputs, signs active outputs only for internal proj
   expect(await page()).toEqual(unavailable);
   expect(await gc.inspect(f.ownerId, input)).toMatchObject({ assetId: input });
 });
+
+it('returns the held audio reference filename and byte size only for its own turn', async () => {
+  const f = await creationFixture();
+  const assetId = await f.asset(f.ownerId, 'audio/mpeg');
+  const filename = '海边录音 01.mp3';
+  await f.pool.query('UPDATE mio_assets SET filename=$2 WHERE id=$1', [assetId, filename]);
+  await f.transaction((client) =>
+    addAssetHolders(client, f.ownerId, [
+      { type: 'creation_turn_input', id: f.turnId, assetIds: [assetId] },
+    ]),
+  );
+  const resolve = async (turnId: string) =>
+    (await f.call('/api/v1/assets/resolve', { assetIds: [assetId], turnId })).json();
+  expect(await resolve(f.turnId)).toMatchObject({
+    assets: [{ assetId, available: true, filename, contentType: 'audio/mpeg', size: 42 }],
+  });
+  expect(await resolve(randomUUID())).toEqual({
+    assets: [{ assetId, available: false }],
+    materials: [],
+  });
+});

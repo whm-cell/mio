@@ -481,7 +481,10 @@ export function createVideoGenerationService(
           mode,
           writable,
         );
-        return videoBusinessCapabilities(snapshot.route, snapshot.modelId, mode);
+        return {
+          ...videoBusinessCapabilities(snapshot.route, snapshot.modelId, mode),
+          modelName: snapshot.modelName ?? null,
+        };
       });
     },
     editAdmissionForBusiness(

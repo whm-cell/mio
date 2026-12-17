@@ -111,4 +111,23 @@ it('separates original/download and registered derivative previews without addin
     hlsUrl: null,
   });
   expect((await resolve()).assets[0].downloadUrl).toContain('attachment=');
+
+  await f.pool.query("UPDATE mio_media_jobs SET state='succeeded' WHERE id=$1", [jobId]);
+  await f.service.deleteHistory(f.actor, {
+    requestId: randomUUID(),
+    historyIds: [result.historyId],
+  });
+  const recycled = (await (await f.call('/api/v1/recycle-bin')).json()).items[0];
+  expect(recycled).toMatchObject({
+    mediaType: 'video',
+    assetId,
+    available: true,
+    preview: {
+      posterUrl: expect.stringContaining(keys.get('poster.webp')!),
+      previewVideoUrl: expect.stringContaining(keys.get('preview.mp4')!),
+      durationSeconds: 12.5,
+    },
+  });
+  expect(recycled.preview).not.toHaveProperty('downloadUrl');
+  expect(recycled.preview).not.toHaveProperty('hlsUrl');
 });

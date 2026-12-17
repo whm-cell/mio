@@ -258,8 +258,8 @@ export function createAssetLibraryHandler(
       if (route === 'history')
         result = await service.history(actor, parseHistoryQuery(url.searchParams, actor.userId));
       else if (route === 'recycle')
-        result = await service.recycle.list(
-          actor.userId,
+        result = await service.listRecycle(
+          actor,
           parseRecycleQuery(url.searchParams, actor.userId),
         );
       else {

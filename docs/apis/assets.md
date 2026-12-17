@@ -379,6 +379,10 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 成功：200 `{items,nextCursor}`。按 `deletedAt` 和 `recycleBatchId` 降序排列开放批次。条目为 `{recycleBatchId,kind,rootId,name,snapshot,deletedAt,expiresAt,remainingDays}`。`kind` 为 `history`、`library_item` 或 `folder`。`snapshot` 保留删除时的原路径或历史来源。文件夹只显示一条顶层批次。到期时间为删除时刻加 30 天，剩余天数向上取整，已到期开放批次显示 0。末页 `nextCursor=null`。
 
+仅 `kind=history` 在条目顶层增加 `{assetId,mediaType,completedAt,displayPrompt,transcript,available,preview}`，保留 `snapshot.displayName` 和 `snapshot.source`。按当页批次的冻结成员和对应回收中历史读取原输出，已有批次无需回填。无真实完成时间时返回 null，不使用删除时间。不从来源快照的参考素材推断输出。个人库文件和文件夹条目保持原状。
+
+仅本人开放且未过期的历史批次可取得内联预览 `{originalUrl,thumbnailUrl,posterUrl,previewVideoUrl,width,height,durationSeconds,transcript,expiresIn:600}`，签名和衍生项空值沿用生成历史规则。批次已到期、输出关联缺失、原件未就绪或已被 GC 认领时返回 `available=false,preview=null`。恢复或彻底删除后旧批次不再列出。地址仅随响应签发，不落库，已签地址按原有效期失效。回收批次不签发下载地址，不赋予普通选材、重签或下载权限。
+
 错误：不可用游标或未知查询参数返回 400。
 
 副作用：只读。后台启动时及此后每小时启动一轮，按每页最多 200 个开放批次推进本轮到期集合。忙碌或失败的账号留到后续轮次，其他账号继续清理，锁序与交互操作一致。

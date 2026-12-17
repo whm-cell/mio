@@ -79,6 +79,7 @@ export class ShotVideoResults {
       const outputs = job.outputs.flatMap(({ assetId, status, index: outputIndex }) =>
         assetId !== null && status === 'registered' ? [{ assetId, outputIndex }] : [],
       );
+      const { request, generation } = task.input.targets[index]!;
       const { recovery: previous, ...publicResult } = result;
       const observed = new Set(previous?.observedIndexes);
       const fresh = outputs.filter(({ outputIndex }) => !observed.has(outputIndex));
@@ -93,16 +94,13 @@ export class ShotVideoResults {
                 ...output,
                 mediaType: 'video',
                 source: task.input.edit === undefined ? 'generated' : 'edited',
-                displayPrompt:
-                  task.input.edit === undefined
-                    ? task.input.targets[index]!.request!.parameters.prompt
-                    : null,
+                displayPrompt: task.input.edit === undefined ? request!.parameters.prompt : null,
+                generation: generation ? { ...generation, completedAt: job.completedAt } : null,
                 taskId: task.id,
               })),
             );
       if (publishHistory && candidates.length > 0) {
-        const { context, sourceLabel, sourceSnapshot } =
-          task.input.targets[index]!.request!.history;
+        const { context, sourceLabel, sourceSnapshot } = request!.history;
         const { durationSeconds, width, height } = job.outputs[0]!;
         await registerAssetHistory(
           client,

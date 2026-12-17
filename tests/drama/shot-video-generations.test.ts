@@ -258,6 +258,13 @@ async function checkHeldOwnerVoiceSamples(manualDurationMs: number | null) {
       },
       { timeout: 8000 },
     );
+    const { items } = await f.dramaStore.storyboardEditor.candidates(ownerId, shot.id);
+    expect(items[0]!.generation?.references).toEqual([
+      { assetId: visual, mediaType: 'image', role: 'reference_image' },
+      { assetId: manual, mediaType: 'audio', role: 'reference_audio' },
+    ]);
+    for (const id of [cloneAnchor, preview, cloneSource, clonePreview])
+      expect(JSON.stringify(items)).not.toContain(id);
     const content = v.submissions[0]!.content as { text?: string }[];
     expect(content).toEqual([
       expect.objectContaining({ type: 'text' }),
@@ -487,6 +494,12 @@ it('freezes suitable references, verifies certified material before admission an
         existingSpeech(userId, 'wrong text'),
         existingSpeech(userId, 'previous speaking rate'),
       ]);
+    const video = await f.uploadOriginal(
+      '运镜.mp4',
+      'video/mp4',
+      Buffer.from('000000186674797069736f6d0000020069736f6d69736f32', 'hex'),
+      v.owner,
+    );
     const line = '这段台词只供上游口型同步。';
     const { p, shots } = await scene(v, async (projectId) => {
       const roles = f.dramaStore.subjects;
@@ -540,6 +553,7 @@ it('freezes suitable references, verifies certified material before admission an
             references: [
               { assetId: draft!, mediaType: 'image', role: '场景参考' },
               { assetId: manual, mediaType: 'audio', role: '声音素材' },
+              { assetId: video, mediaType: 'video' },
             ],
           },
         }),
@@ -572,7 +586,13 @@ it('freezes suitable references, verifies certified material before admission an
       baseRevision: shot.revision,
       modelRef: v.modelRef,
       expectedCapabilitiesVersion: v.capabilitiesVersion,
-      parameters: { mode: 'full', durationSeconds: 4, generateAudio: true },
+      parameters: {
+        mode: 'full',
+        ratio: '9:16',
+        resolution: '720p',
+        durationSeconds: 4,
+        generateAudio: true,
+      },
     };
     const submit = () => f.api(shotPath(shot.id) + '/video-generations', request, v.owner.cookie);
     v.materialState.status = 'Failed';
@@ -589,6 +609,12 @@ it('freezes suitable references, verifies certified material before admission an
     expect(v.submissions).toEqual([]);
     v.materialState.offline = false;
     v.reads.length = 0;
+    const rename = (name: string) =>
+      f.pool.query(
+        'UPDATE mio_provider_models m SET display_name=$2 FROM mio_provider_configs c WHERE c.id=m.provider_id AND c.owner_id=$1',
+        [userId, name],
+      );
+    await rename('受理时的模型名');
     const response = await submit();
     expect(response.status, await response.clone().text()).toBe(202);
     const admitted = (await response.json()) as PublicTask;
@@ -613,6 +639,7 @@ it('freezes suitable references, verifies certified material before admission an
     const busy = await deleteMaterial();
     expect(busy.status, await busy.clone().text()).toBe(409);
     expect(await busy.json()).toMatchObject({ error: { code: 'RESOURCE_IN_USE' } });
+    await rename('改名后的模型');
     const role = await f.dramaStore.subjects.get(userId, roleId);
     await f.dramaStore.subjects.patch(userId, roleId, {
       baseRevision: role.revision,
@@ -639,6 +666,11 @@ it('freezes suitable references, verifies certified material before admission an
           type: 'audio_url',
           audio_url: { url: expect.stringContaining(manual) },
           role: 'reference_audio',
+        },
+        {
+          type: 'video_url',
+          video_url: { url: expect.stringContaining(video) },
+          role: 'reference_video',
         },
         {
           type: 'image_url',
@@ -712,6 +744,52 @@ it('freezes suitable references, verifies certified material before admission an
     const removed = await deleteMaterial();
     expect(removed.status, await removed.clone().text()).toBe(200);
     expect(await removed.json()).toMatchObject({ material: { state: 'deleted' } });
+    const generation = {
+      mediaType: 'video',
+      modelRef: v.modelRef,
+      modelName: '受理时的模型名',
+      ...request.parameters,
+      completedAt: job.completedAt,
+      references: [
+        { assetId: draft, mediaType: 'image', role: 'reference_image', name: '场景参考' },
+        { assetId: manual, mediaType: 'audio', role: 'reference_audio', name: '声音素材' },
+        { assetId: video, mediaType: 'video', role: 'reference_video' },
+        { materialId, mediaType: 'image', role: 'character', name: '阿青' },
+        { assetId: propImage, mediaType: 'image', role: 'prop', name: '古灯' },
+      ],
+    };
+    const editor = f.dramaStore.storyboardEditor;
+    const original = await editor.candidates(userId, shot.id);
+    expect(job.completedAt).toEqual(expect.any(String));
+    expect(original.items[0]!.generation).toEqual(generation);
+    const held = async (id: string) =>
+      (
+        await f.pool.query<{ asset_id: string }>(
+          'SELECT asset_id FROM mio_asset_holders WHERE owner_id=$1 AND holder_type=$2 AND holder_id=$3',
+          [userId, 'drama_project:' + p.id, `episode/${shot.episodeId}/shot-candidate/${id}`],
+        )
+      ).rows
+        .map(({ asset_id }) => asset_id)
+        .sort();
+    const assets = [draft, manual, video, propImage, job.outputs[0]!.assetId].sort();
+    expect(await held(shot.id)).toEqual(assets);
+    const selected = await editor.final(userId, shot.id, {
+      requestId: randomUUID(),
+      baseRevision: original.revision,
+      candidateId: original.items[0]!.id,
+      mediaType: 'video',
+    });
+    const copy = await editor.copy(userId, shot.id, {
+      requestId: randomUUID(),
+      baseRevision: selected.revision,
+    });
+    const copied = await editor.candidates(userId, copy.id);
+    expect(copied.items[0]!.generation).toEqual(generation);
+    expect(copied.items[0]!.createdAt).not.toBe(original.items[0]!.createdAt);
+    expect(await held(copy.id)).toEqual(assets);
+    await editor.removeCandidate(userId, copy.id, copied.items[0]!.id, copied.revision);
+    expect(await held(copy.id)).toEqual([]);
+    expect(await held(shot.id)).toEqual(assets);
     const resolved = await f.api(
       '/api/v1/assets/resolve',
       {

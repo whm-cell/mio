@@ -315,7 +315,7 @@ function* routedModelCandidates(context: CatalogContext, category?: Category) {
   }
 }
 
-function modelDisplayName(
+export function modelDisplayName(
   id: string,
   personal: ModelRecord | undefined,
   platform: PlatformCatalogModelRecord | undefined,

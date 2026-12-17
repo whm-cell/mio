@@ -830,7 +830,19 @@ it('sends the previous shot’s extracted frame through the native video provide
     ]);
     const candidates = await json<CandidateRead>(await owned(nextPath + '/candidates'));
     const video = candidates.items.find((entry) => entry.mediaType === 'video')!;
-    expect(video).toMatchObject({ source: 'generated', displayPrompt: prompt });
+    expect(video).toMatchObject({
+      source: 'generated',
+      displayPrompt: prompt,
+      generation: {
+        mediaType: 'video',
+        mode: 'first_frame',
+        durationSeconds: 4,
+        generateAudio: false,
+        ratio: null,
+        resolution: null,
+        references: [{ assetId, mediaType: 'image', role: 'first_frame' }],
+      },
+    });
     await json(
       await owned(
         nextPath + '/final',

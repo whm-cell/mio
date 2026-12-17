@@ -1035,6 +1035,7 @@ it('projects five custom video templates, admits Veo, and freezes exact card cre
       defaultVideoWatermark: true,
       catalogVersion: null,
       endpoint: { baseUrl: card.baseUrl, authMode: 'token', allowLoopback: false },
+      modelName: model.displayName,
       route: { submitPath: model.submitPath },
       adaptationVersion: 1,
     });

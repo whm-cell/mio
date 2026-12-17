@@ -66,6 +66,7 @@ async function createFixture() {
       modelRef,
       modelId,
       modelKey: 'seedance',
+      modelName: '动态画面',
       vendor: declaration.vendor,
       profile: declaration.driver,
       route: { ...declaration, requestDefaults: {}, outputSpec: {} },
@@ -185,6 +186,7 @@ it('reserves one observation across two shots and takes over the exact input in 
     const first = f.request();
     const second = f.request();
     await expect(f.native.admissionForBusiness(owner, modelRef, version, 'full')).resolves.toEqual({
+      modelName: '动态画面',
       certifiedImages: true,
       certifiedVideos: true,
       referenceAudio: true,

@@ -1,4 +1,5 @@
 import type { CandidateGenerationSnapshot } from './subject-contracts.ts';
+import type { ShotVideoGenerationSnapshot } from './shot-video-contracts.ts';
 import type { EpisodeRow, ProjectRow } from './contracts.ts';
 import type { ImportedShot, WorkbookRowLocation } from './imports/index.ts';
 
@@ -87,7 +88,7 @@ export type ShotMediaType = 'image' | 'video';
 export type ShotCandidateSource = 'generated' | 'edited' | 'project_upload' | 'library_selected';
 
 export interface ShotCandidate extends ShotCandidateRow {
-  readonly generation: CandidateGenerationSnapshot | null;
+  readonly generation: CandidateGenerationSnapshot | ShotVideoGenerationSnapshot | null;
 }
 
 export interface ShotCandidateRow {

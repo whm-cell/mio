@@ -238,6 +238,30 @@ async function checkHeldOwnerVoiceSamples(manualDurationMs: number | null) {
       }),
     ]);
     const shot = shots[0]!;
+    await f.pool.query("UPDATE mio_assets SET storage_class='internal' WHERE id=$1", [cloneAnchor]);
+    if (manualDurationMs === null) {
+      await f.pool.query(
+        "UPDATE mio_drama_shots SET creation_form=jsonb_set(creation_form,'{references,1,assetId}',to_jsonb($2::text)) WHERE id=$1",
+        [shot.id, cloneAnchor],
+      );
+      const denied = await f.api(
+        shotPath(shot.id) + '/video-generations',
+        {
+          requestId: randomUUID(),
+          modelRef: v.modelRef,
+          baseRevision: shot.revision,
+          expectedCapabilitiesVersion: v.capabilitiesVersion,
+          parameters: { mode: 'full', durationSeconds: 4, generateAudio: true },
+        },
+        v.owner.cookie,
+      );
+      expect(denied.status).toBe(404);
+      expect(await denied.json()).toMatchObject({ error: { code: 'ASSET_NOT_FOUND' } });
+      await f.pool.query('UPDATE mio_drama_shots SET creation_form=$2 WHERE id=$1', [
+        shot.id,
+        shot.creationForm,
+      ]);
+    }
     const response = await f.api(
       shotPath(shot.id) + '/video-generations',
       {
@@ -554,6 +578,7 @@ it('freezes suitable references, verifies certified material before admission an
               { assetId: draft!, mediaType: 'image', role: '场景参考' },
               { assetId: manual, mediaType: 'audio', role: '声音素材' },
               { assetId: video, mediaType: 'video' },
+              { assetId: propImage!, mediaType: 'image', role: '灯光' },
             ],
           },
         }),
@@ -674,12 +699,12 @@ it('freezes suitable references, verifies certified material before admission an
         },
         {
           type: 'image_url',
-          image_url: { url: 'asset://' + v.supplierAssetId },
+          image_url: { url: expect.stringContaining(propImage!) },
           role: 'reference_image',
         },
         {
           type: 'image_url',
-          image_url: { url: expect.stringContaining(propImage!) },
+          image_url: { url: 'asset://' + v.supplierAssetId },
           role: 'reference_image',
         },
         {
@@ -754,6 +779,7 @@ it('freezes suitable references, verifies certified material before admission an
         { assetId: draft, mediaType: 'image', role: 'reference_image', name: '场景参考' },
         { assetId: manual, mediaType: 'audio', role: 'reference_audio', name: '声音素材' },
         { assetId: video, mediaType: 'video', role: 'reference_video' },
+        { assetId: propImage, mediaType: 'image', role: 'reference_image', name: '灯光' },
         { materialId, mediaType: 'image', role: 'character', name: '阿青' },
         { assetId: propImage, mediaType: 'image', role: 'prop', name: '古灯' },
       ],

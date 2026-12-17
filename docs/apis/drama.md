@@ -1205,7 +1205,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 新生成的分镜视频及其定稿副本在 `generation` 返回 `{mediaType:"video",modelRef,modelName,mode,ratio,resolution,durationSeconds,generateAudio,completedAt,references}`。模型名取分镜任务受理时的本人目录展示名。模式与参数取本次请求，未指定的比例、分辨率、时长或声音开关返回 null。原生视频任务的 `completedAt` 为生成完成时间（UTC ISO 8601），与候选创建时间 `createdAt` 独立。模型改名、参考变化或复制不改快照，旧任务未保存公开输入时不推断补写。
 
-`references` 按受理顺序列出 `{assetId,mediaType,role,name?}`，认证素材以本地 `materialId` 替代 `assetId`。首尾帧分别为 `first_frame`、`last_frame`。主体沿用 `character | scene | prop` 与当时名称。手动参考按类型取 `reference_image | reference_video | reference_audio`，自定义用途作为 `name`。全能多参同一资产只记首次用途，未使用参考时返回 `[]`。公开引用在自动配音和音色短样本加入前冻结，不包含内部样本、私有提示、上游标识或 URL。
+`references` 按受理顺序列出 `{assetId,mediaType,role,name?}`，认证素材以本地 `materialId` 替代 `assetId`。首尾帧分别为 `first_frame`、`last_frame`。主体沿用 `character | scene | prop` 与当时名称。手动参考按类型取 `reference_image | reference_video | reference_audio`，自定义用途作为 `name`。全能多参的同一资产可保留多项用途，实际提交槽和持有按身份去重，未使用参考时返回 `[]`。公开引用在自动配音和音色短样本加入前冻结，不包含内部样本、私有提示、上游标识或 URL。将内部短音频当作手动参考提交时按 ASSET_NOT_FOUND 拒绝。
 
 普通参考可用 `dramaProjectId` 和 `assetIds` 调用[资产解析](assets.md#post-apiv1assetsresolve)。认证素材沿用任务期保护，快照中的 `materialId` 不建立资产持有，不参与资产解析。
 

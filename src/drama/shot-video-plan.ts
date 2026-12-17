@@ -125,10 +125,16 @@ function fullReferences(
     refs.push(reference);
     return slot;
   }
+  // One provider slot can represent several public uses of the same image.
+  const references: ShotVideoReference[] = [];
+  function addPublic(reference: ShotVideoReference) {
+    references.push(reference);
+    return add(reference);
+  }
   const meanings: string[] = [];
   for (const { assetId, mediaType, role } of shot.creationForm.references) {
     const name = role?.trim();
-    const slot = add({
+    const slot = addPublic({
       assetId,
       mediaType,
       role: `reference_${mediaType}`,
@@ -141,14 +147,15 @@ function fullReferences(
     const { name, kind, assetId, materialId } = subject;
     if (route.certifiedImages && kind === 'character' && materialId !== null) {
       meanings.push(
-        `${add({ materialId, mediaType: 'image', role: kind, name }).label}对应${name}。`,
+        `${addPublic({ materialId, mediaType: 'image', role: kind, name }).label}对应${name}。`,
       );
     } else if (assetId !== null) {
-      meanings.push(`${add({ assetId, mediaType: 'image', role: kind, name }).label}对应${name}。`);
+      meanings.push(
+        `${addPublic({ assetId, mediaType: 'image', role: kind, name }).label}对应${name}。`,
+      );
     }
   }
-  // Only user inputs and selected subjects are public. Automatic dialogue and voice assets follow.
-  const references = refs.slice();
+  // Automatic dialogue and voice samples below go only to provider slots.
   const speech = new Map<number, string>();
   let availableDurationMs = limits?.maxTotalDurationMs ?? Infinity;
   function canAddAudio() {
@@ -352,11 +359,33 @@ export async function planShotVideos(
     limits &&
     resolveVoiceAssets &&
     (await boundVoiceReferences(client, project.ownerId, dialogues, resolveVoiceAssets, limits));
+  // A persisted form may contain the ID of a private short sample. Only automatic
+  // voice binding may use internal audio, never the user-facing reference list.
+  const manualAudio =
+    input.parameters.mode === 'full'
+      ? shots.flatMap((shot) =>
+          shot.creationForm.references
+            .filter((ref) => ref.mediaType === 'audio')
+            .map((ref) => ref.assetId),
+        )
+      : [];
+  const privateAudio = new Set(
+    manualAudio.length
+      ? (
+          await client.query<{ id: string }>(
+            "SELECT id FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND storage_class='internal'",
+            [project.ownerId, manualAudio],
+          )
+        ).rows.map((row) => row.id)
+      : [],
+  );
   const targets: ShotVideoTarget[] = [];
   const results: ShotVideoResult[] = [];
   for (const shot of shots) {
     const result = { shotId: shot.id, jobId: null, candidateIds: [] };
     try {
+      if (shot.creationForm.references.some((ref) => privateAudio.has(ref.assetId)))
+        throw new DramaError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
       targets.push(
         requestForShot(
           shot,

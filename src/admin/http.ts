@@ -690,11 +690,11 @@ export function createAdminHandler(
     }
 
     const requestId = startHttpResponse(response);
-    const fail = (status: number, code: string) => {
+    const fail = (status: number, code: string, publicMessage?: string) => {
       writeApiError(
         response,
         status,
-        { code, message: ERROR_MESSAGES[code] ?? 'Request failed', requestId },
+        { code, message: publicMessage ?? ERROR_MESSAGES[code] ?? 'Request failed', requestId },
         'application/json; charset=utf-8',
       );
     };
@@ -876,7 +876,11 @@ export function createAdminHandler(
         error instanceof AdminError ||
         error instanceof NotificationError
       ) {
-        fail(error.status, error.code);
+        fail(
+          error.status,
+          error.code,
+          error instanceof AdminError ? error.publicMessage : undefined,
+        );
         return;
       }
       fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ADMIN_UNAVAILABLE');

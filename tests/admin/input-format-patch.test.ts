@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import {
   LEGACY_VIDEO_SOURCE_VERSION,
   legacyVideoRouteEntries,
 } from '../../scripts/service/legacy-video-routes.ts';
+import { AdminError } from '../../src/admin/contracts.ts';
+import { ProviderError } from '../../src/providers/contracts.ts';
 import { makeAudioRouteFixture } from '../providers/fixtures/onelink-audio-route.ts';
 import {
   findFixtureRoute,
@@ -116,6 +118,45 @@ it('exports only portable input declarations and previews every item without wri
   });
   expect(await revisions()).toEqual([]);
   expect(await adminService.exportInputFormats()).toEqual(patch);
+});
+
+it('keeps invalid_formats in previews and preserves route reasons from validation and import on publish', async () => {
+  const { adminService, service, principal, video, revisions } = await fixture();
+  const invalid = { ...video, inputFormats: { ...video.inputFormats, video: ['video/private'] } };
+  await expect(adminService.previewInputFormats([invalid])).resolves.toMatchObject({
+    items: [{ status: 'invalid_formats' }],
+  });
+  await expect(
+    adminService.publishInputFormats(principal, [{ ...invalid, expectedDeclarationVersion: 1 }]),
+  ).rejects.toMatchObject({
+    status: 400,
+    code: 'ROUTE_INVALID',
+    publicMessage: expect.stringContaining('allowedInputMedia.video'),
+  });
+
+  const publicMessage = 'Invalid video route declaration.';
+  const publish = vi
+    .spyOn(service, 'importRouteEntries')
+    .mockRejectedValueOnce(
+      new ProviderError(400, 'ROUTE_INVALID', 'ROUTE_INVALID', { publicMessage }),
+    );
+  const result = adminService.publishInputFormats(principal, [
+    {
+      ...video,
+      inputFormats: { ...video.inputFormats, video: ['video/webm'] },
+      expectedDeclarationVersion: 1,
+    },
+  ]);
+  await expect(result).rejects.toBeInstanceOf(AdminError);
+  await expect(result).rejects.toMatchObject({
+    status: 400,
+    code: 'ROUTE_INVALID',
+    message: 'ROUTE_INVALID',
+    publicMessage,
+  });
+  expect(publish).toHaveBeenCalledOnce();
+  publish.mockRestore();
+  expect(await revisions()).toEqual([]);
 });
 
 it('publishes all four modalities in one audited merge and preserves every unrelated declaration field', async () => {

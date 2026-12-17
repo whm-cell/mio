@@ -547,7 +547,11 @@ it('seeds dynamic DB protocol templates once, supports full template CRUD, and n
     adminCookie,
   );
   expect(badTpl.status).toBe(400);
-  expect(((await badTpl.json()) as { error: { code: string } }).error.code).toBe('ROUTE_INVALID');
+  const badTemplate = await badTpl.json();
+  expect(badTemplate).toMatchObject({
+    error: { code: 'ROUTE_INVALID', message: expect.stringContaining('driver') },
+  });
+  expect(JSON.stringify(badTemplate)).not.toContain('unknown-driver');
 
   // Create a custom template
   const createdRes = await requestApi(
@@ -676,7 +680,9 @@ it('saves an Omni video template and rejects publishing that declaration on a st
     adminCookie,
   );
   expect(wrongPath.status).toBe(400);
-  expect(await wrongPath.json()).toMatchObject({ error: { code: 'ROUTE_INVALID' } });
+  expect(await wrongPath.json()).toMatchObject({
+    error: { code: 'ROUTE_INVALID', message: expect.stringContaining('supportedModes') },
+  });
 
   const created = await requestApi('/api/v1/admin/templates', 'POST', template, adminCookie);
   expect(created.status).toBe(201);
@@ -689,7 +695,37 @@ it('saves an Omni video template and rejects publishing that declaration on a st
     adminCookie,
   );
   expect(wrongModel.status).toBe(400);
-  expect(await wrongModel.json()).toMatchObject({ error: { code: 'ROUTE_INVALID' } });
+  expect(await wrongModel.json()).toMatchObject({
+    error: { code: 'ROUTE_INVALID', message: expect.stringContaining('supportedModes') },
+  });
+});
+
+it('reports route publication input errors without reflecting submitted values and keeps the fallback', async () => {
+  const route = legacyVideoRouteEntries(['doubao-seedance-2-0'])[0]!;
+  for (const [payload, reason] of [
+    [{ route, routes: [route] }, /route.*routes/],
+    [{ route: 'private' }, /route.*routes/],
+    [{ routes: [route], expectedDeclarationVersions: ['private'] }, /expectedDeclarationVersions/],
+    [{ route: { ...route, submitPath: 'https://private.invalid/tasks' } }, /submitPath/],
+  ] as const) {
+    const rejected = await requestApi('/api/v1/admin/routes', 'POST', payload, adminCookie);
+    expect(rejected.status).toBe(400);
+    const body = await rejected.json();
+    expect(body).toMatchObject({
+      error: { code: 'ROUTE_INVALID', message: expect.stringMatching(reason) },
+    });
+    expect(JSON.stringify(body)).not.toContain('private');
+  }
+  const fallback = await requestApi(
+    '/api/v1/admin/templates',
+    'POST',
+    { templateKey: 'bad-shape', label: 'Bad shape', routeTemplate: null },
+    adminCookie,
+  );
+  expect(fallback.status).toBe(400);
+  expect(await fallback.json()).toMatchObject({
+    error: { code: 'ROUTE_INVALID', message: 'Model route specification is invalid' },
+  });
 });
 
 it('enforces platform catalog whitelist on C-end users, previews OneLink candidates without auto-import, and supports full model & route CRUD', async () => {
@@ -862,7 +898,12 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
     adminCookie,
   );
   expect(invalidBudget.status).toBe(400);
-  expect(await invalidBudget.json()).toMatchObject({ error: { code: 'ROUTE_INVALID' } });
+  expect(await invalidBudget.json()).toMatchObject({
+    error: {
+      code: 'ROUTE_INVALID',
+      message: expect.stringMatching(/maxOutputTokens.*contextWindow/),
+    },
+  });
   expect(
     (
       await pool.query(
@@ -1101,7 +1142,9 @@ it('enforces platform catalog whitelist on C-end users, previews OneLink candida
     adminCookie,
   );
   expect(invalidDefaultSizeSave.status).toBe(400);
-  expect(await invalidDefaultSizeSave.json()).toMatchObject({ error: { code: 'ROUTE_INVALID' } });
+  expect(await invalidDefaultSizeSave.json()).toMatchObject({
+    error: { code: 'ROUTE_INVALID', message: 'Invalid image generation route configuration.' },
+  });
   await expect(providerStore.importRoutes([invalidDefaultSizeRoute])).rejects.toMatchObject({
     status: 400,
     code: 'ROUTE_INVALID',

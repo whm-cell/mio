@@ -452,7 +452,13 @@ function validateTemplatePayload(input: {
     );
   } catch (error) {
     if (error instanceof ProviderError) {
-      throw new AdminError(error.status, error.code);
+      const { status, code, publicMessage } = error;
+      throw new AdminError(
+        status,
+        code,
+        code,
+        publicMessage === undefined ? undefined : { publicMessage },
+      );
     }
     throw error;
   }
@@ -1350,7 +1356,9 @@ export function createAdminService(
         (input.route !== undefined && !isPlainObject(input.route)) ||
         (input.routes !== undefined && !Array.isArray(input.routes))
       ) {
-        throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ROUTE_INVALID');
+        throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ROUTE_INVALID', 'ROUTE_INVALID', {
+          publicMessage: 'Provide either a route object or a routes array.',
+        });
       }
       const payload = input.routes ?? [input.route];
       try {
@@ -1369,7 +1377,10 @@ export function createAdminService(
                 version > 2_147_483_647,
             ))
         ) {
-          throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ROUTE_INVALID');
+          throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ROUTE_INVALID', 'ROUTE_INVALID', {
+            publicMessage:
+              'Use expectedDeclarationVersions only with routes and supply one integer from 1 to 2147483647 per route.',
+          });
         }
         return await providers.importRouteEntries(
           entries,
@@ -1383,7 +1394,13 @@ export function createAdminService(
         );
       } catch (error) {
         if (error instanceof ProviderError) {
-          throw new AdminError(error.status, error.code);
+          const { status, code, publicMessage } = error;
+          throw new AdminError(
+            status,
+            code,
+            code,
+            publicMessage === undefined ? undefined : { publicMessage },
+          );
         }
         throw error;
       }

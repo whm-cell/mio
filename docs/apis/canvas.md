@@ -50,7 +50,9 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 输入：可选 `q`、`limit`、`cursor`。搜索按去除首尾空白后的名称子串匹配，忽略大小写。
 
-成功：200 `{items,nextCursor}`。每项为 `{id,name,createdAt,updatedAt,archivedAt}`，按创建次序倒序返回本人活动项目。
+成功：200 `{items,nextCursor}`。每项为 `{id,name,createdAt,updatedAt,archivedAt,lastActivityAt}`，按创建次序倒序返回本人活动项目。
+
+仅列表返回 `lastActivityAt`（ISO 8601 UTC 字符串）。读取时取本人该项目的 `updatedAt`、未归档画布的最近更新时间和活跃资产历史（`state=active`）的最近完成时间三者中的最大值。`updatedAt` 仍表示项目自身的更新时间。活动时间不参与排序或游标计算。
 
 错误：见共同约定。
 

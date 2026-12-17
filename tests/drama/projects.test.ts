@@ -119,6 +119,72 @@ it('creates project + draft workspace atomically, replays concurrent request IDs
   ).toEqual([]);
 });
 
+it('lists active history and successful task activity without changing project timestamps or UUID order', async () => {
+  const first = await project({ name: '活动测试 A' });
+  const second = await project({ name: '活动测试 B' });
+  const [projectId, topId] = [first.id, second.id].sort();
+  const updatedAt = '2026-11-20T00:00:00.000Z';
+  const taskAt = '2026-11-21T00:00:00.123Z';
+  const completedAt = '2026-11-22T00:00:00.456Z';
+  const ignoredAt = '2026-11-23T00:00:00.000Z';
+  await f.pool.query('UPDATE mio_drama_projects SET updated_at=$3 WHERE id IN ($1,$2)', [
+    projectId,
+    topId,
+    updatedAt,
+  ]);
+  for (const [state, createdAt] of [
+    ['succeeded', taskAt],
+    ['succeeded', updatedAt],
+    ['failed', ignoredAt],
+  ]) {
+    await f.pool.query(
+      `INSERT INTO mio_drama_tasks(owner_id,project_id,request_id,base_revision,action,state,
+         model_ref,template_version,snapshot,credential_snapshot,input,created_at)
+       VALUES($1,$2,gen_random_uuid(),1,'script_confirm',$3,'fixture','v1','{}','{}','{}',$4)`,
+      [f.owner.userId, projectId, state, createdAt],
+    );
+  }
+  const history = await f.history(await f.asset());
+  await f.pool.query('UPDATE mio_asset_history SET project_id=$2,completed_at=$3 WHERE id=$1', [
+    history.historyId,
+    projectId,
+    completedAt,
+  ]);
+  await f.pool.query(
+    `INSERT INTO mio_asset_history(owner_id,project_id,asset_id,producer_kind,business_task_id,
+       output_index,media_type,completed_at,display_name,source_snapshot)
+     VALUES($1,$2,$3,'image',gen_random_uuid()::text,0,'image',$4,'foreign','{}')`,
+    [f.other.userId, projectId, await f.asset(f.other.userId), ignoredAt],
+  );
+  const path = '/api/v1/drama-projects?q=活动测试&limit=1';
+  const page = await json<{ nextCursor: string }>(await call(path));
+  expect(page).toMatchObject({
+    items: [{ id: topId, updatedAt, lastActivityAt: updatedAt }],
+    nextCursor: expect.any(String),
+  });
+  const next = async () => json(await call(path + '&cursor=' + page.nextCursor));
+  expect(await next()).toMatchObject({
+    items: [{ id: projectId, updatedAt, lastActivityAt: completedAt }],
+    nextCursor: null,
+  });
+  await json(
+    await call('/api/v1/asset-history/deletions', {
+      requestId: randomUUID(),
+      historyIds: [history.historyId],
+    }),
+  );
+  expect(await next()).toMatchObject({
+    items: [{ id: projectId, updatedAt, lastActivityAt: taskAt }],
+    nextCursor: null,
+  });
+  const detailPath = '/api/v1/drama-projects/' + projectId;
+  const detail = await json<ProjectRow>(await call(detailPath));
+  expect(detail.updatedAt).toBe(updatedAt);
+  expect(detail).not.toHaveProperty('lastActivityAt');
+  const renamed = await json(await call(detailPath, { baseRevision: 1, name: '新名称' }, 'PATCH'));
+  expect(renamed).not.toHaveProperty('lastActivityAt');
+});
+
 it('validates HTTP once, preserves security/JSON/size boundaries and rolls back invalid asset references', async () => {
   await error(await call('/api/v1/drama-projects', input(), 'POST', ''), 401, 'UNAUTHORIZED');
   await error(

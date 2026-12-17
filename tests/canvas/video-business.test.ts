@@ -225,6 +225,7 @@ async function nativeCanvasFixture(materialType: 'image' | 'video' = 'image') {
                 { sourceId: 'voice', slot: 2 },
               ],
             }),
+            node('textOnly', 'video', { textSourceIds: ['words'] }),
             node('edit', 'video'),
             node('legacy', 'video'),
             node('mismatch', 'video'),
@@ -234,6 +235,7 @@ async function nativeCanvasFixture(materialType: 'image' | 'video' = 'image') {
             link('cert', 'video', 1),
             link('words', 'video', 0, 'prompt'),
             link('ordinary', 'video'),
+            link('words', 'textOnly', 0, 'prompt'),
             link('video', 'edit'),
             link('words', 'edit', 0, 'prompt'),
           ],
@@ -299,6 +301,48 @@ async function nativeCanvasFixture(materialType: 'image' | 'video' = 'image') {
     },
   };
 }
+
+it.each([{}, { references: [] }])(
+  'admits full mode with only linked text and sends a text-only Ark payload for %j',
+  async (parameters) => {
+    const f = await nativeCanvasFixture();
+    const response = await f.api.request(f.executionURL, 'POST', {
+      requestId: randomUUID(),
+      nodeId: 'textOnly',
+      operation: 'video.generate',
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      modelRef,
+      expectedCapabilitiesVersion: capabilities,
+      parameters: { mode: 'full', ...parameters },
+    });
+    expect(response.status).toBe(202);
+    const queued = await response.json();
+    expect(queued).toMatchObject({
+      status: 'queued',
+      displayPrompt: linkedText,
+      usedInputs: [f.words],
+    });
+    const worker = startCanvasMediaExecutions(f.api.store, f.ports);
+    onTestFinished(() => worker.close());
+    await expect
+      .poll(async () => (await f.native.findByRequest(f.actor, queued.executionId))?.state, {
+        timeout: 6000,
+      })
+      .toBe('accepted');
+    await f.advanceVideo();
+    expect(f.read).not.toHaveBeenCalled();
+    expect(f.transport).toHaveBeenCalledOnce();
+    const [url, options] = f.transport.mock.calls[0]!;
+    expect(new URL(String(url)).pathname).toBe('/volc/api/v3/contents/generations/tasks');
+    expect(options?.method).toBe('POST');
+    expect(JSON.parse(String(options?.body))).toEqual({
+      model: modelId,
+      content: [{ type: 'text', text: modelText }],
+      watermark: false,
+    });
+  },
+);
 
 it('omits immutable video source text during admission and rechecks source identity, presence, size and grants', async () => {
   const f = await nativeCanvasFixture();

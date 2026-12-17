@@ -97,20 +97,14 @@ function patchCandidate(row: PlatformRouteRecord | undefined, item: FormatPatchI
         (row.operation === 'audio.clone' ? formats.image.length : formats.audio.length)))
   )
     return 'invalid_formats' as const;
-  try {
-    return mergeRouteFormats(
-      {
-        ...row,
-        source: item.source ?? row.source,
-        source_version: item.sourceVersion ?? row.source_version,
-      },
-      formats,
-    );
-  } catch (error) {
-    if (error instanceof ProviderError && error.code === 'ROUTE_INVALID')
-      return 'invalid_formats' as const;
-    throw error;
-  }
+  return mergeRouteFormats(
+    {
+      ...row,
+      source: item.source ?? row.source,
+      source_version: item.sourceVersion ?? row.source_version,
+    },
+    formats,
+  );
 }
 
 export function previewFormatPatch(
@@ -121,7 +115,13 @@ export function previewFormatPatch(
   return {
     items: items.map((item) => {
       const row = lookup(item);
-      const candidate = patchCandidate(row, item);
+      let candidate;
+      try {
+        candidate = patchCandidate(row, item);
+      } catch (error) {
+        if (!(error instanceof ProviderError) || error.code !== 'ROUTE_INVALID') throw error;
+        candidate = 'invalid_formats' as const;
+      }
       const status =
         typeof candidate === 'string'
           ? candidate
@@ -147,18 +147,18 @@ export async function publishFormatPatch(
   providers: ProviderService,
 ) {
   const lookup = matchRoutes(rows);
-  const entries = items.map((item) => {
-    const row = lookup(item);
-    if (row?.declaration_version !== item.expectedDeclarationVersion)
-      throw new AdminError(HTTP_STATUS.CONFLICT, 'ROUTE_REVISION_CONFLICT');
-    const candidate = patchCandidate(row, item);
-    if (candidate === 'invalid_formats')
-      throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ROUTE_INVALID');
-    if (typeof candidate === 'string')
-      throw new AdminError(HTTP_STATUS.CONFLICT, 'ROUTE_REVISION_CONFLICT');
-    return candidate;
-  });
   try {
+    const entries = items.map((item) => {
+      const row = lookup(item);
+      if (row?.declaration_version !== item.expectedDeclarationVersion)
+        throw new AdminError(HTTP_STATUS.CONFLICT, 'ROUTE_REVISION_CONFLICT');
+      const candidate = patchCandidate(row, item);
+      if (candidate === 'invalid_formats')
+        throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ROUTE_INVALID');
+      if (typeof candidate === 'string')
+        throw new AdminError(HTTP_STATUS.CONFLICT, 'ROUTE_REVISION_CONFLICT');
+      return candidate;
+    });
     return await providers.importRouteEntries(
       entries,
       {
@@ -170,7 +170,15 @@ export async function publishFormatPatch(
       items.map((item) => item.expectedDeclarationVersion),
     );
   } catch (error) {
-    if (error instanceof ProviderError) throw new AdminError(error.status, error.code);
+    if (error instanceof ProviderError) {
+      const { status, code, publicMessage } = error;
+      throw new AdminError(
+        status,
+        code,
+        code,
+        publicMessage === undefined ? undefined : { publicMessage },
+      );
+    }
     throw error;
   }
 }

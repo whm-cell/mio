@@ -32,6 +32,7 @@ export const VIDEO_MODES = [
   'full',
   'video_ref',
   'video_edit',
+  'avatar',
   'multiframe',
 ] as const;
 export type VideoMode = (typeof VIDEO_MODES)[number];
@@ -42,6 +43,7 @@ export const VIDEO_DRIVERS = [
   'vidu-videos',
   'veo-videos',
   'happyhorse-videos',
+  'wanxiang-videos',
 ] as const;
 export type VideoDriver = (typeof VIDEO_DRIVERS)[number];
 
@@ -247,7 +249,11 @@ function decodeParameters(
   if (value.ratio !== undefined && (!text(value.ratio, 16) || !value.ratio)) return invalid();
   if (value.resolution !== undefined && (!text(value.resolution, 24) || !value.resolution))
     return invalid();
-  if (value.durationSeconds !== undefined && !boundedDuration(value.durationSeconds))
+  if (
+    value.durationSeconds !== undefined &&
+    value.durationSeconds !== -1 &&
+    !boundedDuration(value.durationSeconds)
+  )
     return invalid();
   if (value.generateAudio !== undefined && typeof value.generateAudio !== 'boolean')
     return invalid();
@@ -382,6 +388,18 @@ function decodeParameters(
   if (
     mode === 'start_end' &&
     (!firstFrame || !lastFrame || hasReferences || hasSubjects || hasSegments)
+  )
+    return invalid();
+  if (
+    mode === 'avatar' &&
+    (!firstFrame ||
+      lastFrame ||
+      hasSubjects ||
+      hasShots ||
+      hasSegments ||
+      decodedReferences?.length !== 1 ||
+      decodedReferences[0]?.mediaType !== 'audio' ||
+      decodedReferences[0].assetId === firstFrame.assetId)
   )
     return invalid();
   if (mode === 'text_to_video' && (hasFrames || hasReferences || hasSubjects || hasSegments))

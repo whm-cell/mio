@@ -178,19 +178,93 @@ afterAll(async () => {
   await database?.close();
 });
 
+it('previews the six exact media models without a write, rejects incompatible templates and protects the preview endpoint', async () => {
+  const templates = (await (await api('/api/v1/admin/templates')).json()) as {
+    items: Array<{ templateKey: string; routeTemplate: Record<string, unknown> }>;
+    mediaProtocols: Array<{
+      templateKey: string;
+      modelIds: string[];
+      supportedModes: string[];
+      driver: string;
+      submitPath: string;
+      queryPathTemplate: string | null;
+    }>;
+  };
+  const snapshot = async () =>
+    (
+      await pool.query(
+        'SELECT raw_model_id,operation,declaration_version FROM mio_provider_model_routes ORDER BY 1,2',
+      )
+    ).rows;
+  const before = await snapshot();
+  const routeFor = (rawModelId: string) => {
+    const protocol = templates.mediaProtocols.find((p) => p.modelIds.includes(rawModelId))!;
+    const item = templates.items.find((t) => t.templateKey === protocol.templateKey)!;
+    return { ...item.routeTemplate, rawModelId };
+  };
+  const url = '/api/v1/admin/routes/preview';
+  for (const rawModelId of [
+    'wan3.0-video',
+    'wan3.0-video-prime',
+    'video-kling-v3-avatar',
+    'gemini-2.5-flash-image',
+    'gemini-3-pro-image-preview',
+    'gemini-3.1-flash-image-preview',
+    'happyhorse-1.0-i2v',
+  ]) {
+    const protocol = templates.mediaProtocols.find((p) => p.modelIds.includes(rawModelId))!;
+    const result = await api(url, 'POST', { route: routeFor(rawModelId) });
+    expect(result.status, rawModelId).toBe(200);
+    expect(await result.json()).toMatchObject({
+      driver: protocol.driver,
+      submitPath: protocol.submitPath,
+      queryPathTemplate: protocol.queryPathTemplate,
+      supportedModes: protocol.supportedModes,
+      runtimeAvailable: true,
+    });
+  }
+  for (const [templateKey, rawModelId] of [
+    ['video-happyhorse', 'wan3.0-video'],
+    ['openai-images', 'wan3.0-video-prime'],
+    ['video-kling-standard', 'gemini-3-pro-image-preview'],
+    ['video-kling-standard', 'video-kling-v3-avatar'],
+    ['openai-images', 'gemini-2.5-flash-image'],
+    ['video-happyhorse', 'happyhorse-1.0-i2v'],
+  ]) {
+    const route = {
+      ...templates.items.find((t) => t.templateKey === templateKey)!.routeTemplate,
+      rawModelId,
+    };
+    const result = await api(url, 'POST', { route });
+    expect(result.status).toBe(400);
+    expect(await result.json()).toMatchObject({ error: { code: 'ROUTE_INVALID' } });
+  }
+  const badBatch = await api('/api/v1/admin/routes', 'POST', {
+    routes: [
+      routeFor('wan3.0-video'),
+      { ...routeFor('video-kling-v3-avatar'), rawModelId: 'gemini-3-pro-image-preview' },
+    ],
+  });
+  expect(badBatch.status).toBe(400);
+  expect(await badBatch.json()).toMatchObject({
+    error: { code: 'ROUTE_INVALID', message: expect.stringContaining('第 2 条') },
+  });
+  expect(await snapshot()).toEqual(before);
+});
+
 it('seeds valid video and voice protocol templates once and never resurrects deleted ones', async () => {
   const res = await api('/api/v1/admin/templates');
   expect(res.status).toBe(200);
   const data = (await res.json()) as {
     items: { id: string; templateKey: string; routeTemplate: Record<string, unknown> }[];
   };
-  expect(data.items).toHaveLength(19);
+  expect(data.items).toHaveLength(27);
   const newModalityTemplates = data.items.filter(
     (item) =>
       item.routeTemplate.operation === 'video.generate' ||
       String(item.routeTemplate.operation).startsWith('audio.'),
   );
-  expect(newModalityTemplates).toHaveLength(10);
+  expect(newModalityTemplates).toHaveLength(15);
   for (const item of newModalityTemplates) {
     expect(
       () =>

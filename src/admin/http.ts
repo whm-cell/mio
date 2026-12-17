@@ -258,6 +258,7 @@ const KNOWN_ROUTES: Record<string, readonly string[]> = {
   '/models/defaults': ['PUT'],
   '/models/import': ['POST'],
   '/routes': ['POST', 'DELETE'],
+  '/routes/preview': ['POST'],
   '/routes/rollback': ['POST'],
   '/templates': ['GET', 'POST', 'PUT', 'DELETE'],
   '/revisions': ['GET'],
@@ -514,6 +515,11 @@ const ROUTE_HANDLERS: Record<string, (ctx: RouteContext) => Promise<void>> = {
   'DELETE /routes': async ({ response, service, readAuthJson }) => {
     const { principal, body } = await readAuthJson(['rawModelId', 'operation', 'summary']);
     sendJson(response, HTTP_STATUS.OK, await service.deleteRoute(principal, body));
+  },
+
+  'POST /routes/preview': async ({ response, service, readAuthJson }) => {
+    const { body } = await readAuthJson(['route'], ROUTE_IMPORT_BODY_LIMIT);
+    sendJson(response, HTTP_STATUS.OK, service.previewMediaRoute(body));
   },
 
   'POST /routes/rollback': async ({ response, service, readAuthJson }) => {

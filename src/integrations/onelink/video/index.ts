@@ -2,6 +2,7 @@ import type { CustomProviderEndpoint, VideoRouteConfig } from '../../../provider
 import { requireVideoParameters } from '../../../generations/video/business.ts';
 import {
   defaultVideoGenerateAudio,
+  KLING_AVATAR_PATH,
   isCustomVideoProtocolModelId,
   isVideoProtocolModelId,
 } from '../../../generations/video/driver-capabilities.ts';
@@ -45,7 +46,9 @@ function queryTarget(
           ? route.submitPath === '/videos/omni-video'
             ? ['/videos/omni-video']
             : ['/videos/text2video', '/videos/image2video']
-          : [...KLING_QUERY_PATHS];
+          : route.submitPath === KLING_AVATAR_PATH
+            ? [KLING_AVATAR_PATH]
+            : [...KLING_QUERY_PATHS];
       if (
         Object.keys(value).length !== 2 ||
         typeof value.path !== 'string' ||

@@ -1,6 +1,7 @@
 import { IMAGE_INPUT_TYPES, isFormatList } from '../../assets/media-formats.ts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import {
+  GEMINI_IMAGE_MODELS,
   IMAGE_GEOMETRY_EDGES,
   canonicalImageRouteConfig,
   isImageDriver,
@@ -14,6 +15,10 @@ import type {
   ImageRouteConfig,
   ImageRouteParamSpec,
 } from '../../generations/image/contracts.ts';
+import {
+  WAN_VIDEO_MODELS,
+  KLING_AVATAR_MODEL,
+} from '../../generations/video/driver-capabilities.ts';
 import type { VideoDriver, VideoMode } from '../../generations/video/contracts.ts';
 import { AUDIO_ROUTES, routeAudioCapabilities } from './audio.ts';
 import { VOICE_DRIVER, VOICE_OPERATION, VOICE_PATH, validVoiceRoute } from './voices.ts';
@@ -361,6 +366,15 @@ export function validateModelRouteEntry(
   if (value.enabled !== undefined && typeof value.enabled !== 'boolean')
     invalidRoute('Route enabled must be a boolean.');
   const enabled = value.enabled ?? true;
+  if (context === 'model') {
+    if (GEMINI_IMAGE_MODELS.includes(rawModelId) && value.operation !== 'image.generate')
+      invalidRoute('该 Gemini 生图型号须配置图片生成协议。');
+    if (
+      (WAN_VIDEO_MODELS.includes(rawModelId) || rawModelId === KLING_AVATAR_MODEL) &&
+      value.operation !== 'video.generate'
+    )
+      invalidRoute('该型号须配置对应的视频生成协议。');
+  }
 
   if (value.operation === 'video.generate') {
     if (value.classification !== 'video')
@@ -515,7 +529,14 @@ export function validateModelRouteEntry(
     requestDefaults,
     outputSpec,
   };
-  if (!validateImageRouteConfig(candidateRoute)) invalidRoute(INVALID_IMAGE_ROUTE);
+  if (
+    !validateImageRouteConfig(
+      candidateRoute,
+      'onelink',
+      context === 'model' ? rawModelId : undefined,
+    )
+  )
+    invalidRoute(INVALID_IMAGE_ROUTE);
   if (candidateRoute.driver === 'openai-images' && candidateRoute.paramSpec.allowGenerateReferences)
     invalidRoute(INVALID_IMAGE_ROUTE);
   if (
@@ -564,13 +585,17 @@ export function validateRouteImportPayload(input: unknown): ValidatedModelRoute[
   if (!rawList || rawList.length < 1 || rawList.length > 500)
     invalidRoute('Provide 1 to 500 routes per import.');
   const seen = new Set<string>();
-  return rawList.map((item) => {
-    const validated = validateModelRouteEntry(item);
+  return rawList.map((item, index) => {
+    let validated;
+    try {
+      validated = validateModelRouteEntry(item);
+    } catch (error) {
+      if (rawList.length > 1 && error instanceof ProviderError && error.publicMessage)
+        invalidRoute(`第 ${index + 1} 条路由校验失败。${error.publicMessage}`);
+      throw error;
+    }
     const key = `${validated.providerType}\0${validated.rawModelId}\0${validated.operation}`;
-    if (seen.has(key))
-      invalidRoute(
-        'Each providerType, rawModelId and operation combination must be unique in routes.',
-      );
+    if (seen.has(key)) invalidRoute(`第 ${index + 1} 条路由与前面的供应商、型号和操作组合重复。`);
     seen.add(key);
     return validated;
   });
@@ -773,7 +798,7 @@ export function resolveImageRoute(row: PlatformRouteRecord): ResolvedImageRoute 
     requestDefaults: row.request_defaults ?? {},
     outputSpec: row.output_spec ?? { fixedOutputFormat: null },
   };
-  if (!validateImageRouteConfig(candidate)) return undefined;
+  if (!validateImageRouteConfig(candidate, 'onelink', row.raw_model_id)) return undefined;
   if (
     candidate.paramSpec.async !== null &&
     !isValidImageRoutePath(candidate.queryPathTemplate, row.driver, true)

@@ -183,6 +183,7 @@ BEGIN
     FOR rec IN
       SELECT conname FROM pg_constraint
       WHERE conrelid = target_table AND contype = 'c'
+        AND conname <> 'mio_provider_model_routes_submit_path_safe_check'
         AND position('operation' in pg_get_constraintdef(oid)) > 0
         AND position('image.generate' in pg_get_constraintdef(oid)) > 0
         AND position('video.generate' in pg_get_constraintdef(oid)) = 0
@@ -193,9 +194,9 @@ BEGIN
   FOR rec IN
     SELECT conname FROM pg_constraint
     WHERE conrelid='mio_provider_model_routes'::regclass AND contype='c'
-      AND conname IN (
-        'mio_provider_model_routes_submit_path_check'
-      )
+      AND (conname='mio_provider_model_routes_submit_path_check'
+        OR (conname='mio_provider_model_routes_submit_path_safe_check' AND
+          position('generateContent' in pg_get_constraintdef(oid))=0))
   LOOP
     EXECUTE format('ALTER TABLE mio_provider_model_routes DROP CONSTRAINT %I', rec.conname);
   END LOOP;
@@ -209,13 +210,15 @@ BEGIN
         AND submit_path ~ '^/[A-Za-z0-9._:/{}-]+$'
         AND position('..' in submit_path) = 0
         AND position('//' in submit_path) = 0
-        AND (position(':' in submit_path) = 0 OR submit_path = '/v1beta/models/{model}:predictLongRunning')
+        AND (position(':' in submit_path) = 0 OR submit_path = '/v1beta/models/{model}:predictLongRunning'
+          OR (operation='image.generate' AND driver='gemini-images'
+            AND submit_path = '/v1beta/models/{model}:generateContent'))
       ) NOT VALID;
   END IF;
   IF EXISTS (
     SELECT 1 FROM pg_constraint WHERE conrelid='mio_provider_model_routes'::regclass
       AND conname='mio_provider_model_routes_video_route_check'
-      AND position('parameters' in pg_get_constraintdef(oid))=0
+      AND position('wanxiang-videos' in pg_get_constraintdef(oid))=0
   ) THEN
     ALTER TABLE mio_provider_model_routes DROP CONSTRAINT mio_provider_model_routes_video_route_check;
   END IF;
@@ -227,7 +230,7 @@ BEGIN
       CHECK (
         operation <> 'video.generate' OR (
           classification = 'video'
-          AND driver IN ('volcengine-ark-videos','kling-videos','vidu-videos','veo-videos','happyhorse-videos')
+          AND driver IN ('volcengine-ark-videos','kling-videos','vidu-videos','veo-videos','happyhorse-videos','wanxiang-videos')
           AND edit_path IS NULL
           AND CASE driver
             WHEN 'volcengine-ark-videos' THEN
@@ -236,7 +239,7 @@ BEGIN
             WHEN 'kling-videos' THEN
               submit_path IN (
                 '/kling/v1/videos/text2video','/kling/v1/videos/image2video',
-                '/kling/v1/videos/multi-image2video','/kling/v1/videos/omni-video'
+                '/kling/v1/videos/multi-image2video','/kling/v1/videos/omni-video','/kling/v1/videos/avatar/image2video'
               )
               AND query_path_template = submit_path || '/{task_id}'
             WHEN 'vidu-videos' THEN
@@ -248,6 +251,9 @@ BEGIN
             WHEN 'veo-videos' THEN
               submit_path = '/v1beta/models/{model}:predictLongRunning'
               AND query_path_template = '/v1beta/operations/{task_id}'
+            WHEN 'wanxiang-videos' THEN
+              submit_path = '/wanxiang/v1/services/aigc/video-generation/video-synthesis'
+              AND query_path_template = '/wanxiang/v1/tasks/{task_id}'
             WHEN 'happyhorse-videos' THEN
               submit_path = '/happyhorse/v1/services/aigc/video-generation/video-synthesis'
               AND query_path_template = '/happyhorse/v1/tasks/{task_id}'
@@ -259,7 +265,10 @@ BEGIN
           AND jsonb_typeof(param_spec->'supportedModes') = 'array'
           AND jsonb_array_length(param_spec->'supportedModes') BETWEEN 1 AND 8
           AND param_spec->'supportedModes' <@
-            '["text_to_video","first_frame","last_frame","start_end","reference_subjects","full","video_ref","video_edit"]'::jsonb
+            '["text_to_video","first_frame","last_frame","start_end","reference_subjects","full","video_ref","video_edit","avatar"]'::jsonb
+          AND CASE WHEN submit_path='/kling/v1/videos/avatar/image2video'
+            THEN param_spec->'supportedModes'='["avatar"]'::jsonb
+            ELSE NOT ((param_spec->'supportedModes') ? 'avatar') END
           AND request_defaults = '{}'::jsonb
           AND output_spec = '{}'::jsonb
           AND capability_metadata = jsonb_build_object(
@@ -611,9 +620,9 @@ export async function checkProviderSchema(pool: Pick<Pool, 'query'>): Promise<vo
     [
       'mio_provider_model_routes',
       'mio_provider_model_routes_submit_path_safe_check',
-      'predictLongRunning',
+      'generateContent',
     ],
-    ['mio_provider_model_routes', 'mio_provider_model_routes_video_route_check', 'kling-videos'],
+    ['mio_provider_model_routes', 'mio_provider_model_routes_video_route_check', 'wanxiang-videos'],
   ] as const) {
     const constraint = routeConstraints.rows.find((item) => item.name === name);
     if (

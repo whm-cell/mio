@@ -14,20 +14,29 @@ import type {
 import {
   isVideoProtocolModelId,
   KLING_OMNI_MODEL,
+  KLING_AVATAR_MODEL,
+  KLING_AVATAR_PATH,
   KLING_OMNI_SUBMIT_PATH,
   KLING_TURBO_MODEL,
   VIDU_Q2_MODEL,
+  WAN_SUBMIT_PATH,
+  WAN_QUERY_PATH,
+  WAN_VIDEO_MODELS,
+  WAN_MODES,
+  WAN_RATIOS,
+  WAN_RESOLUTIONS,
 } from '../../generations/video/driver-capabilities.ts';
 import { isSafeRouteIdentifier } from '../../generations/image/contracts.ts';
 import { happyhorsePrompt } from '../../integrations/onelink/video/happyhorse-prompt.ts';
 import type { VideoParameterSpec, VideoRouteConfig } from '../contracts.ts';
 
 /** Enabled only when the matching executor and result materializer have been assembled. */
-const VIDEO_RUNTIME_SUPPORTED_DRIVERS: ReadonlySet<VideoDriver> = new Set([
+const VIDEO_RUNTIME_SUPPORTED_DRIVERS: ReadonlySet<string> = new Set([
   'volcengine-ark-videos',
   'kling-videos',
   'vidu-videos',
   'happyhorse-videos',
+  'wanxiang-videos',
 ]);
 
 const SUBMIT_PATHS: Readonly<Record<VideoDriver, readonly string[]>> = {
@@ -37,6 +46,7 @@ const SUBMIT_PATHS: Readonly<Record<VideoDriver, readonly string[]>> = {
     '/kling/v1/videos/image2video',
     '/kling/v1/videos/multi-image2video',
     KLING_OMNI_SUBMIT_PATH,
+    KLING_AVATAR_PATH,
   ],
   'vidu-videos': [
     '/vidu/ent/v2/text2video',
@@ -45,6 +55,7 @@ const SUBMIT_PATHS: Readonly<Record<VideoDriver, readonly string[]>> = {
     '/vidu/ent/v2/reference2video',
   ],
   'veo-videos': ['/v1beta/models/{model}:predictLongRunning'],
+  'wanxiang-videos': [WAN_SUBMIT_PATH],
   'happyhorse-videos': ['/happyhorse/v1/services/aigc/video-generation/video-synthesis'],
 };
 const FRAME_MODES: readonly VideoMode[] = ['text_to_video', 'first_frame', 'start_end'];
@@ -57,6 +68,7 @@ const DRIVER_MODES: Readonly<Record<VideoDriver, readonly VideoMode[]>> = {
   'kling-videos': FRAME_MODES,
   'vidu-videos': [...FRAME_MODES, 'reference_subjects'],
   'veo-videos': [...FRAME_MODES, 'reference_subjects'],
+  'wanxiang-videos': WAN_MODES,
   'happyhorse-videos': ['text_to_video', 'first_frame', 'reference_subjects', 'video_edit'],
 };
 const HAPPYHORSE_VARIANT_MODES: ReadonlyMap<string, VideoMode> = new Map([
@@ -99,16 +111,20 @@ function strings(value: unknown, maximum = 32): value is string[] {
   );
 }
 
-function durations(value: unknown): value is number[] {
+function durations(value: unknown, wan: boolean): value is number[] {
   return (
     Array.isArray(value) &&
     value.length <= 120 &&
-    value.every((item) => Number.isSafeInteger(item) && item >= 1 && item <= 120) &&
+    value.every(
+      (item) =>
+        Number.isSafeInteger(item) &&
+        (wan ? item === -1 || (item >= 2 && item <= 30) : item >= 1 && item <= 120),
+    ) &&
     new Set(value).size === value.length
   );
 }
 
-function parameterSpec(value: unknown): VideoParameterSpec | string {
+function parameterSpec(value: unknown, driver: VideoDriver): VideoParameterSpec | string {
   if (!object(value)) return 'Video paramSpec.parameters must be an object.';
   if (Object.keys(value).some((key) => !PARAMETER_FIELDS.has(key)))
     return 'Video paramSpec.parameters contains an unsupported field.';
@@ -120,8 +136,10 @@ function parameterSpec(value: unknown): VideoParameterSpec | string {
       return 'Video resolutions cannot be empty when requiresResolution is true.';
   }
   for (const name of ['durations', 'referenceDurations'])
-    if (!durations(value[name]))
-      return `Video ${name} must be an array of distinct whole seconds from 1 to 120.`;
+    if (!durations(value[name], driver === 'wanxiang-videos'))
+      return driver === 'wanxiang-videos'
+        ? '万相视频时长须为 2 至 30 的整数或 -1（智能时长），不能重复。'
+        : `Video ${name} must be an array of distinct whole seconds from 1 to 120.`;
   for (const name of [
     'generateAudio',
     'watermark',
@@ -176,6 +194,7 @@ function queryPath(driver: VideoDriver, path: string): string {
   if (driver === 'kling-videos') return `${path}/{task_id}`;
   if (driver === 'vidu-videos') return '/vidu/ent/v2/tasks/{task_id}/creations';
   if (driver === 'veo-videos') return '/v1beta/operations/{task_id}';
+  if (driver === 'wanxiang-videos') return WAN_QUERY_PATH;
   return '/happyhorse/v1/tasks/{task_id}';
 }
 
@@ -219,7 +238,7 @@ function parseVideoRouteConfig(value: VideoRouteInput): VideoRouteConfig | strin
   const parameters =
     value.paramSpec.parameters === undefined
       ? undefined
-      : parameterSpec(value.paramSpec.parameters);
+      : parameterSpec(value.paramSpec.parameters, driver);
   if (typeof parameters === 'string') return parameters;
   const defaults = value.requestDefaults ?? {};
   const output = value.outputSpec ?? {};
@@ -247,6 +266,7 @@ function executableRouteModes(route: VideoRouteConfig, model?: string): readonly
   if (driver === 'volcengine-ark-videos') {
     if (model === 'doubao-seedance-1.5-pro' || model === 'vega-1.5-pro') return FRAME_MODES;
   } else if (driver === 'kling-videos') {
+    if (submitPath === KLING_AVATAR_PATH) return ['avatar'];
     if (
       model === KLING_OMNI_MODEL ||
       (model === undefined && submitPath === KLING_OMNI_SUBMIT_PATH)
@@ -268,13 +288,68 @@ function executableRouteModes(route: VideoRouteConfig, model?: string): readonly
 function liveVideoRouteError(route: VideoRouteConfig, model?: string): string | undefined {
   if (model !== undefined && !isVideoProtocolModelId(model))
     return 'Video rawModelId must contain 1 to 256 letters, digits, periods, underscores, colons or hyphens.';
+  if (
+    model !== undefined &&
+    WAN_VIDEO_MODELS.includes(model) !== (route.driver === 'wanxiang-videos')
+  )
+    return '万相 3.0 的两个视频型号须与万相专用协议配对。';
+  if (
+    model !== undefined &&
+    (model === KLING_AVATAR_MODEL) !== (route.submitPath === KLING_AVATAR_PATH)
+  )
+    return '可灵数字人须使用专用提交路径和数字人模式。';
   const supported = executableRouteModes(route, model);
   const { supportedModes, parameters } = route.paramSpec;
   if (!supportedModes.every((mode) => supported.includes(mode)))
     return 'Video supportedModes must match the selected driver, model and submitPath.';
+  if (!parameters && (route.submitPath === KLING_AVATAR_PATH || route.driver === 'wanxiang-videos'))
+    return '该视频协议需要完整的运行参数和输入格式。';
   if (!parameters) return;
   if (!parameters.allowedInputMedia)
     return 'Published video parameters must include allowedInputMedia.';
+  if (
+    route.submitPath === KLING_AVATAR_PATH &&
+    (parameters.maxImages !== 1 ||
+      parameters.maxAudios !== 1 ||
+      parameters.maxInputs !== 2 ||
+      parameters.maxVideos ||
+      parameters.maxSubjects ||
+      parameters.maxSubjectImages ||
+      parameters.ratios.length ||
+      parameters.resolutions.length ||
+      parameters.durations.length ||
+      parameters.referenceDurations.length ||
+      parameters.generateAudio ||
+      parameters.watermark ||
+      parameters.offPeak ||
+      parameters.audioSettings.length)
+  )
+    return '可灵数字人需要 1 张人物图和 1 段驱动音频，不使用通用视频时长、画幅或生音选项。';
+  if (route.driver === 'wanxiang-videos') {
+    if (
+      parameters.resolutions.some((r) => !WAN_RESOLUTIONS.includes(r.toLowerCase())) ||
+      parameters.ratios.some((r) => !WAN_RATIOS.includes(r)) ||
+      parameters.offPeak ||
+      parameters.audioSettings.length ||
+      parameters.maxImages > 10 ||
+      parameters.maxVideos > 5 ||
+      parameters.maxAudios > 5 ||
+      parameters.maxSubjects ||
+      parameters.maxSubjectImages
+    )
+      return '万相仅支持规定的画幅、480P/720P/1080P、最多 10 张图及各 5 段音视频，不支持主体分组或错峰。';
+    if (
+      (supportedModes.includes('full') &&
+        !parameters.maxImages &&
+        !parameters.maxVideos &&
+        !parameters.maxAudios) ||
+      (supportedModes.includes('first_frame') && !parameters.maxImages) ||
+      (supportedModes.includes('start_end') &&
+        (parameters.maxImages < 2 || parameters.maxInputs < 2)) ||
+      (supportedModes.some((m) => m === 'video_edit' || m === 'video_ref') && !parameters.maxVideos)
+    )
+      return '万相所选模式缺少对应的图片或视频输入额度。';
+  }
   if (route.driver === 'vidu-videos' && model === VIDU_Q2_MODEL) {
     if (parameters.resolutions.length) return 'Vidu Q2 requires an empty resolutions list.';
     if (parameters.watermark) return 'Vidu Q2 does not support watermark.';
@@ -314,7 +389,10 @@ export function parseLiveVideoRoute(
 }
 
 /** Legacy declarations without complete limits remain discoverable, but cannot admit requests. */
-export function videoRouteRuntimeAvailable(route: VideoRouteConfig): boolean {
+export function videoRouteRuntimeAvailable(route: {
+  driver: string;
+  paramSpec: Readonly<Record<string, unknown>>;
+}): boolean {
   return (
     VIDEO_RUNTIME_SUPPORTED_DRIVERS.has(route.driver) && route.paramSpec.parameters !== undefined
   );
@@ -438,6 +516,25 @@ export function validateVideoParameters(
 ): boolean {
   const spec = route.paramSpec.parameters;
   if (!spec || !route.paramSpec.supportedModes.includes(input.mode)) return false;
+  if (
+    route.submitPath === KLING_AVATAR_PATH &&
+    (input.mode !== 'avatar' ||
+      !input.firstFrame ||
+      input.lastFrame ||
+      input.references?.length !== 1 ||
+      input.references[0]?.mediaType !== 'audio' ||
+      input.references[0].assetId === input.firstFrame.assetId ||
+      input.generateAudio !== undefined)
+  )
+    return false;
+  if (
+    route.driver === 'wanxiang-videos' &&
+    (((input.firstFrame || input.lastFrame) && input.references?.length) ||
+      (input.durationSeconds === 30 &&
+        input.references?.some((ref) => ref.mediaType === 'video')) ||
+      (input.mode === 'full' && !input.references?.length))
+  )
+    return false;
   const prompt = route.driver === 'happyhorse-videos' ? happyhorsePrompt(input) : input.prompt;
   if (Array.from(prompt).length > spec.maxPromptCodepoints) return false;
   if (

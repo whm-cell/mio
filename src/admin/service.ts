@@ -49,6 +49,7 @@ import {
   validateRouteImportPayload,
 } from '../providers/onelink/router.ts';
 import { AUDIO_ROUTES, resolveAudioRoute } from '../providers/onelink/audio.ts';
+import { mediaProtocols } from './media-protocols.ts';
 import { videoRouteRuntimeAvailable } from '../providers/onelink/video-route.ts';
 import { VOICE_DRIVER } from '../providers/onelink/voices.ts';
 import { findDynamicSceneDefinition } from '../providers/scene-routing.ts';
@@ -1462,10 +1463,47 @@ export function createAdminService(
       }
     },
 
+    previewMediaRoute(input: { route?: unknown }) {
+      assertOpen();
+      try {
+        const entry = validateModelRouteEntry(input.route);
+        if (entry.operation !== 'image.generate' && entry.operation !== 'video.generate')
+          throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ROUTE_INVALID');
+        const { operation, driver, submitPath, queryPathTemplate, capabilityMetadata } = entry;
+        const protocol = mediaProtocols.find(
+          (p) =>
+            p.operation === operation &&
+            p.driver === driver &&
+            p.submitPath === submitPath &&
+            p.modelIds.includes(entry.rawModelId),
+        );
+        const image = capabilityMetadata.image;
+        const runtimeAvailable =
+          operation === 'video.generate'
+            ? videoRouteRuntimeAvailable(entry)
+            : Boolean(
+                image &&
+                (!entry.paramSpec.requiresAsync || image.async?.operations.includes('generate')),
+              );
+        return {
+          driver,
+          submitPath,
+          queryPathTemplate,
+          runtimeAvailable,
+          supportedModes: capabilityMetadata.video?.modes ?? image?.modes ?? [],
+          requiredInputs: protocol?.requiredInputs ?? [],
+        };
+      } catch (error) {
+        if (error instanceof ProviderError) throw adminErrorFromProvider(error);
+        throw error;
+      }
+    },
+
     async listTemplates() {
       assertOpen();
       const items = await store.listTemplates();
       return {
+        mediaProtocols,
         drivers: {
           chat: [...CHAT_PROFILES],
           image: [...IMAGE_DRIVERS],

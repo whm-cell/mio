@@ -140,6 +140,7 @@ import { createVideoGenerationService } from './generations/video/service.ts';
 import { createVideoGenerationHandler } from './generations/video/http.ts';
 import { createVideoExecutor } from './generations/video/executor.ts';
 import { createVideoMaterializer, createVideoCleanup } from './generations/video/media.ts';
+import { checkWanMedia } from './generations/video/wan-media.ts';
 import { createVideoInputResolver } from './generations/video/inputs.ts';
 import { createVideoProtocol } from './integrations/onelink/video/index.ts';
 import { readAdminConfig } from './admin/config.ts';
@@ -1042,13 +1043,16 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             {
               protocol: createVideoProtocol,
               cleanup: createVideoCleanup(objects, generationConfig.dataDirectory),
-              references: (row, signal) =>
-                inputs.resolve(
+              references: async (row, signal) => {
+                if (row.route_snapshot.route.driver === 'wanxiang-videos')
+                  await checkWanMedia(media, row.owner_id, row.id, row.command, signal);
+                return inputs.resolve(
                   row.owner_id,
                   row.command.inputSnapshot,
                   signal,
                   row.command.inputObjects,
-                ),
+                );
+              },
             },
             generationConfig.dataDirectory,
           );

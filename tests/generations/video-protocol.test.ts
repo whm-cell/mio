@@ -32,6 +32,7 @@ function route(
     'kling-videos': '/kling/v1/videos/text2video',
     'vidu-videos': '/vidu/ent/v2/text2video',
     'veo-videos': '/v1beta/models/{model}:predictLongRunning',
+    'wanxiang-videos': '/wanxiang/v1/services/aigc/video-generation/video-synthesis',
     'happyhorse-videos': '/happyhorse/v1/services/aigc/video-generation/video-synthesis',
   }[driver];
   const queryPathTemplate = {
@@ -39,6 +40,7 @@ function route(
     'kling-videos': submitPath + '/{task_id}',
     'vidu-videos': '/vidu/ent/v2/tasks/{task_id}/creations',
     'veo-videos': '/v1beta/operations/{task_id}',
+    'wanxiang-videos': '/wanxiang/v1/tasks/{task_id}',
     'happyhorse-videos': '/happyhorse/v1/tasks/{task_id}',
   }[driver];
   return {

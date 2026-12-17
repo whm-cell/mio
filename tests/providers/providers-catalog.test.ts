@@ -325,13 +325,14 @@ it('requires an explicit visual chat route for bounded image budgets', () => {
   ).toBeUndefined();
 });
 
-it('accepts only the five fixed video drivers and their fixed route shapes', () => {
+it('accepts only the six fixed video drivers and their fixed route shapes', () => {
   expect(VIDEO_DRIVERS).toEqual([
     'volcengine-ark-videos',
     'kling-videos',
     'vidu-videos',
     'veo-videos',
     'happyhorse-videos',
+    'wanxiang-videos',
   ]);
   for (const [index, route] of VIDEO_ROUTE_CASES.entries()) {
     expect(validateModelRouteEntry(makeVideoRoute(`video-fixture-${index}`, route))).toMatchObject({
@@ -520,6 +521,7 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
     'volcengine-ark-images',
     'vidu-images',
     'kling-images',
+    'gemini-images',
   ]);
   expect(providerSchemaSQL).toContain('CREATE TABLE IF NOT EXISTS mio_provider_model_routes');
   expect(providerSchemaSQL).toContain(

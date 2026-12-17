@@ -1,3 +1,4 @@
+import { KLING_AVATAR_PATH } from '../generations/video/driver-capabilities.ts';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { MEDIA_FORMATS, IMAGE_INPUT_TYPES, MEDIA_TYPES } from '../assets/media-formats.ts';
 import type { InputMediaFormats, MediaFormat } from '../assets/media-formats.ts';
@@ -57,7 +58,7 @@ function documentFor(row: PlatformRouteRecord) {
         if (row.submit_path.endsWith('/generations'))
           return kling + 'image/3-0-omni/image-generation/create-image-generation.md';
       }
-      if (row.driver === 'kling-videos')
+      if (row.driver === 'kling-videos' && row.submit_path !== KLING_AVATAR_PATH)
         return (
           kling +
           (row.submit_path.endsWith('/omni-video')

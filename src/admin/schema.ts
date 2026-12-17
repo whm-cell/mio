@@ -1,3 +1,4 @@
+import { mediaTemplateSeeds } from './media-protocols.ts';
 import {
   IMAGE_INPUT_TYPES,
   SAMPLE_INPUT_TYPES,
@@ -1072,6 +1073,8 @@ const videoAndVoiceRouteTemplatesSeedJson = JSON.stringify([
   },
 ]).replaceAll("'", "''");
 
+const mediaSeedsJson = JSON.stringify(mediaTemplateSeeds).replaceAll("'", "''");
+
 const legacyInputs = legacyVideoInputs({ maxImages: 1, maxVideos: 1, maxAudios: 1 });
 
 /** Explicit migration only. Startup runs checkAdminSchema when MIO_ADMIN_ENABLED=true. */
@@ -1326,6 +1329,20 @@ BEGIN
     )
     ON CONFLICT (template_key) DO NOTHING;
     INSERT INTO mio_admin_seed_history (seed_key) VALUES ('route_templates_video_voice_v1');
+  END IF;
+  INSERT INTO mio_admin_seed_history(seed_key) VALUES('media_wan_avatar_gemini_horse_v1')
+  ON CONFLICT DO NOTHING;
+  IF FOUND THEN
+    INSERT INTO mio_admin_route_templates (
+      id,template_key,label,description,operation,vendor,driver,route_template,ui_hints,sort_order,updated_by
+    )
+    SELECT gen_random_uuid(),t.template_key,t.label,t.description,t.operation,t.vendor,t.driver,
+      t.route_template,t.ui_hints,t.sort_order,'system-seed'
+    FROM jsonb_to_recordset('${mediaSeedsJson}'::jsonb) AS t(
+      template_key text,label text,description text,operation text,vendor text,driver text,
+      route_template jsonb,ui_hints jsonb,sort_order integer
+    )
+    ON CONFLICT (template_key) DO NOTHING;
   END IF;
   IF NOT EXISTS (SELECT 1 FROM mio_admin_seed_history WHERE seed_key = 'route_templates_image_resolution_matrix_v2') THEN
     UPDATE mio_admin_route_templates AS target

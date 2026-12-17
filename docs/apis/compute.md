@@ -175,6 +175,8 @@ COS 按 600 秒时间桶为分片签发 1200 秒窗口的内联地址，剩余�
 
 ## POST /api/v1/compute/images
 
+Gemini 使用同步生成，支持单张输出和参考图编辑。2.5 Flash 仅允许 1K 与最多 3 张参考图，3 Pro 和 3.1 Flash 的路由可开放至 4K 和 14 张参考图，3.1 还可使用 512。输入格式和比例以该型号路由的实际声明为准。
+
 身份：当前登录用户；各图片切片与供应商路由的已接受范围分别以[图片能力成果](../tasks/onelink-image-generation/complete/report.md)和[供应商路由 PRD](../tasks/onelink-vendor-routing/prd.md) 所属成果入口为准，尚未记入已接受成果的真实模型闭环与上游 outpaint `geometry` 仍保持待接受或 pending。
 
 输入：`{requestId,modelRef,parameters}` 或 `{requestId,sceneKey,parameters}`。`requestId` 为 UUID v4。
@@ -282,6 +284,10 @@ OpenAI 档位缺少 `1:1` 又省略比例时，受理前返回 400 `IMAGE_INPUT_
 身份：当前登录用户；要求允许的 Origin 和 JSON。
 
 输入：`{requestId,modelRef,expectedCapabilitiesVersion,parameters}`。requestId 为 UUID v4。modelRef 须解析到已上架平台模型或本人策略允许的自定义视频模型，视频路由须启用且就绪，当前用户须有可用 Key 且该用途启用。Key 尚未完成发现时仍可受理，快照 `catalogVersion` 可为 null。parameters 接受封闭模式、本人 ready Asset 引用、受支持的有效认证素材及分型号参数。任意 URL、对象键、上游任务 ID 或请求来源字段均不接收。提示词最多 5000 码点，正文 256 KiB，总媒体引用最多 16。路由可施加更小限制。
+
+万相 3.0 允许 `text_to_video`、`first_frame`、`start_end`、`full`、`video_ref` 和 `video_edit`。时长按路由取 2 至 30 的整数秒或 `-1` 智能时长。首尾帧不能与参考素材混用。混合参考至少一项，编辑或视频参考至少有一段视频。参考图最多 10 张，参考音频与视频各最多 5 段、每类合计最多 15 秒，仍受平台总量限制。提交前对本人素材按对象身份复用或创建媒体探测，输入视频与固定输出时长合计不得超过 30 秒。使用平台已有图片、视频和音频资产，文件及外部网页引用不开放。
+
+可灵数字人 `avatar` 使用 `firstFrame.assetId` 指定一张人物图，`references` 必须恰有一项 `{assetId,mediaType:"audio"}`。不得传尾帧、视频、主体、自动生音、时长或画幅。沿用用户素材授权和格式核验。
 
 Vidu `reference_subjects` 要求提示词包含每个主体的 `[@名称]`。画布沿用分镜的标记格式，按主体顺序在私有提示词末尾逐行补齐缺少的标记，已有标记不重复追加。路由按补齐后的完整提示词核对码点上限。用户可见的提示词、任务回读及历史保留原文。直接调用视频接口仍须自行传入标记。
 

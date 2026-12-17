@@ -394,7 +394,9 @@ export function createVideoRunner(
           'rejected',
           isProviderDispatchPolicyError(error)
             ? error.code
-            : 'VIDEO_INPUT_OR_CREDENTIAL_UNAVAILABLE',
+            : error instanceof Error && error.message === 'VIDEO_INPUT_INVALID'
+              ? 'VIDEO_INPUT_INVALID'
+              : 'VIDEO_INPUT_OR_CREDENTIAL_UNAVAILABLE',
         );
       return;
     }

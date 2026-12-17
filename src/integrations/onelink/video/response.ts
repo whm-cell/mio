@@ -33,9 +33,11 @@ export function submissionTask(
   const id =
     driver === 'kling-videos'
       ? inner.task_id
-      : driver === 'happyhorse-videos'
-        ? (output.task_id ?? data.task_id)
-        : (data.id ?? data.task_id ?? inner.id ?? inner.task_id);
+      : driver === 'wanxiang-videos'
+        ? output.task_id
+        : driver === 'happyhorse-videos'
+          ? (output.task_id ?? data.task_id)
+          : (data.id ?? data.task_id ?? inner.id ?? inner.task_id);
   if (driver === 'kling-videos' && data.code !== 0) return;
   return typeof id === 'string' && TASK_ID.test(id) ? id : undefined;
 }
@@ -156,7 +158,7 @@ function vidu(
   );
 }
 
-function happyhorse(
+function dashScope(
   data: Record<string, unknown>,
   expectedId: string,
   key: string | null,
@@ -237,5 +239,7 @@ export function videoQueryResult(
   if (driver === 'kling-videos') return kling(data, expectedId, key);
   if (driver === 'vidu-videos') return vidu(data, expectedId, key);
   if (driver === 'veo-videos') return veo(data, expectedId, key, origin, providerKind);
-  return happyhorse(data, expectedId, key);
+  if (driver === 'wanxiang-videos' && object(data.output).task_id !== expectedId)
+    return identityInvalid;
+  return dashScope(data, expectedId, key);
 }

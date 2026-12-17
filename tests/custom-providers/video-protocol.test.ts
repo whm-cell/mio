@@ -35,6 +35,7 @@ function route(driver: VideoDriver, omni = false): VideoRouteConfig {
     'kling-videos': omni ? '/videos/omni-video' : '/videos/text2video',
     'vidu-videos': '/text2video',
     'veo-videos': '/models/{model}:predictLongRunning',
+    'wanxiang-videos': '/unused',
     'happyhorse-videos': '/unused',
   }[driver];
   return {

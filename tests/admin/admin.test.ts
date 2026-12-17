@@ -422,6 +422,9 @@ it('seeds dynamic DB protocol templates once, supports full template CRUD, and n
       uiHints: { recommendedSizes?: string[] };
     }[];
   };
+  expect((await requestApi('/api/v1/admin/routes/preview', 'POST', { route: {} })).status).toBe(
+    401,
+  );
   expect(list1.drivers.chat).toEqual(['openai-chat', 'anthropic-messages']);
   expect(list1.drivers.image).toContain('volcengine-ark-images');
   expect(list1.drivers.video).toEqual([
@@ -430,12 +433,13 @@ it('seeds dynamic DB protocol templates once, supports full template CRUD, and n
     'vidu-videos',
     'veo-videos',
     'happyhorse-videos',
+    'wanxiang-videos',
   ]);
   expect(list1.drivers.audio).toEqual(['minimax-voices', 'minimax-tts', 'minimax-clone']);
-  expect(list1.items).toHaveLength(19);
+  expect(list1.items).toHaveLength(27);
   expect(
     list1.items.filter(({ routeTemplate }) => routeTemplate.operation === 'image.generate'),
-  ).toHaveLength(7);
+  ).toHaveLength(10);
   expect(list1.items.find((item) => item.templateKey === 'kling-omni')).toMatchObject({
     description: expect.stringContaining('10 张'),
     routeTemplate: {
@@ -512,7 +516,7 @@ it('seeds dynamic DB protocol templates once, supports full template CRUD, and n
   }
   expect(
     list1.items.filter(({ routeTemplate }) => routeTemplate.operation === 'video.generate'),
-  ).toHaveLength(7);
+  ).toHaveLength(12);
   expect(
     list1.items.filter(({ routeTemplate }) =>
       String(routeTemplate.operation ?? '').startsWith('audio.'),

@@ -27,6 +27,12 @@
 - 当前用户 Key 显式刷新得到的完整成功目录用于个人发现状态和数量，并为语音准入提供成员依据。chat、image 和 video 使用已上架平台模型及就绪路由，个人发现刷新与这些调用资格独立。路由按 `sourceKind=protocol-reference` 的协议或文档依据，或 `sourceKind=runtime-observation` 的实际运行观察维护。发现快照与历史 92 项清单只提供对应的历史或发现事实。刷新持久化见[供应商规范](../providers.md)，工具权限沿[DSH 契约](dsh.md)。
 - 素材删除使用固定 `POST /volc/openapi?Action=DeleteAssetGroup&Version=2024-01-01`，请求只带本地已绑定的 `Id`。只有已受理的显式确认操作可发出一次组删除。供应商按执行时的组成员整体删除。响应 `Result.Id` 须匹配原目标，官方空回执 `Result:{}` 以同一 `Id` 的精确 `GetAssetGroup` 返回 HTTP 404 `ResourceNotFound` 核实。精确不存在的错误信封只接受缺省或空 Result。矛盾的成功和错误字段视为协议不明，DELETE 的明确拒绝须带合法 Error.Code。恢复沿原操作仅做单组查询。业务授权和状态见[素材 API](../apis/materials.md#post-apiv1materialsgroupsiddelete)。空回执语义与删除影响见[OneLink 素材组删除](https://docs.onelinkai.cloud/451001190e0)。
 
+## 万相、可灵数字人与 Gemini
+
+- [万相视频](https://docs.onelinkai.cloud/9714342m0)的 `wan3.0-video`、`wan3.0-video-prime` 使用 `wanxiang-videos`。提交到 `/wanxiang/v1/services/aigc/video-generation/video-synthesis`，带 `X-DashScope-Async: enable`。使用 `output.task_id` 按[任务查询](https://docs.onelinkai.cloud/9714660m0)回查 `/wanxiang/v1/tasks/{task_id}`，只接受同一任务的成功视频地址。
+- [可灵数字人](https://docs.onelinkai.cloud/8653497m0)的 `video-kling-v3-avatar` 使用 `kling-videos` 专用路径 `/kling/v1/videos/avatar/image2video`，保留提交路径和任务 ID。请求只携带 `image`、`sound_file`、`prompt` 和 `mode=std`。查询路径附加任务 ID，不能跨普通可灵端点回查。字段依据历史协议样例，账号实测单独核验。
+- [Gemini 生图](https://docs.onelinkai.cloud/8755029m0)的 `gemini-2.5-flash-image`、`gemini-3-pro-image-preview`、`gemini-3.1-flash-image-preview` 使用 `gemini-images`。仅在 `/v1beta/models/{model}:generateContent` 替换白名单内的型号。图片在请求和响应中使用 `inlineData`，纯文本、过滤结果或无效图片不能作为成功产物。各型号参数见[图片接口](../apis/compute.md#post-apiv1computeimages)。
+
 ## 管理后台公开模型规格查询
 
 管理员可按已配置路由手动[查询输入格式](../apis/admin.md#post-apiv1adminmodelsfetch-input-formats)。从解析器映射的 `docs.volcengine.com`、`kling.ai`、`developers.openai.com` 固定 HTTPS 页面读取正文，不转发管理员会话或供应商凭据。单页最多 2 MiB，每批并发至多 4 个。每个目标在 10 秒内最多跟随 3 次同厂商白名单内的 HTTPS 重定向，逐跳检查来源，不重试。来源摘要只用于标识文档版本。建议须显式发布才生效，离线补丁不包含 URL。

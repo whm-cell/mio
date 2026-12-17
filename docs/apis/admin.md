@@ -483,6 +483,10 @@
 
 副作用：级联删除该模型关联的平台路由（追加 `action='delete'` 修订快照），从 `mio_provider_catalog_models` 移除该模型，用户目录立即移除该型号并阻止新调用，可选写入 `mio_admin_ignored_models` 防止后续预览默认勾选，并记录删除审计。
 
+## POST /api/v1/admin/routes/preview
+
+当前登录管理员提交单条 `{route}`，只接受图片和视频路由。服务端用真实型号执行与发布相同的结构、模式与参数校验。成功返回 200 和 `{driver,submitPath,queryPathTemplate,supportedModes,requiredInputs,runtimeAvailable}`。输入不合法返回 400 `ROUTE_INVALID`。此接口不读写模型配置、不提交生成，也不代替发布事务内的版本、默认项与绑定检查。
+
 ## POST /api/v1/admin/routes
 
 身份：当前登录管理员。
@@ -531,7 +535,11 @@
 
 输入：无查询参数。
 
-成功：200 `{drivers:{chat,image,video,audio},categories,items}`，返回服务端已实现的协议驱动枚举及数据库中按 `sortOrder` 排序的全部动态快捷配置模板（含 `routeTemplate` 与 `uiHints`）。
+成功：200 `{drivers:{chat,image,video,audio},categories,items,mediaProtocols}`，返回服务端已实现的协议驱动枚举及数据库中按 `sortOrder` 排序的全部动态快捷配置模板（含 `routeTemplate` 与 `uiHints`）。
+
+`mediaProtocols` 按精确型号列出 `{operation,driver,submitPath,queryPathTemplate,modelIds,supportedModes,requiredInputs,templateKey,runtimeAvailable}`。编辑器按型号和操作筛选模板、限制路径和可选模式。对应模板可由管理员删除。驱动可执行仅说明服务具备处理该协议的代码，真实验证须核对当前版本的用户验证计数。批量保存沿用一次原子发布，校验错误定位到从 1 开始的行号。
+
+增量迁移 `media_wan_avatar_gemini_horse_v1` 首次补入万相、可灵数字人、三款 Gemini 和三个 HappyHorse 专用模板。已有键不覆盖，再次迁移不恢复删除项。数字人的上传格式由专用声明指定，不抓取普通图生视频文档。
 
 图片模板的可视化表单提供分辨率档位 × 比例矩阵或直传白名单、默认尺寸、输出张数上限和参考图张数上限。打开已有模板时保留已存声明。编辑时，从矩阵或直传白名单移除默认尺寸即同步清空该值。输出张数上限接受 1 到 16 的整数。设为 2 张及以上时启用 `allowExplicitN`，设为 1 张时保留原设置，原值缺省时启用。模板摘要展示声明的 `maxN`。OpenAI 路由在参考图上限大于 0 时声明生成和编辑，并填写编辑路径。其他驱动声明生成。异步配置保留查询模板、最大轮询次数和最长等待时间。固定输出格式在 `outputSpec.fixedOutputFormat` 设置，驱动默认值由路由配置保存。
 

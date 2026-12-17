@@ -567,7 +567,7 @@ export interface ExecutionOutcome {
   readonly downstreamId: string | null;
   readonly outputs: readonly ExecutionOutput[];
   readonly errorCode: string | null;
-  readonly errorMessage?: string | null;
+  readonly errorMessage: string | null;
   readonly canRecover: boolean;
   readonly recoveryUntil: Date | null;
 }
@@ -616,7 +616,7 @@ export function settleExecution(store: CanvasStore, row: ExecutionRow, outcome: 
     if (!live) return;
     let status = outcome.status;
     let errorCode = outcome.errorCode;
-    let errorMessage = outcome.errorMessage ?? null;
+    let errorMessage = outcome.errorMessage;
     let canRecover = outcome.canRecover;
     if (
       row.operation === 'text.generate' &&

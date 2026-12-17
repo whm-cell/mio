@@ -481,7 +481,7 @@ export class GenerationStore {
     row: GenerationExecution,
     state: string,
     code: string | null,
-    errorMessage?: string,
+    errorMessage: string | null,
   ): Promise<void> {
     const saved = await transaction(this.pool, async (client) => {
       const changed = await client.query(
@@ -491,7 +491,7 @@ export class GenerationStore {
       if (changed.rowCount) {
         await client.query(
           'UPDATE mio_image_jobs SET state=$2,error_code=$3,error_message=$4,next_query_at=NULL WHERE id=$1',
-          [row.id, state, code, errorMessage ?? null],
+          [row.id, state, code, errorMessage],
         );
         await recordGenerationCreationLog(client.query.bind(client), 'image', row.id, state, code);
       }

@@ -500,7 +500,7 @@ export function createAudioStore(
       job: AudioJobRow,
       status: 'queued' | 'failed' | 'unknown' | 'materializing',
       code: string | null,
-      errorMessage: string | null = null,
+      errorMessage: string | null,
     ) {
       const settled = await transaction(async (q) => {
         const changed = await q<{

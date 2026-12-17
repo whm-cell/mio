@@ -983,7 +983,7 @@ it('keeps historical unknown group deletion idempotent and holds recovery to one
     group.revision,
     await f.provider.snapshotAccount(f.actor.userId),
   );
-  await f.store.failOperation(f.actor.userId, operation, true, 'UPSTREAM_RESULT_UNKNOWN');
+  await f.store.failOperation(f.actor.userId, operation, true, 'UPSTREAM_RESULT_UNKNOWN', null);
   const beforeReplay = f.transport.mock.calls.length;
   const deleting = await f.service.remove(
     f.actor,
@@ -1044,7 +1044,7 @@ it('recovers a historical unknown group deletion by original identity on exact 4
     group.revision,
     await f.provider.snapshotAccount(f.actor.userId),
   );
-  await f.store.failOperation(f.actor.userId, operation, true, 'UPSTREAM_RESULT_UNKNOWN');
+  await f.store.failOperation(f.actor.userId, operation, true, 'UPSTREAM_RESULT_UNKNOWN', null);
   f.override(async (action) =>
     action === 'GetAssetGroup' ? envelope(action, {}, 404, 'ResourceNotFound') : undefined,
   );

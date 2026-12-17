@@ -565,7 +565,7 @@ export class StoryboardTaskStore {
     state: 'succeeded' | 'failed' | 'unknown',
     output: StoryboardTaskOutput | null,
     error: string | null,
-    errorMessage: string | null = null,
+    errorMessage: string | null,
   ) {
     return this.storyboards.db.writeOnSession(session, task.ownerId, async (client) => {
       let finalState: StoryboardTaskRow['state'] = state;

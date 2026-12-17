@@ -458,6 +458,7 @@ describe('durable video execution', () => {
         await f.next(),
         'materialization_failed',
         'VIDEO_MATERIALIZATION_FAILED',
+        null,
       );
       const before = await f.durableState();
       const legacy = { videos: before.checkpoint.videos, materializationAttempts: 3 };
@@ -1614,7 +1615,7 @@ describe('paid video submission receipt', () => {
         });
       } else {
         const occupying = (await restarted.execution.claim())!;
-        await restarted.execution.terminal(occupying, 'failed', 'FIXTURE_SLOT_RELEASED');
+        await restarted.execution.terminal(occupying, 'failed', 'FIXTURE_SLOT_RELEASED', null);
         await restarted.replay();
         if (scenario === 'lost-volume') expect(await f.durableState()).toEqual(unknown);
         else {
@@ -3000,7 +3001,7 @@ describe('video executor ownership and capacity', () => {
     const f = await fixture();
     const original = await f.next();
     expect(await f.execution.submitting(original)).toBe(true);
-    await f.execution.terminal(original, 'unknown', 'VIDEO_SUBMISSION_UNKNOWN');
+    await f.execution.terminal(original, 'unknown', 'VIDEO_SUBMISSION_UNKNOWN', null);
     await f.pool.query(
       "UPDATE mio_video_executions SET async_deadline=now()-interval '1 second' WHERE job_id=$1",
       [original.id],

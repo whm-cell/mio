@@ -107,6 +107,7 @@ function running(row: ExecutionRow): ExecutionOutcome {
     downstreamId: row.downstream_id,
     outputs: [],
     errorCode: row.error_code,
+    errorMessage: null,
     canRecover: row.can_recover,
     recoveryUntil: row.recovery_until && new Date(row.recovery_until.getTime()),
   };
@@ -412,7 +413,7 @@ async function videoCompletion(pool: Pool, owner: string, store: GenerationStore
       );
       if (result.rows.length) return result.rows;
     },
-    finish: () => store.videoStore().executorStore().terminal(claim, 'completed', null),
+    finish: () => store.videoStore().executorStore().terminal(claim, 'completed', null, null),
   } as const;
 }
 

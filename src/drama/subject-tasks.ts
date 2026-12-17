@@ -345,7 +345,7 @@ export class SubjectTaskStore {
     state: 'succeeded' | 'failed' | 'unknown',
     output: readonly ExtractedSubject[] | null,
     error: string | null,
-    errorMessage: string | null = null,
+    errorMessage: string | null,
   ) {
     const { db } = this.subjects;
     return db.writeOnSession(session, task.ownerId, async (client) => {

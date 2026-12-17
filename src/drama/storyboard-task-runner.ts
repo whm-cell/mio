@@ -172,8 +172,15 @@ export async function executeStoryboardTask(
     return;
   }
   if (result.state !== 'succeeded') {
-    await storyboards.settle(client, task, result.state, null, result.error, result.errorMessage);
+    await storyboards.settle(
+      client,
+      task,
+      result.state,
+      null,
+      result.error,
+      result.errorMessage ?? null,
+    );
     return;
   }
-  await storyboards.settle(client, task, 'succeeded', result.output, null);
+  await storyboards.settle(client, task, 'succeeded', result.output, null, null);
 }

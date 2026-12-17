@@ -357,13 +357,13 @@ export class VideoExecutionStore {
 
   async queryLimit(row: VideoExecution): Promise<void> {
     if (row.error_code && queryRetryCodes.has(row.error_code))
-      await this.terminal(row, 'unknown', row.error_code);
-    else await this.terminal(row, 'failed', 'VIDEO_QUERY_LIMIT');
+      await this.terminal(row, 'unknown', row.error_code, null);
+    else await this.terminal(row, 'failed', 'VIDEO_QUERY_LIMIT', null);
   }
 
   async continueQuery(row: VideoExecution, code: VideoQueryRetryCode | null): Promise<void> {
     if (!hasVideoQueryBudget(row)) {
-      await this.terminal(row, code ? 'unknown' : 'failed', code ?? 'VIDEO_QUERY_LIMIT');
+      await this.terminal(row, code ? 'unknown' : 'failed', code ?? 'VIDEO_QUERY_LIMIT', null);
       return;
     }
     await transaction(this.pool, async (client) => {
@@ -494,8 +494,8 @@ export class VideoExecutionStore {
     row: Pick<VideoExecution, 'id' | 'claim_id'>,
     state: VideoJobState,
     code: string | null,
+    errorMessage: string | null,
     signal?: AbortSignal,
-    errorMessage?: string,
   ): Promise<boolean> {
     const saved = await transaction(
       this.pool,
@@ -509,7 +509,7 @@ export class VideoExecutionStore {
         const { rows } = await client.query<{ owner_id: string; has_materials: boolean }>(
           `UPDATE mio_video_jobs SET state=$2,error_code=$3,error_message=$4,completed_at=now(),updated_at=now()
             WHERE id=$1 RETURNING owner_id,(command?'certifiedImages') AS has_materials`,
-          [row.id, state, code, errorMessage ?? null],
+          [row.id, state, code, errorMessage],
         );
         const job = rows[0]!;
         if (job.has_materials && state !== 'unknown' && code !== 'VIDEO_QUERY_LIMIT')

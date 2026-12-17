@@ -351,7 +351,7 @@ it('keeps a terminal image refusal across restart and clears both fields on reco
       errorMessage: null,
     });
     const row = (await f.store.claim())!;
-    await f.store.terminal(row, 'failed', 'IMAGE_CREDENTIAL_UNAVAILABLE');
+    await f.store.terminal(row, 'failed', 'IMAGE_CREDENTIAL_UNAVAILABLE', null);
     expect(await read()).toMatchObject({
       status: 'failed',
       errorCode: 'IMAGE_CREDENTIAL_UNAVAILABLE',

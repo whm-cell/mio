@@ -118,6 +118,7 @@ export function createGenerationRunner(
         row,
         row.checkpoint ? 'materialization_failed' : 'failed',
         'IMAGE_STORAGE_UNAVAILABLE',
+        null,
       );
       return;
     }
@@ -126,6 +127,7 @@ export function createGenerationRunner(
         row,
         row.checkpoint ? 'materialization_failed' : 'failed',
         'IMAGE_STORAGE_UNAVAILABLE',
+        null,
       );
       return;
     }
@@ -152,7 +154,7 @@ export function createGenerationRunner(
     } catch (error) {
       // Filesystem failures can be retried from the durable receipt after repair.
       if (!Number.isInteger((error as NodeJS.ErrnoException | null)?.errno)) throw error;
-      await store.terminal(row, 'materialization_failed', 'IMAGE_STORAGE_UNAVAILABLE');
+      await store.terminal(row, 'materialization_failed', 'IMAGE_STORAGE_UNAVAILABLE', null);
     }
   };
   const returned = async (
@@ -204,6 +206,7 @@ export function createGenerationRunner(
         error instanceof Error && error.message === 'IMAGE_DOWNLOAD_FAILED'
           ? error.message
           : 'IMAGE_STORAGE_UNAVAILABLE',
+        null,
       );
       return;
     }
@@ -278,7 +281,7 @@ export function createGenerationRunner(
     }
     const providers = provider();
     if (!row.snapshot || !providers || row.command.expiresAt <= epochMs()) {
-      await store.terminal(row, 'rejected', 'IMAGE_CREDENTIAL_UNAVAILABLE');
+      await store.terminal(row, 'rejected', 'IMAGE_CREDENTIAL_UNAVAILABLE', null);
       return;
     }
     const reader = read();
@@ -339,20 +342,20 @@ export function createGenerationRunner(
         ref === mask ? prepared.maskPng : reader(ref, signal);
     }
     if (row.command.expiresAt <= epochMs() || stop.aborted) {
-      await store.terminal(row, 'rejected', 'IMAGE_CREDENTIAL_UNAVAILABLE');
+      await store.terminal(row, 'rejected', 'IMAGE_CREDENTIAL_UNAVAILABLE', null);
       return;
     }
     const endpoint = row.admitted.endpoint;
     if (endpoint) {
       if (!providers.assertImageDispatch) {
-        await store.terminal(row, 'rejected', 'IMAGE_CREDENTIAL_UNAVAILABLE');
+        await store.terminal(row, 'rejected', 'IMAGE_CREDENTIAL_UNAVAILABLE', null);
         return;
       }
       try {
         await providers.assertImageDispatch(endpoint);
       } catch (error) {
         if (!isProviderDispatchPolicyError(error)) throw error;
-        await store.terminal(row, 'rejected', error.code);
+        await store.terminal(row, 'rejected', error.code, null);
         return;
       }
     }
@@ -360,7 +363,7 @@ export function createGenerationRunner(
     try {
       key = providers.openImageSnapshot(row.owner_id, row.snapshot);
     } catch {
-      await store.terminal(row, 'rejected', 'IMAGE_CREDENTIAL_UNAVAILABLE');
+      await store.terminal(row, 'rejected', 'IMAGE_CREDENTIAL_UNAVAILABLE', null);
       return;
     }
     if (!(await store.submitting(row))) return;
@@ -423,7 +426,7 @@ export function createGenerationRunner(
         row,
         expiredBeforeSend ? 'rejected' : result.state,
         errorCode,
-        !expiredBeforeSend && result.state === 'rejected' ? result.publicMessage : undefined,
+        !expiredBeforeSend && result.state === 'rejected' ? (result.publicMessage ?? null) : null,
       );
     }
   };
@@ -463,7 +466,7 @@ export function createGenerationRunner(
         key = credential.apiKey;
       }
     } catch {
-      await store.terminal(row, 'failed', 'IMAGE_CREDENTIAL_UNAVAILABLE');
+      await store.terminal(row, 'failed', 'IMAGE_CREDENTIAL_UNAVAILABLE', null);
       return;
     }
     if (stop.aborted) {
@@ -556,7 +559,7 @@ export function createGenerationRunner(
             .load(row.id, row.command.messageId, row.command.input.n ?? 1)
             .catch(() => undefined);
       if (stored) await saveOutputs(row, stored);
-      else await store.terminal(row, 'unknown', 'IMAGE_SUBMISSION_UNKNOWN');
+      else await store.terminal(row, 'unknown', 'IMAGE_SUBMISSION_UNKNOWN', null);
       return;
     }
     const route = row.command.route;
@@ -567,8 +570,8 @@ export function createGenerationRunner(
       !route.requestDefaults ||
       !route.outputSpec
     ) {
-      if (row.phase === 'ready') await store.terminal(row, 'rejected', 'IMAGE_INPUT_INVALID');
-      else await store.terminal(row, 'failed', 'IMAGE_QUERY_FAILED');
+      if (row.phase === 'ready') await store.terminal(row, 'rejected', 'IMAGE_INPUT_INVALID', null);
+      else await store.terminal(row, 'failed', 'IMAGE_QUERY_FAILED', null);
       return;
     }
     const endpoint = row.admitted.endpoint;

@@ -461,8 +461,8 @@ export class MaterialStore {
     operation: OperationRow,
     uncertain: boolean,
     code: string,
+    errorMessage: string | null,
     knownCreate?: { id: string; requestId: string | null },
-    errorMessage: string | null = null,
   ): Promise<void> {
     await withMaterialTransaction(this.pool, async (client) => {
       await lockAssetOwner(client, owner);

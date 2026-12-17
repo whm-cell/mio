@@ -139,7 +139,7 @@ it('omits unknown and recoverable image states and records only definitive failu
     ['failed', 'IMAGE_UPSTREAM_REJECTED', 1],
   ] as const) {
     const row = await image();
-    await images.terminal(row, state, code);
+    await images.terminal(row, state, code, null);
     expect(
       (await pool.query('SELECT * FROM mio_creation_logs WHERE job_id=$1', [row.id])).rowCount,
     ).toBe(expected);
@@ -159,7 +159,7 @@ it('uses registered video output facts for partial then completed and atomically
   );
   await pool.query(`CREATE FUNCTION fail_video_log() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture log failure'; END $$;
     CREATE TRIGGER fail_video_log BEFORE INSERT ON mio_creation_logs FOR EACH ROW EXECUTE FUNCTION fail_video_log()`);
-  await expect(videos.executorStore().terminal(row, 'partial', null)).rejects.toThrow(
+  await expect(videos.executorStore().terminal(row, 'partial', null, null)).rejects.toThrow(
     'fixture log failure',
   );
   expect(
@@ -168,12 +168,12 @@ it('uses registered video output facts for partial then completed and atomically
   await pool.query(
     'DROP TRIGGER fail_video_log ON mio_creation_logs;DROP FUNCTION fail_video_log()',
   );
-  expect(await videos.executorStore().terminal(row, 'partial', null)).toBe(true);
+  expect(await videos.executorStore().terminal(row, 'partial', null, null)).toBe(true);
   await pool.query(
     "UPDATE mio_video_executions SET claim_id=$2,phase='materializing' WHERE job_id=$1",
     [row.id, row.claim_id],
   );
-  expect(await videos.executorStore().terminal(row, 'completed', null)).toBe(true);
+  expect(await videos.executorStore().terminal(row, 'completed', null, null)).toBe(true);
   expect(
     (
       await pool.query(
@@ -204,7 +204,7 @@ it('does not publish video unknown/recoverable/query-limit failures; invalid rou
     ['failed', 'VIDEO_UPSTREAM_REJECTED', 1],
   ] as const) {
     const row = await video();
-    await videos.executorStore().terminal(row, state, code);
+    await videos.executorStore().terminal(row, state, code, null);
     expect(
       (await pool.query('SELECT * FROM mio_creation_logs WHERE job_id=$1', [row.id])).rowCount,
     ).toBe(expected);

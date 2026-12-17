@@ -307,9 +307,16 @@ export function createVideoRunner(
       (_video, index) => progress.get(index) === 'registered',
     ).length;
     if (registered === videos.length) {
-      if (await store.terminal(row, 'completed', null, stop)) await verify(row);
-    } else if (registered > 0) await store.terminal(row, 'partial', null, stop);
-    else await store.terminal(row, 'materialization_failed', 'VIDEO_MATERIALIZATION_FAILED', stop);
+      if (await store.terminal(row, 'completed', null, null, stop)) await verify(row);
+    } else if (registered > 0) await store.terminal(row, 'partial', null, null, stop);
+    else
+      await store.terminal(
+        row,
+        'materialization_failed',
+        'VIDEO_MATERIALIZATION_FAILED',
+        null,
+        stop,
+      );
   };
 
   const materializeResult = async (row: VideoExecution, freshResult = false) => {
@@ -319,7 +326,13 @@ export function createVideoRunner(
       if (Array.isArray(videos) && videos.length > 0 && videos.length <= 16)
         await materializePass(row, videos, freshResult);
       else
-        await store.terminal(row, 'materialization_failed', 'VIDEO_MATERIALIZATION_FAILED', stop);
+        await store.terminal(
+          row,
+          'materialization_failed',
+          'VIDEO_MATERIALIZATION_FAILED',
+          null,
+          stop,
+        );
     } catch {
       // Committed indices survive claim release. The next claim uses the existing checkpoints.
       await store.release(row);
@@ -329,7 +342,7 @@ export function createVideoRunner(
 
   const returned = async (row: VideoExecution, videos: VideoResultSource[]) => {
     if (!videos.length || videos.length > 16 || !videos.some(hasVideoResultUrl)) {
-      await store.terminal(row, 'failed', 'VIDEO_RESULT_INVALID');
+      await store.terminal(row, 'failed', 'VIDEO_RESULT_INVALID', null);
       return;
     }
     if (!(await store.returned(row, videos))) return;
@@ -346,7 +359,7 @@ export function createVideoRunner(
   const submit = async (row: VideoExecution) => {
     const providers = provider();
     if (!providers || !row.snapshot.credential) {
-      await store.terminal(row, 'rejected', 'VIDEO_CREDENTIAL_UNAVAILABLE');
+      await store.terminal(row, 'rejected', 'VIDEO_CREDENTIAL_UNAVAILABLE', null);
       return;
     }
     const bounded = AbortSignal.any([stop, AbortSignal.timeout(180_000)]);
@@ -391,19 +404,13 @@ export function createVideoRunner(
     } catch (error) {
       if (stop.aborted) await store.release(row);
       else if (error instanceof VideoInputRejected)
-        await store.terminal(
-          row,
-          'rejected',
-          'VIDEO_INPUT_INVALID',
-          undefined,
-          error.publicMessage,
-        );
+        await store.terminal(row, 'rejected', 'VIDEO_INPUT_INVALID', error.publicMessage ?? null);
       else if (isProviderDispatchPolicyError(error))
-        await store.terminal(row, 'rejected', error.code);
+        await store.terminal(row, 'rejected', error.code, null);
       else {
-        let publicMessage: string | undefined;
+        let publicMessage: string | null = null;
         if (error instanceof GenerationError && error.code === 'VIDEO_INPUT_INVALID')
-          publicMessage = error.publicMessage;
+          publicMessage = error.publicMessage ?? null;
         else if (
           (error instanceof Error && error.message === 'VIDEO_INPUT_UNAVAILABLE') ||
           (error instanceof GenerationError &&
@@ -414,7 +421,6 @@ export function createVideoRunner(
           row,
           'rejected',
           'VIDEO_INPUT_OR_CREDENTIAL_UNAVAILABLE',
-          undefined,
           publicMessage,
         );
       }
@@ -429,7 +435,7 @@ export function createVideoRunner(
       if (!(await store.submitting(row))) return;
     } catch (error) {
       if (!(error instanceof MaterialError) || error.code !== 'MATERIAL_NOT_ACTIVE') throw error;
-      await store.terminal(row, 'rejected', error.code);
+      await store.terminal(row, 'rejected', error.code, null);
       return;
     }
     let result;
@@ -444,7 +450,7 @@ export function createVideoRunner(
         ? await protocol.submit(parameters, refs, key, bounded, certifiedImages)
         : await protocol.submit(parameters, refs, key, bounded);
     } catch {
-      await store.terminal(row, 'unknown', 'VIDEO_SUBMISSION_UNKNOWN');
+      await store.terminal(row, 'unknown', 'VIDEO_SUBMISSION_UNKNOWN', null);
       return;
     }
     if (result.state === 'submitted') {
@@ -461,10 +467,10 @@ export function createVideoRunner(
           receive,
         ))
       )
-        await store.terminal(row, 'unknown', 'VIDEO_SUBMISSION_UNKNOWN');
+        await store.terminal(row, 'unknown', 'VIDEO_SUBMISSION_UNKNOWN', null);
     } else if (result.state === 'rejected')
-      await store.terminal(row, result.state, result.code, undefined, result.publicMessage);
-    else await store.terminal(row, 'unknown', result.code);
+      await store.terminal(row, result.state, result.code, result.publicMessage ?? null);
+    else await store.terminal(row, 'unknown', result.code, null);
   };
 
   const query = async (claimed: VideoExecution) => {
@@ -555,10 +561,10 @@ export function createVideoRunner(
       await store.release(row);
     // An already classified reply may be the last permitted attempt even during shutdown.
     else if (result.state === 'returned') await returned(row, result.videos);
-    else if (result.state === 'unknown') await store.terminal(row, 'unknown', result.code);
+    else if (result.state === 'unknown') await store.terminal(row, 'unknown', result.code, null);
     else if (result.state === 'processing' || result.state === 'retry')
       await store.continueQuery(row, result.state === 'retry' ? result.code : null);
-    else await store.terminal(row, 'failed', result.code, undefined, result.publicMessage);
+    else await store.terminal(row, 'failed', result.code, result.publicMessage ?? null);
   };
 
   return async (row: VideoExecution): Promise<void> => {
@@ -570,6 +576,6 @@ export function createVideoRunner(
     else if (row.phase === 'waiting') await query(row);
     else if (row.phase === 'materializing') await materializeResult(row);
     else if (row.phase === 'submitting' && !(await receipts.recover(row.id, receive)))
-      await store.terminal(row, 'unknown', 'VIDEO_SUBMISSION_UNKNOWN');
+      await store.terminal(row, 'unknown', 'VIDEO_SUBMISSION_UNKNOWN', null);
   };
 }

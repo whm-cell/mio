@@ -454,7 +454,7 @@ it('H04-H05: real video materialization registers successful outputs independent
   });
   expect(history.completed_at.getUTCFullYear()).not.toBe(2001);
   expect(await f.execution.writeOutput(row, 1, 'VIDEO_MEDIA_INVALID', signal)).toBe('failed');
-  expect(await f.execution.terminal(row, 'partial', null, signal)).toBe(true);
+  expect(await f.execution.terminal(row, 'partial', null, null, signal)).toBe(true);
   expect((await f.service.history(f.actor, historyQuery)).items).toHaveLength(1);
   const deletion = await f.service.deleteHistory(f.actor, {
     requestId: randomUUID(),
@@ -573,9 +573,9 @@ it('video confirmation rolls back with history and rejects unverified COS; failu
   expect((await f.pool.query('SELECT id FROM mio_asset_history')).rows).toEqual([]);
   await f.pool.query('DROP TRIGGER reject_video_history ON mio_asset_history');
   await f.execution.writeOutput(row, 0, 'VIDEO_MEDIA_INVALID', signal);
-  await f.execution.terminal(row, 'failed', 'VIDEO_MEDIA_INVALID', signal);
+  await f.execution.terminal(row, 'failed', 'VIDEO_MEDIA_INVALID', null, signal);
   const cancelled = await f.create();
-  await f.execution.terminal(await f.next(cancelled.jobId), 'cancelled', null, signal);
+  await f.execution.terminal(await f.next(cancelled.jobId), 'cancelled', null, null, signal);
   expect((await f.pool.query('SELECT id FROM mio_asset_history')).rows).toEqual([]);
   expect((await f.pool.query('SELECT id FROM mio_assets')).rows).toEqual([]);
 });

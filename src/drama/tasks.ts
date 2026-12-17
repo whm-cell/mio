@@ -426,7 +426,7 @@ export class DramaTaskStore {
     state: 'succeeded' | 'failed' | 'unknown',
     output: ScriptStructure | null,
     error: string | null,
-    errorMessage: string | null = null,
+    errorMessage: string | null,
   ) {
     const { db } = this.workspace;
     return db.writeOnSession(session, task.ownerId, async (client) => {
@@ -497,7 +497,7 @@ export class DramaTaskStore {
     state: 'succeeded' | 'failed' | 'unknown',
     text: string | null,
     error: string | null,
-    errorMessage: string | null = null,
+    errorMessage: string | null,
   ) {
     const { db } = this.workspace;
     return db.writeOnSession(session, task.ownerId, async (client) => {

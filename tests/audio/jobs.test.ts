@@ -999,7 +999,7 @@ it('keeps committed output on lost checkpoint acknowledgement and rejects a stal
     await pool.query<AudioJobRow>('SELECT * FROM mio_audio_jobs WHERE id=$1', [f.job.jobId])
   ).rows[0]!;
   await f.baseStore.checkpoint(job, { bytes: f.output });
-  await f.baseStore.defer(job, 'unknown', 'AUDIO_SUBMIT_UNKNOWN');
+  await f.baseStore.defer(job, 'unknown', 'AUDIO_SUBMIT_UNKNOWN', null);
   expect(await f.baseStore.owned(f.actor.userId, job.id)).toMatchObject({
     status: 'materializing',
     error_code: 'AUDIO_CHECKPOINT_UNAVAILABLE',
@@ -1011,7 +1011,7 @@ it('keeps committed output on lost checkpoint acknowledgement and rejects a stal
     [job.id, randomUUID()],
   );
   const before = (await pool.query('SELECT * FROM mio_audio_jobs WHERE id=$1', [job.id])).rows[0];
-  await f.baseStore.defer(job, 'failed', 'AUDIO_OUTPUT_INVALID');
+  await f.baseStore.defer(job, 'failed', 'AUDIO_OUTPUT_INVALID', null);
   expect((await pool.query('SELECT * FROM mio_audio_jobs WHERE id=$1', [job.id])).rows[0]).toEqual(
     before,
   );

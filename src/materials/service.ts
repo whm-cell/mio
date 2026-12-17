@@ -164,8 +164,8 @@ export function createMaterialService(
       !attempted && !(error instanceof MaterialError) && !(error instanceof ProviderError)
         ? 'MATERIAL_UNAVAILABLE'
         : errorCode(error),
-      knownCreate,
       !uncertain && error instanceof HttpError ? (error.publicMessage ?? null) : null,
+      knownCreate,
     );
   };
   const operationResult = async (owner: string, op: OperationRow) => {

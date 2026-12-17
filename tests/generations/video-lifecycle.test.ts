@@ -1271,11 +1271,20 @@ it.each(['rotated', 'disabled', 'asset-changed', 'unchanged', 'legacy', 'legacy-
         async_max_queries: null,
         upstream_task_id: null,
       });
+      if (scenario === 'asset-changed')
+        expect(await f.durableState()).toMatchObject({
+          error_message: '参考素材不可用，请重新选择或上传素材后重试',
+        });
+      if (scenario === 'rotated' || scenario === 'disabled')
+        expect(await f.durableState()).toMatchObject({ error_message: null });
       if (scenario === 'legacy-invalid') {
         expect(row.command.inputObjects).toBeUndefined();
         expect(await f.store.get(f.actor.userId, f.job.jobId)).toMatchObject({
           state: 'rejected',
-          error: { code: 'VIDEO_INPUT_OR_CREDENTIAL_UNAVAILABLE' },
+          error: {
+            code: 'VIDEO_INPUT_OR_CREDENTIAL_UNAVAILABLE',
+            message: expect.stringContaining('文件内容与格式不匹配'),
+          },
         });
       }
     }

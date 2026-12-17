@@ -49,14 +49,16 @@ export const IMAGE_MAX_REFERENCE_BYTES = 16 * 1024 * 1024;
 export const IMAGE_MAX_TOTAL_REFERENCE_BYTES = 32 * 1024 * 1024;
 
 /** Count occurrences, including a mask that also appears as a reference, for encoding costs. */
-export function imageReferencesWithinBudget(input: ImageInput): boolean {
+export function diagnoseImageReferenceBudget(input: ImageInput): string | null {
   const images = input.images ?? (input.image ? [input.image] : []);
   const references = input.mask ? [...images, input.mask] : images;
   let total = 0;
   for (const reference of references) {
-    if (reference.sizeBytes > IMAGE_MAX_REFERENCE_BYTES) return false;
+    if (reference.sizeBytes > IMAGE_MAX_REFERENCE_BYTES)
+      return '单张参考图或蒙版不能超过 16 MiB，请压缩后重试';
     total += reference.sizeBytes;
-    if (total > IMAGE_MAX_TOTAL_REFERENCE_BYTES) return false;
+    if (total > IMAGE_MAX_TOTAL_REFERENCE_BYTES)
+      return '参考图和蒙版合计不能超过 32 MiB，请减少或压缩图片';
   }
-  return true;
+  return null;
 }

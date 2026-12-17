@@ -323,5 +323,13 @@ it('reads provider state and blocks deletion even when the audio executor is dis
       })
     ).status,
   ).toBe(503);
+  await f.providerPool.query(
+    "UPDATE mio_audio_jobs SET status='failed',error_code='AUDIO_UPSTREAM_REJECTED',error_message='请更换音色' WHERE id=$1",
+    [job.jobId],
+  );
+  expect(await (await f.call('/turns/' + turnId)).json()).toMatchObject({
+    state: 'failed',
+    cards: [{ errorCode: 'AUDIO_UPSTREAM_REJECTED', errorMessage: '请更换音色' }],
+  });
   expect(f.submitAudio).toHaveBeenCalledTimes(1);
 });

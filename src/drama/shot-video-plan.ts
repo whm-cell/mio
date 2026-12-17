@@ -399,11 +399,16 @@ export async function planShotVideos(
           limits,
         ),
       );
-      results.push({ ...result, status: 'pending', errorCode: null });
+      results.push({ ...result, status: 'pending', errorCode: null, errorMessage: null });
     } catch (error) {
       if (!batch || !(error instanceof DramaError)) throw error;
       targets.push({ shotId: shot.id, revision: shot.revision, request: null });
-      results.push({ ...result, status: 'failed', errorCode: error.code });
+      results.push({
+        ...result,
+        status: 'failed',
+        errorCode: error.code,
+        errorMessage: error.publicMessage ?? null,
+      });
     }
   }
   return { targets, results };

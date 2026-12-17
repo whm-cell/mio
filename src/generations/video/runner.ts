@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { createLogger, type LogContext } from '@mio/foundation/logging';
 import { epochMs, monotonicMs } from '@mio/foundation/time';
+import { GenerationError } from '../errors.ts';
 import { MaterialError } from '../../materials/contracts.ts';
 import { isProviderDispatchPolicyError } from '../../providers/contracts.ts';
 import type {
@@ -397,14 +398,26 @@ export function createVideoRunner(
           undefined,
           error.publicMessage,
         );
-      else
+      else if (isProviderDispatchPolicyError(error))
+        await store.terminal(row, 'rejected', error.code);
+      else {
+        let publicMessage: string | undefined;
+        if (error instanceof GenerationError && error.code === 'VIDEO_INPUT_INVALID')
+          publicMessage = error.publicMessage;
+        else if (
+          (error instanceof Error && error.message === 'VIDEO_INPUT_UNAVAILABLE') ||
+          (error instanceof GenerationError &&
+            (error.code === 'VIDEO_INPUT_CHANGED' || error.code === 'ASSET_NOT_FOUND'))
+        )
+          publicMessage = '参考素材不可用，请重新选择或上传素材后重试';
         await store.terminal(
           row,
           'rejected',
-          isProviderDispatchPolicyError(error)
-            ? error.code
-            : 'VIDEO_INPUT_OR_CREDENTIAL_UNAVAILABLE',
+          'VIDEO_INPUT_OR_CREDENTIAL_UNAVAILABLE',
+          undefined,
+          publicMessage,
         );
+      }
       return;
     }
     if (stop.aborted) {

@@ -74,7 +74,14 @@ export class DramaTaskRunner {
         .catch(dramaPromptFailure);
       if (result.state === 'pending') return this.store.requeueUnstarted(client, task);
       if (result.state !== 'succeeded')
-        return this.subjects.settle(client, task, result.state, null, result.error);
+        return this.subjects.settle(
+          client,
+          task,
+          result.state,
+          null,
+          result.error,
+          result.errorMessage,
+        );
       return this.subjects.settle(client, task, 'succeeded', result.output, null);
     }
     if (task.action === 'episode_script_generate') {
@@ -84,7 +91,14 @@ export class DramaTaskRunner {
       if (result.state === 'pending') return this.store.requeueUnstarted(client, task);
       return result.state === 'succeeded'
         ? this.store.settleEpisodeScript(client, task, 'succeeded', result.text, null)
-        : this.store.settleEpisodeScript(client, task, result.state, null, result.error);
+        : this.store.settleEpisodeScript(
+            client,
+            task,
+            result.state,
+            null,
+            result.error,
+            result.errorMessage,
+          );
     }
     const result = await executeScriptTask(
       task,
@@ -94,7 +108,7 @@ export class DramaTaskRunner {
     ).catch(dramaPromptFailure);
     if (result.state === 'pending') return this.store.requeueUnstarted(client, task);
     if (result.state !== 'succeeded')
-      return this.store.settle(client, task, result.state, null, result.error);
+      return this.store.settle(client, task, result.state, null, result.error, result.errorMessage);
     if (task.action !== 'episode_regenerate' && !structureFitsBudget(result.output))
       return this.store.settle(client, task, 'failed', null, 'STRUCTURE_OUTPUT_TOO_LARGE');
     return this.store.settle(client, task, 'succeeded', result.output, null);

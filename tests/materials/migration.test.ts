@@ -83,6 +83,12 @@ it('previews without writes, migrates explicitly and idempotently without modify
     'mio_material_references',
     'mio_materials',
   ]);
+  for (const table of ['mio_material_operations', 'mio_materials']) {
+    await pool.query(`ALTER TABLE ${table} DROP COLUMN error_message`);
+    await expect(checkMaterialSchema(pool)).rejects.toMatchObject({ code: '42703' });
+    await pool.query(materialSchemaSQL);
+    await checkMaterialSchema(pool);
+  }
   await pool.query('ALTER TABLE mio_material_auth_sessions DROP COLUMN error_message');
   await expect(checkMaterialAuthSchema(pool)).rejects.toMatchObject({ code: '42703' });
   const upgraded = migrate(db.url, true);

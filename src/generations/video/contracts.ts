@@ -210,12 +210,12 @@ function exactFields(value: Record<string, unknown>, fields: ReadonlySet<string>
   if (Object.keys(value).some((key) => !fields.has(key))) invalid();
 }
 
-function text(value: unknown, maxBytes: number): value is string {
+function text(value: unknown, maxBytes?: number): value is string {
   return (
     typeof value === 'string' &&
     value.isWellFormed() &&
     !value.includes('\0') &&
-    Buffer.byteLength(value, 'utf8') <= maxBytes
+    (maxBytes === undefined || Buffer.byteLength(value, 'utf8') <= maxBytes)
   );
 }
 
@@ -242,7 +242,7 @@ export function decodeVideoPrompt(
   value: unknown,
   source: 'submit' | 'display' | 'reserved' = 'submit',
 ): string {
-  if (typeof value !== 'string' || !value.isWellFormed() || value.includes('\0')) return invalid();
+  if (!text(value)) return invalid();
   const preserveDisplay = source === 'display';
   const prompt = preserveDisplay ? value : value.trim();
   if (!preserveDisplay && !prompt)
@@ -266,15 +266,23 @@ function decodeParameters(
   if (!VIDEO_MODES.includes(value.mode as VideoMode)) return invalid();
   const prompt = decodeVideoPrompt(value.prompt);
   const mode = value.mode as VideoMode;
-  if (value.ratio !== undefined && (!text(value.ratio, 16) || !value.ratio)) return invalid();
-  if (value.resolution !== undefined && (!text(value.resolution, 24) || !value.resolution))
-    return invalid();
+  if (value.ratio !== undefined) {
+    if (!text(value.ratio)) return invalid();
+    if (!value.ratio || Buffer.byteLength(value.ratio) > 16) return invalid('请选择有效的视频比例');
+  }
+  if (value.resolution !== undefined) {
+    if (!text(value.resolution)) return invalid();
+    if (!value.resolution || Buffer.byteLength(value.resolution) > 24)
+      return invalid('请选择有效的视频分辨率');
+  }
   if (
     value.durationSeconds !== undefined &&
     value.durationSeconds !== -1 &&
     !boundedDuration(value.durationSeconds)
   )
-    return invalid();
+    return invalid(
+      value.durationSeconds === 0 ? '请设置大于 0 秒的视频时长或选择自动时长' : undefined,
+    );
   if (value.generateAudio !== undefined && typeof value.generateAudio !== 'boolean')
     return invalid();
   if (value.watermark !== undefined && typeof value.watermark !== 'boolean') return invalid();
@@ -335,7 +343,8 @@ function decodeParameters(
   const decodedSubjects = subjects?.map((entry) => {
     if (!isPlainObject(entry)) return invalid();
     exactFields(entry, SUBJECT_FIELDS);
-    if (!text(entry.name, 128) || !entry.name.trim()) return invalid();
+    if (!text(entry.name, 128)) return invalid();
+    if (!entry.name.trim()) return invalid('请填写参考主体名称');
     if (!Array.isArray(entry.images)) return invalid();
     if (!entry.images.length) return invalid('每个参考主体至少需要 1 张参考图');
     if (entry.images.length > VIDEO_MAX_INPUT_ITEMS)
@@ -394,9 +403,9 @@ function decodeParameters(
     (certified?.length ?? 0) +
     (decodedSubjects?.reduce((total, subject) => total + subject.images.length, 0) ?? 0) +
     (decodedSegments?.length ?? 0);
-  if (hasShots && (!value.multiShot || !['text_to_video', 'first_frame'].includes(mode)))
-    return invalid();
-  if (value.multiShot && !['text_to_video', 'first_frame'].includes(mode)) return invalid();
+  if (value.multiShot && !['text_to_video', 'first_frame'].includes(mode))
+    return invalid('多镜头仅支持文生视频或首帧生视频，请切换模式或关闭多镜头');
+  if (hasShots && !value.multiShot) return invalid();
   if (hasSegments && mode !== 'multiframe') return invalid();
   if (totalInputs > VIDEO_MAX_INPUT_ITEMS) return tooManyInputs(totalInputs);
 

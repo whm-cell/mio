@@ -1475,6 +1475,7 @@ it('rejects a changed sample after a completed inspection and keeps the supplier
   resume.resolve();
   expect(await f.settled(job.jobId, 'failed')).toMatchObject({
     errorCode: 'AUDIO_SAMPLE_CHANGED',
+    errorMessage: '录音样本已变更，请重新上传并确认样本',
     recordId: null,
   });
   expect(f.submit).not.toHaveBeenCalled();
@@ -1924,7 +1925,17 @@ it('distinguishes text, parameter and protocol errors at the authenticated audio
     ],
     [{ text: true }, 'AUDIO_TEXT_INVALID'],
     [{ text: '\ud800' }, 'AUDIO_TEXT_INVALID'],
-    [{ parameters: { speed: '3' } }, 'AUDIO_PARAMETERS_INVALID'],
+    [{ parameters: { speed: '3' } }, 'AUDIO_PARAMETERS_INVALID', '语速需要填写有效数字'],
+    [
+      { parameters: { voiceModify: {} } },
+      'AUDIO_PARAMETERS_INVALID',
+      '请至少设置一项音色调节参数或关闭音色调节',
+    ],
+    [
+      { parameters: { voiceModify: { soundEffects: 3 } } },
+      'AUDIO_PARAMETERS_INVALID',
+      '请重新选择音效',
+    ],
     [{ parameters: { format: 1 } }, 'AUDIO_FORMAT_INVALID'],
     [{ parameters: { voiceModify: { unknown: 1 } } }, 'AUDIO_PARAMETERS_INVALID'],
     [{ parameters: { unknown: true } }, 'BODY_INVALID'],
@@ -1970,20 +1981,45 @@ it('rejects unversioned clone text, metadata bounds and spoofed or oversized sam
       message: '音色名称共 101 字，超出当前模型 100 字上限，请精简后重试',
     },
   });
-  for (const [patch, code] of [
-    [{ scriptId: 'S11' }, 'AUDIO_CLONE_SCRIPT_INVALID'],
-    [{ scriptVersion: 'recording_zh_v2' }, 'AUDIO_CLONE_SCRIPT_INVALID'],
+  for (const [patch, code, message] of [
+    [
+      { sampleAuthorization: false },
+      'AUDIO_SAMPLE_AUTHORIZATION_REQUIRED',
+      '请确认已获得录音样本的使用授权',
+    ],
+    [
+      { scriptId: 'S11' },
+      'AUDIO_CLONE_SCRIPT_INVALID',
+      '录音脚本或版本无效，请刷新后重新选择录音脚本',
+    ],
+    [
+      { sampleAuthorization: 'true' },
+      'AUDIO_SAMPLE_AUTHORIZATION_REQUIRED',
+      'AUDIO_SAMPLE_AUTHORIZATION_REQUIRED',
+    ],
+    [{ scriptVersion: 2 }, 'AUDIO_CLONE_SCRIPT_INVALID', 'AUDIO_CLONE_SCRIPT_INVALID'],
+    [
+      { scriptVersion: 'recording_zh_v2' },
+      'AUDIO_CLONE_SCRIPT_INVALID',
+      '录音脚本或版本无效，请刷新后重新选择录音脚本',
+    ],
     [{ previewTextVersion: 'voice_preview_zh_v2' }, 'AUDIO_CLONE_SCRIPT_INVALID'],
-    [{ tags: Array.from({ length: 9 }, (_, index) => '标签' + index) }, 'AUDIO_CLONE_TAGS_INVALID'],
-    [{ tags: ['😀'.repeat(13)] }, 'AUDIO_CLONE_TAGS_INVALID'],
+    [
+      { tags: Array.from({ length: 9 }, (_, index) => '标签' + index) },
+      'AUDIO_CLONE_TAGS_INVALID',
+      '自定义音色标签不能超过 8 个',
+    ],
+    [{ tags: ['😀'.repeat(13)] }, 'AUDIO_CLONE_TAGS_INVALID', '每个音色标签不能超过 12 字'],
     [{ tags: [' '] }, 'AUDIO_CLONE_TAGS_INVALID'],
-    [{ notes: '😀'.repeat(201) }, 'AUDIO_CLONE_NOTES_INVALID'],
+    [{ notes: '😀'.repeat(201) }, 'AUDIO_CLONE_NOTES_INVALID', '音色备注不能超过 200 字'],
     [{ recordingText: '替换正文' }, 'BODY_INVALID'],
     [{ auditionText: '替换试听' }, 'BODY_INVALID'],
   ] as const) {
     const rejected = await call('/voices/clone', 'POST', { ...request, ...patch });
     expect(rejected.status).toBe(400);
-    expect(await rejected.json()).toMatchObject({ error: { code } });
+    expect(await rejected.json()).toMatchObject({
+      error: { code, ...(message ? { message } : {}) },
+    });
   }
   expect(f.inspect).not.toHaveBeenCalled();
   const directory = await mkdtemp(join(tmpdir(), 'mio-workbench-clone-sample-'));
@@ -2269,7 +2305,9 @@ it('checks existing clone receipts before refusing over-capacity admission witho
 it('keeps failure metadata and exposes a non-generating failed clone after a provider rejection', async () => {
   const f = await fixture();
   const { call, cloneInput } = await workbenchHttp(f);
-  f.submit.mockRejectedValueOnce(new AudioError(503, 'AUDIO_UPSTREAM_REJECTED'));
+  f.submit.mockRejectedValueOnce(
+    new AudioError(503, 'AUDIO_UPSTREAM_REJECTED', undefined, { publicMessage: '请更换录音样本' }),
+  );
   const response = await call('/voices/clone', 'POST', cloneInput(await f.sample()));
   expect(response.status).toBe(202);
   const accepted = await response.json();
@@ -2281,7 +2319,10 @@ it('keeps failure metadata and exposes a non-generating failed clone after a pro
     tags: ['影视配音', '配音练习'],
     notes: '授权样本',
     errorCode: 'AUDIO_UPSTREAM_REJECTED',
+    errorMessage: '请更换录音样本',
   };
+  const tool = await f.jobs.listVoices(f.actor, new URLSearchParams('source=voice_cloning'));
+  expect(tool.items[0]).not.toHaveProperty('errorMessage');
   expect(await (await call('/voices/' + accepted.voiceRef)).json()).toMatchObject(expected);
   expect(await (await call('/voices?source=voice_cloning')).json()).toMatchObject({
     items: [expected],

@@ -115,6 +115,7 @@ CREATE TABLE IF NOT EXISTS mio_drama_tasks (
   FOREIGN KEY(owner_id,project_id) REFERENCES mio_drama_projects(owner_id,id) ON DELETE CASCADE
 );
 ALTER TABLE mio_drama_tasks ADD COLUMN IF NOT EXISTS script_progress jsonb;
+ALTER TABLE mio_drama_tasks ADD COLUMN IF NOT EXISTS error_message text;
 ALTER TABLE mio_drama_tasks ALTER COLUMN model_ref DROP NOT NULL,
   ADD COLUMN IF NOT EXISTS scene_key text;
 DO $$ BEGIN
@@ -169,7 +170,7 @@ export async function checkDramaSchema(database: Pick<Pool, 'query'>): Promise<v
     'SELECT id,project_id,owner_id,revision,source,text,stage,structure,dialogue_settings,restored_from,created_at FROM mio_drama_script_revisions LIMIT 0',
   );
   await database.query(
-    'SELECT id,owner_id,project_id,request_id,base_revision,action,item_id,state,model_ref,scene_key,template_version,snapshot,credential_snapshot,input,output,observations,script_progress,error_code,settled_revision,created_at FROM mio_drama_tasks LIMIT 0',
+    'SELECT id,owner_id,project_id,request_id,base_revision,action,item_id,state,model_ref,scene_key,template_version,snapshot,credential_snapshot,input,output,observations,script_progress,error_code,error_message,settled_revision,created_at FROM mio_drama_tasks LIMIT 0',
   );
   const taskRoute = await database.query(`SELECT 1 FROM pg_constraint c
     WHERE c.conrelid='mio_drama_tasks'::regclass AND c.conname='mio_drama_tasks_route_target_check'

@@ -33,11 +33,18 @@ export function cloneMetadata(body: Record<string, unknown>): CloneMetadata {
   const { scriptId, scriptVersion, previewTextVersion, tags, notes } = body;
   if (
     typeof scriptId !== 'string' ||
+    typeof scriptVersion !== 'string' ||
+    typeof previewTextVersion !== 'string'
+  )
+    throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_CLONE_SCRIPT_INVALID');
+  if (
     !Object.hasOwn(RECORDING_SCRIPTS, scriptId) ||
     scriptVersion !== RECORDING_SCRIPT_VERSION ||
     previewTextVersion !== VOICE_PREVIEW_VERSION
   )
-    throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_CLONE_SCRIPT_INVALID');
+    throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_CLONE_SCRIPT_INVALID', undefined, {
+      publicMessage: '录音脚本或版本无效，请刷新后重新选择录音脚本',
+    });
   if (!Array.isArray(tags))
     throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_CLONE_TAGS_INVALID');
   const labels = new Set<string>();
@@ -46,21 +53,29 @@ export function cloneMetadata(body: Record<string, unknown>): CloneMetadata {
     if (typeof tag !== 'string' || !tag.isWellFormed() || /[\x00-\x1f\x7f]/.test(tag))
       throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_CLONE_TAGS_INVALID');
     const label = tag.trim();
-    if (!label || [...label].length > 12)
-      throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_CLONE_TAGS_INVALID');
+    if (!label) throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_CLONE_TAGS_INVALID');
+    if ([...label].length > 12)
+      throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_CLONE_TAGS_INVALID', undefined, {
+        publicMessage: '每个音色标签不能超过 12 字',
+      });
     if (labels.has(label)) continue;
     if (!presetTags.has(label) && ++custom > 8)
-      throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_CLONE_TAGS_INVALID');
+      throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_CLONE_TAGS_INVALID', undefined, {
+        publicMessage: '自定义音色标签不能超过 8 个',
+      });
     labels.add(label);
   }
   if (
     notes !== undefined &&
     (typeof notes !== 'string' ||
       !notes.isWellFormed() ||
-      [...notes].length > 200 ||
       /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(notes))
   )
     throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_CLONE_NOTES_INVALID');
+  if (notes !== undefined && [...notes].length > 200)
+    throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_CLONE_NOTES_INVALID', undefined, {
+      publicMessage: '音色备注不能超过 200 字',
+    });
   return {
     scriptId: scriptId as CloneMetadata['scriptId'],
     scriptVersion,

@@ -151,8 +151,21 @@ function routeSnapshot(snapshot: VideoAdmissionSnapshot): Record<string, unknown
   return Object.fromEntries(Object.entries(snapshot).filter(([key]) => allowed.has(key)));
 }
 
-function videoUnavailable(): GenerationError {
-  return new GenerationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VIDEO_UNAVAILABLE');
+const unavailableMessages = new Map([
+  ['MODEL_DISABLED', '当前视频模型已停用，请启用或更换模型'],
+  ['MODEL_ROUTE_DISABLED', '当前视频模型的生成通道已停用，请更换模型'],
+  ['ROUTE_NOT_CONFIGURED', '当前视频模型尚未配置生成通道，请更换模型'],
+  ['ADAPTER_PENDING', '当前视频模型尚未完成适配，请更换模型'],
+]);
+
+function videoUnavailable(reason?: string | null): GenerationError {
+  const publicMessage = reason ? unavailableMessages.get(reason) : undefined;
+  return new GenerationError(
+    HTTP_STATUS.SERVICE_UNAVAILABLE,
+    'VIDEO_UNAVAILABLE',
+    undefined,
+    publicMessage ? { publicMessage } : undefined,
+  );
 }
 
 function requireVideoModelEligibility(
@@ -175,9 +188,11 @@ function requireVideoMode(
   admission: Awaited<ReturnType<ProviderService['videoAdmission']>>,
   mode: VideoMode,
 ): void {
-  if (!admission.available) throw videoUnavailable();
+  if (!admission.available) throw videoUnavailable(admission.unavailableReason);
   if (!admission.supportedModes.includes(mode))
-    throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_MODE_UNSUPPORTED');
+    throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_MODE_UNSUPPORTED', undefined, {
+      publicMessage: '当前视频模型不支持所选生成模式，请切换模式或模型',
+    });
 }
 
 /** Exposes video capability, durable job reads, and admission through the wired executor. */

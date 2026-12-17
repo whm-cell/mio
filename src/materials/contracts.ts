@@ -64,6 +64,7 @@ export interface MaterialRow {
   last_synced_at: Date | null;
   next_query_at: Date | null;
   error_code: string | null;
+  error_message: string | null;
   revision: number;
   created_at: Date;
   updated_at: Date;
@@ -94,6 +95,7 @@ export interface OperationRow {
   next_query_at: Date | null;
   result_local_id: string | null;
   error_code: string | null;
+  error_message: string | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -120,6 +122,7 @@ export interface MaterialView {
   revision: number;
   lastSyncedAt: string | null;
   errorCode: string | null;
+  errorMessage: string | null;
   pollAfterMs: number;
 }
 export interface OperationView {
@@ -128,6 +131,7 @@ export interface OperationView {
   state: OperationRow['state'];
   resultLocalId: string | null;
   errorCode: string | null;
+  errorMessage: string | null;
   pollAfterMs: number;
 }
 export type MaterialSourceSnapshot = {
@@ -226,6 +230,7 @@ export function materialView(row: Omit<MaterialRow, 'raw_snapshot'>): MaterialVi
     revision: row.revision,
     lastSyncedAt: row.last_synced_at?.toISOString() ?? null,
     errorCode,
+    errorMessage: row.error_message ?? null,
     pollAfterMs: state === 'processing' ? 4000 : 0,
   };
 }
@@ -236,6 +241,7 @@ export function operationView(row: OperationRow): OperationView {
     state: row.state,
     resultLocalId: row.result_local_id,
     errorCode: row.error_code,
+    errorMessage: row.error_message ?? null,
     pollAfterMs: ['creating', 'deleting'].includes(row.state) ? 3000 : 0,
   };
 }

@@ -245,12 +245,17 @@ it('settles a synchronous video rejection once and keeps the source asset and CO
   const asset = await f.asset(videoPrefix('mp4'), f.actor.userId, 'ready', 'video/mp4');
   f.override(async (action) =>
     action === 'CreateAsset'
-      ? envelope(action, {}, 400, 'InvalidParameter.DurationTooShort')
+      ? envelope(action, {}, 400, 'InvalidParameter.DurationTooShort', '视频时长不足')
       : undefined,
   );
   const requestId = randomUUID();
   const result = await f.service.register(f.actor, group.groupId, requestId, asset.id);
-  expect(result).toMatchObject({ operation: { state: 'failed', errorCode: 'UPSTREAM_REJECTED' } });
+  expect(result).toMatchObject({
+    operation: { state: 'failed', errorCode: 'UPSTREAM_REJECTED', errorMessage: '视频时长不足' },
+  });
+  expect(await f.service.materials(f.actor, group.groupId, 10)).toMatchObject({
+    items: [{ state: 'failed', errorMessage: '视频时长不足' }],
+  });
   await expect(f.service.register(f.actor, group.groupId, requestId, asset.id)).resolves.toEqual(
     result,
   );

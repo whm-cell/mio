@@ -1058,6 +1058,7 @@ it('propagates an observation exception even when another episode already failed
     output: null,
     observations: [],
     errorCode: null,
+    errorMessage: null,
     settledRevision: null,
     action: 'script_resplit',
     input: {
@@ -2893,6 +2894,53 @@ it.each([true, false])(
     } else expect(data.items.map((item) => item.text).join('')).toBe(source);
   },
 );
+
+it('preserves an episode refusal without persisting private response fields and clears it on recovery', async () => {
+  const p = await project();
+  const errorMessage = '请调整剧本内容后重试';
+  f.respond(JSON.stringify(scriptBlueprint));
+  f.respond(emptyCharacterAudit);
+  f.respond(JSON.stringify(episodeOutlines(1)));
+  f.modelResponses.push(() =>
+    Response.json(
+      {
+        error: { message: errorMessage },
+        thought: 'private-diagnostic',
+      },
+      { status: 400 },
+    ),
+  );
+  const accepted = await json<TaskRow>(
+    await call(base(p.id) + '/script/confirm', {
+      requestId: randomUUID(),
+      baseRevision: 2,
+      modelRef: chat.modelRef,
+      episodeCount: 1,
+    }),
+    202,
+  );
+  const failed = await task(p.id, accepted.id);
+  expect(failed).toMatchObject({
+    state: 'failed',
+    errorCode: 'SCRIPT_DAG_EPISODES_INCOMPLETE',
+    errorMessage,
+  });
+  expect(JSON.stringify(failed)).not.toContain('private-diagnostic');
+  f.respond(JSON.stringify(episodeDraft(1)));
+  const recovery = await json<TaskRow>(
+    await call(base(p.id) + '/tasks/' + accepted.id + '/episode-recovery', {
+      requestId: randomUUID(),
+      baseRevision: 2,
+    }),
+    202,
+  );
+  expect(recovery).toMatchObject({ state: 'pending', errorCode: null, errorMessage: null });
+  expect(await task(p.id, accepted.id)).toMatchObject({
+    state: 'succeeded',
+    errorCode: null,
+    errorMessage: null,
+  });
+});
 
 it('resumes known failed and unstarted episodes on the original task after restart', async () => {
   const p = await project();

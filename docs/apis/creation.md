@@ -13,7 +13,7 @@
 - `input` 为准入时生效的公开参数。输入参考按原顺序放入 `input.references`，每项携带 `assetId` 或 `materialId`，按实际媒体保留 `mediaType` 和 `role`。主体参考保留主体名称 `name`。首尾帧的角色分别为 `first_frame` 和 `last_frame`。读取时同批签出可用的 `thumbnailUrl`，图片缺少缩略图时使用原图，视频使用封面。重新编辑时可按 [turnId 重签](assets.md#post-apiv1assetsresolve)。
 - `cards` 按 `index` 从 0 排到 `expectedCount - 1`。槽位数以轮次受理时的记录为准，图片使用准入张数，配音与视频各为 1。卡片基础字段为 `{id,index,type,status}`，`id` 由轮次 ID 和索引组成，`type` 与 `mediaType` 同为 `image`、`video` 或 `audio`。
 - 同一账号、生产方、任务和输出索引的活动历史返回 `status="ready"`、`historyId`、`assetId`、`previewUrl`、`originalUrl`，按媒体和已有元数据补充 `posterUrl`、`thumbnailUrl`、`videoUrl`、`audioUrl`、`width`、`height`、`durationSeconds`。回收或彻底删除时只保留基础字段，`status="deleted"`。恢复后原槽位重新可见。
-- 没有历史的槽位按底层结果返回 `errorCode` 和 `recoverable`。轮次为 `partial` 时，未产出历史的槽位标为 `failed`。配音任务已就绪但历史尚未写入时，轮次和卡片均为 `materializing`，资产事件投递前仍计入在途。其余空槽沿用任务状态。查询、重放和刷新均不派发生成。
+- 没有历史的槽位按底层结果返回 `errorCode` 和 `recoverable`。任务确定失败且有公开原因时，失败卡片附带 `errorMessage`。处理中、结果未知和部分成功的空槽均不带任务说明。轮次为 `partial` 时，未产出历史的槽位标为 `failed`。配音任务已就绪但历史尚未写入时，轮次和卡片均为 `materializing`，资产事件投递前仍计入在途。其余空槽沿用任务状态。查询、重放和刷新均不派发生成。
 
 ## GET /api/v1/creation/sessions
 

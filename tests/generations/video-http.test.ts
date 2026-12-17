@@ -858,6 +858,10 @@ it('returns only the existing code for malformed and reserved video fields', asy
       { references: [{ assetId: randomUUID(), role: 'unknown' }] },
       { audioType: 'voice' },
       { multiShot: false },
+      { ratio: 1 },
+      { resolution: 'x\0y' },
+      { durationSeconds: '0' },
+      { shots: [{ prompt: 'shot', durationSeconds: 0 }] },
       { shots: [] },
       { multiframeSegments: [] },
       { shots: [{ prompt: '', durationSeconds: 1 }] },
@@ -1522,6 +1526,33 @@ describe('video admission cancellation', () => {
 });
 
 describe('video admission replay', () => {
+  it('explains specific model unavailability only after matching capability versions', async () => {
+    const f = await assetHttpFixture();
+    try {
+      const admission = await f.videoAdmission.getMockImplementation()!();
+      for (const [unavailableReason, message] of [
+        ['MODEL_DISABLED', '当前视频模型已停用，请启用或更换模型'],
+        ['MODEL_ROUTE_DISABLED', '当前视频模型的生成通道已停用，请更换模型'],
+        ['ROUTE_NOT_CONFIGURED', '当前视频模型尚未配置生成通道，请更换模型'],
+        ['ADAPTER_PENDING', '当前视频模型尚未完成适配，请更换模型'],
+        ['INTERNAL_UNKNOWN', 'VIDEO_UNAVAILABLE'],
+      ] as const) {
+        f.videoAdmission.mockImplementationOnce(async () => ({
+          ...admission,
+          available: false,
+          unavailableReason,
+        }));
+        const response = await f.postRequest(f.request([]));
+        expect(response.status).toBe(503);
+        expect(await response.json()).toMatchObject({
+          error: { code: 'VIDEO_UNAVAILABLE', message },
+        });
+      }
+      expect(f.upstream).not.toHaveBeenCalled();
+    } finally {
+      await f.close();
+    }
+  });
   it('reads current owner state once at HTTP admission and refreshes it after dispatch reference checks', async () => {
     const f = await assetHttpFixture({ providerModelIds: ['vega-1.5-pro'] });
     const { expectReads: expectStateReads, restore } = observeOwnerStateReads(actor.userId);
@@ -1549,7 +1580,10 @@ describe('video admission replay', () => {
       const modeRejected = await f.postRequest(unsupported);
       expect(modeRejected.status).toBe(400);
       expect(await modeRejected.json()).toMatchObject({
-        error: { code: 'VIDEO_MODE_UNSUPPORTED' },
+        error: {
+          code: 'VIDEO_MODE_UNSUPPORTED',
+          message: '当前视频模型不支持所选生成模式，请切换模式或模型',
+        },
       });
       expectStateReads(1);
 
@@ -2264,7 +2298,7 @@ it('blocks video discovery and HTTP admission for previously accepted invalid ro
       expect.soft(await rejected.json()).toEqual({
         error: {
           code: 'VIDEO_UNAVAILABLE',
-          message: 'VIDEO_UNAVAILABLE',
+          message: '当前视频模型尚未配置生成通道，请更换模型',
           requestId: expect.stringMatching(
             /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
           ),

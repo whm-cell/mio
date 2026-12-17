@@ -140,8 +140,13 @@ export class CanvasError extends HttpError<
   | 'CANVAS_STORAGE_UNAVAILABLE'
 > {}
 
-export function invalidBody(): never {
-  throw new CanvasError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
+export function invalidBody(publicMessage?: string): never {
+  throw new CanvasError(
+    HTTP_STATUS.BAD_REQUEST,
+    'BODY_INVALID',
+    undefined,
+    publicMessage ? { publicMessage } : undefined,
+  );
 }
 
 /** A public clone grants private playback and saved positions. Native media inputs still need ownership. */

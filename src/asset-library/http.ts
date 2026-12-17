@@ -1,12 +1,11 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { AssetPrincipal } from '../assets/contracts.ts';
 import { readJsonBody, RequestBodyError } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
-import { PersonalLibraryError } from '../personal-library/contracts.ts';
 import { parseDownloadManifest, parseDownloadResolve } from './download-http.ts';
-import { AssetLibraryError } from './contracts.ts';
 import type {
   HistoryClear,
   HistoryCursor,
@@ -217,8 +216,8 @@ export function createAssetLibraryHandler(
   const allowed = new Set(origins);
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const requestId = startHttpResponse(response);
-    const fail = (status: number, code: string) =>
-      writeApiError(response, status, { code, message: code, requestId }, 'application/json');
+    const fail = (status: number, code: string, message = code) =>
+      writeApiError(response, status, { code, message, requestId }, 'application/json');
     try {
       const origin = request.headers.origin;
       if (origin !== undefined && !allowed.has(origin))
@@ -274,12 +273,10 @@ export function createAssetLibraryHandler(
       response.end(JSON.stringify(result));
     } catch (error) {
       if (error instanceof QueryError) return fail(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
-      if (
-        error instanceof RequestBodyError ||
-        error instanceof AssetLibraryError ||
-        error instanceof PersonalLibraryError
-      )
-        return fail(error.status, error.code);
+      if (error instanceof HttpError) {
+        const { code, message } = error.toPublicError();
+        return fail(error.status, code, message);
+      }
       return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
     }
   };

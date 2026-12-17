@@ -768,6 +768,7 @@ it.each([0, 1])(
       output: null,
       observations: [],
       errorCode: null,
+      errorMessage: null,
       settledRevision: null,
       action: 'subject_extract',
       credential: {
@@ -3846,14 +3847,21 @@ it('checks subject and batch image routes before admitting new work, leaving ref
     const input = { requestId: randomUUID(), baseRevision: p.revision, modelRef };
     const admitted = await json<Task>(await call(batch, input), 202);
     const settled = await task(p.id, admitted.id);
+    const errorMessage = '参考图片数量（2 张）超出当前模型上限（最多 1 张）';
+    expect(settled).toMatchObject({
+      state: 'failed',
+      errorCode: 'SUBJECT_IMAGE_FAILED',
+      errorMessage,
+    });
     expect(settled.output).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           subjectId: bad.id,
+          errorMessage,
           status: 'failed',
           errorCode: 'IMAGE_OPERATION_UNSUPPORTED',
         }),
-        expect.objectContaining({ subjectId: good.id, status: 'succeeded' }),
+        expect.objectContaining({ subjectId: good.id, status: 'succeeded', errorMessage: null }),
       ]),
     );
     expect(f.imageTransport).toHaveBeenCalledTimes(before + 1);

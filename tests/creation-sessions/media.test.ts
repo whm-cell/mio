@@ -10,6 +10,23 @@ import { creationFixture } from './fixture.ts';
 const history = '/api/v1/asset-history';
 const bin = '/api/v1/recycle-bin';
 
+it('projects a confirmed image rejection on every failed card without resubmission', async () => {
+  const f = await creationFixture();
+  f.transport.mockResolvedValueOnce(
+    Response.json({ error: { message: '请减少参考图数量' } }, { status: 400 }),
+  );
+  const body = { requestId: randomUUID(), kind: 'image.generate', input: f.imageInput };
+  const { turn } = await (await f.call('/turns', body)).json();
+  const failed = await f.settled(turn.id, 'failed');
+  expect(failed.cards[0]).toMatchObject({
+    status: 'failed',
+    errorCode: 'IMAGE_REJECTED',
+    errorMessage: '请减少参考图数量',
+  });
+  expect(await (await f.call('/turns', body)).json()).toMatchObject({ turn: failed });
+  expect(f.transport).toHaveBeenCalledTimes(1);
+});
+
 it('reads the image state and sparse histories on the same side of completion', async () => {
   const f = await creationFixture();
   const release = Promise.withResolvers<void>();
@@ -383,6 +400,7 @@ it('keeps scene intent in camelCase and never resubmits an unknown upstream outc
   const { turn: expanded } = await accepted.json();
   expect(expanded.input).toMatchObject(outpaint.input);
   const unknown = await f.settled(expanded.id, 'unknown');
+  expect(unknown.cards[0]).not.toHaveProperty('errorMessage');
   expect(unknown.cards).toMatchObject([
     { status: 'unknown', errorCode: 'IMAGE_SUBMISSION_UNKNOWN' },
   ]);
@@ -444,12 +462,14 @@ it('projects recoverability and failure codes from the actual video task without
   });
   expect(JSON.stringify(watched)).not.toContain('private.invalid');
   await f.pool.query(
-    "UPDATE mio_video_jobs SET state='rejected',error_code='VIDEO_ACCESS_REJECTED' WHERE id=$1",
+    "UPDATE mio_video_jobs SET state='rejected',error_code='VIDEO_ACCESS_REJECTED',error_message='无权使用当前模型' WHERE id=$1",
     [turn.taskId],
   );
   expect(await (await f.call('/turns/' + turn.id)).json()).toMatchObject({
     state: 'failed',
-    cards: [{ status: 'failed', errorCode: 'VIDEO_ACCESS_REJECTED' }],
+    cards: [
+      { status: 'failed', errorCode: 'VIDEO_ACCESS_REJECTED', errorMessage: '无权使用当前模型' },
+    ],
   });
 });
 

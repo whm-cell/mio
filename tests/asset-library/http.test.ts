@@ -1,7 +1,32 @@
 import { randomUUID } from 'node:crypto';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import { AssetLibraryError } from '../../src/asset-library/contracts.ts';
 import { libraryFixture } from './fixture.ts';
 import { replaceBusinessAssetReference } from '../../src/asset-library/references.ts';
+
+it('serializes only explicit public diagnostics for owner requests', async () => {
+  const f = await libraryFixture();
+  const history = vi.spyOn(f.service, 'history');
+  for (const publicMessage of ['导入文件超过 16 MiB', undefined]) {
+    history.mockRejectedValueOnce(
+      new AssetLibraryError(
+        413,
+        'IMPORT_TOO_LARGE',
+        'internal diagnostic',
+        publicMessage ? { publicMessage } : undefined,
+      ),
+    );
+    const response = await f.call('/api/v1/asset-history');
+    expect(response.status).toBe(413);
+    expect(await response.json()).toEqual({
+      error: {
+        code: 'IMPORT_TOO_LARGE',
+        message: publicMessage ?? 'IMPORT_TOO_LARGE',
+        requestId: expect.any(String),
+      },
+    });
+  }
+});
 
 it('parses HTTP input exactly once: unknown filters, malformed/bound cursors, duplicate IDs and extra fields fail', async () => {
   const f = await libraryFixture();

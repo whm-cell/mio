@@ -26,7 +26,12 @@ const shotImageConcurrency = 5;
 const observationBatchSize = 50;
 const imageActions = shotMediaActions.filter((action) => action !== 'shot_audio');
 type ObservationPosition = { id: string; createdAt: string };
-const waiting: MediaDispatch = { jobId: null, status: 'pending', errorCode: null };
+const waiting: MediaDispatch = {
+  jobId: null,
+  status: 'pending',
+  errorCode: null,
+  errorMessage: null,
+};
 const terminalImages = new Set([
   'completed',
   'partial',
@@ -49,6 +54,7 @@ function initialize(task: ShotMediaTaskRow): ShotMediaResult[] {
           shotId: target.shotId,
           status: 'pending',
           errorCode: null,
+          errorMessage: null,
           lines: target.lines.map(({ dialogueIndex }) => ({
             ...waiting,
             dialogueIndex,
@@ -256,6 +262,7 @@ export class ShotMediaRunner {
       progress = await this.results.start(client, task, progress, index, {
         ...result,
         status: 'processing',
+        errorMessage: null,
       });
       if (progress[index]!.status === 'conflicted') return progress;
     }
@@ -281,6 +288,7 @@ export class ShotMediaRunner {
         ...result,
         status: found.status,
         errorCode: found.errorCode,
+        errorMessage: found.errorMessage,
       });
     }
     const job = found.job;
@@ -293,12 +301,19 @@ export class ShotMediaRunner {
         : job.status === 'completed'
           ? 'succeeded'
           : 'failed';
-    const next: ShotImageResult = { ...result, jobId: job.jobId, status, errorCode: job.errorCode };
+    const next: ShotImageResult = {
+      ...result,
+      jobId: job.jobId,
+      status,
+      errorCode: job.errorCode,
+      errorMessage: status === 'failed' ? (job.errorMessage ?? null) : null,
+    };
     if (!settled) {
       if (
         next.status === result.status &&
         next.jobId === result.jobId &&
-        next.errorCode === result.errorCode
+        next.errorCode === result.errorCode &&
+        next.errorMessage === (result.errorMessage ?? null)
       )
         return progress;
       return this.results.save(
@@ -319,6 +334,7 @@ export class ShotMediaRunner {
         ...next,
         status: 'failed',
         errorCode: error.code,
+        errorMessage: error.publicMessage ?? null,
       });
     }
   }
@@ -340,10 +356,11 @@ export class ShotMediaRunner {
     const lines = Array.from(result.lines);
     const dispatch = line.status === 'pending';
     if (dispatch) {
-      lines[lineIndex] = { ...line, status: 'processing' };
+      lines[lineIndex] = { ...line, status: 'processing', errorMessage: null };
       progress = await this.results.start(client, task, progress, index, {
         ...result,
         status: 'processing',
+        errorMessage: null,
         lines,
       });
       if (progress[index]!.status === 'conflicted') return;
@@ -371,7 +388,12 @@ export class ShotMediaRunner {
       'AUDIO_ADMISSION_UNKNOWN',
     );
     if (found.job === null)
-      lines[lineIndex] = { ...line, status: found.status, errorCode: found.errorCode };
+      lines[lineIndex] = {
+        ...line,
+        status: found.status,
+        errorCode: found.errorCode,
+        errorMessage: found.errorMessage,
+      };
     else {
       const job = found.job;
       const confirmed = job.status === 'ready' && job.historyPublished;
@@ -382,13 +404,20 @@ export class ShotMediaRunner {
           : job.status === 'failed' || job.status === 'cancelled'
             ? 'failed'
             : 'processing';
-      if (job.jobId === line.jobId && status === line.status && job.errorCode === line.errorCode)
+      const errorMessage = status === 'failed' ? (job.errorMessage ?? null) : null;
+      if (
+        job.jobId === line.jobId &&
+        status === line.status &&
+        job.errorCode === line.errorCode &&
+        errorMessage === (line.errorMessage ?? null)
+      )
         return;
       lines[lineIndex] = {
         ...line,
         jobId: job.jobId,
         status,
         errorCode: job.errorCode,
+        errorMessage,
         assetId: confirmed ? job.outputs[0]!.assetId : null,
         durationMs: confirmed ? job.outputs[0]!.durationMs : null,
         speed: confirmed ? (job.parameters?.speed ?? null) : null,
@@ -397,6 +426,7 @@ export class ShotMediaRunner {
     const next: ShotAudioResult = {
       ...result,
       status: found.job === null && found.status === 'pending' ? 'pending' : 'processing',
+      errorMessage: null,
       lines,
     };
     if (lines.some((item) => active(item.status))) {
@@ -411,6 +441,7 @@ export class ShotMediaRunner {
         ...next,
         status: 'failed',
         errorCode: error.code,
+        errorMessage: error.publicMessage ?? null,
       });
     }
   }

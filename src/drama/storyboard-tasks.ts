@@ -565,6 +565,7 @@ export class StoryboardTaskStore {
     state: 'succeeded' | 'failed' | 'unknown',
     output: StoryboardTaskOutput | null,
     error: string | null,
+    errorMessage: string | null = null,
   ) {
     return this.storyboards.db.writeOnSession(session, task.ownerId, async (client) => {
       let finalState: StoryboardTaskRow['state'] = state;
@@ -611,7 +612,7 @@ export class StoryboardTaskStore {
         }
       }
       await client.query(
-        `UPDATE mio_drama_tasks SET state=$3,output=$4,error_code=$5,settled_revision=$6 WHERE owner_id=$1 AND id=$2`,
+        `UPDATE mio_drama_tasks SET state=$3,output=$4,error_code=$5,settled_revision=$6,error_message=$7 WHERE owner_id=$1 AND id=$2`,
         [
           task.ownerId,
           task.id,
@@ -619,6 +620,7 @@ export class StoryboardTaskStore {
           result === null ? null : JSON.stringify(result),
           finalError,
           revision,
+          finalState === 'failed' ? errorMessage : null,
         ],
       );
     });

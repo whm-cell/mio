@@ -36,6 +36,17 @@ describe('video request contract', () => {
     const image = { assetId: randomUUID() };
     const subject = { name: '船长', images: [image] };
     for (const [parameters, publicMessage] of [
+      [{ mode: 'text_to_video', durationSeconds: 0 }, '请设置大于 0 秒的视频时长或选择自动时长'],
+      [{ mode: 'text_to_video', ratio: '' }, '请选择有效的视频比例'],
+      [{ mode: 'text_to_video', resolution: '' }, '请选择有效的视频分辨率'],
+      [
+        { mode: 'reference_subjects', subjects: [{ ...subject, name: '  ' }] },
+        '请填写参考主体名称',
+      ],
+      [
+        { mode: 'full', multiShot: true },
+        '多镜头仅支持文生视频或首帧生视频，请切换模式或关闭多镜头',
+      ],
       [{ mode: 'first_frame' }, '首帧生视频需要 1 张首帧图，且不能同时传入尾帧或参考素材'],
       [{ mode: 'last_frame' }, '尾帧生视频需要 1 张尾帧图，且不能同时传入首帧或参考素材'],
       [

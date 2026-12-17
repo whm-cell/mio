@@ -46,11 +46,10 @@ function sameSheet(left: WorkbookShot['sourceRow'], right: WorkbookShot['sourceR
 }
 
 function workbookRowConflict(): never {
-  throw new DramaError(
-    HTTP_STATUS.CONFLICT,
-    'STORYBOARD_WORKBOOK_ROW_CONFLICT',
-    '当前镜头与工作簿原行无法逐一匹配，请恢复导入版本或重新导入原表',
-  );
+  const publicMessage = '当前镜头与工作簿原行无法逐一匹配，请恢复导入版本或重新导入原表';
+  throw new DramaError(HTTP_STATUS.CONFLICT, 'STORYBOARD_WORKBOOK_ROW_CONFLICT', publicMessage, {
+    publicMessage,
+  });
 }
 
 function matchWorkbookRows(

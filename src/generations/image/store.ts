@@ -360,6 +360,7 @@ export class GenerationStore {
       jobId: string;
       status: string;
       errorCode: string | null;
+      errorMessage: string | null;
       execution: {
         modelRef: string;
         modelName: string;
@@ -370,6 +371,7 @@ export class GenerationStore {
     }>(
       `SELECT j.id AS "jobId", j.state AS status,
         CASE WHEN j.state<>'processing' THEN j.error_code END AS "errorCode",
+        CASE WHEN j.state<>'processing' THEN j.error_message END AS "errorMessage",
         jsonb_build_object('modelRef',j.admitted->>'modelRef','modelName',j.admitted->>'modelName',
           'ratio',j.command#>>'{input,aspect_ratio}','resolution',j.command#>>'{input,size}') AS execution,
         COALESCE((

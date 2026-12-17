@@ -1,3 +1,4 @@
+import { HttpError } from '@mio/foundation/errors';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
@@ -164,6 +165,7 @@ export function createMaterialService(
         ? 'MATERIAL_UNAVAILABLE'
         : errorCode(error),
       knownCreate,
+      !uncertain && error instanceof HttpError ? (error.publicMessage ?? null) : null,
     );
   };
   const operationResult = async (owner: string, op: OperationRow) => {

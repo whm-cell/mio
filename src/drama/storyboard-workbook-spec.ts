@@ -177,12 +177,16 @@ export function planWorkbookPrompts(
       chunks.push(rows);
       return;
     }
-    if (rows.length === 1)
+    if (rows.length === 1) {
+      const { sheetNumber, rowNumber } = rows[0]!.sourceRow;
+      const publicMessage = `第 ${sheetNumber} 张分镜表第 ${rowNumber} 行超过模型输入预算，请精简内容`;
       throw new DramaError(
         HTTP_STATUS.CONFLICT,
         'MODEL_CONTEXT_BUDGET_INSUFFICIENT',
-        `分镜表 ${rowKey(rows[0]!)} 超过模型输入预算`,
+        publicMessage,
+        { publicMessage },
       );
+    }
     const middle = Math.floor(rows.length / 2);
     add(rows.slice(0, middle));
     add(rows.slice(middle));

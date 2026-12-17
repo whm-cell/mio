@@ -429,6 +429,7 @@ it('drops only incompatible declarations and preserves the requested edit parame
     ).rejects.toMatchObject({
       status: 409,
       code: 'IMAGE_OPERATION_UNSUPPORTED',
+      publicMessage: '当前场景没有模型支持这组参数，请调整尺寸、比例或参考图',
     });
     expect((await f.pool.query('SELECT id FROM mio_image_jobs')).rows).toEqual([]);
     vi.mocked(f.objects.head).mockClear();

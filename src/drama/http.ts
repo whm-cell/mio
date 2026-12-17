@@ -8,11 +8,11 @@ import {
   IMAGE_MAX_PROMPT_CHARACTERS,
   SMART_UPSCALE_SIZES,
   validImageGeometry,
+  diagnoseImageGeometry,
 } from '../generations/image/contracts.ts';
 import { VIDEO_MAX_PROMPT_CODEPOINTS } from '../generations/video/contracts.ts';
 import { readJsonBody, RequestBodyError } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
-import { DramaError } from './contracts.ts';
 import type {
   CopyInput,
   EpisodeCreate,
@@ -66,7 +66,6 @@ import type {
   SubjectBatchGenerationInput,
   SubjectImageParameters,
 } from './subject-contracts.ts';
-import { AssetLibraryError } from '../asset-library/contracts.ts';
 import type { HistoryQuery, HistoryCursor, MediaType } from '../asset-library/contracts.ts';
 
 import type { AudioParameters } from '../audio/contracts.ts';
@@ -109,8 +108,13 @@ import type { ShotVideoEditInput, ShotVideoGenerationInput } from './shot-video-
 
 const MAX_BATCH_CANDIDATE_SHOTS = 100;
 
-function invalid(): never {
-  throw new RequestBodyError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
+function invalid(publicMessage?: string): never {
+  throw new RequestBodyError(
+    HTTP_STATUS.BAD_REQUEST,
+    'BODY_INVALID',
+    undefined,
+    publicMessage ? { publicMessage } : undefined,
+  );
 }
 function keys(value: Record<string, unknown>, allowed: readonly string[]): void {
   if (Object.keys(value).some((key) => !allowed.includes(key))) invalid();
@@ -123,15 +127,11 @@ function revision(value: unknown): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) invalid();
   return value;
 }
-function text(value: unknown, max: number, required = false): string {
-  if (
-    typeof value !== 'string' ||
-    !value.isWellFormed() ||
-    value.includes('\u0000') ||
-    Array.from(value).length > max ||
-    (required && value.trim().length === 0)
-  )
-    invalid();
+function text(value: unknown, max: number, required = false, label?: string): string {
+  if (typeof value !== 'string' || !value.isWellFormed() || value.includes('\u0000')) invalid();
+  if (Array.from(value).length > max)
+    invalid(label ? label + '不能超过 ' + max + ' 字' : undefined);
+  if (required && !value.trim()) invalid();
   return value;
 }
 function choice<T extends string>(value: unknown, allowed: readonly T[]): T {
@@ -871,8 +871,8 @@ function candidateEdit(body: Record<string, unknown>): CandidateEditInput {
   }
   const operation = choice(body.operation, ['outpaint']);
   const { geometry, ...other } = object(body.parameters);
-  if (Object.hasOwn(body, 'modelRef') || Object.keys(other).length || !validImageGeometry(geometry))
-    invalid();
+  if (Object.hasOwn(body, 'modelRef') || Object.keys(other).length) invalid();
+  if (!validImageGeometry(geometry)) invalid(diagnoseImageGeometry(geometry) ?? undefined);
   return {
     ...model,
     routeTarget: { kind: 'scene', sceneKey: 'image.outpaint' },
@@ -968,7 +968,7 @@ function readCreationForm(value: unknown): CreationForm {
           imagePromptOverride:
             body.imagePromptOverride === null
               ? null
-              : text(body.imagePromptOverride, IMAGE_MAX_PROMPT_CHARACTERS),
+              : text(body.imagePromptOverride, IMAGE_MAX_PROMPT_CHARACTERS, false, '图片提示词'),
         }),
     ...(body.videoPromptOverride === undefined
       ? {}
@@ -1200,7 +1200,14 @@ function shotImageInput(body: Record<string, unknown>, batch: boolean): ShotImag
     parameters: imageParameters(body.parameters),
     ...(body.promptOverride === undefined
       ? {}
-      : { promptOverride: text(body.promptOverride, IMAGE_MAX_PROMPT_CHARACTERS) }),
+      : {
+          promptOverride: text(
+            body.promptOverride,
+            IMAGE_MAX_PROMPT_CHARACTERS,
+            false,
+            '图片提示词',
+          ),
+        }),
     ...(body.onlyWithoutFinalImage === undefined
       ? {}
       : { onlyWithoutFinalImage: body.onlyWithoutFinalImage }),
@@ -2251,13 +2258,6 @@ export function createDramaHandler(
         .writeHead(status, { 'content-type': 'application/json' })
         .end(JSON.stringify(result));
     } catch (error) {
-      if (
-        (error instanceof AssetLibraryError || error instanceof DramaError) &&
-        error.code === 'IMPORT_INVALID'
-      )
-        return fail(error.status, error.code, error.message);
-      if (error instanceof DramaError && error.code === 'SHOT_VOICE_MODEL_MISMATCH')
-        return fail(error.status, error.code, error.message);
       if (error instanceof HttpError) {
         const { code, message } = error.toPublicError();
         return fail(error.status, code, message);

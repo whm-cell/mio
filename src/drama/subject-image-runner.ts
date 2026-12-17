@@ -103,6 +103,7 @@ export class SubjectImageRunner {
         status: 'pending',
         candidateIds: [],
         errorCode: null,
+        errorMessage: null,
       }));
     if (progress.length === 0) {
       await this.store.saveProgress(client, task, progress);
@@ -165,10 +166,11 @@ export class SubjectImageRunner {
       );
       const { job } = result;
       let errorCode: string | null;
+      let errorMessage: string | null = null;
       let status: SubjectImageResult['status'];
       let releaseTarget: string | undefined;
       if (job === null) {
-        ({ status, errorCode } = result);
+        ({ status, errorCode, errorMessage } = result);
       } else if (finished.has(job.status)) {
         try {
           const receipt =
@@ -180,6 +182,7 @@ export class SubjectImageRunner {
           if (!outputUnavailable(error)) throw error;
           status = 'failed';
           errorCode = error.code;
+          errorMessage = error.publicMessage ?? null;
           releaseTarget = target.subjectId;
         }
       } else {
@@ -195,13 +198,16 @@ export class SubjectImageRunner {
         !start &&
         current.status === status &&
         current.jobId === jobId &&
-        current.errorCode === errorCode
+        current.errorCode === errorCode &&
+        (current.errorMessage ?? null) === errorMessage
       )
         continue;
       if (wasProcessing) processing--;
       if (status === 'processing') processing++;
       progress = progress.map((item) =>
-        item.subjectId === target.subjectId ? { ...item, jobId, status, errorCode } : item,
+        item.subjectId === target.subjectId
+          ? { ...item, jobId, status, errorCode, errorMessage }
+          : item,
       );
       await this.store.saveProgress(client, task, progress, releaseTarget);
     }

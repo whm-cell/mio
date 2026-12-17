@@ -10,7 +10,7 @@ import { isRetryableSceneFailure } from '../../providers/scene-routing.ts';
 import { readGenerationReferences } from '../reference-reads.ts';
 import {
   IMAGE_REFERENCE_UNSUPPORTED_MESSAGE,
-  imageReferencesWithinBudget,
+  diagnoseImageReferenceBudget,
   isImageDriver,
 } from './contracts.ts';
 import type { ImageAssetRef, ImageProviderKind } from './contracts.ts';
@@ -271,8 +271,9 @@ export function createGenerationRunner(
   const submit = async (row: GenerationExecution, outbound: typeof fetch) => {
     const input = row.command.input;
     // A pre-upgrade frozen command still needs the actual COS read budget.
-    if (!imageReferencesWithinBudget(input)) {
-      await store.terminal(row, 'rejected', 'IMAGE_REFERENCE_LIMIT');
+    const budgetError = diagnoseImageReferenceBudget(input);
+    if (budgetError) {
+      await store.terminal(row, 'rejected', 'IMAGE_REFERENCE_LIMIT', budgetError);
       return;
     }
     const providers = provider();

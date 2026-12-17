@@ -58,6 +58,10 @@ it('discovers uninstalled drama without DDL and checks migrated columns/fences i
       await client.query(dramaSchemaSQL);
       await checkDramaSchema(client);
     }
+    await client.query('ALTER TABLE mio_drama_tasks DROP COLUMN error_message');
+    await expect(checkDramaSchema(client)).rejects.toMatchObject({ code: '42703' });
+    await client.query(dramaSchemaSQL);
+    await checkDramaSchema(client);
     await client.query('ALTER TABLE mio_drama_operations DROP COLUMN error_code');
     await expect(checkDramaSchema(client)).rejects.toMatchObject({ code: '42703' });
   } finally {
@@ -136,7 +140,7 @@ it('migrates legacy model tasks and requires exactly one route target on every t
   await f.pool.query(dramaSchemaSQL);
   await f.pool
     .query(`ALTER TABLE mio_drama_tasks DROP CONSTRAINT mio_drama_tasks_route_target_check,
-    DROP COLUMN scene_key, ALTER COLUMN model_ref SET NOT NULL`);
+    DROP COLUMN scene_key, DROP COLUMN error_message, ALTER COLUMN model_ref SET NOT NULL`);
   const {
     rows: [project],
   } = await f.pool.query<{ id: string }>(`
@@ -164,13 +168,13 @@ it('migrates legacy model tasks and requires exactly one route target on every t
   expect(
     (
       await f.pool.query(
-        'SELECT model_ref,scene_key,input FROM mio_drama_tasks WHERE id=ANY($1::uuid[]) ORDER BY scene_key NULLS FIRST',
+        'SELECT model_ref,scene_key,input,error_message FROM mio_drama_tasks WHERE id=ANY($1::uuid[]) ORDER BY scene_key NULLS FIRST',
         [[legacy, scene]],
       )
     ).rows,
   ).toEqual([
-    { model_ref: 'onelink:model:legacy', scene_key: null, input: [] },
-    { model_ref: null, scene_key: 'image.inpaint', input: [] },
+    { model_ref: 'onelink:model:legacy', scene_key: null, input: [], error_message: null },
+    { model_ref: null, scene_key: 'image.inpaint', input: [], error_message: null },
   ]);
   for (const [model, sceneKey] of [
     [null, null],

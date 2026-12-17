@@ -2,7 +2,8 @@ import type { PoolClient } from 'pg';
 import { registerAssetHistory } from '../asset-library/history.ts';
 import type { VideoJobView } from '../generations/video/contracts.ts';
 import type { DramaVideos, ShotVideoResult, ShotVideoTaskRow } from './shot-video-contracts.ts';
-import { releaseShotVideoInputs, videoOutcome } from './shot-videos.ts';
+import { aggregateMedia } from './media-dispatch.ts';
+import { releaseShotVideoInputs } from './shot-videos.ts';
 import { currentMediaShot } from './storyboard-references.ts';
 import type { StoryboardStore } from './storyboard-store.ts';
 
@@ -41,8 +42,8 @@ export class ShotVideoResults {
         task,
         index,
         shot === null
-          ? { ...current, status: 'conflicted', errorCode: 'REVISION_CONFLICT' }
-          : { ...current, status: 'processing' },
+          ? { ...current, status: 'conflicted', errorCode: 'REVISION_CONFLICT', errorMessage: null }
+          : { ...current, status: 'processing', errorMessage: null },
         videos,
       );
     });
@@ -140,7 +141,9 @@ export class ShotVideoResults {
         index,
         {
           ...publicResult,
-          ...(conflict ? { status: 'conflicted', errorCode: 'REVISION_CONFLICT' } : {}),
+          ...(conflict
+            ? { status: 'conflicted', errorCode: 'REVISION_CONFLICT', errorMessage: null }
+            : {}),
           candidateIds: attached.map(({ id }) => id),
           ...(job.state === 'partial' && job.recovery.available
             ? {
@@ -179,16 +182,14 @@ export class ShotVideoResults {
     }
     const next = Array.from(task.output);
     next[index] = result;
-    const outcome = videoOutcome(next);
+    const outcome = aggregateMedia(next);
     const state =
       outcome.status === 'pending' || outcome.status === 'processing' ? 'running' : outcome.status;
     const errorCode = state === 'running' ? null : outcome.errorCode;
-    await client.query('UPDATE mio_drama_tasks SET state=$2,output=$3,error_code=$4 WHERE id=$1', [
-      task.id,
-      state,
-      JSON.stringify(next),
-      errorCode,
-    ]);
+    await client.query(
+      'UPDATE mio_drama_tasks SET state=$2,output=$3,error_code=$4,error_message=$5 WHERE id=$1',
+      [task.id, state, JSON.stringify(next), errorCode, outcome.errorMessage],
+    );
     return result;
   }
 }

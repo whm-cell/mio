@@ -1,8 +1,8 @@
 import type { DramaTaskClient } from './media-task-lock.ts';
 import type { StructuredPromptSpec } from '../prompts/contracts.ts';
 import type { AccountCredentialSnapshot } from '../providers/contracts.ts';
-import { dramaPromptFailure } from './prompt-execution.ts';
-import type { DramaPromptRunner } from './prompt-execution.ts';
+import { dramaPromptFailure, taskFailure } from './prompt-execution.ts';
+import type { DramaPromptRunner, TaskFailure } from './prompt-execution.ts';
 import { reworkPromptChunks } from './storyboard-plan.ts';
 import { workbookSpec } from './storyboard-workbook-spec.ts';
 import {
@@ -34,8 +34,6 @@ import type { DramaTaskStore } from './tasks.ts';
 export type ClaimedStoryboardTask = StoryboardTaskRow & {
   readonly credential: AccountCredentialSnapshot;
 };
-type TaskFailure =
-  { readonly state: 'failed' | 'unknown'; readonly error: string } | { readonly state: 'pending' };
 type ChunkResult<T> = TaskFailure | { readonly state: 'succeeded'; readonly output: readonly T[] };
 
 async function runChunks<TInput, TOutput>(
@@ -46,9 +44,6 @@ async function runChunks<TInput, TOutput>(
   const output: TOutput[] = [];
   for (const input of inputs) {
     const result = await run(spec, input, String(output.length), output.length === 0);
-    if (result.status === 'pending') return { state: 'pending' };
-    if (result.status === 'unknown') return { state: 'unknown', error: result.error };
-    if (result.status === 'cancelled') return { state: 'failed', error: 'CANCELLED' };
     if (result.status === 'failed') {
       const specific = result.issues?.find(
         ({ code }) =>
@@ -56,11 +51,9 @@ async function runChunks<TInput, TOutput>(
           code === STORYBOARD_REWORK_FIELD_SCOPE_VIOLATION ||
           code === STORYBOARD_REQUIREMENTS_UNMET,
       );
-      return {
-        state: 'failed',
-        error: specific?.code ?? result.error,
-      };
+      if (specific) return { state: 'failed', error: specific.code };
     }
+    if (result.status !== 'succeeded') return taskFailure(result);
     output.push(result.value);
   }
   return { state: 'succeeded', output };
@@ -179,7 +172,7 @@ export async function executeStoryboardTask(
     return;
   }
   if (result.state !== 'succeeded') {
-    await storyboards.settle(client, task, result.state, null, result.error);
+    await storyboards.settle(client, task, result.state, null, result.error, result.errorMessage);
     return;
   }
   await storyboards.settle(client, task, 'succeeded', result.output, null);

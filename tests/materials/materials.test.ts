@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { materialFixture, envelope } from './fixture.ts';
 import type { MaterialFixture } from './fixture.ts';
 import { createMaterialStore } from '../../src/materials/store.ts';
+import { MaterialError } from '../../src/materials/contracts.ts';
 import { createMaterialService } from '../../src/materials/service.ts';
 import { createMaterialUpstream } from '../../src/integrations/onelink/materials.ts';
 
@@ -824,6 +825,108 @@ it.each(['local tombstone', 'unsynchronized material', 'external insertion'] as 
   },
 );
 
+it.each([
+  [400, '素材组名称不合规', 'failed', '素材组名称不合规'],
+  [400, 'Bearer secret', 'failed', null],
+  [400, '请检查 group-20260926000000-abcde', 'failed', null],
+  [503, '请稍后重试', 'unknown', null],
+] as const)(
+  'returns only a confirmed public group failure on read and replay %#',
+  async (status, message, state, errorMessage) => {
+    const f = await fixture();
+    f.override(async () => Response.json({ error: { message } }, { status }));
+    const id = randomUUID();
+    const { operation } = await f.service.createGroup(f.actor, id, 'group');
+    expect(operation).toMatchObject({ state, errorMessage });
+    expect((await f.service.createGroup(f.actor, id, 'group')).operation).toEqual(operation);
+    expect(await f.service.operation(f.actor, operation.operationId)).toMatchObject({
+      state,
+      errorMessage,
+    });
+    expect(f.transport).toHaveBeenCalledOnce();
+  },
+);
+
+it('replays a rejected group deletion with the original public reason and no second delete', async () => {
+  const f = await fixture();
+  const group = await f.create();
+  const requestId = randomUUID();
+  f.override(async (action) =>
+    action === 'DeleteAssetGroup'
+      ? Response.json({ error: { message: '请先解除素材组关联' } }, { status: 400 })
+      : undefined,
+  );
+  const remove = () =>
+    f.service.remove(f.actor, 'group', group.groupId, requestId, group.revision, 'upstream', true);
+  const response = await remove();
+  expect(response).toMatchObject({
+    operation: { state: 'failed', errorMessage: '请先解除素材组关联' },
+  });
+  expect(await remove()).toEqual(response);
+  expect(
+    f.transport.mock.calls.filter(([url]) => String(url).includes('Action=DeleteAssetGroup')),
+  ).toHaveLength(1);
+});
+
+it('projects a rejected deletion onto the material until the next observation', async () => {
+  const f = await fixture();
+  const group = await f.create();
+  f.add(group.upstreamId);
+  await f.service.sync(f.actor, group.groupId);
+  const [row] = await f.store.materials(f.actor.userId, group.groupId, 20);
+  f.override(async (action) =>
+    action === 'DeleteAsset'
+      ? Response.json({ error: { message: '请先解除关联' } }, { status: 400 })
+      : undefined,
+  );
+  expect(
+    await f.service.remove(f.actor, 'material', row!.id, randomUUID(), row!.revision, 'upstream'),
+  ).toMatchObject({ operation: { state: 'failed', errorMessage: '请先解除关联' } });
+  expect(await f.service.material(f.actor, row!.id)).toMatchObject({
+    state: 'active',
+    errorMessage: '请先解除关联',
+  });
+  await f.service.sync(f.actor, group.groupId);
+  expect(await f.service.material(f.actor, row!.id)).toMatchObject({
+    state: 'active',
+    errorMessage: null,
+  });
+});
+
+it('keeps video material verification inactive and uncertain errors separate from confirmed rejections', async () => {
+  const f = await fixture();
+  const group = await f.create();
+  f.add(group.upstreamId);
+  await f.service.sync(f.actor, group.groupId);
+  const [row] = await f.store.materials(f.actor.userId, group.groupId, 20);
+  const snapshot = await f.provider.snapshotAccount(f.actor.userId);
+  const verify = () =>
+    f.service.resolveVideoMaterials(f.actor, [row!.id], snapshot, new AbortController().signal);
+  for (const [status, visible] of [
+    [403, true],
+    [503, false],
+  ] as const) {
+    f.override(async (action) =>
+      action === 'GetAsset'
+        ? Response.json({ error: { message: '素材校验未通过' } }, { status })
+        : undefined,
+    );
+    const failure = await verify().catch((e: unknown) => e);
+    expect(failure).toBeInstanceOf(MaterialError);
+    expect((failure as MaterialError).toPublicError()).toEqual({
+      code: 'MATERIAL_VERIFICATION_UNAVAILABLE',
+      message: visible ? '素材校验未通过' : 'MATERIAL_VERIFICATION_UNAVAILABLE',
+    });
+  }
+  f.override(async (action) =>
+    action === 'GetAsset' ? envelope(action, {}, 404, 'ResourceNotFound') : undefined,
+  );
+  await expect(verify()).rejects.toMatchObject({ code: 'MATERIAL_NOT_ACTIVE' });
+  f.override(undefined);
+  f.add(group.upstreamId, 1, 'Rejected');
+  await expect(verify()).rejects.toMatchObject({ code: 'MATERIAL_NOT_ACTIVE' });
+});
+
 it('persists unknown remote deletion and recovers by exact resource query without repeating delete', async () => {
   const f = await fixture();
   const group = await f.create();
@@ -846,7 +949,7 @@ it('persists unknown remote deletion and recovers by exact resource query withou
     row.revision,
     'upstream',
   );
-  expect(deleting).toMatchObject({ operation: { state: 'unknown' } });
+  expect(deleting).toMatchObject({ operation: { state: 'unknown', errorMessage: null } });
   if (!('operation' in deleting)) throw new Error();
   f.override(undefined);
   const pending = await f.store.ownedMaterial(f.actor.userId, row.id);

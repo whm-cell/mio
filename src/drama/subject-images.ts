@@ -1,6 +1,7 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
+import { aggregateMedia } from './media-dispatch.ts';
 import { DramaError } from './contracts.ts';
 import { checkRevision } from './database.ts';
 import type { SubjectStore } from './subjects.ts';
@@ -281,6 +282,7 @@ export class SubjectImageStore {
               ...item,
               status: eligible.rowCount ? 'processing' : 'conflicted',
               errorCode: eligible.rowCount ? null : 'REVISION_CONFLICT',
+              errorMessage: null,
             },
       );
       await this.persist(client, task, next);
@@ -352,6 +354,10 @@ export class SubjectImageStore {
         status: conflict ? 'conflicted' : job.status === 'completed' ? 'succeeded' : 'failed',
         candidateIds,
         errorCode: conflict ? 'REVISION_CONFLICT' : job.errorCode,
+        errorMessage:
+          !conflict && (job.status === 'rejected' || job.status === 'failed')
+            ? (job.errorMessage ?? null)
+            : null,
       };
       const next = progress.map((item) => (item.subjectId === target.subjectId ? result : item));
       await this.persist(client, task, next);
@@ -377,15 +383,8 @@ export class SubjectImageStore {
     progress: readonly SubjectImageResult[],
     releaseTarget?: string,
   ) {
-    const state = progress.some((item) => item.status === 'pending' || item.status === 'processing')
-      ? 'running'
-      : progress.some((item) => item.status === 'unknown')
-        ? 'unknown'
-        : progress.some((item) => item.status === 'conflicted')
-          ? 'conflicted'
-          : progress.some((item) => item.status === 'failed')
-            ? 'failed'
-            : 'succeeded';
+    const { status, errorMessage } = aggregateMedia(progress);
+    const state = status === 'pending' || status === 'processing' ? 'running' : status;
     const releaseAll = state !== 'running' && state !== task.state;
     if (releaseAll || releaseTarget !== undefined)
       await syncDramaReferences(
@@ -401,11 +400,15 @@ export class SubjectImageStore {
         undefined,
         { ownerLocked: true },
       );
-    await client.query('UPDATE mio_drama_tasks SET state=$2,output=$3,error_code=$4 WHERE id=$1', [
-      task.id,
-      state,
-      JSON.stringify(progress),
-      state === 'failed' ? 'SUBJECT_IMAGE_FAILED' : null,
-    ]);
+    await client.query(
+      'UPDATE mio_drama_tasks SET state=$2,output=$3,error_code=$4,error_message=$5 WHERE id=$1',
+      [
+        task.id,
+        state,
+        JSON.stringify(progress),
+        state === 'failed' ? 'SUBJECT_IMAGE_FAILED' : null,
+        errorMessage,
+      ],
+    );
   }
 }

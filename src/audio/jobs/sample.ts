@@ -12,6 +12,20 @@ import type { AudioCapabilities } from '../contracts.ts';
 import type { createAudioMediaClient } from '../media.ts';
 import type { AudioJobRow, AudioSample } from './store.ts';
 
+export function sampleChanged(): AudioError {
+  return new AudioError(HTTP_STATUS.CONFLICT, 'AUDIO_SAMPLE_CHANGED', undefined, {
+    publicMessage: '录音样本已变更，请重新上传并确认样本',
+  });
+}
+
+export function sampleAuthorizationRequired(authorization: unknown): AudioError {
+  if (authorization !== false && authorization !== undefined)
+    return new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_AUTHORIZATION_REQUIRED');
+  return new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_AUTHORIZATION_REQUIRED', undefined, {
+    publicMessage: '请确认已获得录音样本的使用授权',
+  });
+}
+
 function invalidSampleFormat(): AudioError {
   return new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_FORMAT_INVALID', undefined, {
     publicMessage: '参考音频格式不受当前模型支持，请更换合规音频文件',
@@ -63,7 +77,7 @@ export async function freezeAudioSample(
   const head = await objects.head(sample.key).catch((error: unknown) => {
     const status = (error as { statusCode?: number } | null)?.statusCode;
     throw status === 404 || status === 412
-      ? new AudioError(409, 'AUDIO_SAMPLE_CHANGED')
+      ? sampleChanged()
       : new AudioError(503, 'AUDIO_STORAGE_UNAVAILABLE');
   });
   if (
@@ -72,7 +86,7 @@ export async function freezeAudioSample(
     head.etag.length > 256 ||
     /[\x00-\x1f\x7f]/.test(head.etag)
   )
-    throw new AudioError(409, 'AUDIO_SAMPLE_CHANGED');
+    throw sampleChanged();
   return { ...sample, etag: head.etag };
 }
 
@@ -117,7 +131,7 @@ export async function inspectCloneSample(
     )
     .catch((error: unknown) => {
       if (error instanceof AudioError && error.code === 'AUDIO_INPUT_CHANGED')
-        throw new AudioError(HTTP_STATUS.CONFLICT, 'AUDIO_SAMPLE_CHANGED');
+        throw sampleChanged();
       if (error instanceof AudioError && error.code === 'AUDIO_DURATION_INVALID')
         throw invalidDuration();
       if (error instanceof AudioError && error.code === 'AUDIO_INPUT_INVALID')
@@ -139,7 +153,7 @@ export async function readCloneSample(
   const sample = job.input.sample;
   const id = job.input.sampleAssetId;
   if (!sample || !id || job.input.sampleAuthorization !== true)
-    throw new AudioError(HTTP_STATUS.BAD_REQUEST, 'AUDIO_SAMPLE_AUTHORIZATION_REQUIRED');
+    throw sampleAuthorizationRequired(job.input.sampleAuthorization);
   if (!objects.readAudio || !objects.ensureAudioPrivate)
     throw new AudioError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'AUDIO_STORAGE_UNAVAILABLE');
   const caps = job.admission.capabilities;
@@ -151,25 +165,22 @@ export async function readCloneSample(
   // Ownership can change while a slow inspection is in progress. Recheck the
   // same asset before accessing its bytes and require its frozen object identity.
   const current = await sampleMetadata(assets, job.owner_id, id, caps.sampleMaxBytes);
-  if (!isDeepStrictEqual({ ...current, etag: sample.etag }, identity))
-    throw new AudioError(409, 'AUDIO_SAMPLE_CHANGED');
+  if (!isDeepStrictEqual({ ...current, etag: sample.etag }, identity)) throw sampleChanged();
   const bytes = await objects
     .readAudio(sample.key, sample.etag, sample.sizeBytes, signal)
     .catch((error: unknown) => {
       const status = (error as { statusCode?: number } | null)?.statusCode;
       if (status === 404 || status === 412 || (error instanceof AssetError && error.status === 409))
-        throw new AudioError(409, 'AUDIO_SAMPLE_CHANGED');
+        throw sampleChanged();
       throw error;
     });
-  if (bytes.byteLength !== sample.sizeBytes || sha256Bytes(bytes) !== sha256)
-    throw new AudioError(409, 'AUDIO_SAMPLE_CHANGED');
+  if (bytes.byteLength !== sample.sizeBytes || sha256Bytes(bytes) !== sha256) throw sampleChanged();
   // Legacy copies can lack SHA-256 metadata. Full inspection and the
   // conditional byte read above prove their contents before narrowing the ACL.
   await objects
     .ensureAudioPrivate(sample.key, { sizeBytes: sample.sizeBytes, etag: sample.etag }, signal)
     .catch((error: unknown) => {
-      if ((error as { statusCode?: number } | null)?.statusCode === 412)
-        throw new AudioError(409, 'AUDIO_SAMPLE_CHANGED');
+      if ((error as { statusCode?: number } | null)?.statusCode === 412) throw sampleChanged();
       throw new AudioError(503, 'AUDIO_STORAGE_UNAVAILABLE');
     });
   return { bytes, filename: sample.filename, contentType: current.contentType };

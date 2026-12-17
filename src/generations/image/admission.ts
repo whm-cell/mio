@@ -28,7 +28,7 @@ import {
   isKlingExpandRoute,
   isSmartUpscaleSize,
   isValidImageAssetObjectKey,
-  imageReferencesWithinBudget,
+  diagnoseImageReferenceBudget,
   resolveImageWireSize,
   diagnoseImageGeometry,
   validateImageRouteConfig,
@@ -87,6 +87,12 @@ const parameterKinds = {
 } as const satisfies Record<keyof ImageRequestParameters, string>;
 
 const workbenchParameterKeys = new Set<string>(WORKBENCH_IMAGE_PARAMETER_KEYS);
+
+function noSceneCandidate(): never {
+  throw new GenerationError(HTTP_STATUS.CONFLICT, 'IMAGE_OPERATION_UNSUPPORTED', undefined, {
+    publicMessage: '当前场景没有模型支持这组参数，请调整尺寸、比例或参考图',
+  });
+}
 
 function inputError(publicMessage?: string): never {
   throw new GenerationError(
@@ -821,8 +827,7 @@ export function createGenerationAdmission(
           throw error;
         }
       });
-      if (routeCandidates.length === 0)
-        throw new GenerationError(HTTP_STATUS.CONFLICT, 'IMAGE_OPERATION_UNSUPPORTED');
+      if (routeCandidates.length === 0) noSceneCandidate();
       if (!sceneReferences && ids.some((id) => !isUuidV4(id))) inputError();
       const maskId = parameters.maskAssetId;
       const assetIds = [...new Set(maskId === undefined ? ids : [...ids, maskId])];
@@ -891,9 +896,15 @@ export function createGenerationAdmission(
         });
       }
       const active = candidates[0];
-      if (!active) throw new GenerationError(HTTP_STATUS.CONFLICT, 'IMAGE_OPERATION_UNSUPPORTED');
-      if (!imageReferencesWithinBudget(active.input))
-        throw new GenerationError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'IMAGE_REFERENCE_LIMIT');
+      if (!active) noSceneCandidate();
+      const budgetError = diagnoseImageReferenceBudget(active.input);
+      if (budgetError)
+        throw new GenerationError(
+          HTTP_STATUS.PAYLOAD_TOO_LARGE,
+          'IMAGE_REFERENCE_LIMIT',
+          undefined,
+          { publicMessage: budgetError },
+        );
       const sceneRouting =
         scene && target.kind === 'scene'
           ? {

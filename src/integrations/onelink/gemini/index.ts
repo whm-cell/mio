@@ -1,9 +1,10 @@
 import {
-  imageReferencesWithinBudget,
+  diagnoseImageReferenceBudget,
   diagnoseImageInputByRoute,
 } from '../../../generations/image/contracts.ts';
 import type { ImageInput, ImageRouteConfig } from '../../../generations/image/contracts.ts';
 import type { ImageRequestTarget } from '../../outbound/image.ts';
+import { sanitizePublicMessage } from '../../outbound/public-error.ts';
 import {
   base64ImageResult,
   extractRequestId,
@@ -19,16 +20,17 @@ import type { ImageObservation, ImageResult, ImageSubmission, ReadImage } from '
 const invalid = { state: 'rejected', code: 'IMAGE_INPUT_INVALID' } as const;
 const unknown = { state: 'unknown', code: 'IMAGE_SUBMISSION_UNKNOWN' } as const;
 const rejected = { state: 'rejected', code: 'IMAGE_REJECTED' } as const;
-const blocked = new Set([
-  'SAFETY',
-  'IMAGE_SAFETY',
-  'RECITATION',
-  'IMAGE_RECITATION',
-  'BLOCKLIST',
-  'PROHIBITED_CONTENT',
-  'IMAGE_PROHIBITED_CONTENT',
-  'SPII',
-  'NO_IMAGE',
+const noImage = '模型未生成图片，请调整提示词后重试';
+const blocked = new Map([
+  ['SAFETY', '提示词未通过安全检查，请调整后重试'],
+  ['IMAGE_SAFETY', '图片未通过安全检查，请调整提示词或参考图'],
+  ['RECITATION', '生成内容与已有作品过于相似，请调整提示词'],
+  ['IMAGE_RECITATION', '生成图片与已有作品过于相似，请调整提示词或参考图'],
+  ['BLOCKLIST', '输入包含受限内容，请修改后重试'],
+  ['PROHIBITED_CONTENT', '内容不符合生成要求，请调整提示词'],
+  ['IMAGE_PROHIBITED_CONTENT', '图片不符合生成要求，请调整提示词或参考图'],
+  ['SPII', '内容涉及敏感个人信息，请移除后重试'],
+  ['NO_IMAGE', noImage],
 ]);
 
 async function requestBody(
@@ -68,14 +70,25 @@ function parseResult(
   route: ImageRouteConfig,
   apiKey: string,
 ): ImageSubmission {
-  if (jsonObject(payload.promptFeedback)?.blockReason) return rejected;
+  const feedback = jsonObject(payload.promptFeedback);
+  if (feedback?.blockReason) {
+    const reason =
+      typeof feedback.blockReason === 'string' ? blocked.get(feedback.blockReason) : undefined;
+    const publicMessage = sanitizePublicMessage(feedback.blockReasonMessage, [apiKey]) ?? reason;
+    return publicMessage ? { ...rejected, publicMessage } : rejected;
+  }
   if (!Array.isArray(payload.candidates) || !payload.candidates.length) return unknown;
   let image: ImageResult | undefined;
   for (const raw of payload.candidates) {
     const candidate = jsonObject(raw);
     if (!candidate) return unknown;
-    if (typeof candidate.finishReason === 'string' && blocked.has(candidate.finishReason))
-      return rejected;
+    const reason =
+      typeof candidate.finishReason === 'string' ? blocked.get(candidate.finishReason) : undefined;
+    if (reason)
+      return {
+        ...rejected,
+        publicMessage: sanitizePublicMessage(candidate.finishMessage, [apiKey]) ?? reason,
+      };
     if (candidate.finishReason !== undefined && candidate.finishReason !== 'STOP') return unknown;
     const parts = jsonObject(candidate.content)?.parts;
     if (!Array.isArray(parts)) return unknown;
@@ -91,7 +104,7 @@ function parseResult(
         return unknown;
     }
   }
-  return image ? { state: 'returned', images: [image] } : rejected;
+  return image ? { state: 'returned', images: [image] } : { ...rejected, publicMessage: noImage };
 }
 
 export async function submitGeminiImage(
@@ -107,7 +120,7 @@ export async function submitGeminiImage(
   if (
     !url ||
     diagnoseImageInputByRoute(input, route) !== null ||
-    !imageReferencesWithinBudget(input)
+    diagnoseImageReferenceBudget(input) !== null
   )
     return invalid;
   const body = await requestBody(route, input, signal, read).catch(() => undefined);

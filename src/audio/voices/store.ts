@@ -63,6 +63,10 @@ function voiceColumns() {
       AND (v.registration_model_key IS NULL OR m.model_key=v.registration_model_key)))`;
   return `v.id,v.upstream_id,v.source,v.name,v.descriptions,v.favorite,v.preview_asset_id,v.registration_model_key,
     v.clone_status,v.tags,v.notes,v.error_code,
+    CASE WHEN v.source='voice_cloning' AND v.clone_status='failed' THEN
+      (SELECT j.error_message FROM mio_audio_jobs j WHERE j.id=v.local_clone_job_id
+        AND j.owner_id=c.owner_id AND j.kind='clone' AND j.status='failed')
+    END AS error_message,
     (v.clone_status='ready' AND ${tts}) AS generation_available,
     COALESCE(v.present AND v.clone_status='ready' AND ${currentProvider} AND (CASE WHEN v.source='system' THEN ${tts}
       ELSE EXISTS(SELECT 1 FROM mio_audio_jobs cj WHERE cj.id=v.local_clone_job_id

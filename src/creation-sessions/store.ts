@@ -242,6 +242,7 @@ export type JobFacts = {
   image_state: string | null;
   video_state: VideoJobView['state'] | null;
   error_code: string | null;
+  error_message: string | null;
   image_recoverable: boolean;
   phase: VideoJobView['stage'];
   checkpoint: VideoCheckpoint | null;
@@ -267,6 +268,8 @@ export function creationStore(pool: Pool) {
         SELECT t.id AS turn_id,j.state AS image_state,v.state AS video_state,
           CASE WHEN t.media_type='video' THEN v.error_code
             WHEN j.state<>'processing' THEN j.error_code END AS error_code,
+          CASE WHEN t.media_type='video' THEN v.error_message
+            WHEN j.state<>'processing' THEN j.error_message END AS error_message,
           ${imageRecoverableSQL} AS image_recoverable,x.phase,x.checkpoint,
           ARRAY(SELECT output_index FROM mio_video_outputs WHERE job_id=v.id AND phase='registered') AS registered,
           (SELECT jsonb_object_agg(output_index,error_code) FROM mio_video_outputs

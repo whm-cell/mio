@@ -211,6 +211,44 @@ it.each([
   expect(transport).toHaveBeenCalledTimes(1);
 });
 
+it.each([
+  [
+    { promptFeedback: { blockReason: 'SAFETY', blockReasonMessage: '  请修改\n 描述  ' } },
+    '请修改 描述',
+  ],
+  [
+    { promptFeedback: { blockReason: 'SAFETY', blockReasonMessage: key } },
+    '提示词未通过安全检查，请调整后重试',
+  ],
+  [{ candidates: [{ finishReason: 'IMAGE_SAFETY', finishMessage: '更换图片' }] }, '更换图片'],
+  [
+    { candidates: [{ finishReason: 'IMAGE_SAFETY', finishMessage: 'Bearer secret' }] },
+    '图片未通过安全检查，请调整提示词或参考图',
+  ],
+  [
+    {
+      candidates: [
+        { finishReason: 'NO_IMAGE', finishMessage: 'https://example.invalid/?signature=secret' },
+      ],
+    },
+    '模型未生成图片，请调整提示词后重试',
+  ],
+  [
+    output({ text: 'secret free text' }, { thought: true, text: 'secret thought' }),
+    '模型未生成图片，请调整提示词后重试',
+  ],
+] as const)(
+  'publishes only the Gemini rejection field or closed reason %#',
+  async (payload, publicMessage) => {
+    const protocol = createRoutedImageProtocol(route(pro), 'generate', async () =>
+      Response.json(payload),
+    );
+    const result = await protocol.submit({ model: pro, prompt }, key);
+    expect(result).toMatchObject({ state: 'rejected', code: 'IMAGE_REJECTED', publicMessage });
+    expect(JSON.stringify(result)).not.toMatch(/secret|fixture-credential/);
+  },
+);
+
 it('never retries an ambiguous submission and sanitizes rejection details', async () => {
   const transport = vi
     .fn<typeof fetch>()

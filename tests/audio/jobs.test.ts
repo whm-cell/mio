@@ -11,6 +11,7 @@ import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
 import { createProviderService } from '../../src/providers/service.ts';
+import * as execution from '../../src/audio/jobs/execution.ts';
 import { createAudioJobService } from '../../src/audio/jobs/service.ts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import { submitAudio } from '../../src/integrations/onelink/audio.ts';
@@ -752,6 +753,49 @@ it.each([
     expect(f.submit).toHaveBeenCalledOnce();
   },
 );
+
+it('refills a finished audio slot immediately but waits for the timer after a failed claim', async () => {
+  const f = await fixture();
+  await f.jobs.close();
+  const first = Promise.withResolvers<void>();
+  const second = Promise.withResolvers<void>();
+  const run = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+  const execute = vi.spyOn(execution, 'createAudioExecution').mockReturnValue(run);
+  const closed = vi.spyOn(f.baseStore, 'accountClosed').mockResolvedValue(false);
+  const claimed = () => ({ id: randomUUID(), owner_id: f.actor.userId }) as AudioJobRow;
+  const claim = vi
+    .spyOn(f.baseStore, 'claim')
+    .mockResolvedValueOnce(claimed())
+    .mockResolvedValueOnce(claimed())
+    .mockRejectedValueOnce(new Error('claim failed'))
+    .mockResolvedValue(undefined);
+  vi.useFakeTimers();
+  const peer = f.startPeer();
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(run).toHaveBeenCalledTimes(2);
+    first.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(claim).toHaveBeenCalledTimes(3);
+    // This fixture uses a 5 ms interval. No recursive claim is scheduled on failure.
+    await vi.advanceTimersByTimeAsync(4);
+    expect(claim).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(claim).toHaveBeenCalledTimes(4);
+    const closing = peer.close();
+    second.resolve();
+    await closing;
+    expect(claim).toHaveBeenCalledTimes(4);
+  } finally {
+    first.resolve();
+    second.resolve();
+    await peer.close();
+    vi.useRealTimers();
+    claim.mockRestore();
+    closed.mockRestore();
+    execute.mockRestore();
+  }
+});
 
 it('releases both owner slots after deterministic output failures', async () => {
   const f = await fixture();

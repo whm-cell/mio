@@ -29,6 +29,8 @@ import type { MaterialCheck } from './subject-contracts.ts';
 import { DramaError } from './contracts.ts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 
+const dramaPoolSize = 12;
+
 const unavailableMaterial: MaterialCheck = async () => {
   throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'MATERIAL_UNAVAILABLE');
 };
@@ -99,8 +101,8 @@ export async function createDramaStore(
   const log = createLogger('app', 'drama');
   const pool = new Pool({
     connectionString: databaseURL,
-    // Three lanes can retain session locks while serving independent requests.
-    max: 8,
+    // Four structured tasks can hold sessions alongside dispatch, export and HTTP reads.
+    max: dramaPoolSize,
     connectionTimeoutMillis: 5000,
     statement_timeout: 5000,
     query_timeout: 8000,

@@ -255,6 +255,42 @@ it('merges exact persisted frozen audio samples into request and background hold
   expect(await f.holders(conversation.id)).toEqual([]);
 });
 
+it('reconciles 100 conversations from one owner-scoped sample query and preserves each GC reference', async () => {
+  const f = await conversationFixture(true);
+  const ids = Array.from({ length: 100 }, () => randomUUID()).sort();
+  const samples = [await f.asset(f.ownerId, 'audio/wav'), await f.asset(f.ownerId, 'audio/wav')];
+  const native = await f.asset();
+  for (const id of ids) f.nativeAssets.set(id, [native]);
+  await f.pool.query(
+    `INSERT INTO mio_conversations(id,owner_id,dsh_session_id,state)
+     SELECT id,$1,id::text,'ready' FROM unnest($2::uuid[]) AS input(id)`,
+    [f.ownerId, ids],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_conversation_requests(conversation_id,request_id,digest,status,audio_context)
+     SELECT id,'sample','fixture','completed',jsonb_build_object('sample',jsonb_build_object('assetId',asset))
+     FROM unnest($1::uuid[],$2::text[]) AS input(id,asset)`,
+    [ids.slice(0, 2), samples],
+  );
+  const batch = vi.spyOn(f.store, 'storageAudioSamples');
+  await f.storage.reconcileOwner(f.ownerId, [
+    { type: 'conversation', read: (owner) => f.service.storageHolders(owner) },
+  ]);
+  expect(batch).toHaveBeenCalledExactlyOnceWith(f.ownerId, ids);
+  expect(f.retainedAssetIds).toHaveBeenCalledTimes(100);
+  const expected = ids.map((id, index) => ({
+    type: 'conversation',
+    id,
+    assetIds: [native, ...samples.slice(index, index + 1)],
+  }));
+  expect(await f.service.storageHolders(f.ownerId, 'gc')).toEqual(expected);
+  expect(batch).toHaveBeenCalledTimes(2);
+  expect(await f.holders(ids[0]!)).toEqual([native, samples[0]!].sort());
+  expect(await f.holders(ids[1]!)).toEqual([native, samples[1]!].sort());
+  expect(await f.holders(ids[2]!)).toEqual([native]);
+  expect(await f.store.storageAudioSamples(f.otherId, ids)).toEqual(new Map());
+});
+
 it('keeps GETs read-only and rejects a foreign owner without holder writes', async () => {
   const f = await conversationFixture();
   const conversation = await f.service.create(f.actor);

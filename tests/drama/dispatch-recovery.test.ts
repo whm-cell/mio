@@ -508,6 +508,41 @@ async function insertTask(
   return id;
 }
 
+it('selects only the oldest structured task per owner before limiting a round', async () => {
+  const busy = await scene();
+  const other = await scene();
+  const runner = new DramaTaskRunner(
+    f.dramaStore.tasks,
+    {} as PromptRuntime,
+    {} as DramaProviders,
+    f.dramaStore.subjectTasks,
+  );
+  const interrupted = (s: Scene) => insertTask(s, 'script_confirm', {}, null, 'running');
+  try {
+    const first = await interrupted(busy);
+    for (let i = 0; i < 20; i++) await interrupted(busy);
+    const next = await interrupted(other);
+    await dispatchLLM.call(runner);
+    for (const [s, id] of [
+      [busy, first],
+      [other, next],
+    ] as const)
+      expect(await task(s, id)).toMatchObject({
+        state: 'unknown',
+        errorCode: 'EXECUTION_INTERRUPTED',
+      });
+    const remaining = await f.pool.query(
+      "SELECT id FROM mio_drama_tasks WHERE owner_id=$1 AND state='running'",
+      [busy.ownerId],
+    );
+    expect(remaining.rowCount).toBe(20);
+  } finally {
+    await f.pool.query('DELETE FROM mio_drama_tasks WHERE owner_id=ANY($1::text[])', [
+      [busy.ownerId, other.ownerId],
+    ]);
+  }
+});
+
 it('settles a corrupt pending frozen chat binding before credentials or runtime are opened', async () => {
   const s = await scene();
   const id = await insertTask(s, 'subject_extract', { chunks: [{}] });

@@ -272,6 +272,7 @@ export function createAudioJobService(
             })
             .finally(() => {
               active.delete(task);
+              if (!stop.signal.aborted) void poll();
             });
           active.add(task);
         }

@@ -37,6 +37,46 @@ function blockedRound() {
   };
 }
 
+it('runs at most four task sessions and reuses a free slot without waiting for the slowest owner', async () => {
+  const rows = Array.from({ length: 6 }, (_, index) => ({ id: String(index) }));
+  const release = vi.fn();
+  const pool = {
+    query: async () => ({ rows }),
+    connect: async () => ({
+      on: vi.fn(),
+      removeListener: vi.fn(),
+      release,
+      query: async () => ({ rows: [{ locked: true, unlocked: true }] }),
+    }),
+  };
+  const store = new DramaStore(pool as unknown as Pool, settled);
+  const gates = rows.map(() => blockedRound());
+  const claim = vi.spyOn(store.tasks, 'claim').mockImplementation(async (_client, taskId) => {
+    await gates[Number(taskId)]!.run();
+    return null;
+  });
+  const runner = new DramaTaskRunner(
+    store.tasks,
+    {} as NonNullable<DramaPorts['runtime']>,
+    {} as NonNullable<DramaPorts['providers']>,
+    store.subjectTasks,
+  );
+  const running = runner.round();
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(claim.mock.calls.map(([, taskId]) => taskId)).toEqual(['0', '1', '2', '3']);
+    gates[2]!.release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(claim.mock.calls.map(([, taskId]) => taskId)).toEqual(['0', '1', '2', '3', '4']);
+    expect(release).toHaveBeenCalledOnce();
+  } finally {
+    for (const gate of gates) gate.release();
+    await running;
+  }
+  expect(claim).toHaveBeenCalledTimes(rows.length);
+  expect(release).toHaveBeenCalledTimes(rows.length);
+});
+
 async function scheduler() {
   const closePool = vi.fn(settled);
   const store = new DramaStore({ end: closePool } as unknown as Pool, settled);

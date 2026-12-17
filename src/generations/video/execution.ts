@@ -127,8 +127,11 @@ export type VideoMaterializer = (
 
 /** Only explicit pre-submit media validation failures carry a user-safe reason. */
 export class VideoInputRejected extends Error {
-  constructor(readonly publicMessage: string) {
+  readonly publicMessage: string;
+
+  constructor(publicMessage: string) {
     super('VIDEO_INPUT_INVALID');
+    this.publicMessage = publicMessage;
   }
 }
 

@@ -138,7 +138,7 @@ export interface VideoJobView {
   effectiveParameters: PublicVideoParameters;
   inputSnapshot: VideoAssetReference[];
   outputs: VideoOutputView[];
-  error: { code: string } | null;
+  error: { code: string; message: string | null } | null;
   cancellation: {
     requested: boolean;
     supported: boolean;

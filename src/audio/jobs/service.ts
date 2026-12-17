@@ -159,6 +159,7 @@ function view(job: AudioJobViewRow): AudioJobView {
     kind: job.kind,
     status: job.status,
     errorCode: job.error_code,
+    errorMessage: job.error_message,
     recordId: job.record_id,
     voiceRef: job.voice_ref ?? job.input.voiceRef ?? null,
     text: job.input.text,

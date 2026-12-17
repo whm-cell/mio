@@ -1833,7 +1833,12 @@ it('submits one custom OpenAI model with references from workbench, canvas, subj
     operation: 'image.generate',
     baseRevision: 1,
     expectedOutputVersion: 0,
-    parameters: { prompt: '画布', size: parameters.size, aspectRatio: parameters.aspect_ratio },
+    parameters: {
+      prompt: '画布',
+      imageAssetIds: [assetId],
+      size: parameters.size,
+      aspectRatio: parameters.aspect_ratio,
+    },
   };
   const p = await project(owner);
   const subject = await character(owner, p.id);

@@ -106,7 +106,7 @@ export function createAudioAssetOutbox(
       if (!job) return false;
       if (job.status === 'queued') {
         await q(
-          `UPDATE mio_audio_jobs SET status='failed',error_code='ASSET_NOT_FOUND',
+          `UPDATE mio_audio_jobs SET status='failed',error_code='ASSET_NOT_FOUND',error_message=NULL,
          lease_id=NULL,lease_until=NULL,updated_at=clock_timestamp() WHERE id=$1`,
           [job.id],
         );

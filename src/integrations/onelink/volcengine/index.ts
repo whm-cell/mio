@@ -85,7 +85,7 @@ export async function submitVolcengineImage(
         body,
       });
       extractRequestId(response, apiKey, observation);
-      if (!response.ok) return await rejectSyncHttp(response, observation);
+      if (!response.ok) return await rejectSyncHttp(response, observation, apiKey, bounded);
       payload = await readSyncJsonPayload(response);
     } catch {
       return { ...UNKNOWN_SUBMISSION, observation };
@@ -140,7 +140,7 @@ function aggregateSubmissions(slots: ImageSubmission[]): ImageSubmission {
     if (slots.some((slot) => slot.state === 'unknown'))
       return { ...UNKNOWN_SUBMISSION, ...observed };
     const rejected = slots.find((slot) => slot.state === 'rejected');
-    if (rejected) return { state: 'rejected', code: rejected.code, ...observed };
+    if (rejected) return { ...rejected, ...observed };
   }
   return { state: 'returned', images, ...observed };
 }

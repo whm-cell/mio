@@ -322,11 +322,13 @@ export class GenerationStore {
         id: string;
         state: string;
         error_code: string | null;
+        error_message: string | null;
         requested_count: number;
         recoverable: boolean;
         outputs: { index: number; assetId: string }[];
       }>(
         `SELECT j.id,j.state,CASE WHEN j.state<>'processing' THEN j.error_code END AS error_code,
+          CASE WHEN j.state<>'processing' THEN j.error_message END AS error_message,
           COALESCE((j.command#>>'{input,n}')::integer,1) AS requested_count,
           ${imageRecoverableSQL} AS recoverable,
           COALESCE((
@@ -345,6 +347,7 @@ export class GenerationStore {
       status: row.state,
       requestedCount: row.requested_count,
       errorCode: row.error_code,
+      errorMessage: row.error_message,
       recoverable: row.recoverable,
       assetIds: row.outputs.map((output) => output.assetId),
       outputs: row.outputs,
@@ -464,7 +467,7 @@ export class GenerationStore {
       if (!advanced.rowCount) return undefined;
       await client.query(
         `UPDATE mio_image_jobs SET command=$2,admitted=$3,route_snapshot=$4,
-         async_max_queries=$5,async_deadline=$6,state='accepted',error_code=NULL,next_query_at=NULL
+         async_max_queries=$5,async_deadline=$6,state='accepted',error_code=NULL,error_message=NULL,next_query_at=NULL
          WHERE id=$1`,
         projection,
       );
@@ -472,7 +475,12 @@ export class GenerationStore {
     });
   }
 
-  async terminal(row: GenerationExecution, state: string, code: string | null): Promise<void> {
+  async terminal(
+    row: GenerationExecution,
+    state: string,
+    code: string | null,
+    errorMessage?: string,
+  ): Promise<void> {
     const saved = await transaction(this.pool, async (client) => {
       const changed = await client.query(
         "UPDATE mio_image_executions SET phase='done',claim_id=NULL,snapshot=NULL,updated_at=now() WHERE job_id=$1 AND claim_id=$2 RETURNING job_id",
@@ -480,8 +488,8 @@ export class GenerationStore {
       );
       if (changed.rowCount) {
         await client.query(
-          'UPDATE mio_image_jobs SET state=$2,error_code=$3,next_query_at=NULL WHERE id=$1',
-          [row.id, state, code],
+          'UPDATE mio_image_jobs SET state=$2,error_code=$3,error_message=$4,next_query_at=NULL WHERE id=$1',
+          [row.id, state, code, errorMessage ?? null],
         );
         await recordGenerationCreationLog(client.query.bind(client), 'image', row.id, state, code);
       }
@@ -503,7 +511,7 @@ export class GenerationStore {
         await client.query(
           `UPDATE mio_image_jobs j SET state='submitted',upstream_task_id=$2,query_attempt=0,
           next_query_at=LEAST(${queryDeadline},statement_timestamp()+interval '3 seconds'),
-          error_code=NULL WHERE id=$1`,
+          error_code=NULL,error_message=NULL WHERE id=$1`,
           [row.id, taskId],
         );
     });
@@ -569,7 +577,7 @@ export class GenerationStore {
       );
       if (changed.rowCount)
         await client.query(
-          "UPDATE mio_image_jobs SET state='materializing',error_code=NULL,next_query_at=NULL WHERE id=$1",
+          "UPDATE mio_image_jobs SET state='materializing',error_code=NULL,error_message=NULL,next_query_at=NULL WHERE id=$1",
           [row.id],
         );
       return Boolean(changed.rowCount);
@@ -648,7 +656,7 @@ export class GenerationStore {
       await recordGenerationCreationLog(client.query.bind(client), 'image', row.id, state, code);
       const phase = state === 'processing' ? 'waiting' : state === 'materializing' ? state : 'done';
       await client.query(
-        `UPDATE mio_image_jobs j SET state=$2,error_code=$3,
+        `UPDATE mio_image_jobs j SET state=$2,error_code=$3,error_message=$5,
           next_query_at=CASE WHEN $2='processing' THEN LEAST(${queryDeadline},statement_timestamp()+
             CASE WHEN $4 OR created_at+interval '60 seconds'>statement_timestamp()
               THEN interval '3 seconds' ELSE interval '5 seconds' END)
@@ -658,6 +666,7 @@ export class GenerationStore {
           state,
           code,
           code === 'IMAGE_DOWNLOAD_FAILED' || code === 'IMAGE_STORAGE_UNAVAILABLE',
+          outcome.state === 'failed' ? (outcome.publicMessage ?? null) : null,
         ],
       );
       await client.query(
@@ -852,7 +861,7 @@ export class GenerationStore {
         // Hold the owner's media while the recovery moves across its query deadline.
         await lockAssetOwner(client, owner);
         const allowed = await client.query(
-          `UPDATE mio_image_jobs j SET state='processing',error_code=NULL,next_query_at=statement_timestamp()
+          `UPDATE mio_image_jobs j SET state='processing',error_code=NULL,error_message=NULL,next_query_at=statement_timestamp()
            WHERE id=$1 AND query_attempt<async_max_queries AND ${queryWindow} RETURNING id`,
           [id],
         );
@@ -867,7 +876,7 @@ export class GenerationStore {
         throw new GenerationError(HTTP_STATUS.CONFLICT, 'RESULT_CONFLICT');
       await capacity(client, owner);
       await client.query(
-        "UPDATE mio_image_jobs SET state='materializing',error_code=NULL,active_recovery_seq=active_recovery_seq+1,active_recovery_id=$2 WHERE id=$1",
+        "UPDATE mio_image_jobs SET state='materializing',error_code=NULL,error_message=NULL,active_recovery_seq=active_recovery_seq+1,active_recovery_id=$2 WHERE id=$1",
         [id, createId()],
       );
       await client.query(

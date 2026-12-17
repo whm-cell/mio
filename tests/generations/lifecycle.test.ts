@@ -847,8 +847,10 @@ it.each([
       const { jobId } = await service.createImage(f.actor, randomUUID(), f.modelRef, { prompt });
       await vi.waitFor(async () => {
         const view = await service.getImage(f.actor, jobId);
-        expect(view).toMatchObject({ status, errorCode });
-        expect(JSON.stringify(view)).not.toMatch(
+        const { errorMessage, ...rest } = view;
+        expect(rest).toMatchObject({ status, errorCode });
+        expect(errorMessage).toBe(status === 'rejected' ? message : null);
+        expect(JSON.stringify(rest)).not.toMatch(
           /initial-image-key|upstream-private-name|private image prompt/,
         );
       });

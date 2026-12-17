@@ -46,7 +46,7 @@ async function fixture(legacy = false, bytes = Buffer.from('controlled custom au
   const actor = { userId: randomUUID(), sessionId: 'custom-audio' },
     foreign = { userId: randomUUID(), sessionId: 'foreign' };
   const reply = {
-    mode: 'hex' as 'hex' | 'url' | 'unknown' | '421',
+    mode: 'hex' as 'hex' | 'url' | 'unknown' | '421' | 'rejected',
     voices: ['voice-a', 'voice-b'],
     generationGate: undefined as Promise<void> | undefined,
   };
@@ -85,7 +85,10 @@ async function fixture(legacy = false, bytes = Buffer.from('controlled custom au
           auth: request.headers.authorization,
         });
         await reply.generationGate;
-        if (reply.mode === '421') response.writeHead(421).end();
+        if (reply.mode === '421')
+          response.writeHead(421).end(JSON.stringify({ message: 'uncertain' }));
+        else if (reply.mode === 'rejected')
+          response.writeHead(403).end(JSON.stringify({ base_resp: { status_msg: '音色未授权' } }));
         else if (reply.mode === 'unknown')
           response.writeHead(200).end('{unreadable acknowledgement');
         else
@@ -464,6 +467,20 @@ it.each(['global', 'loopback'] as const)(
   },
 );
 
+it('retains an audio rejection on authenticated replay without resubmission', async () => {
+  const f = await fixture();
+  f.reply.mode = 'rejected';
+  const response = await f.request('/api/v1/audio/jobs', 'POST', f.body);
+  expect(response.status).toBe(202);
+  const { jobId } = await response.json();
+  const expected = { errorCode: 'AUDIO_UPSTREAM_REJECTED', errorMessage: '音色未授权' };
+  expect(await f.wait(jobId, 'failed')).toMatchObject(expected);
+  expect(await (await f.request('/api/v1/audio/jobs/' + jobId, 'GET')).json()).toMatchObject(
+    expected,
+  );
+  expect(f.generations).toHaveLength(1);
+});
+
 it.each(['unknown', '421'] as const)(
   'keeps a %s submission unknown under the original request identity without repeating its POST',
   async (mode) => {
@@ -474,6 +491,7 @@ it.each(['unknown', '421'] as const)(
     const id = (await response.json()).jobId;
     expect(await f.wait(id, 'unknown')).toMatchObject({
       errorCode: 'AUDIO_SUBMIT_UNKNOWN',
+      errorMessage: null,
       recoverable: false,
       assetIds: [],
     });

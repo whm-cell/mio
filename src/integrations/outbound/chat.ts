@@ -2,15 +2,16 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { CustomProviderAuthMode } from '../../providers/contracts.ts';
 import { setCustomProviderAuth } from './auth.ts';
 import { createCustomProviderFetch } from './http.ts';
+import { extractUpstreamErrorMessage, readBoundedErrorJson } from './public-error.ts';
 
 export interface ChatResponseFacts {
   status?: number;
   providerRequestId?: string;
   contextOverflow?: true;
+  publicErrorMessage?: string;
 }
 
 const ERROR_BODY_LIMIT = 8 * 1024;
-const ERROR_BODY_TIMEOUT_MS = 1000;
 const CONTEXT_ERROR_CODE =
   /^(?:context_length_exceeded|context_window_exceeded|model_context_window_exceeded|context_overflow)$/i;
 const CONTEXT_ERROR_MESSAGES = [
@@ -29,53 +30,25 @@ function isContextMessage(value: unknown): boolean {
 }
 
 /** Classify a provider diagnostic in memory without forwarding its untrusted detail. */
-export function isChatContextOverflow(detail: string): boolean {
-  if (detail.length > ERROR_BODY_LIMIT) return false;
-  const text = detail.trim();
-  if (!text.startsWith('{'))
-    return isContextCode(text.replace(/^Provider finish_reason: /, '')) || isContextMessage(text);
-  try {
-    type ErrorFields = { code?: unknown; type?: unknown; message?: unknown };
-    const payload = JSON.parse(text) as (ErrorFields & { error?: ErrorFields }) | null;
-    const error = payload?.error ?? payload;
-    return (
-      isContextCode(error?.code) || isContextCode(error?.type) || isContextMessage(error?.message)
-    );
-  } catch {
-    return false;
-  }
-}
-
-async function readContextOverflow(response: Response, signal: AbortSignal): Promise<boolean> {
-  const reader = response.body?.getReader();
-  if (!reader) return false;
-  let incomplete = false;
-  const cancel = () => {
-    incomplete = true;
-    void reader.cancel().catch(() => {});
-  };
-  const timer = setTimeout(cancel, ERROR_BODY_TIMEOUT_MS);
-  signal.addEventListener('abort', cancel, { once: true });
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    signal.throwIfAborted();
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > ERROR_BODY_LIMIT) return false;
-      if (value.byteLength > 0) chunks.push(value);
+export function isChatContextOverflow(detail: string | Record<string, unknown>): boolean {
+  let value: unknown = detail;
+  if (typeof detail === 'string') {
+    if (detail.length > ERROR_BODY_LIMIT) return false;
+    const text = detail.trim();
+    if (!text.startsWith('{'))
+      return isContextCode(text.replace(/^Provider finish_reason: /, '')) || isContextMessage(text);
+    try {
+      value = JSON.parse(text);
+    } catch {
+      return false;
     }
-    return !incomplete && isChatContextOverflow(Buffer.concat(chunks).toString('utf8'));
-  } catch {
-    return false;
-  } finally {
-    clearTimeout(timer);
-    signal.removeEventListener('abort', cancel);
-    cancel();
-    reader.releaseLock();
   }
+  type ErrorFields = { code?: unknown; type?: unknown; message?: unknown };
+  const payload = value as (ErrorFields & { error?: ErrorFields }) | null;
+  const error = payload?.error ?? payload;
+  return (
+    isContextCode(error?.code) || isContextCode(error?.type) || isContextMessage(error?.message)
+  );
 }
 
 export async function inspectChatResponse(
@@ -91,13 +64,32 @@ export async function inspectChatResponse(
     facts.providerRequestId = id;
   if (response.ok) return response;
   if (
-    response.status === HTTP_STATUS.BAD_REQUEST ||
-    response.status === HTTP_STATUS.PAYLOAD_TOO_LARGE ||
-    response.status === 422
+    response.status === HTTP_STATUS.REQUEST_TIMEOUT ||
+    response.status === 504 ||
+    (response.status === 421 && errorCode === 'CUSTOM_PROVIDER_REQUEST_FAILED')
   ) {
-    if (await readContextOverflow(response, signal)) facts.contextOverflow = true;
-  } else void response.body?.cancel().catch(() => {});
-  // SDKs flatten error bodies into strings. Keep only the status and classified context error.
+    void response.body?.cancel().catch(() => {});
+  } else {
+    const inspectOverflow = (detail: string | Record<string, unknown>) => {
+      if (
+        (response.status === HTTP_STATUS.BAD_REQUEST ||
+          response.status === HTTP_STATUS.PAYLOAD_TOO_LARGE ||
+          response.status === 422) &&
+        isChatContextOverflow(detail)
+      )
+        facts.contextOverflow = true;
+    };
+    const payload = await readBoundedErrorJson(response, signal, {
+      maxBytes: ERROR_BODY_LIMIT,
+      onPlainText: inspectOverflow,
+    });
+    if (payload) {
+      inspectOverflow(payload);
+      const message = extractUpstreamErrorMessage(payload, [apiKey]);
+      if (message) facts.publicErrorMessage = message;
+    }
+  }
+  // The SDK only sees a stable synthetic code, never the upstream diagnostic.
   return new Response(JSON.stringify({ error: { message: errorCode } }), {
     status: response.status,
     headers: { 'content-type': 'application/json' },

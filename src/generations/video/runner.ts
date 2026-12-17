@@ -440,7 +440,9 @@ export function createVideoRunner(
         ))
       )
         await store.terminal(row, 'unknown', 'VIDEO_SUBMISSION_UNKNOWN');
-    } else await store.terminal(row, result.state, result.code);
+    } else if (result.state === 'rejected')
+      await store.terminal(row, result.state, result.code, undefined, result.publicMessage);
+    else await store.terminal(row, 'unknown', result.code);
   };
 
   const query = async (claimed: VideoExecution) => {
@@ -534,7 +536,7 @@ export function createVideoRunner(
     else if (result.state === 'unknown') await store.terminal(row, 'unknown', result.code);
     else if (result.state === 'processing' || result.state === 'retry')
       await store.continueQuery(row, result.state === 'retry' ? result.code : null);
-    else await store.terminal(row, 'failed', result.code);
+    else await store.terminal(row, 'failed', result.code, undefined, result.publicMessage);
   };
 
   return async (row: VideoExecution): Promise<void> => {

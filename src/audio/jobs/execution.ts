@@ -326,7 +326,12 @@ export function createAudioExecution(
             ? 'queued'
             : 'failed';
       await store
-        .defer(job, status, unknown ? 'AUDIO_SUBMIT_UNKNOWN' : resume ? null : code)
+        .defer(
+          job,
+          status,
+          unknown ? 'AUDIO_SUBMIT_UNKNOWN' : resume ? null : code,
+          status === 'failed' && error instanceof AudioError ? (error.publicMessage ?? null) : null,
+        )
         .catch(() => {
           log.error('AUDIO_JOB_STATE_WRITE_FAILED', { jobId: job.id });
         });

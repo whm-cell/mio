@@ -139,6 +139,7 @@ CREATE TABLE IF NOT EXISTS mio_canvas_executions (
 ALTER TABLE mio_canvas_executions DROP CONSTRAINT IF EXISTS mio_canvas_executions_status_check;
 ALTER TABLE mio_canvas_executions ADD CONSTRAINT mio_canvas_executions_status_check
   CHECK(status IN ('queued','running','succeeded','partial','failed','unknown','cancelled'));
+ALTER TABLE mio_canvas_executions ADD COLUMN IF NOT EXISTS error_message text;
 ALTER TABLE mio_canvas_executions ADD COLUMN IF NOT EXISTS result_node_id text;
 ALTER TABLE mio_canvas_executions ADD COLUMN IF NOT EXISTS used_input_count integer
   GENERATED ALWAYS AS (jsonb_array_length(used_inputs)) STORED;
@@ -172,7 +173,7 @@ const expectedColumns = {
   mio_canvas_operations: 'id,owner_id,input,status,result,error_code,created_at',
   mio_canvas_derivatives: 'owner_id,asset_id,request_id,job_id,error_code,next_attempt_at',
   mio_canvas_executions:
-    'id,owner_id,canvas_id,node_id,node_generation,result_node_id,expected_output_version,prepared,used_inputs,used_input_count,status,operation,downstream_id,can_recover,recovery_until,recovery_checkpoint,error_code,cancel_requested,text_abort_cause,model_observation,lease_id,lease_until,run_after,list_order,created_at,updated_at',
+    'id,owner_id,canvas_id,node_id,node_generation,result_node_id,expected_output_version,prepared,used_inputs,used_input_count,status,operation,downstream_id,can_recover,recovery_until,recovery_checkpoint,error_code,error_message,cancel_requested,text_abort_cause,model_observation,lease_id,lease_until,run_after,list_order,created_at,updated_at',
 } satisfies Record<(typeof canvasTables)[number], string>;
 
 /** Startup only discovers installations and reads their schema. */

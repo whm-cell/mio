@@ -1641,7 +1641,11 @@ describe('Routed vendor image protocols', () => {
             ? { state: 'rejected', code: 'IMAGE_MODEL_NOT_FOUND' }
             : { state: 'unknown', code: 'IMAGE_SUBMISSION_UNKNOWN' },
         );
-        expect(JSON.stringify(result)).not.toMatch(
+        const { publicMessage, ...rest } = { publicMessage: undefined, ...result };
+        expect(publicMessage).toBe(
+          missing && body.error.message !== key ? body.error.message : undefined,
+        );
+        expect(JSON.stringify(rest)).not.toMatch(
           /private-model|private-test-credential|route not found|ola_api_error|model_not_found/,
         );
       }

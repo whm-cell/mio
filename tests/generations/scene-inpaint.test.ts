@@ -526,6 +526,54 @@ it('stores a long prompt once across six candidates and restores each fallbackâ€
   }
 });
 
+it('clears stale image errors on scene fallback and keeps only the final refusal', async () => {
+  const f = await generationFixture();
+  try {
+    await configureScene(f);
+    const image = await addMaskedSource(f);
+    const admit = createGenerationAdmission(f.store, f.objects.head, () => f.provider);
+    const { jobId } = await admit(
+      f.actor,
+      randomUUID(),
+      target,
+      {
+        prompt: 'scene fallback',
+        imageAssetId: image.assetId,
+        maskAssetId: image.assetId,
+      },
+      undefined,
+      history(),
+    );
+    await f.pool.query(
+      "UPDATE mio_image_jobs SET error_code='IMAGE_LIMITED',error_message='stale' WHERE id=$1",
+      [jobId],
+    );
+    let nextAdmission: Awaited<ReturnType<typeof f.store.imageGet>> | undefined;
+    f.transport
+      .mockResolvedValueOnce(Response.json({ message: 'first refusal' }, { status: 429 }))
+      .mockImplementationOnce(async () => {
+        nextAdmission = await f.store.imageGet(f.actor.userId, jobId);
+        return Response.json({ message: 'final refusal' }, { status: 422 });
+      });
+    const service = await f.start();
+    await expect
+      .poll(() => service.getImage(f.actor, jobId))
+      .toMatchObject({
+        status: 'rejected',
+        errorCode: 'IMAGE_REJECTED',
+        errorMessage: 'final refusal',
+      });
+    expect(nextAdmission).toMatchObject({
+      status: 'accepted',
+      errorCode: null,
+      errorMessage: null,
+    });
+    expect(f.transport).toHaveBeenCalledTimes(2);
+  } finally {
+    await f.close();
+  }
+});
+
 it.each([
   [429, {}, 'IMAGE_LIMITED'],
   [

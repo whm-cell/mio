@@ -9,10 +9,12 @@ import { validateVideoRouteConfig } from '../../../providers/onelink/video-route
 import type {
   VideoProtocol,
   VideoQueryResult,
+  VideoQueryRetryCode,
   VideoSubmitResult,
 } from '../../../generations/video/execution.ts';
 import { VideoProtocolRouteInvalid } from '../../../generations/video/execution.ts';
 import { isOnelinkMaterialAssetId } from '../materials.ts';
+import { extractUpstreamErrorMessage, readBoundedErrorJson } from '../../outbound/public-error.ts';
 import { createVideoRequestTarget } from '../../outbound/video.ts';
 import { ONELINK_ORIGIN, operationPath, readJson, TASK_ID } from './shared.ts';
 import { videoSubmission } from './payload.ts';
@@ -64,10 +66,18 @@ function queryTarget(
   };
 }
 
-function rejection(status: number): string {
-  if (status === 401 || status === 403) return 'VIDEO_AUTH';
-  if (status === 429) return 'VIDEO_LIMITED';
-  return 'VIDEO_REJECTED';
+async function rejection(response: Response, key: string, signal: AbortSignal) {
+  const { status } = response;
+  const code =
+    status === 401 || status === 403
+      ? 'VIDEO_AUTH'
+      : status === 429
+        ? 'VIDEO_LIMITED'
+        : 'VIDEO_REJECTED';
+  const publicMessage = extractUpstreamErrorMessage(await readBoundedErrorJson(response, signal), [
+    key,
+  ]);
+  return { code, ...(publicMessage ? { publicMessage } : {}) };
 }
 
 /** One POST per durable intent. Polling retains the exact task and protocol context. */
@@ -115,13 +125,13 @@ export function createVideoProtocol(
           body: JSON.stringify(submission.body),
         });
         if (!response.ok) {
-          await response.body?.cancel();
           const { status } = response;
           // A custom gateway's 421 does not confirm rejection of the generation.
           const uncertain = status === 408 || (providerKind === 'custom' && status === 421);
-          return status >= 400 && status < 500 && !uncertain
-            ? { state: 'rejected', code: rejection(status) }
-            : { state: 'unknown', code: 'VIDEO_SUBMISSION_UNKNOWN' };
+          if (status >= 400 && status < 500 && !uncertain)
+            return { state: 'rejected', ...(await rejection(response, key, signal)) };
+          void response.body?.cancel().catch(() => {});
+          return { state: 'unknown', code: 'VIDEO_SUBMISSION_UNKNOWN' };
         }
         const data = await readJson(response);
         const id = data && submissionTask(validated.driver, data, providerKind);
@@ -145,17 +155,18 @@ export function createVideoProtocol(
           headers: requestTarget.headers(key),
         });
         if (!response.ok) {
-          void response.body?.cancel().catch(() => {});
           const { status: httpStatus } = response;
-          if (httpStatus === 401 || httpStatus === 403)
-            return { state: 'retry', code: 'VIDEO_QUERY_AUTH', httpStatus };
-          if (httpStatus === 429)
-            return { state: 'retry', code: 'VIDEO_QUERY_RATE_LIMITED', httpStatus };
-          if (httpStatus === 408)
-            return { state: 'retry', code: 'VIDEO_QUERY_TIMEOUT', httpStatus };
-          if (httpStatus >= 500)
-            return { state: 'retry', code: 'VIDEO_QUERY_UPSTREAM_UNAVAILABLE', httpStatus };
-          return { state: 'failed', code: rejection(httpStatus), httpStatus };
+          let code: VideoQueryRetryCode | undefined;
+          if (httpStatus === 401 || httpStatus === 403) code = 'VIDEO_QUERY_AUTH';
+          else if (httpStatus === 429) code = 'VIDEO_QUERY_RATE_LIMITED';
+          else if (httpStatus === 408) code = 'VIDEO_QUERY_TIMEOUT';
+          else if (httpStatus >= 500) code = 'VIDEO_QUERY_UPSTREAM_UNAVAILABLE';
+          else if (httpStatus >= 400 && !(providerKind === 'custom' && httpStatus === 421))
+            return { state: 'failed', httpStatus, ...(await rejection(response, key, signal)) };
+          void response.body?.cancel().catch(() => {});
+          return code
+            ? { state: 'retry', code, httpStatus }
+            : { state: 'failed', code: 'VIDEO_REJECTED', httpStatus };
         }
         const data = await readJson(response);
         if (!data) return { state: 'retry', code: 'VIDEO_QUERY_RESPONSE_INVALID' };
@@ -163,6 +174,7 @@ export function createVideoProtocol(
           validated.driver,
           data,
           target.expectedId,
+          response.status === 200 ? key : null,
           requestTarget.origin,
           providerKind,
         );

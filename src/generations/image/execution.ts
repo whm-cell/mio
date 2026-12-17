@@ -203,7 +203,7 @@ export type ImageQueryDiagnostics = Pick<
 export type ImageQueryOutcome = (
   | { state: 'processing' }
   | { state: 'returned' }
-  | { state: 'failed'; code: 'IMAGE_QUERY_FAILED' | 'IMAGE_QUERY_LIMIT' }
+  | { state: 'failed'; code: 'IMAGE_QUERY_FAILED' | 'IMAGE_QUERY_LIMIT'; publicMessage?: string }
   | { state: 'unknown'; code: 'IMAGE_QUERY_UNKNOWN' }
   | {
       state: 'retry';

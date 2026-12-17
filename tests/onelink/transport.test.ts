@@ -91,6 +91,28 @@ it('uses the actual fetch redirect refusal and never forwards authentication to 
   }
 });
 
+it.each([
+  [400, 'context_length_exceeded'],
+  [413, 'prompt is too long: 20 tokens > 10 maximum'],
+  [422, 'context window exceeded'],
+] as const)(
+  'classifies plaintext overflow at %s without publishing it',
+  async (status, diagnostic) => {
+    const facts = {};
+    const guarded = chatTransport(
+      'synthetic-key',
+      '/v1/chat/completions',
+      facts,
+      async () => new Response(diagnostic, { status }),
+    );
+    const response = await guarded('https://api.onelinkai.cloud/v1/chat/completions', {
+      method: 'POST',
+    });
+    expect(facts).toEqual({ status, contextOverflow: true });
+    expect(await response.json()).toEqual({ error: { message: 'ONELINK_REQUEST_FAILED' } });
+  },
+);
+
 it.each(['oversized', 'unfinished'])('ignores a %s upstream error body', async (kind) => {
   const facts = {};
   const cancel = vi.fn(() => new Promise<void>(() => {}));

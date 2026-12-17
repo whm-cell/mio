@@ -5,6 +5,7 @@ import type {
 } from '../../../generations/image/contracts.ts';
 import type { ImageQueryDiagnostics } from '../../../generations/image/execution.ts';
 import type { withPublicHttps } from '../../outbound/http.ts';
+import { extractUpstreamErrorMessage, readBoundedErrorJson } from '../../outbound/public-error.ts';
 
 export interface ImageObservation {
   requestId?: string;
@@ -52,6 +53,7 @@ export type ImageSubmission =
   | { state: 'unknown'; code: 'IMAGE_SUBMISSION_UNKNOWN'; observation?: ImageObservation }
   | {
       state: 'rejected';
+      publicMessage?: string;
       code:
         | 'IMAGE_INPUT_INVALID'
         | 'IMAGE_AUTH'
@@ -70,6 +72,7 @@ export type AsyncImageSubmission =
     }
   | {
       state: 'rejected';
+      publicMessage?: string;
       code:
         | 'IMAGE_INPUT_INVALID'
         | 'IMAGE_AUTH'
@@ -87,7 +90,7 @@ export type AsyncImageQuery = (
       upstreamTaskId: string;
       images: (ImageResult | null)[];
     }
-  | { state: 'failed'; code: 'IMAGE_QUERY_FAILED' | 'IMAGE_QUERY_LIMIT' }
+  | { state: 'failed'; code: 'IMAGE_QUERY_FAILED' | 'IMAGE_QUERY_LIMIT'; publicMessage?: string }
   | { state: 'retry'; code: 'IMAGE_QUERY_UNKNOWN' }
   | { state: 'unknown'; code: 'IMAGE_QUERY_UNKNOWN' }
 ) &
@@ -122,7 +125,6 @@ export interface AsyncImageTransport {
 export type ReadImage = (ref: ImageAssetRef, signal: AbortSignal) => Promise<Uint8Array>;
 
 const ASYNC_JSON_BODY_LIMIT = 1024 * 1024;
-const MODEL_ERROR_BODY_LIMIT = 16 * 1024;
 export const SYNC_JSON_BODY_LIMIT = 128 * 1024 * 1024;
 
 const ASYNC_OBSERVATION_PATHS = [
@@ -288,18 +290,23 @@ async function downloadPublicImage(
 
 export async function readAsyncJson(
   response: Response,
+  signal?: AbortSignal,
 ): Promise<{ payload: Record<string, unknown> | null; malformed: boolean; readFailed: boolean }> {
+  if (!response.ok) {
+    const payload = await readBoundedErrorJson(response, signal);
+    return { payload, malformed: payload === null, readFailed: false };
+  }
   const reader = response.body?.getReader();
   if (!reader) return { payload: null, malformed: true, readFailed: false };
   const chunks: Uint8Array[] = [];
-  const limit = response.status === 404 ? MODEL_ERROR_BODY_LIMIT : ASYNC_JSON_BODY_LIMIT;
   let total = 0;
   try {
     for (;;) {
       const part = await reader.read();
       if (part.done) break;
       total += part.value.byteLength;
-      if (total > limit) return { payload: null, malformed: true, readFailed: false };
+      if (total > ASYNC_JSON_BODY_LIMIT)
+        return { payload: null, malformed: true, readFailed: false };
       chunks.push(part.value);
     }
     const text = Buffer.concat(chunks).toString('utf8');
@@ -432,13 +439,19 @@ function rejectedImageHttpCode(status: number, payload: Record<string, unknown> 
 export async function rejectSyncHttp(
   response: Response,
   observation: ImageObservation,
+  apiKey: string,
+  signal: AbortSignal,
 ): Promise<ImageSubmission> {
-  let payload = null;
-  if (response.status === 404) payload = (await readAsyncJson(response)).payload;
-  else await response.body?.cancel().catch(() => {});
   const observed = Object.keys(observation).length ? { observation } : {};
-  const code = rejectedImageHttpCode(response.status, payload);
-  if (code) return { state: 'rejected', code, ...observed };
+  const statusCode = rejectedImageHttpCode(response.status, null);
+  if (statusCode || response.status === 404) {
+    const payload = await readBoundedErrorJson(response, signal);
+    const code = statusCode ?? rejectedImageHttpCode(response.status, payload);
+    if (code) {
+      const publicMessage = extractUpstreamErrorMessage(payload, [apiKey]);
+      return { state: 'rejected', code, ...(publicMessage && { publicMessage }), ...observed };
+    }
+  } else await response.body?.cancel().catch(() => {});
   return { state: 'unknown', code: 'IMAGE_SUBMISSION_UNKNOWN', ...observed };
 }
 
@@ -474,6 +487,7 @@ export function asyncResponseObservation(
 export function rejectAsyncSubmissionHttp(
   response: Response,
   payload: Record<string, unknown> | null,
+  apiKey: string,
 ): AsyncImageSubmission {
   const code = rejectedImageHttpCode(response.status, payload);
   const errorCategory: AsyncImageErrorCategory =
@@ -485,7 +499,10 @@ export function rejectAsyncSubmissionHttp(
           ? 'rejected'
           : 'upstream';
   const observation = asyncResponseObservation(response, payload, false, errorCategory);
-  if (code) return { state: 'rejected', code, observation };
+  if (code) {
+    const publicMessage = extractUpstreamErrorMessage(payload, [apiKey]);
+    return { state: 'rejected', code, ...(publicMessage && { publicMessage }), observation };
+  }
   return { state: 'unknown', code: 'IMAGE_SUBMISSION_UNKNOWN', observation };
 }
 

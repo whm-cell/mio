@@ -75,6 +75,7 @@ export interface AudioJobViewRow {
   inspection: AudioInspection | null;
   record_id: string | null;
   error_code: string | null;
+  error_message: string | null;
   cancel_requested: boolean;
   lease_id: string | null;
   has_output: boolean;
@@ -102,7 +103,7 @@ export interface AudioJobRow {
 }
 
 const viewColumns = `id,kind,status,input-'sample'-'upstreamVoiceId' AS input,
-  voice_ref,output_asset_id,inspection,record_id,error_code,cancel_requested,lease_id,
+  voice_ref,output_asset_id,inspection,record_id,error_code,error_message,cancel_requested,lease_id,
   (output_bytes IS NOT NULL OR output_url IS NOT NULL) AS has_output,
   (upstream_voice_id IS NOT NULL) AS upstream_confirmed`;
 const requestColumns = `${viewColumns},digest,admission->'capabilities' AS capabilities`;
@@ -396,7 +397,7 @@ export function createAudioStore(
         if (!locked.rows[0]?.acquired) return;
         const expired = await q<{ id: string; owner_id: string; deleted: boolean }>(
           `WITH expired AS (
-             UPDATE mio_audio_jobs SET status='unknown',error_code='AUDIO_SUBMIT_UNKNOWN',
+             UPDATE mio_audio_jobs SET status='unknown',error_code='AUDIO_SUBMIT_UNKNOWN',error_message=NULL,
                lease_id=NULL,lease_until=NULL,updated_at=now()
              WHERE status='submitted' AND (lease_until IS NULL OR lease_until<=now())
                AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=mio_audio_jobs.owner_id)
@@ -443,7 +444,7 @@ export function createAudioStore(
     },
     async beginSubmission(job: AudioJobRow) {
       const updated = await query(
-        `UPDATE mio_audio_jobs SET status='submitted',updated_at=now()
+        `UPDATE mio_audio_jobs SET status='submitted',error_code=NULL,error_message=NULL,updated_at=now()
          WHERE id=$1 AND lease_id=$2 AND lease_until>now()
          AND status='queued' AND NOT cancel_requested`,
         [job.id, job.lease_id],
@@ -455,7 +456,7 @@ export function createAudioStore(
       value: { bytes?: Uint8Array; url?: string; voiceId?: string },
     ) {
       const updated = await query(
-        `UPDATE mio_audio_jobs SET status='materializing',output_bytes=$3,output_url=$4,
+        `UPDATE mio_audio_jobs SET status='materializing',error_code=NULL,error_message=NULL,output_bytes=$3,output_url=$4,
          upstream_voice_id=COALESCE($5,upstream_voice_id),updated_at=now()
          WHERE id=$1 AND lease_id=$2 AND lease_until>now() AND status IN ('submitted','materializing')`,
         [job.id, job.lease_id, value.bytes ?? null, value.url ?? null, value.voiceId ?? null],
@@ -483,6 +484,7 @@ export function createAudioStore(
       job: AudioJobRow,
       status: 'queued' | 'failed' | 'unknown' | 'materializing',
       code: string | null,
+      errorMessage: string | null = null,
     ) {
       const settled = await transaction(async (q) => {
         const changed = await q<{
@@ -494,7 +496,7 @@ export function createAudioStore(
           `UPDATE mio_audio_jobs SET status=CASE WHEN status='materializing' AND $3='unknown'
              THEN 'materializing' ELSE $3 END,
            error_code=CASE WHEN status='materializing' AND $3='unknown'
-             THEN 'AUDIO_CHECKPOINT_UNAVAILABLE' ELSE $4 END,
+             THEN 'AUDIO_CHECKPOINT_UNAVAILABLE' ELSE $4 END,error_message=$5,
            output_bytes=CASE WHEN $3='failed' THEN NULL ELSE output_bytes END,
             output_url=CASE WHEN $3='failed' THEN NULL ELSE output_url END,
             lease_id=NULL,lease_until=NULL,updated_at=now()
@@ -502,7 +504,7 @@ export function createAudioStore(
            RETURNING kind,status,upstream_voice_id,
              (status='materializing' AND error_code IS NOT NULL AND
               (output_bytes IS NOT NULL OR output_url IS NOT NULL)) AS recoverable`,
-          [job.id, job.lease_id, status, code],
+          [job.id, job.lease_id, status, code, errorMessage],
         );
         const final = changed.rows[0];
         if (final?.kind === 'clone' && (final.status === 'failed' || final.status === 'unknown')) {
@@ -538,7 +540,7 @@ export function createAudioStore(
       )
         throw new AudioError(409, 'AUDIO_AUDITION_MISSING');
       const updated = await query<AudioJobViewRow>(
-        `UPDATE mio_audio_jobs SET error_code=NULL,lease_until=NULL,updated_at=now()
+        `UPDATE mio_audio_jobs SET error_code=NULL,error_message=NULL,lease_until=NULL,updated_at=now()
          WHERE id=$1 AND owner_id=$2 AND status='materializing' AND lease_id IS NULL
          AND (output_bytes IS NOT NULL OR output_url IS NOT NULL) RETURNING ${viewColumns}`,
         [id, owner],
@@ -550,7 +552,7 @@ export function createAudioStore(
         const finish = `(status='queued' OR
           (status='materializing' AND lease_id IS NULL AND error_code IS NOT NULL))`;
         const updated = await q<AudioJobViewRow>(
-          `UPDATE mio_audio_jobs SET cancel_requested=true,
+          `UPDATE mio_audio_jobs SET cancel_requested=true,error_message=NULL,
            status=CASE WHEN ${finish} THEN 'cancelled' ELSE status END,
            output_bytes=CASE WHEN ${finish} THEN NULL ELSE output_bytes END,
            output_url=CASE WHEN ${finish} THEN NULL ELSE output_url END,
@@ -754,7 +756,7 @@ async function publish(q: AudioQuery, job: AudioJobRow, inspection: AudioInspect
   if (!record) throw new AudioError(409, 'AUDIO_RECORD_CONFLICT');
   await q(
     `UPDATE mio_audio_jobs SET status='ready',record_id=$3,voice_ref=$4,inspection=$5::jsonb,
-     output_bytes=NULL,output_url=NULL,error_code=NULL,lease_id=NULL,lease_until=NULL,updated_at=now()
+     output_bytes=NULL,output_url=NULL,error_code=NULL,error_message=NULL,lease_id=NULL,lease_until=NULL,updated_at=now()
      WHERE id=$1 AND lease_id=$2`,
     [job.id, job.lease_id, record.id, voiceRef, JSON.stringify(inspection)],
   );

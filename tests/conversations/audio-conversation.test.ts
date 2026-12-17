@@ -73,6 +73,7 @@ function job(kind: 'tts' | 'clone' = 'tts'): AudioJobView {
     kind,
     status: 'queued',
     errorCode: null,
+    errorMessage: null,
     recordId: null,
     voiceRef: null,
     text: '公开卡片正文',
@@ -740,13 +741,17 @@ it('authorizes one audio submit across tool names and only for the active audio 
 });
 
 it('validates durable audio cards without leaking provider metadata or sample identity', () => {
+  const { errorMessage, ...card } = job('clone');
   const confirmed = {
-    ...job('clone'),
+    ...card,
     status: 'failed',
     errorCode: 'AUDIO_AUDITION_MISSING',
     upstreamConfirmed: true,
   };
   const metadata = { kind: 'mio.audio-job', tool: 'clone_audio_voice', job: confirmed };
+  expect(
+    parseAudioJobPresentationMeta({ ...metadata, job: { ...confirmed, errorMessage } }),
+  ).toBeNull();
   expect(parseAudioJobPresentationMeta(metadata)).toMatchObject({
     job: { upstreamConfirmed: true },
   });

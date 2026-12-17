@@ -22,7 +22,16 @@ import { generationSchemaSQL } from '../../src/generations/schema.ts';
 import { transaction } from '../../src/generations/transaction.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
 import { authDatabase } from '../support/auth-database.ts';
+import { checkCanvasSchema, migrateCanvasSchema } from '../../src/canvas/schema.ts';
 import { canvasFixture, document, node } from './fixture.ts';
+
+it('requires the canvas error column at startup and restores it through migration', async () => {
+  const f = await canvasFixture();
+  await f.pool.query('ALTER TABLE mio_canvas_executions DROP COLUMN error_message');
+  await expect(checkCanvasSchema(f.pool)).rejects.toThrow('error_message');
+  await migrateCanvasSchema(f.database.url);
+  await expect(checkCanvasSchema(f.pool)).resolves.toBe(true);
+});
 
 async function executionFixture(records: CanvasRecord[], compute = false) {
   const f = await canvasFixture(compute);

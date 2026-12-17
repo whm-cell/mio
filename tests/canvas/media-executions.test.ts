@@ -47,6 +47,7 @@ it('freezes exact narration and ordered typed video inputs, resumes only known a
     kind: 'tts',
     status: 'materializing',
     errorCode: 'AUDIO_STORAGE_PENDING',
+    errorMessage: null,
     recordId: null,
     voiceRef: voice,
     text: spoken,
@@ -103,7 +104,7 @@ it('freezes exact narration and ordered typed video inputs, resumes only known a
       completedAt: null,
       effectiveParameters: decodeBusinessVideo(request).request.parameters,
       inputSnapshot: [],
-      error: output ? null : { code: 'VIDEO_SUBMIT_UNKNOWN' },
+      error: output ? null : { code: 'VIDEO_SUBMIT_UNKNOWN', message: null },
       outputs: output
         ? [
             {

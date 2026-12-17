@@ -3,6 +3,7 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { formatDataBlock } from '../prompts/envelope.ts';
 import type { UsedInput } from './contracts.ts';
 import { CanvasError, invalidBody, requireProcessableCanvasMedia } from './contracts.ts';
+import { topLevelInputPositionId } from './document.ts';
 import type {
   ExecutionInput,
   FrozenSource,
@@ -138,20 +139,22 @@ export async function prepareImage(
   const { imageAssetId, imageAssetIds, maskAssetId, prompt, ...options } = input.parameters;
   const explicitSourceOnly =
     input.operation === 'image.smart_upscale' || input.operation === 'image.outpaint';
-  const savedInputs = explicitSourceOnly
-    ? []
-    : (
-        await client.query<{
-          position_id: string;
-          asset_id: string | null;
-          material_id: string | null;
-          granted_asset_id: string | null;
-        }>(
-          `SELECT position_id,asset_id,material_id,granted_asset_id FROM mio_canvas_inputs WHERE owner_id=$1 AND canvas_id=$2 AND node_id=$3
-            ORDER BY position_order`,
-          [owner, canvasId, input.nodeId],
-        )
-      ).rows;
+  const savedInputs =
+    input.operation === 'image.edit'
+      ? (
+          await client.query<{
+            position_id: string;
+            asset_id: string | null;
+            material_id: string | null;
+            granted_asset_id: string | null;
+          }>(
+            `SELECT position_id,asset_id,material_id,granted_asset_id FROM mio_canvas_inputs
+             WHERE owner_id=$1 AND canvas_id=$2 AND node_id=$3 AND position_id <> $4
+             ORDER BY position_order`,
+            [owner, canvasId, input.nodeId, topLevelInputPositionId(input.nodeId)],
+          )
+        ).rows
+      : [];
   requireProcessableCanvasMedia(savedInputs.some((slot) => slot.granted_asset_id !== null));
   if (savedInputs.some((slot) => slot.material_id !== null))
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_IMAGE_REFERENCE_UNSUPPORTED');

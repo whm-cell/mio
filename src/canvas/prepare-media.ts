@@ -7,6 +7,7 @@ import type {
 } from '../generations/video/business.ts';
 import type { VideoRequestParameters } from '../generations/video/contracts.ts';
 import { CanvasError, invalidBody, requireProcessableCanvasMedia } from './contracts.ts';
+import { topLevelInputPositionId } from './document.ts';
 import type {
   FrozenSource,
   MediaEditOperation,
@@ -157,8 +158,9 @@ export async function prepareVideo(
     }>(
       `SELECT i.asset_id,i.material_id,i.granted_asset_id,split_part(lower(a.content_type),'/',1) AS media_type
       FROM mio_canvas_inputs i LEFT JOIN mio_assets a ON a.owner_id=i.owner_id AND a.id=i.asset_id
-      WHERE i.owner_id=$1 AND i.canvas_id=$2 AND i.node_id=$3 ORDER BY i.position_order`,
-      [owner, canvasId, input.nodeId],
+      WHERE i.owner_id=$1 AND i.canvas_id=$2 AND i.node_id=$3 AND i.position_id <> $4
+      ORDER BY i.position_order`,
+      [owner, canvasId, input.nodeId, topLevelInputPositionId(input.nodeId)],
     )
   ).rows;
   requireProcessableCanvasMedia(saved.some((slot) => slot.granted_asset_id !== null));

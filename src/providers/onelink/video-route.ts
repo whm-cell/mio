@@ -108,16 +108,20 @@ function durations(value: unknown): value is number[] {
   );
 }
 
-function parameterSpec(value: unknown): VideoParameterSpec | undefined {
-  if (!object(value) || Object.keys(value).some((key) => !PARAMETER_FIELDS.has(key))) return;
-  if (
-    !strings(value.ratios) ||
-    !strings(value.resolutions) ||
-    !strings(value.audioSettings) ||
-    !durations(value.durations) ||
-    !durations(value.referenceDurations)
-  )
-    return;
+function parameterSpec(value: unknown): VideoParameterSpec | string {
+  if (!object(value)) return 'Video paramSpec.parameters must be an object.';
+  if (Object.keys(value).some((key) => !PARAMETER_FIELDS.has(key)))
+    return 'Video paramSpec.parameters contains an unsupported field.';
+  for (const name of ['ratios', 'resolutions', 'audioSettings']) {
+    const items = value[name];
+    if (!strings(items))
+      return `Video ${name} must be an array of up to 32 distinct tokens of 1 to 32 letters, digits, colons, underscores or hyphens.`;
+    if (name === 'resolutions' && value.requiresResolution === true && items.length === 0)
+      return 'Video resolutions cannot be empty when requiresResolution is true.';
+  }
+  for (const name of ['durations', 'referenceDurations'])
+    if (!durations(value[name]))
+      return `Video ${name} must be an array of distinct whole seconds from 1 to 120.`;
   for (const name of [
     'generateAudio',
     'watermark',
@@ -125,40 +129,44 @@ function parameterSpec(value: unknown): VideoParameterSpec | undefined {
     'requiresResolution',
     'referenceAudioRequiresVisual',
   ])
-    if (typeof value[name] !== 'boolean') return;
-  for (const name of [
-    'maxImages',
-    'maxVideos',
-    'maxAudios',
-    'maxInputs',
-    'maxSubjects',
-    'maxSubjectImages',
-  ])
+    if (typeof value[name] !== 'boolean') return `Video ${name} must be a boolean.`;
+  for (const name of ['maxSubjects', 'maxSubjectImages'])
     if (!Number.isSafeInteger(value[name]) || Number(value[name]) < 0 || Number(value[name]) > 50)
-      return;
+      return `Video ${name} must be an integer from 0 to 50.`;
   if (
     !Number.isSafeInteger(value.maxPromptCodepoints) ||
     Number(value.maxPromptCodepoints) < 1 ||
-    Number(value.maxPromptCodepoints) > VIDEO_MAX_PROMPT_CODEPOINTS ||
-    Number(value.maxInputs) > 16 ||
-    Number(value.maxImages) > Number(value.maxInputs) ||
-    Number(value.maxVideos) > Number(value.maxInputs) ||
-    Number(value.maxAudios) > Number(value.maxInputs) ||
-    (value.requiresResolution && value.resolutions.length === 0) ||
-    (value.offPeak && !value.generateAudio)
+    Number(value.maxPromptCodepoints) > VIDEO_MAX_PROMPT_CODEPOINTS
   )
-    return;
+    return `Video maxPromptCodepoints must be an integer from 1 to ${VIDEO_MAX_PROMPT_CODEPOINTS}.`;
+  if (
+    !Number.isSafeInteger(value.maxInputs) ||
+    Number(value.maxInputs) < 0 ||
+    Number(value.maxInputs) > 16
+  )
+    return 'Video maxInputs must be an integer from 0 to 16.';
+  for (const name of ['maxImages', 'maxVideos', 'maxAudios'])
+    if (
+      !Number.isSafeInteger(value[name]) ||
+      Number(value[name]) < 0 ||
+      Number(value[name]) > Number(value.maxInputs)
+    )
+      return `Video ${name} must be an integer from 0 to maxInputs.`;
+  if (value.offPeak && !value.generateAudio)
+    return 'Video offPeak requires generateAudio to be enabled.';
   // Pre-migration frozen commands omit this field. Live declarations require it below.
   const formats = value.allowedInputMedia;
-  if (
-    Object.hasOwn(value, 'allowedInputMedia') &&
-    (!object(formats) ||
-      Object.keys(formats).length !== 3 ||
-      !isFormatList(formats.image, MEDIA_TYPES.image, value.maxImages !== 0) ||
-      !isFormatList(formats.video, MEDIA_TYPES.video, value.maxVideos !== 0) ||
-      !isFormatList(formats.audio, MEDIA_TYPES.audio, value.maxAudios !== 0))
-  )
-    return;
+  if (Object.hasOwn(value, 'allowedInputMedia')) {
+    if (!object(formats) || Object.keys(formats).length !== 3)
+      return 'Video allowedInputMedia must contain only image, video and audio lists.';
+    for (const [kind, limit] of [
+      ['image', 'maxImages'],
+      ['video', 'maxVideos'],
+      ['audio', 'maxAudios'],
+    ] as const)
+      if (!isFormatList(formats[kind], MEDIA_TYPES[kind], value[limit] !== 0))
+        return `Video allowedInputMedia.${kind} must be empty if ${limit} is zero. Otherwise list one or more distinct supported MIME types.`;
+  }
   return structuredClone(value) as unknown as VideoParameterSpec;
 }
 
@@ -171,7 +179,7 @@ function queryPath(driver: VideoDriver, path: string): string {
   return '/happyhorse/v1/tasks/{task_id}';
 }
 
-export function validateVideoRouteConfig(value: {
+interface VideoRouteInput {
   driver: unknown;
   vendor: unknown;
   submitPath: unknown;
@@ -180,26 +188,25 @@ export function validateVideoRouteConfig(value: {
   paramSpec: unknown;
   requestDefaults: unknown;
   outputSpec: unknown;
-}): VideoRouteConfig | undefined {
-  if (
-    typeof value.driver !== 'string' ||
-    !VIDEO_DRIVERS.includes(value.driver as VideoDriver) ||
-    !isSafeRouteIdentifier(value.vendor)
-  )
-    return;
+}
+
+function parseVideoRouteConfig(value: VideoRouteInput): VideoRouteConfig | string {
+  if (typeof value.driver !== 'string' || !VIDEO_DRIVERS.includes(value.driver as VideoDriver))
+    return 'Unsupported video driver.';
+  if (!isSafeRouteIdentifier(value.vendor))
+    return 'Video vendor must contain 1 to 64 lowercase letters, digits or hyphens.';
   const driver = value.driver as VideoDriver;
-  if (
-    typeof value.submitPath !== 'string' ||
-    !SUBMIT_PATHS[driver].includes(value.submitPath) ||
-    (value.editPath !== undefined && value.editPath !== null) ||
-    value.queryPathTemplate !== queryPath(driver, value.submitPath)
-  )
-    return;
+  if (typeof value.submitPath !== 'string' || !SUBMIT_PATHS[driver].includes(value.submitPath))
+    return 'Video submitPath must match a fixed path for the selected driver.';
+  if (value.editPath !== undefined && value.editPath !== null)
+    return 'Video routes do not support editPath.';
+  if (value.queryPathTemplate !== queryPath(driver, value.submitPath))
+    return 'Video queryPathTemplate must match the driver and submitPath and include {task_id}.';
   if (
     !object(value.paramSpec) ||
     Object.keys(value.paramSpec).some((key) => key !== 'supportedModes' && key !== 'parameters')
   )
-    return;
+    return 'Video paramSpec must be an object containing only supportedModes and optional parameters.';
   const modes = value.paramSpec.supportedModes;
   if (
     !Array.isArray(modes) ||
@@ -208,21 +215,17 @@ export function validateVideoRouteConfig(value: {
     modes.some((mode) => !VIDEO_MODES.includes(mode as VideoMode) || mode === 'multiframe') ||
     new Set(modes).size !== modes.length
   )
-    return;
+    return 'Video supportedModes must be a nonempty array of distinct supported modes without multiframe.';
   const parameters =
     value.paramSpec.parameters === undefined
       ? undefined
       : parameterSpec(value.paramSpec.parameters);
-  if (value.paramSpec.parameters !== undefined && !parameters) return;
+  if (typeof parameters === 'string') return parameters;
   const defaults = value.requestDefaults ?? {};
   const output = value.outputSpec ?? {};
-  if (
-    !object(defaults) ||
-    Object.keys(defaults).length ||
-    !object(output) ||
-    Object.keys(output).length
-  )
-    return;
+  if (!object(defaults) || Object.keys(defaults).length)
+    return 'Video requestDefaults must be empty.';
+  if (!object(output) || Object.keys(output).length) return 'Video outputSpec must be empty.';
   return {
     driver,
     vendor: value.vendor,
@@ -232,6 +235,11 @@ export function validateVideoRouteConfig(value: {
     requestDefaults: {},
     outputSpec: {},
   };
+}
+
+export function validateVideoRouteConfig(value: VideoRouteInput): VideoRouteConfig | undefined {
+  const result = parseVideoRouteConfig(value);
+  return typeof result === 'string' ? undefined : result;
 }
 
 function executableRouteModes(route: VideoRouteConfig, model?: string): readonly VideoMode[] {
@@ -257,29 +265,52 @@ function executableRouteModes(route: VideoRouteConfig, model?: string): readonly
 }
 
 /** Check live declarations. Already admitted jobs retain their frozen route shape. */
-export function validateLiveVideoRoute(route: VideoRouteConfig, model?: string): boolean {
-  if (model !== undefined && !isVideoProtocolModelId(model)) return false;
+function liveVideoRouteError(route: VideoRouteConfig, model?: string): string | undefined {
+  if (model !== undefined && !isVideoProtocolModelId(model))
+    return 'Video rawModelId must contain 1 to 256 letters, digits, periods, underscores, colons or hyphens.';
   const supported = executableRouteModes(route, model);
   const { supportedModes, parameters } = route.paramSpec;
-  if (!supportedModes.every((mode) => supported.includes(mode))) return false;
-  if (!parameters) return true;
-  if (!parameters.allowedInputMedia) return false;
-  if (route.driver === 'vidu-videos' && model === VIDU_Q2_MODEL)
-    return (
-      parameters.resolutions.length === 0 &&
-      !parameters.watermark &&
-      !parameters.offPeak &&
-      parameters.audioSettings.length === 0
-    );
-  if (route.driver === 'kling-videos' && model === KLING_TURBO_MODEL)
-    return (
-      !parameters.generateAudio && !parameters.watermark && parameters.audioSettings.length === 0
-    );
-  if (route.driver === 'kling-videos' && supportedModes.includes('video_ref'))
-    return parameters.maxVideos === 1 && parameters.maxAudios === 0;
-  if (route.driver === 'happyhorse-videos' && supportedModes.includes('video_edit'))
-    return parameters.maxAudios === 0;
-  return true;
+  if (!supportedModes.every((mode) => supported.includes(mode)))
+    return 'Video supportedModes must match the selected driver, model and submitPath.';
+  if (!parameters) return;
+  if (!parameters.allowedInputMedia)
+    return 'Published video parameters must include allowedInputMedia.';
+  if (route.driver === 'vidu-videos' && model === VIDU_Q2_MODEL) {
+    if (parameters.resolutions.length) return 'Vidu Q2 requires an empty resolutions list.';
+    if (parameters.watermark) return 'Vidu Q2 does not support watermark.';
+    if (parameters.offPeak) return 'Vidu Q2 does not support offPeak.';
+    if (parameters.audioSettings.length) return 'Vidu Q2 requires an empty audioSettings list.';
+  }
+  if (route.driver === 'kling-videos' && model === KLING_TURBO_MODEL) {
+    if (parameters.generateAudio) return 'Kling Turbo does not support generateAudio.';
+    if (parameters.watermark) return 'Kling Turbo does not support watermark.';
+    if (parameters.audioSettings.length) return 'Kling Turbo requires an empty audioSettings list.';
+  }
+  if (
+    route.driver === 'kling-videos' &&
+    supportedModes.includes('video_ref') &&
+    (parameters.maxVideos !== 1 || parameters.maxAudios !== 0)
+  )
+    return 'Kling video_ref requires maxVideos of 1 and maxAudios of 0.';
+  if (
+    route.driver === 'happyhorse-videos' &&
+    supportedModes.includes('video_edit') &&
+    parameters.maxAudios !== 0
+  )
+    return 'HappyHorse video_edit requires maxAudios of 0.';
+}
+
+export function validateLiveVideoRoute(route: VideoRouteConfig, model?: string): boolean {
+  return liveVideoRouteError(route, model) === undefined;
+}
+
+export function parseLiveVideoRoute(
+  value: VideoRouteInput,
+  model?: string,
+): VideoRouteConfig | string {
+  const route = parseVideoRouteConfig(value);
+  if (typeof route === 'string') return route;
+  return liveVideoRouteError(route, model) ?? route;
 }
 
 /** Legacy declarations without complete limits remain discoverable, but cannot admit requests. */

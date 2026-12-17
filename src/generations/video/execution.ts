@@ -144,12 +144,20 @@ export const VIDEO_QUERY_RETRY_CODES = [
 ] as const;
 
 export type VideoQueryRetryCode = (typeof VIDEO_QUERY_RETRY_CODES)[number];
+interface VideoQueryDiagnostics {
+  httpStatus?: number;
+  upstreamStatus?: string;
+  upstreamErrorCode?: string;
+}
 export type VideoQueryResult =
   | { state: 'processing' }
   | { state: 'returned'; videos: VideoResultSource[] }
-  | { state: 'unknown'; code: 'VIDEO_QUERY_IDENTITY_INVALID' | 'VIDEO_QUERY_STATUS_UNKNOWN' }
-  | { state: 'retry'; code: VideoQueryRetryCode }
-  | { state: 'failed'; code: string };
+  | (VideoQueryDiagnostics & {
+      state: 'unknown';
+      code: 'VIDEO_QUERY_IDENTITY_INVALID' | 'VIDEO_QUERY_STATUS_UNKNOWN';
+    })
+  | (VideoQueryDiagnostics & { state: 'retry'; code: VideoQueryRetryCode })
+  | (VideoQueryDiagnostics & { state: 'failed'; code: string });
 export interface VideoProtocol {
   submit(
     parameters: VideoRequestParameters,

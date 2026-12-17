@@ -144,14 +144,36 @@ export class CanvasStore {
 
   projects(owner: string, query: PageInput, search: string | null) {
     return this.pool
-      .query<ProjectRow>(
-        `SELECT id,name,list_order,created_at,updated_at,archived_at FROM mio_canvas_projects
-        WHERE owner_id=$1 AND archived_at IS NULL AND ($2::bigint IS NULL OR list_order < $2)
-          AND ($3::text IS NULL OR position(lower($3) IN lower(name))>0)
-        ORDER BY list_order DESC LIMIT $4`,
-        [owner, query.after, search, query.limit + 1],
+      .query<ProjectRow & { last_activity_at: Date }>(
+        `WITH candidates AS (
+          SELECT id,name,list_order,created_at,updated_at,archived_at FROM mio_canvas_projects
+          WHERE owner_id=$1 AND archived_at IS NULL AND ($2::bigint IS NULL OR list_order < $2)
+            AND ($3::text IS NULL OR position(lower($3) IN lower(name))>0)
+          ORDER BY list_order DESC LIMIT ($4::int + 1)
+        ), page AS (
+          SELECT id FROM candidates ORDER BY list_order DESC LIMIT $4
+        ), canvases AS (
+          SELECT c.project_id,MAX(c.updated_at) AS updated_at
+          FROM page JOIN mio_canvases c ON c.project_id=page.id
+          WHERE c.owner_id=$1 AND c.archived_at IS NULL GROUP BY c.project_id
+        ), history AS (
+          SELECT h.project_id,MAX(h.completed_at) AS completed_at
+          FROM page JOIN mio_asset_history h ON h.project_id=page.id
+          WHERE h.owner_id=$1 AND h.state='active' GROUP BY h.project_id
+        )
+        SELECT p.*,GREATEST(p.updated_at,c.updated_at,h.completed_at) AS last_activity_at
+        FROM candidates p
+        LEFT JOIN canvases c ON c.project_id=p.id
+        LEFT JOIN history h ON h.project_id=p.id
+        ORDER BY p.list_order DESC`,
+        [owner, query.after, search, query.limit],
       )
-      .then(({ rows }) => page(rows, query, projectSummary));
+      .then(({ rows }) =>
+        page(rows, query, (row) => ({
+          ...projectSummary(row),
+          lastActivityAt: row.last_activity_at.toISOString(),
+        })),
+      );
   }
 
   async project(owner: string, projectId: string) {

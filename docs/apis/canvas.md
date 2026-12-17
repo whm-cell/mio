@@ -50,7 +50,9 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 输入：可选 `q`、`limit`、`cursor`。搜索按去除首尾空白后的名称子串匹配，忽略大小写。
 
-成功：200 `{items,nextCursor}`。每项为 `{id,name,createdAt,updatedAt,archivedAt}`，按创建次序倒序返回本人活动项目。
+成功：200 `{items,nextCursor}`。每项为 `{id,name,createdAt,updatedAt,archivedAt,lastActivityAt}`，按创建次序倒序返回本人活动项目。
+
+仅列表返回 `lastActivityAt`（ISO 8601 UTC 字符串）。读取时取本人该项目的 `updatedAt`、未归档画布的最近更新时间和活跃资产历史（`state=active`）的最近完成时间三者中的最大值。`updatedAt` 仍表示项目自身的更新时间。活动时间不参与排序或游标计算。
 
 错误：见共同约定。
 
@@ -282,7 +284,9 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 错误：新请求使用失效链接返回 404 `SHARE_NOT_FOUND`。受理后在执行事务中重新核验原令牌，已关闭或轮换的操作以该错误收敛为 `failed`。原请求重放继续返回同一操作 ID。
 
-副作用：以执行时公开的已保存版本为准，为接收者新建项目和画布，复用分享的布局和可见节点输出。接收者通过 [资产批量解析](assets.md#post-apiv1assetsresolve)传入本人接收画布的 `canvasId` 重新签发媒体，完成后源分享撤销不影响该画布或本人复制所得画布的可读性。位置清除后释放相应持有，底层媒体和存储计量沿用原对象。接收者可再次分享自己的普通媒体。授权原件只在接收者的私有画布中使用，匿名快照、匿名签名及再次克隆均隐藏授权原件。跨账号授权媒体作为生成或媒体处理的显式、直存或连线输入时，执行入口返回 409 `CANVAS_GRANTED_MEDIA_READ_ONLY`，在持久入队和上游提交前结束。
+副作用：以执行时公开的已保存版本为准，为接收者新建项目和画布，复用分享的布局和可见节点输出。接收者通过 [资产批量解析](assets.md#post-apiv1assetsresolve)传入本人接收画布的 `canvasId` 重新签发媒体，完成后源分享撤销不影响该画布或本人复制所得画布的可读性。位置清除后释放相应持有，底层媒体和存储计量沿用原对象。接收者可再次分享自己的普通媒体。授权原件只在接收者的私有画布中使用，匿名快照、匿名签名及再次克隆均隐藏授权原件。
+
+没有正式结果时，节点顶层 `props.assetId` 仅用于展示。该位置的跨账号授权媒体不会自动成为本节点的参考输入，也不会单独阻止生成。通过启用的上游连线、显式参数或操作支持的嵌套独立槽使用授权媒体，或对授权视频执行抽帧、裁剪时，执行入口在持久入队和上游提交前返回 409 `CANVAS_GRANTED_MEDIA_READ_ONLY`。
 
 跨账号授权图片在接收画布中解析时，原件和同一归属的有效 WebP 缩略图使用内联签名，返回 `expiresIn:600`。缩略图缺失或已进入回收流程时，`thumbnailUrl` 为 null，原件仍可读取。
 
@@ -326,7 +330,12 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 ### 图片节点执行
 
-图片执行在事务中读取同一修订下启用的直接上游连线，按绑定的 `order` 和文档次序冻结已选内容。缺少已选上游结果时拒绝受理。保存的独立输入按槽顺序冻结。连线、独立槽、请求参考图依次送入模型，多个独立来源使用同一底层媒体时，保留原有位置和上游身份，按首次出现顺序给图片服务提供唯一媒体 ID。客户端在同一个 `imageAssetIds` 数组中重复传入 ID 时返回 400。
+图片生成和编辑在事务中读取同一修订下启用的直接上游连线，按绑定的 `order` 和文档次序冻结上游选中的结果。缺少已选上游结果时拒绝受理。切换本节点的历史结果会改变下游连线读到的内容，不会自动给本节点下次执行添加参考图。顶层 `props.assetId` 仅供没有正式结果的节点展示。
+
+- `image.generate` 只使用启用的直接上游连线和请求中显式提供的 `parameters.imageAssetId` 或 `parameters.imageAssetIds` 作为参考图来源，不读取本节点保存的媒体槽。
+- `image.edit` 依次合并启用的直接上游连线、本节点按槽顺序保存的非顶层嵌套独立槽和请求显式指定的参考图。读取独立槽时排除整个顶层位置，包括 `props.assetId` 和 `props.materialId`。蒙版由 `maskAssetId` 单独指定。
+
+多个来源使用同一底层媒体时，保留原有位置和上游身份，按首次出现顺序给图片服务提供唯一媒体 ID。客户端在同一个 `imageAssetIds` 数组中重复传入 ID 时返回 400。
 
 **重开与当前输出**　执行查询和节点批次保留 `usedInputs` 的 `{nodeId,resultId,outputVersion}`。前端比较它与当前节点状态，即可显示上游更新。后台结果可继续结算至已归档画布；当节点输出版本已经改变时，只追加结果批次。删除后重新出现的同 ID 节点有新的生命周期，旧执行仍可查询，结果不会写入新节点。
 
@@ -417,7 +426,9 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 ### 视频、配音和媒体编辑
 
-视频沿用 `GET /api/v1/compute/video-capabilities/{modelRef}` 和路由参数。前端将所读的能力版本随画布请求提交。直接上游的已选正文保留原字节，支持普通图片、视频和配音资产。按画布保存的拖线源、文本源、按槽排序的参考输入读取，后续再改选择不会改变已经提交的任务。首尾帧可显式指定 `firstFrame:{assetId}` 和 `lastFrame:{assetId}`。画布选择按顺序填入其余帧位置。多参考模式接受原生 `references:[{assetId,mediaType?,role?}]`，同一显式引用数组重复 ID 返回 400。模型准入与具体范围由视频底座判断。[视频能力与计算接口](compute.md#get-apiv1computevideo-capabilitiesmodelref)
+视频沿用 `GET /api/v1/compute/video-capabilities/{modelRef}` 和路由参数。前端将所读的能力版本随画布请求提交。`video.generate` 使用请求显式指定的媒体、启用的直接上游连线和本节点非顶层嵌套独立槽。顶层 `props.assetId`、`props.materialId` 和本节点选中的历史结果不会自动加入参考输入。直接上游的已选正文保留原字节，支持普通图片、视频和配音资产。按画布保存的拖线源、文本源、按槽排序的参考输入读取，后续再改选择不会改变已经提交的任务。
+
+首尾帧可显式指定 `firstFrame:{assetId}` 和 `lastFrame:{assetId}`。画布选择按顺序填入其余帧位置。多参考模式接受原生 `references:[{assetId,mediaType?,role?}]`，同一显式引用数组重复 ID 返回 400。模型准入与具体范围由视频底座判断。[视频能力与计算接口](compute.md#get-apiv1computevideo-capabilitiesmodelref)
 
 上游媒体节点的当前结果可通过本地 `materialId` 引用本人认证素材。视频受理通过共享视频路由和素材服务校验可用模式、归属及远端认证，并在同一事务冻结输入和登记在途引用。本地素材映射缺失或非本人时返回 404 `MATERIAL_NOT_FOUND`。已选素材存在但认证或可用状态已失效时返回 409 `MATERIAL_NOT_ACTIVE`，可引导用户重认证。素材服务未启用时返回 503 `MATERIAL_UNAVAILABLE`。复核遇到网络错误或暂无法核实状态时返回 503 `MATERIAL_VERIFICATION_UNAVAILABLE`。认证图片使用共享的 Seedance `full` 能力。视频模式可用但路由不支持认证图片时返回 400 `VIDEO_MATERIAL_MODE_UNSUPPORTED`。若复核期间上游结果已变化，返回 409 `UPSTREAM_RESULT_CHANGED`，需按当前选择发起。画布响应和文档使用本地 ID。
 

@@ -43,7 +43,9 @@
 
 输入：`q?`（最多 300 字，默认空）、`status=active|archived`（默认 active）、`limit=1..100`（默认 20）、不透明 `cursor?`。
 
-成功：200 `{items:Project[],nextCursor:string|null}`，本人项目按 UUID 降序；q 对名称/描述做大小写不敏感的字面子串搜索（`%`/`_` 不作为通配符）。游标绑定 owner、q 和 status，不是创建时间排序。
+成功：200 `{items:(Project & {lastActivityAt:string})[],nextCursor:string|null}`，本人项目按 UUID 降序。q 对名称和描述做大小写不敏感的字面子串搜索（`%` 和 `_` 不作为通配符）。游标绑定 owner、q 和 status。
+
+仅列表返回 `lastActivityAt`（ISO 8601 UTC 字符串）。读取时取本人该项目的 `updatedAt`、活跃资产历史（`state=active`，含成片渲染）的最近完成时间和成功任务（`state=succeeded`）的最近创建时间三者中的最大值。`updatedAt` 仍表示项目自身的更新时间。活动时间不参与排序或游标计算。
 
 错误：无效或不匹配游标 400 QUERY_INVALID；其余见共同约定。
 

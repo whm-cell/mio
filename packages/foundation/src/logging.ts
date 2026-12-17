@@ -180,6 +180,8 @@ export interface LogContext {
   fromModelId?: string;
   toModelId?: string;
   upstreamCode?: number;
+  upstreamStatus?: string;
+  upstreamErrorCode?: string;
   queryOutcome?: 'processing' | 'returned' | 'retry' | 'failed' | 'unknown';
   queryMs?: number;
   downloadMs?: number;
@@ -216,6 +218,25 @@ const standardSink: LogSink = (line, level) => {
   }
 };
 
+const videoQueryErrors = new Set([
+  'VIDEO_TASK_INVALID',
+  'VIDEO_REJECTED',
+  'VIDEO_QUERY_AUTH',
+  'VIDEO_QUERY_RATE_LIMITED',
+  'VIDEO_QUERY_TIMEOUT',
+  'VIDEO_QUERY_UPSTREAM_UNAVAILABLE',
+  'VIDEO_QUERY_NETWORK_ERROR',
+  'VIDEO_QUERY_RESPONSE_INVALID',
+  'VIDEO_QUERY_CREDENTIAL_UNAVAILABLE',
+  'VIDEO_QUERY_IDENTITY_INVALID',
+  'VIDEO_QUERY_STATUS_UNKNOWN',
+  'VIDEO_RESPONSE_INVALID',
+  'VIDEO_UPSTREAM_FAILED',
+  'VIDEO_INLINE_RESULT_UNSUPPORTED',
+  'VIDEO_AUTHENTICATED_RESULT_UNSUPPORTED',
+]);
+const videoFailureStatuses = new Set(['failed', 'cancelled', 'canceled', 'expired']);
+
 function safeContext(context: LogContext, event?: string, component?: string): LogContext {
   const safe: LogContext = {};
   for (const key of ['requestId', 'jobId', 'attemptId', 'messageId'] as const) {
@@ -247,6 +268,14 @@ function safeContext(context: LogContext, event?: string, component?: string): L
           : { 'structured-repair': summarizeModelValidationIssues(repair) }),
       };
     }
+  }
+  if (component === 'video-runner' && event === 'VIDEO_STEP') {
+    const { errorCode, upstreamStatus, upstreamErrorCode } = context;
+    if (errorCode && videoQueryErrors.has(errorCode)) safe.errorCode = errorCode;
+    if (upstreamStatus && videoFailureStatuses.has(upstreamStatus))
+      safe.upstreamStatus = upstreamStatus;
+    if (typeof upstreamErrorCode === 'string' && /^[A-Za-z0-9._:-]{1,64}$/.test(upstreamErrorCode))
+      safe.upstreamErrorCode = upstreamErrorCode;
   }
   if (event === 'IMAGE_SYNC_SUBMIT_FAILED') {
     const { requestId, driver, errorCode } = context;

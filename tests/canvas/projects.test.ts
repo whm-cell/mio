@@ -135,6 +135,59 @@ it('replays project creation, pages privately, and serializes competing saves an
   ).toBe(409);
 });
 
+it('lists canvas and active history activity without changing project timestamps or creation order', async () => {
+  const f = await canvasFixture();
+  const { projectId, firstCanvasId } = await f.project();
+  const newest = await f.project();
+  const updatedAt = '2026-11-20T00:00:00.000Z';
+  const canvasAt = '2026-11-21T00:00:00.123Z';
+  const completedAt = '2026-11-22T00:00:00.456Z';
+  const ignoredAt = '2026-11-23T00:00:00.000Z';
+  await f.pool.query('UPDATE mio_canvas_projects SET updated_at=$2 WHERE owner_id=$1', [
+    f.ownerId,
+    updatedAt,
+  ]);
+  await f.pool.query(
+    `UPDATE mio_canvases SET updated_at=CASE WHEN id=$1 THEN $2::timestamptz ELSE '2026-11-19T00:00:00Z' END
+     WHERE owner_id=$3`,
+    [firstCanvasId, canvasAt, f.ownerId],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_canvases(id,owner_id,project_id,title,document,archived_at,updated_at)
+     SELECT gen_random_uuid(),owner_id,project_id,title,document,$2,$2 FROM mio_canvases WHERE id=$1`,
+    [firstCanvasId, ignoredAt],
+  );
+  const context = { projectId, contextType: 'canvas', contextId: firstCanvasId };
+  const history = await f.history({ context, completedAt });
+  await f.history({ context, completedAt: updatedAt });
+  await f.history({ context, ownerId: f.otherId, completedAt: ignoredAt });
+  const first = await (await f.request('canvas-projects?limit=1')).json();
+  expect(first).toMatchObject({
+    items: [{ id: newest.projectId, updatedAt, lastActivityAt: updatedAt }],
+    nextCursor: expect.any(String),
+  });
+  const next = async () =>
+    (await f.request('canvas-projects?limit=1&cursor=' + first.nextCursor)).json();
+  expect(await next()).toMatchObject({
+    items: [{ id: projectId, updatedAt, lastActivityAt: completedAt }],
+    nextCursor: null,
+  });
+  await f.service.deleteHistory(f.actor, {
+    requestId: randomUUID(),
+    historyIds: [history.historyId],
+  });
+  expect((await next()).items).toMatchObject([
+    { id: projectId, updatedAt, lastActivityAt: canvasAt },
+  ]);
+  const path = 'canvas-projects/' + projectId;
+  const detail = await (await f.request(path)).json();
+  expect(detail.updatedAt).toBe(updatedAt);
+  expect(detail).not.toHaveProperty('lastActivityAt');
+  const renamed = await f.request(path, 'PATCH', { requestId: randomUUID(), name: '新名称' });
+  expect(renamed.status).toBe(200);
+  expect(await renamed.json()).not.toHaveProperty('lastActivityAt');
+});
+
 it('applies the 2 MiB body limit only to canvas patches and rejects old write fields', async () => {
   const f = await canvasFixture();
   const project = await f.project();

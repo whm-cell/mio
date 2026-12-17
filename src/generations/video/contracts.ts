@@ -391,8 +391,7 @@ function decodeParameters(
     (!hasSubjects || hasFrames || hasReferences || hasShots || hasSegments)
   )
     return invalid();
-  if (mode === 'full' && (!hasReferences || hasFrames || hasSubjects || hasShots || hasSegments))
-    return invalid();
+  if (mode === 'full' && (hasFrames || hasSubjects || hasShots || hasSegments)) return invalid();
   if (
     (mode === 'video_ref' || mode === 'video_edit') &&
     (!hasVideoReference || hasFrames || hasSubjects || hasShots || hasSegments)

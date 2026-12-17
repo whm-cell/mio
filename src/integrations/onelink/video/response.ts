@@ -3,7 +3,6 @@ import type { VideoQueryResult, VideoResultSource } from '../../../generations/v
 import { object, operationPath, parseVideoMediaUrl, TASK_ID, ONELINK_ORIGIN } from './shared.ts';
 
 const invalid: VideoQueryResult = { state: 'failed', code: 'VIDEO_RESPONSE_INVALID' };
-const failed: VideoQueryResult = { state: 'failed', code: 'VIDEO_UPSTREAM_FAILED' };
 const identityInvalid: VideoQueryResult = {
   state: 'unknown',
   code: 'VIDEO_QUERY_IDENTITY_INVALID',
@@ -40,6 +39,22 @@ export function submissionTask(
   return typeof id === 'string' && TASK_ID.test(id) ? id : undefined;
 }
 
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function failed(upstreamStatus?: unknown, upstreamErrorCode?: unknown): VideoQueryResult {
+  const code = nonEmptyString(upstreamErrorCode);
+  return {
+    state: 'failed',
+    code: 'VIDEO_UPSTREAM_FAILED',
+    ...(typeof upstreamStatus === 'string' ? { upstreamStatus } : {}),
+    ...(code !== undefined ? { upstreamErrorCode: code } : {}),
+  };
+}
+
 function returned(values: unknown[]): VideoQueryResult {
   if (!values.length || values.length > 16) return invalid;
   const videos = values.map<VideoResultSource>((value) => {
@@ -63,7 +78,8 @@ function ark(data: Record<string, unknown>, expectedId: string): VideoQueryResul
     return identityInvalid;
   if (['queued', 'pending', 'running', 'processing'].includes(String(task.status)))
     return { state: 'processing' };
-  if (['failed', 'cancelled', 'canceled', 'expired'].includes(String(task.status))) return failed;
+  if (['failed', 'cancelled', 'canceled', 'expired'].includes(String(task.status)))
+    return failed(task.status, object(task.error).code);
   if (task.status !== 'succeeded') return invalid;
   return returned([object(task.content).video_url]);
 }
@@ -81,7 +97,7 @@ function kling(data: Record<string, unknown>, expectedId: string): VideoQueryRes
   )
     return identityInvalid;
   if (!Number.isInteger(code)) return invalid;
-  if (code !== 0) return failed;
+  if (code !== 0) return failed(undefined, String(code));
   const status = task.task_status;
   if (typeof status !== 'string' || !status.trim()) return invalid;
   const inFlight = /^[A-Z_]+$/.test(status) ? status.toLowerCase() : status;
@@ -98,7 +114,7 @@ function kling(data: Record<string, unknown>, expectedId: string): VideoQueryRes
     ].includes(inFlight)
   )
     return { state: 'processing' };
-  if (['failed', 'cancelled', 'canceled'].includes(status)) return failed;
+  if (['failed', 'cancelled', 'canceled'].includes(status)) return failed(status);
   if (status !== 'succeed') return statusUnknown;
   const videos = object(task.task_result).videos;
   return Array.isArray(videos) ? returned(videos.map((video) => object(video).url)) : invalid;
@@ -109,7 +125,8 @@ function vidu(data: Record<string, unknown>, expectedId: string): VideoQueryResu
   if (identityConflicts(expectedId, [data.id, data.task_id])) return identityInvalid;
   if (['created', 'queueing', 'queued', 'processing', 'running'].includes(String(data.state)))
     return { state: 'processing' };
-  if (['failed', 'cancelled', 'canceled'].includes(String(data.state))) return failed;
+  if (['failed', 'cancelled', 'canceled'].includes(String(data.state)))
+    return failed(data.state, data.err_code);
   if (data.state !== 'success' || !Array.isArray(data.creations)) return invalid;
   return returned(
     data.creations.map((creation) => object(creation).url ?? object(creation).watermarked_url),
@@ -125,7 +142,8 @@ function happyhorse(data: Record<string, unknown>, expectedId: string): VideoQue
   const status = task.task_status.toUpperCase();
   if (['PENDING', 'RUNNING', 'QUEUED', 'PROCESSING'].includes(status))
     return { state: 'processing' };
-  if (['FAILED', 'CANCELED', 'CANCELLED'].includes(status)) return failed;
+  if (['FAILED', 'CANCELED', 'CANCELLED'].includes(status))
+    return failed(status.toLowerCase(), nonEmptyString(task.code) ?? nonEmptyString(data.code));
   if (status !== 'SUCCEEDED') return statusUnknown;
   return returned([task.video_url]);
 }
@@ -140,7 +158,13 @@ function veo(
   if (hasName && operationPath(data.name, providerKind) !== expectedId) return identityInvalid;
   if (data.done === false || (data.done === undefined && hasName)) return { state: 'processing' };
   if (data.done !== true) return invalid;
-  if (data.error !== undefined) return failed;
+  if (data.error !== undefined) {
+    const { status, code } = object(data.error);
+    return failed(
+      undefined,
+      nonEmptyString(status) ?? (Number.isInteger(code) ? String(code) : undefined),
+    );
+  }
   const response = object(data.response);
   const generation = object(response.generateVideoResponse);
   const samples = generation.generatedSamples ?? response.generatedVideos ?? response.videos;

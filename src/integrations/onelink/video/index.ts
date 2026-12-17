@@ -146,23 +146,30 @@ export function createVideoProtocol(
         });
         if (!response.ok) {
           void response.body?.cancel().catch(() => {});
-          const { status } = response;
-          if (status === 401 || status === 403) return { state: 'retry', code: 'VIDEO_QUERY_AUTH' };
-          if (status === 429) return { state: 'retry', code: 'VIDEO_QUERY_RATE_LIMITED' };
-          if (status === 408) return { state: 'retry', code: 'VIDEO_QUERY_TIMEOUT' };
-          if (status >= 500) return { state: 'retry', code: 'VIDEO_QUERY_UPSTREAM_UNAVAILABLE' };
-          return { state: 'failed', code: rejection(status) };
+          const { status: httpStatus } = response;
+          if (httpStatus === 401 || httpStatus === 403)
+            return { state: 'retry', code: 'VIDEO_QUERY_AUTH', httpStatus };
+          if (httpStatus === 429)
+            return { state: 'retry', code: 'VIDEO_QUERY_RATE_LIMITED', httpStatus };
+          if (httpStatus === 408)
+            return { state: 'retry', code: 'VIDEO_QUERY_TIMEOUT', httpStatus };
+          if (httpStatus >= 500)
+            return { state: 'retry', code: 'VIDEO_QUERY_UPSTREAM_UNAVAILABLE', httpStatus };
+          return { state: 'failed', code: rejection(httpStatus), httpStatus };
         }
         const data = await readJson(response);
-        return data
-          ? videoQueryResult(
-              validated.driver,
-              data,
-              target.expectedId,
-              requestTarget.origin,
-              providerKind,
-            )
-          : { state: 'retry', code: 'VIDEO_QUERY_RESPONSE_INVALID' };
+        if (!data) return { state: 'retry', code: 'VIDEO_QUERY_RESPONSE_INVALID' };
+        const result = videoQueryResult(
+          validated.driver,
+          data,
+          target.expectedId,
+          requestTarget.origin,
+          providerKind,
+        );
+        // An echoed key can also match the logger's error-code alphabet.
+        if ('upstreamErrorCode' in result && result.upstreamErrorCode?.includes(key))
+          delete result.upstreamErrorCode;
+        return result;
       } catch {
         const reason: unknown = signal.reason;
         if (reason instanceof DOMException && reason.name === 'TimeoutError')

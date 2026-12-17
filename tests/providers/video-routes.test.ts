@@ -6,6 +6,7 @@ import {
   validateRouteImportPayload,
 } from '../../src/providers/onelink/router.ts';
 import {
+  validateLiveVideoRoute,
   validateVideoParameters,
   videoCapabilityModes,
   videoBusinessCapabilities,
@@ -14,6 +15,7 @@ import {
   videoRouteRuntimeAvailable,
 } from '../../src/providers/onelink/video-route.ts';
 import type { VideoRequestParameters } from '../../src/generations/video/contracts.ts';
+import { ProviderError } from '../../src/providers/contracts.ts';
 import type { PlatformRouteRecord, VideoRouteConfig } from '../../src/providers/contracts.ts';
 
 const MODELS = [
@@ -114,6 +116,52 @@ it('migrates only 26 exact discovered identities with independently validated so
   );
 });
 
+it('keeps ROUTE_INVALID stable and explains the failed video rule without echoing input', () => {
+  const seed = legacyVideoRouteEntries(['doubao-seedance-2-0'])[0]!;
+  const spec = seed.paramSpec;
+  const parameters = spec.parameters!;
+  const allowedInputMedia = { ...parameters.allowedInputMedia, video: ['video/private'] };
+  const reasons = new Set<string>();
+  const cases = [
+    ['rawModelId', { rawModelId: 'private/model' }],
+    ['driver', { driver: 'private-driver' }],
+    ['submitPath', { submitPath: 'https://private.invalid/tasks' }],
+    ['queryPathTemplate', { queryPathTemplate: '/private/{task_id}' }],
+    ['supportedModes', { paramSpec: { ...spec, supportedModes: ['private-mode'] } }],
+    ['maxInputs', { paramSpec: { ...spec, parameters: { ...parameters, maxInputs: 17 } } }],
+    [
+      'allowedInputMedia.video',
+      { paramSpec: { ...spec, parameters: { ...parameters, allowedInputMedia } } },
+    ],
+    [
+      'capabilityMetadata.video.modes',
+      {
+        capabilityMetadata: {
+          video: { modes: ['private-mode'], cancellation: { supported: false } },
+        },
+      },
+    ],
+  ] as const;
+  for (const [field, patch] of cases) {
+    let failure: ProviderError | undefined;
+    try {
+      validateModelRouteEntry({ ...seed, ...patch });
+    } catch (error) {
+      if (!(error instanceof ProviderError)) throw error;
+      failure = error;
+    }
+    expect(failure, field).toMatchObject({
+      status: 400,
+      code: 'ROUTE_INVALID',
+      message: 'ROUTE_INVALID',
+      publicMessage: expect.stringContaining(field),
+    });
+    expect(failure!.publicMessage).not.toContain('private');
+    reasons.add(failure!.publicMessage!);
+  }
+  expect(reasons.size).toBe(cases.length);
+});
+
 it('requires exact registered media lists for every live video input budget', () => {
   const seed = legacyVideoRouteEntries(['doubao-seedance-2-0'])[0]!;
   const formats = { image: ['image/tiff'], video: ['video/quicktime'], audio: ['audio/flac'] };
@@ -152,9 +200,14 @@ it('retains pre-migration frozen video commands but rejects their reuse as live 
   const parameters = { ...seed.paramSpec.parameters! };
   delete parameters.allowedInputMedia;
   const frozen = { ...seed, paramSpec: { ...seed.paramSpec, parameters } };
-  expect(
-    validateVideoRouteConfig({ ...frozen, editPath: null, requestDefaults: {}, outputSpec: {} }),
-  ).toBeDefined();
+  const config = validateVideoRouteConfig({
+    ...frozen,
+    editPath: null,
+    requestDefaults: {},
+    outputSpec: {},
+  });
+  expect(config).toBeDefined();
+  expect(validateLiveVideoRoute(config!, seed.rawModelId)).toBe(false);
   expect(() => validateModelRouteEntry(frozen)).toThrow('ROUTE_INVALID');
   expect(resolveVideoRoute(storedRoute(frozen))).toBeUndefined();
 });

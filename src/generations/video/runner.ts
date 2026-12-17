@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { createLogger } from '@mio/foundation/logging';
+import { createLogger, type LogContext } from '@mio/foundation/logging';
 import { epochMs, monotonicMs } from '@mio/foundation/time';
 import { MaterialError } from '../../materials/contracts.ts';
 import { isProviderDispatchPolicyError } from '../../providers/contracts.ts';
@@ -505,13 +505,22 @@ export function createVideoRunner(
       return undefined;
     });
     const settledAt = epochMs();
-    if (result)
-      log.info('VIDEO_STEP', {
+    if (result) {
+      const step: LogContext = {
         jobId: row.id,
         queryAttempt: row.query_attempt,
         queryOutcome: result.state,
         queryMs: Math.round(monotonicMs() - queryStarted),
-      });
+      };
+      if ('code' in result) {
+        step.errorCode = result.code;
+        if (result.httpStatus !== undefined) step.httpStatus = result.httpStatus;
+        if (result.upstreamStatus !== undefined) step.upstreamStatus = result.upstreamStatus;
+        if (result.upstreamErrorCode !== undefined)
+          step.upstreamErrorCode = result.upstreamErrorCode;
+      }
+      log.info('VIDEO_STEP', step);
+    }
     if (dispatch.state === 'deadline' || (dispatch.state !== 'sent' && settledAt >= deadline))
       await store.queryLimit(row);
     else if (

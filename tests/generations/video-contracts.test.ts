@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
+import { legacyVideoRouteEntries } from '../../scripts/service/legacy-video-routes.ts';
+import { requireVideoParameters } from '../../src/generations/video/business.ts';
 import {
   decodeVideoCreateRequest,
   videoRequestHash,
@@ -45,6 +47,36 @@ describe('video request contract', () => {
         references: [{ assetId: randomUUID(), mediaType: 'image' }],
       }),
     ).toThrowError(expect.objectContaining({ code: 'VIDEO_INPUT_INVALID' }));
+  });
+
+  it('accepts full mode with omitted or empty references without rewriting the request', () => {
+    const text = { mode: 'full', prompt: 'hello' };
+    expect(request(text).parameters).toStrictEqual(text);
+    const empty = { ...text, references: [] };
+    expect(request(empty).parameters).toStrictEqual(empty);
+  });
+
+  it.each([
+    { prompt: '' },
+    { prompt: '   ' },
+    { prompt: 'hello', firstFrame: { assetId: randomUUID() } },
+  ])('rejects invalid full mode parameters %j', (parameters) => {
+    expect(() => request({ mode: 'full', ...parameters })).toThrowError(
+      expect.objectContaining({ status: 400, code: 'VIDEO_INPUT_INVALID' }),
+    );
+  });
+
+  it('still requires visual media with Seedance 2.0 full mode audio references', () => {
+    const model = 'doubao-seedance-2-0';
+    const route = { ...legacyVideoRouteEntries([model])[0]!, requestDefaults: {}, outputSpec: {} };
+    const { parameters } = request({
+      mode: 'full',
+      prompt: 'hello',
+      references: [{ assetId: randomUUID(), mediaType: 'audio' }],
+    });
+    expect(() => requireVideoParameters(parameters, route, model)).toThrowError(
+      expect.objectContaining({ status: 400, code: 'VIDEO_INPUT_INVALID' }),
+    );
   });
 
   it('bounds total references across fields and retains input order in the request identity', () => {

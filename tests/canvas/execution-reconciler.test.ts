@@ -4,6 +4,7 @@ import { MEDIA_PROFILE, MEDIA_VERSION, mediaObjectPrefix } from '@mio/compute-co
 import type { MediaManifest } from '@mio/compute-contracts';
 import { Pool } from 'pg';
 import { expect, it, onTestFinished, vi } from 'vitest';
+import { HttpError } from '@mio/foundation/errors';
 import { lockAssetOwner } from '../../src/asset-library/references.ts';
 import { createAudioStore } from '../../src/audio/jobs/store.ts';
 import type { CanvasRecord } from '../../src/canvas/contracts.ts';
@@ -113,7 +114,7 @@ function running(row: ExecutionRow): ExecutionOutcome {
 
 it('defers the exact same running state while the owner lock is held and settles changed deadlines, checkpoints and partial outputs', async () => {
   const f = await executionFixture(
-    ['same', 'deadline', 'checkpoint', 'partial'].map((id) => node(id, 'image')),
+    ['same', 'deadline', 'checkpoint', 'partial', 'stale'].map((id) => node(id, 'image')),
   );
   const deadline = new Date(Date.now() + 60_000);
   const assetId = await f.asset();
@@ -156,6 +157,10 @@ it('defers the exact same running state while the owner lock is held and settles
     checkpoint: { sequence: 2, queryAttempt: 1 },
   });
   const partial = await f.enqueue('partial', 'image.generate');
+  const stale = await f.enqueue('stale', 'image.generate');
+  await f.pool.query("UPDATE mio_canvas_executions SET error_message='old failure' WHERE id=$1", [
+    stale,
+  ]);
   const checkpointBefore = await f.execution(checkpointed);
   const replacement = startExecutionReconciler(f.store, ['image.generate'], run);
   try {
@@ -185,8 +190,35 @@ it('defers the exact same running state while the owner lock is held and settles
       )
       .toEqual([{ asset_id: assetId, output_index: 1 }]);
     expect((await f.execution(partial)).status).toBe('running');
+    await expect
+      .poll(() => f.execution(stale))
+      .toMatchObject({ status: 'running', error_message: null });
   } finally {
     await replacement.close();
+  }
+});
+
+it('settles a public worker HttpError without returning its internal exception text', async () => {
+  const f = await executionFixture([node('image', 'image')]);
+  const id = await f.enqueue('image', 'image.generate');
+  const worker = startExecutionReconciler(f.store, ['image.generate'], async () => {
+    throw new HttpError(409, 'IMAGE_REJECTED', 'internal only', { publicMessage: '请更换参考图' });
+  });
+  try {
+    await expect
+      .poll(() => f.execution(id))
+      .toMatchObject({
+        status: 'failed',
+        error_code: 'IMAGE_REJECTED',
+        error_message: '请更换参考图',
+      });
+    const response = await f.request(f.path + '/executions/' + id);
+    expect(await response.json()).toMatchObject({
+      errorCode: 'IMAGE_REJECTED',
+      errorMessage: '请更换参考图',
+    });
+  } finally {
+    await worker.close();
   }
 });
 
@@ -635,7 +667,7 @@ it('settles a native completion that races the first downstream binding commit w
       lease_id: expect.any(String),
     });
     const started = performance.now();
-    await generations.terminal(claim, 'failed', 'IMAGE_QUERY_FAILED');
+    await generations.terminal(claim, 'failed', 'IMAGE_QUERY_FAILED', '参考图不合规');
     const wakeDeadline = new AbortController();
     try {
       expect(
@@ -661,6 +693,7 @@ it('settles a native completion that races the first downstream binding commit w
         downstream_id: claim.id,
         lease_id: null,
         error_code: 'IMAGE_QUERY_FAILED',
+        error_message: '参考图不合规',
       });
     expect(performance.now() - started).toBeLessThan(250);
     expect(createImage).toHaveBeenCalledOnce();

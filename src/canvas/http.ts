@@ -572,8 +572,9 @@ export function createCanvasHandler(
   const allowed = new Set(origins);
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const requestId = startHttpResponse(response);
-    const fail = (status: number, code: string) =>
-      writeApiError(response, status, { code, message: code, requestId }, 'application/json');
+    const fail = (status: number, code: string, message = code) =>
+      writeApiError(response, status, { code, message, requestId }, 'application/json');
+    let actor: AssetPrincipal | null = null;
     try {
       if (!applyAllowedOrigin(request, response, allowed, fail)) return;
       const url = new URL(request.url ?? '', 'http://mio.invalid');
@@ -599,7 +600,7 @@ export function createCanvasHandler(
         if (!allowJsonWrite(request, fail)) return;
       }
       const headers = requestCookieHeaders(request);
-      const actor = await identity(headers);
+      actor = await identity(headers);
       if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
       let result: unknown;
       if (reading) result = await read(service, actor, url.searchParams, target, library);
@@ -629,7 +630,11 @@ export function createCanvasHandler(
       });
       response.end(JSON.stringify(result));
     } catch (error) {
-      if (error instanceof HttpError) return fail(error.status, error.code);
+      if (error instanceof HttpError) {
+        if (!actor) return fail(error.status, error.code);
+        const { code, message } = error.toPublicError();
+        return fail(error.status, code, message);
+      }
       if (
         error instanceof Error &&
         'code' in error &&

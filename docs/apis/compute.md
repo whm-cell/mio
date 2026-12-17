@@ -229,7 +229,9 @@ OpenAI 档位缺少 `1:1` 又省略比例时，受理前返回 400 `IMAGE_INPUT_
 
 输入：图片任务 UUID，无查询参数。
 
-成功：200 返回 `{jobId,status,requestedCount,errorCode,recoverable,assetIds,outputs}`（DSH 对话图片工具仍仅向模型投影原 6 字段不含 `recoverable`）；`recoverable` 按精确持久状态实时投影当前任务是否允许调用 `/recover`；outputs 的每项为 `{index,assetId}`，index 是 `0..15`（单任务最多 16 张输出）的原始输出序号，即使前项缺失也不重排。A 为每次图片物化生成 `index-fileId.format` 的唯一 COS 键，成功后由 A 绑定 owner 资产并在 `mio_asset_history` 写入实测 `width`/`height`，重试不会覆盖已登记键；已登记的 assetIds 通过[资产接口](assets.md)获取下载地址。`completed` 要求输出数等于请求数；上游返回较少或能明确判定部分输出无效时为 `partial`。`materializing` 表示已返回的图片正在有界落库，失败耗尽为 `materialization_failed`，仍可见已登记的部分资产；A 使用服务级 `sharp().metadata()`（带像素上限保护）校验容器格式与正整数宽高，不展开全像素矩阵，也不调整原始字节、格式、尺寸或顺序。异步 URL 结果在上游任务身份核验后按原索引过滤已登记项，以有界并发（上限 2）流式读入内存缓冲（单张上限 128 MiB，单遍计算 SHA-256 与魔数签名）后直接写入私有 COS 并单事务登记资产，不落本地 `receipt.json`。下载或上传瞬时失败在预算内走短退避续查，预算耗尽按已登记项结算 `partial` 或 `failed`，不带空本地文件落入 `materialization_failed`。同步生图（无上游任务 ID）继续保留精简本地暂存以支持 COS 故障恢复，历史已落盘 `checkpoint` 仍可恢复物化；此类原件当前没有主动放弃入口。`unknown` 表示无法确认提交或查询结果。查询结果未知且有持久上游 ID、查询次数有剩余并仍在期限内时，`recoverable` 为 `true`。所有查询和恢复沿用原任务身份。
+本人图片任务视图的 `errorMessage: string | null` 仅在最终候选明确被拒或查询终态失败时提供清洗后的说明。场景切换候选、处理中、恢复、结果未知和本地错误均不保留旧说明。方舟多图全部被拒时使用第一个被拒槽位的说明，部分成功时不返回各槽位的失败原因。
+
+成功：200 返回 `{jobId,status,requestedCount,errorCode,errorMessage,recoverable,assetIds,outputs}`（DSH 对话图片工具仍仅向模型投影原 6 字段，不含 `recoverable` 和 `errorMessage`）；`recoverable` 按精确持久状态实时投影当前任务是否允许调用 `/recover`；outputs 的每项为 `{index,assetId}`，index 是 `0..15`（单任务最多 16 张输出）的原始输出序号，即使前项缺失也不重排。A 为每次图片物化生成 `index-fileId.format` 的唯一 COS 键，成功后由 A 绑定 owner 资产并在 `mio_asset_history` 写入实测 `width`/`height`，重试不会覆盖已登记键；已登记的 assetIds 通过[资产接口](assets.md)获取下载地址。`completed` 要求输出数等于请求数；上游返回较少或能明确判定部分输出无效时为 `partial`。`materializing` 表示已返回的图片正在有界落库，失败耗尽为 `materialization_failed`，仍可见已登记的部分资产；A 使用服务级 `sharp().metadata()`（带像素上限保护）校验容器格式与正整数宽高，不展开全像素矩阵，也不调整原始字节、格式、尺寸或顺序。异步 URL 结果在上游任务身份核验后按原索引过滤已登记项，以有界并发（上限 2）流式读入内存缓冲（单张上限 128 MiB，单遍计算 SHA-256 与魔数签名）后直接写入私有 COS 并单事务登记资产，不落本地 `receipt.json`。下载或上传瞬时失败在预算内走短退避续查，预算耗尽按已登记项结算 `partial` 或 `failed`，不带空本地文件落入 `materialization_failed`。同步生图（无上游任务 ID）继续保留精简本地暂存以支持 COS 故障恢复，历史已落盘 `checkpoint` 仍可恢复物化；此类原件当前没有主动放弃入口。`unknown` 表示无法确认提交或查询结果。查询结果未知且有持久上游 ID、查询次数有剩余并仍在期限内时，`recoverable` 为 `true`。所有查询和恢复沿用原任务身份。
 
 错误：401 UNAUTHORIZED、403 ORIGIN_DENIED、404 JOB_NOT_FOUND/NOT_FOUND、503 COMPUTE_UNAVAILABLE。
 
@@ -376,6 +378,8 @@ B 启动时在取得 SQLite Journal 排他锁后、启动消费者前扫描一�
 身份：任务所有者。
 
 输入：服务端任务 UUID，无查询参数。
+
+本人 `VideoJobView.error` 为 `{ code: string, message: string | null } | null`。仅确定拒绝或终态失败可能携带清洗后的 `message`。轮询受阻、未知、恢复与物化错误沿用原状态及错误码，不保留供应商说明。输出项、列表摘要及 DSH 对话工具仍只提供原有错误码。
 
 成功：200 VideoJobView，包含有效参数、输入快照、状态、阶段、任务错误和按原索引排序的输出。已登记输出带 `assetId`，可经本人资产接口取得短期下载地址。失败项带错误码，`assetId` 为空。内部密文、签名输入和输出 URL、上游任务 ID、对象键均为私有资料。
 

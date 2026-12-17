@@ -1,7 +1,48 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
+import { HttpError } from '@mio/foundation/errors';
+import * as share from '../../src/canvas/share-view.ts';
 import { libraryFixture } from '../asset-library/fixture.ts';
-import { document, node, serveCanvas } from './fixture.ts';
+import { canvasFixture, document, node, serveCanvas } from './fixture.ts';
+
+it('never returns a private diagnostic on either public share route even with an owner cookie', async () => {
+  const f = await canvasFixture();
+  const { firstCanvasId } = await f.project();
+  const { token } = await (
+    await f.request('canvases/' + firstCanvasId + '/share', 'PUT', {
+      requestId: randomUUID(),
+      enabled: true,
+    })
+  ).json();
+  const error = new HttpError(409, 'SHARE_CONFLICT', 'private diagnostic', {
+    publicMessage: '仅本人可见',
+  });
+  const snapshot = vi.spyOn(share, 'readShareSnapshot').mockRejectedValue(error);
+  const asset = vi.spyOn(share, 'signShareAsset').mockRejectedValue(error);
+  try {
+    for (const suffix of ['', '/assets/' + randomUUID()]) {
+      for (const cookie of ['', 'alice']) {
+        const response = await f.request(
+          'canvas-shares/' + token + suffix,
+          'GET',
+          undefined,
+          cookie,
+        );
+        expect(response.status).toBe(409);
+        expect(await response.json()).toEqual({
+          error: {
+            code: 'SHARE_CONFLICT',
+            message: 'SHARE_CONFLICT',
+            requestId: expect.any(String),
+          },
+        });
+      }
+    }
+  } finally {
+    snapshot.mockRestore();
+    asset.mockRestore();
+  }
+});
 
 it('rejects granted media consumption before admission and keeps recipient-owned inputs usable', async () => {
   const f = await libraryFixture();

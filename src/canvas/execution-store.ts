@@ -61,6 +61,7 @@ type ExecutionSummaryRow = Pick<
   | 'status'
   | 'used_inputs'
   | 'error_code'
+  | 'error_message'
   | 'cancel_requested'
   | 'text_abort_cause'
   | 'model_observation'
@@ -89,6 +90,7 @@ function executionSummary(row: ExecutionSummaryRow) {
     usedInputs: row.used_inputs,
     outputs: row.outputs ?? [],
     errorCode: row.error_code,
+    errorMessage: row.error_message,
     canCancel:
       row.operation === 'text.generate' &&
       row.text_abort_cause === null &&
@@ -419,7 +421,7 @@ export async function listExecutions(
     ), boundaries AS (
       SELECT max(list_order) AS sentinel FROM sized WHERE ordinal>$4 OR input_count>4000
     )
-    SELECT e.id,e.canvas_id,e.node_id,e.result_node_id,e.operation,e.status,e.used_inputs,e.error_code,
+    SELECT e.id,e.canvas_id,e.node_id,e.result_node_id,e.operation,e.status,e.used_inputs,e.error_code,e.error_message,
       e.cancel_requested,e.text_abort_cause,e.model_observation,e.can_recover,e.created_at,e.updated_at,e.list_order,
       b.sentinel IS NOT NULL AS more,
       COALESCE((
@@ -490,7 +492,7 @@ export async function requestExecutionRecovery(
   const next = (
     await client.query<ExecutionRow>(
       `UPDATE mio_canvas_executions SET status='running',can_recover=false,recovery_until=NULL,
-        recovery_checkpoint=$2::jsonb,error_code=NULL,lease_id=NULL,lease_until=NULL,run_after=now(),updated_at=now()
+        recovery_checkpoint=$2::jsonb,error_code=NULL,error_message=NULL,lease_id=NULL,lease_until=NULL,run_after=now(),updated_at=now()
         WHERE id=$1 RETURNING *`,
       [id, JSON.stringify(checkpoint)],
     )
@@ -565,6 +567,7 @@ export interface ExecutionOutcome {
   readonly downstreamId: string | null;
   readonly outputs: readonly ExecutionOutput[];
   readonly errorCode: string | null;
+  readonly errorMessage?: string | null;
   readonly canRecover: boolean;
   readonly recoveryUntil: Date | null;
 }
@@ -613,6 +616,7 @@ export function settleExecution(store: CanvasStore, row: ExecutionRow, outcome: 
     if (!live) return;
     let status = outcome.status;
     let errorCode = outcome.errorCode;
+    let errorMessage = outcome.errorMessage ?? null;
     let canRecover = outcome.canRecover;
     if (
       row.operation === 'text.generate' &&
@@ -622,6 +626,7 @@ export function settleExecution(store: CanvasStore, row: ExecutionRow, outcome: 
     ) {
       status = 'cancelled';
       errorCode = null;
+      errorMessage = null;
     }
     if (status !== 'cancelled' && outcome.outputs.length > 0) {
       const destination =
@@ -631,6 +636,7 @@ export function settleExecution(store: CanvasStore, row: ExecutionRow, outcome: 
       if (typeof destination === 'string') {
         status = 'failed';
         errorCode = destination;
+        errorMessage = null;
         canRecover = false;
       } else {
         const added = await appendExecutionBatch(client, row, outcome.outputs, destination);
@@ -646,10 +652,18 @@ export function settleExecution(store: CanvasStore, row: ExecutionRow, outcome: 
       }
     }
     await client.query(
-      `UPDATE mio_canvas_executions SET status=$2,downstream_id=$3,error_code=$4,can_recover=$5,recovery_until=$6,
+      `UPDATE mio_canvas_executions SET status=$2,downstream_id=$3,error_code=$4,error_message=$5,can_recover=$6,recovery_until=$7,
         recovery_checkpoint=NULL,lease_id=NULL,lease_until=NULL,run_after=now()+interval '1 second',updated_at=now()
         WHERE id=$1`,
-      [row.id, status, outcome.downstreamId, errorCode, canRecover, outcome.recoveryUntil],
+      [
+        row.id,
+        status,
+        outcome.downstreamId,
+        errorCode,
+        errorMessage,
+        canRecover,
+        outcome.recoveryUntil,
+      ],
     );
     if (
       row.downstream_id === null &&

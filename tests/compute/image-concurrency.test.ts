@@ -43,9 +43,9 @@ it('runs 15 images through A while ten video jobs occupy the independent B admis
         f.service.createImage(f.actor, randomUUID(), f.modelRef, { prompt: 'parallel ' + index }),
       ),
     );
-    await vi.waitFor(() => expect(releases.length).toBe(4));
-    expect(maximum).toBe(4);
-    // Client queries remain available while all four image outbound permits are held.
+    await vi.waitFor(() => expect(releases.length).toBe(12));
+    expect(maximum).toBe(12);
+    // Client queries remain available while all twelve image outbound permits are held.
     expect((await f.service.getImage(f.actor, jobs[0]!.jobId)).status).toBe('accepted');
     for (let index = 0; index < 15; index++) {
       await vi.waitFor(() => expect(releases.length).toBeGreaterThan(index), { timeout: 6000 });
@@ -61,7 +61,7 @@ it('runs 15 images through A while ten video jobs occupy the independent B admis
       { timeout: 6000 },
     );
     expect(f.transport).toHaveBeenCalledTimes(15);
-    expect(maximum).toBeLessThanOrEqual(4);
+    expect(maximum).toBeLessThanOrEqual(12);
     expect((await f.pool.query('SELECT count(*) FROM mio_compute_jobs')).rows[0].count).toBe('10');
     await f.stop();
     await f.start();

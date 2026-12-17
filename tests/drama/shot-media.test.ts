@@ -1564,6 +1564,11 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
         historyPublished: false,
       });
     });
+    expect(await jobs.findBusinessAudio(actor, firstInput.lines[1]!.requestId)).toBeNull();
+    expect((await task(job.id)).output).toMatchObject([
+      { status: 'processing', lines: [{ status: 'processing' }, { status: 'pending' }] },
+      { status: 'pending' },
+    ]);
     expect(
       (await f.pool.query('SELECT id FROM mio_drama_shot_audio_clips WHERE project_id=$1', [p.id]))
         .rows,

@@ -19,6 +19,7 @@ import type { SubjectImageResult, SubjectImageTaskRow } from '../../src/drama/su
 import { DramaTaskRunner } from '../../src/drama/task-runner.ts';
 import type { DramaProviders } from '../../src/drama/tasks.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
+import { IMAGE_GLOBAL_QUOTA, IMAGE_USER_QUOTA } from '../../src/generations/image/contracts.ts';
 import { VIDEO_GLOBAL_QUOTA } from '../../src/generations/video/contracts.ts';
 import type { PromptExecution, PromptRuntime } from '../../src/prompts/runner.ts';
 import { dramaFixture } from './fixture.ts';
@@ -1097,6 +1098,189 @@ it.each(['shot_image', 'shot_video'] as const)(
     }
   },
 );
+
+function imageTarget(shot: { id: string; revision: number }) {
+  return {
+    kind: 'image',
+    shotId: shot.id,
+    revision: shot.revision,
+    ...request(),
+    parameters: { prompt: '阿青', operation: 'generate' },
+    history: {},
+  };
+}
+
+it('shares five shot image slots across an episode and edits and fills only freed slots', async () => {
+  const s = await scene();
+  const first = await createShot(s);
+  const shots = [first];
+  for (let i = 2; i <= 7; i++) shots.push(await createShot(s, i, shots.at(-1)!.setRevision));
+  const targets = shots.map(imageTarget);
+  const input = { episodeId: s.episode.id, setId: first.setId };
+  const batch = await insertTask(s, 'shot_image', { ...input, targets: targets.slice(0, 4) });
+  const edits = [];
+  for (const target of targets.slice(4))
+    edits.push(await insertTask(s, 'shot_image_edit', { ...input, targets: [target] }));
+  const ports = imagePorts();
+  const runner = new ShotMediaRunner(f.dramaStore.shotMedia, () => ({
+    createBusinessImage: ports.create,
+    getBusinessImage: ports.get,
+    findImage: ports.find,
+  }));
+  const requests = () => ports.create.mock.calls.map(([, requestId]) => requestId);
+  try {
+    await runner.round();
+    expect(requests()).toEqual(targets.slice(0, 5).map((t) => t.requestId));
+    await runner.round();
+    expect(ports.get).toHaveBeenCalledTimes(5);
+    expect(ports.create).toHaveBeenCalledTimes(5);
+    for (const [id, job] of [...ports.byJob].slice(0, 2))
+      ports.byJob.set(id, { ...job, status: 'completed' });
+    await runner.round();
+    expect(requests()).toEqual(targets.map((t) => t.requestId));
+    expect(await task(s, batch)).toMatchObject({
+      output: [
+        { status: 'succeeded' },
+        { status: 'succeeded' },
+        { status: 'processing' },
+        { status: 'processing' },
+      ],
+    });
+    ports.finish();
+    await runner.round();
+    for (const id of [batch, ...edits])
+      expect(await task(s, id)).toMatchObject({ state: 'succeeded' });
+  } finally {
+    await f.pool.query('DELETE FROM mio_drama_tasks WHERE owner_id=$1', [s.ownerId]);
+  }
+});
+
+it('skips exhausted image quotas, stops on a confirmed 429, and observes lost receipts at capacity', async () => {
+  const s = await scene();
+  const shot = await createShot(s);
+  const targets = [imageTarget(shot), imageTarget(shot), imageTarget(shot)];
+  const input = { episodeId: s.episode.id, setId: shot.setId, targets };
+  const id = await insertTask(s, 'shot_image', input);
+  const create = vi.fn<DramaImages['createBusinessImage']>(async () => imageJob('processing'));
+  const find = vi.fn(async () => null);
+  const get = vi.fn<DramaImages['getBusinessImage']>(async (_actor, jobId) => ({
+    ...imageJob('completed'),
+    jobId,
+  }));
+  const runner = new ShotMediaRunner(f.dramaStore.shotMedia, () => ({
+    createBusinessImage: create,
+    findImage: find,
+    getBusinessImage: get,
+  }));
+  const group = randomUUID();
+  const fill = (owner: string, n: number) =>
+    f.pool.query(
+      `INSERT INTO mio_image_jobs(id,owner_id,request_id,input_hash,command,state)
+     SELECT gen_random_uuid(),$1,gen_random_uuid(),$2,'{}',
+       (ARRAY['accepted','materializing'])[1+i%2] FROM generate_series(1,$3::integer) i`,
+      [owner, group, n],
+    );
+  try {
+    await fill(s.ownerId, IMAGE_USER_QUOTA);
+    await runner.round();
+    expect(create).not.toHaveBeenCalled();
+    expect(await task(s, id)).toMatchObject({ state: 'pending', output: null });
+    await f.pool.query('DELETE FROM mio_image_jobs WHERE input_hash=$1', [group]);
+    create.mockRejectedValueOnce(new HttpError(429, 'COMPUTE_QUOTA_EXCEEDED'));
+    await runner.round();
+    expect(create).toHaveBeenCalledOnce();
+    expect(find).toHaveBeenCalledExactlyOnceWith({ userId: s.ownerId }, targets[0]!.requestId);
+    await fill(s.ownerId, IMAGE_USER_QUOTA - 1);
+    await runner.round();
+    expect(create).toHaveBeenCalledTimes(2);
+    await fill(randomUUID(), IMAGE_GLOBAL_QUOTA - IMAGE_USER_QUOTA + 1);
+    await f.pool.query(
+      `UPDATE mio_drama_tasks SET output=jsonb_set(output,'{0,jobId}','null') WHERE id=$1`,
+      [id],
+    );
+    await runner.round();
+    await runner.round();
+    expect(find).toHaveBeenCalledTimes(2);
+    expect(find).toHaveBeenLastCalledWith({ userId: s.ownerId }, targets[0]!.requestId);
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(await task(s, id)).toMatchObject({
+      output: [
+        { status: 'unknown', errorCode: 'IMAGE_ADMISSION_UNKNOWN' },
+        { status: 'pending' },
+        { status: 'pending' },
+      ],
+    });
+    // A recovered native job can finish while its siblings are still waiting for capacity.
+    const recovered = randomUUID();
+    await f.pool.query(
+      `INSERT INTO mio_image_jobs(id,owner_id,request_id,input_hash,command,state)
+       VALUES($1,$2,$3,$4,'{}','completed')`,
+      [recovered, s.ownerId, targets[0]!.requestId, group],
+    );
+    await f.pool.query(
+      `UPDATE mio_drama_tasks SET output=jsonb_set(output,'{0,jobId}',to_jsonb($2::uuid)) WHERE id=$1`,
+      [id, recovered],
+    );
+    await runner.round();
+    expect(get).toHaveBeenCalledExactlyOnceWith({ userId: s.ownerId }, recovered);
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(await task(s, id)).toMatchObject({
+      output: [{ status: 'succeeded' }, { status: 'pending' }, { status: 'pending' }],
+    });
+  } finally {
+    await f.pool.query('DELETE FROM mio_image_jobs WHERE input_hash=$1', [group]);
+    await f.pool.query('DELETE FROM mio_drama_tasks WHERE id=$1', [id]);
+  }
+});
+
+it('rotates past a full page of in-flight shot images without dispatching them again', async () => {
+  const s = await scene();
+  const shot = await createShot(s);
+  const ids = [];
+  const seen = new Set<string>();
+  const get = vi.fn<DramaImages['getBusinessImage']>(async (_actor, jobId) => {
+    seen.add(jobId);
+    return { ...imageJob('processing'), jobId };
+  });
+  const create = vi.fn<DramaImages['createBusinessImage']>();
+  const runner = new ShotMediaRunner(f.dramaStore.shotMedia, () => ({
+    createBusinessImage: create,
+    getBusinessImage: get,
+    findImage: async () => null,
+  }));
+  try {
+    for (let i = 0; i < 51; i++) {
+      ids.push(
+        await insertTask(
+          s,
+          'shot_image',
+          { episodeId: s.episode.id, setId: shot.setId, targets: [imageTarget(shot)] },
+          [
+            {
+              kind: 'image',
+              shotId: shot.id,
+              status: 'processing',
+              jobId: randomUUID(),
+              candidateIds: [],
+              errorCode: null,
+            },
+          ],
+          'running',
+        ),
+      );
+    }
+    await f.pool.query('UPDATE mio_drama_tasks SET created_at=now() WHERE id=ANY($1::uuid[])', [
+      ids,
+    ]);
+    await runner.round();
+    expect(seen.size).toBe(50);
+    await runner.round();
+    expect(seen.size).toBe(51);
+    expect(create).not.toHaveBeenCalled();
+  } finally {
+    await f.pool.query('DELETE FROM mio_drama_tasks WHERE owner_id=$1', [s.ownerId]);
+  }
+});
 
 it('observes at global video capacity and defers new admissions for a refused owner', async () => {
   const first = await scene();

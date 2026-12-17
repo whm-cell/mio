@@ -485,7 +485,15 @@
 
 ## POST /api/v1/admin/routes/preview
 
-当前登录管理员提交单条 `{route}`，只接受图片和视频路由。服务端用真实型号执行与发布相同的结构、模式与参数校验。成功返回 200 和 `{driver,submitPath,queryPathTemplate,supportedModes,requiredInputs,runtimeAvailable}`。输入不合法返回 400 `ROUTE_INVALID`。此接口不读写模型配置、不提交生成，也不代替发布事务内的版本、默认项与绑定检查。
+身份：当前登录管理员。
+
+输入：`{route}`，只接受单条图片或视频路由。服务端使用所选型号执行与发布相同的结构、模式与参数校验。
+
+成功：200 `{driver,submitPath,queryPathTemplate,supportedModes,requiredInputs,runtimeAvailable}`。运行时支持情况与供应商实际开通情况分别判断。
+
+错误：路由不合法时返回 400 `ROUTE_INVALID`。其余见共同约定。
+
+副作用：不读写模型配置，不提交生成任务。发布事务仍检查版本、默认项与绑定。
 
 ## POST /api/v1/admin/routes
 

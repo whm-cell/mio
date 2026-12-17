@@ -8,6 +8,8 @@
 
 写入拒绝额外正文键。查询拒绝未知和重复参数。所有列表 `limit` 范围 1–100，默认 20，`cursor` 绑定账号、接口与筛选条件。详情和写入接受空查询。名称和标题去除首尾空白，长度 1–128。时间为 UTC ISO8601。
 
+按完整 JSON 请求体的 UTF-8 字节数计，保存画布和调整项目内画布顺序的上限为 2 MiB，导入新项目为 32 KiB，追加节点结果（`POST .../results`）为 256 KiB，其余写入为 8 KiB。
+
 共同错误包括 400 `BODY_INVALID` 或 `QUERY_INVALID`、401 `UNAUTHORIZED`、403 `ORIGIN_REQUIRED` 或 `ORIGIN_DENIED`、404 `NOT_FOUND`、405 `METHOD_NOT_ALLOWED`、408 `BODY_TIMEOUT`、413 `BODY_TOO_LARGE`、415 `JSON_REQUIRED` 和 503 `CANVAS_UNAVAILABLE`。资源不存在或属于其他用户时统一返回 404 本域资源错误。
 
 ### xyflow 文档
@@ -16,7 +18,7 @@
 
 每条绑定为 `{id,fromId,toId,role,order,enabled}`。标识及源节点到目标节点组合唯一，端点必须是同文档内不同的主节点。文本源使用 `prompt`，媒体源使用 `reference`，`order` 为非负整数。文本可连接到主节点，媒体可连接到视频节点，图片和视频可连接到图片节点。提供 `referenceInputs`、`textSourceIds`、`imageSourceIds`、`videoSourceIds` 或 `audioSourceIds` 时，有效绑定须和声明的来源一致，`referenceInputs` 中每个 `{sourceId,slot}` 的槽号唯一。前端序列化采用对应来源列表的位置作为绑定顺序。文档最多 2,400 个记录和 4,800 条绑定。
 
-节点参数全树拒绝 URL 字段及 HTTP、协议相对、`blob:` 或 `data:` 地址。媒体位置可保存一个 `assetId` 或一个 `materialId`。多素材使用多个独立位置；清空位置时移除相应引用字段。结果版本从服务端节点状态读取，与可保存的文档字段独立。画布保存和项目排序的 JSON 请求体上限为 2 MiB，导入新项目上限为 32 KiB。其余写入上限为 8 KiB。
+节点参数全树拒绝 URL 字段及 HTTP、协议相对、`blob:` 或 `data:` 地址。媒体位置可保存一个 `assetId` 或一个 `materialId`。多素材使用多个独立位置；清空位置时移除相应引用字段。结果版本从服务端节点状态读取，与可保存的文档字段独立。
 
 ### 私有媒体
 
@@ -310,11 +312,11 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 身份：本人登录 Cookie。
 
-输入：画布 UUIDv4、节点 ID、`requestId`、非负整数 `expectedOutputVersion`，以及 `text`、`assetId` 或 `materialId` 三者之一。文本原样保存。媒体由服务端核验来源和类型。
+输入：画布 UUIDv4、节点 ID、`requestId`、非负整数 `expectedOutputVersion`，以及 `text`、`assetId` 或 `materialId` 三者之一。完整 JSON 请求体的 UTF-8 编码上限为 256 KiB。文本原样保存。媒体由服务端核验来源和类型。
 
 成功：201 节点状态和新的 `batch`。新输出成为当前结果，`outputVersion` 增加 1。
 
-错误：400 `BODY_INVALID`，404 `CANVAS_NOT_FOUND`、`NODE_NOT_FOUND`、`ASSET_NOT_FOUND` 或 `MATERIAL_NOT_FOUND`，409 `OUTPUT_VERSION_CONFLICT`、`CANVAS_ARCHIVED` 或 `PROJECT_ARCHIVED`。
+错误：400 `BODY_INVALID`，404 `CANVAS_NOT_FOUND`、`NODE_NOT_FOUND`、`ASSET_NOT_FOUND` 或 `MATERIAL_NOT_FOUND`，409 `OUTPUT_VERSION_CONFLICT`、`CANVAS_ARCHIVED` 或 `PROJECT_ARCHIVED`。请求体超过 256 KiB 时返回 413 `BODY_TOO_LARGE`。
 
 副作用：写入单输出批次和持久媒体引用。确认后的画布直传视频以每原件唯一请求身份排入 `video.derivatives` 的 `canvas` 档。原件可立即使用，派生就绪后可在画布资产解析中取得预览和 HLS 地址。手工登记不会新增统一资产库生成历史或个人库条目。
 

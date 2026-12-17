@@ -188,7 +188,7 @@ it('lists canvas and active history activity without changing project timestamps
   expect(await renamed.json()).not.toHaveProperty('lastActivityAt');
 });
 
-it('applies the 2 MiB body limit only to canvas patches and rejects old write fields', async () => {
+it('enforces route-specific JSON byte limits and rejects old canvas write fields', async () => {
   const f = await canvasFixture();
   const project = await f.project();
   const path = 'canvases/' + project.firstCanvasId;
@@ -220,13 +220,36 @@ it('applies the 2 MiB body limit only to canvas patches and rejects old write fi
       })
     ).status,
   ).toBe(200);
-  expect(
-    (
-      await f.request(path + '/nodes/n-text/results', 'POST', {
-        requestId: randomUUID(),
-        expectedOutputVersion: 0,
-        text: 'a'.repeat(9000),
-      })
-    ).status,
-  ).toBe(413);
+
+  const results = path + '/nodes/n-text/results';
+  const text = '画布AI'.repeat(2048);
+  const first = await f.request(results, 'POST', {
+    requestId: randomUUID(),
+    expectedOutputVersion: 0,
+    text,
+  });
+  expect(first.status).toBe(201);
+  expect((await first.json()).outputVersion).toBe(1);
+
+  const atLimit = { requestId: randomUUID(), expectedOutputVersion: 1, text };
+  atLimit.text += 'x'.repeat(256 * 1024 - Buffer.byteLength(JSON.stringify(atLimit)));
+  const oversized = await f.request(results, 'POST', { ...atLimit, text: atLimit.text + 'x' });
+  expect(oversized.status).toBe(413);
+  expect((await oversized.json()).error.code).toBe('BODY_TOO_LARGE');
+  const second = await f.request(results, 'POST', atLimit);
+  expect(second.status).toBe(201);
+  expect((await second.json()).outputVersion).toBe(2);
+
+  const history = await f.request(results);
+  expect(history.status).toBe(200);
+  expect(await history.json()).toMatchObject({
+    outputVersion: 2,
+    batches: [{ outputs: [{ text }] }, { outputs: [{ text: atLimit.text }] }],
+  });
+
+  const create = { requestId: randomUUID(), projectId: project.projectId, title: '画布2' };
+  create.title += ' '.repeat(8 * 1024 + 1 - Buffer.byteLength(JSON.stringify(create)));
+  const tooLarge = await f.request('canvases', 'POST', create);
+  expect(tooLarge.status).toBe(413);
+  expect((await tooLarge.json()).error.code).toBe('BODY_TOO_LARGE');
 });

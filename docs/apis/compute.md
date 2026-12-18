@@ -48,6 +48,11 @@ MediaJobView 含 `jobId`、`requestId`、`operation`、`profile`、`inputs`、`p
 
 参数和返回信息见[操作设计](../tasks/compute-service/media-compute.md#操作与参数)。接口支持 `media.probe`、`video.reference_prepare`、`video.derivatives`、`video.trim`、`frames.extract`、`scenes.detect`、`video.split`、`media.export`、`audio.extract`、`audio.waveform`、`audio.remux`、`audio.concat`、`composition.render`、`video.mix`、`video.narration_render`、`subtitle.burn`。执行器根据媒体内容识别独立音视频容器，能够使用 MP4、MOV、Matroska、WebM、AVI、MPEG、常用音频及静态图像容器中的实际音视频流。输入须为单个冻结对象中的媒体，外部清单、播放列表及其他对象引用无法提交为媒体源。合规的参考视频只探测，返回 `data={compressed:false,trimmed:false}` 与空 `outputs`，继续使用原输入资产。
 
+[创作会话](creation.md)的 `media.edit` 通过同库事务受理工作台计算，先取得计算容量锁，再锁定账号的创作会话。对象 HEAD 在写入前核对，任务、轮次和派发记录一起提交，提交后唤醒派发。每个任务只发布一个工作台编辑结果到生成历史，按 `compute.media`、任务 ID 和输出索引 0 关联卡片。以下新增命令仅供服务端派发，通用计算提交接口不接受它们。部署时先升级全部 Compute Worker，再开放后端提交。
+
+- 工作台选帧用 `frames.extract` 的 `{mode:"single",timestamp}`，时间点必须在实际画面流结束前，输出一张 JPEG，宽度取源显示宽与 1920 的较小值。批量抽帧和分镜的原有默认宽度不变。工作台视频剪辑复用 `video.trim`，单次区间至多 600 秒，终点至多 3600 秒。
+- `audio.trim` 的起止时间以 0.1 秒为单位，终点不能超过源音频时长。`audio.speed` 的 `speed` 为 0.5 至 3，最多两位小数，不能为 1。`preservePitch` 只能省略或为 true。两种命令都只接受一段最长 600 秒的纯音频，输出单个 MP3（`audio/mpeg`），0.5 倍速最长约 1200 秒。
+
 `media.probe` 的 `data.probe.width`、`height` 是应用源像素宽高比与旋转后的显示尺寸。`rotation` 报告归一化至 0–360 度的源旋转，`sampleAspectRatio` 报告源像素宽高比。编码尺寸 240×180、SAR 4:3、旋转 +90° 的源返回 `width=180`、`height=320`。显示时直接使用这对尺寸，无需重复变换。
 
 剪映导出的服务端探测按需读取首个画面流与首个音频流的实际时间窗。`data.probe.sourceRanges` 中的 `video` 和 `audio` 各为 `{ start, end }` 或 `null`，起止时间是相对容器起点的秒数。轨道缺失或无法确认边界时对应值为 `null`。公开的 `media.probe` 及已有探测结果仍可只有容器时长。

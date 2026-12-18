@@ -11,7 +11,7 @@ import { syncDramaReferences } from './references.ts';
 
 export interface RenderSnapshot {
   readonly request: Extract<MediaBusinessRequest, { operation: 'composition.render' }>;
-  readonly business: MediaBusinessContext;
+  readonly business: MediaBusinessContext & { readonly context: HistoryContext };
 }
 
 export interface CompositionRenderRow {

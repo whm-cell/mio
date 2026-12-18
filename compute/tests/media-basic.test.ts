@@ -245,6 +245,161 @@ describe('real FFmpeg media plans through production process/file adapters', () 
       }
     },
   );
+  it('extracts a single JPEG at display width, bounded by 1920 and the video stream end', async () => {
+    const wide = join(root, 'wide.mp4');
+    ffmpeg(['-f', 'lavfi', '-i', 'color=green:s=2048x1024:r=10:d=0.5', '-c:v', 'libx264', wide]);
+    for (const [source, timestamp, width, height] of [
+      [video, 0, 320, 180],
+      [video, 1, 320, 180],
+      [video, 1.999, 320, 180],
+      [wide, 0.25, 1920, 960],
+    ] as const) {
+      const task = setup('frames.extract', { mode: 'single', timestamp }, [source]);
+      const { files } = await executeBasic(task.command, task.context);
+      expect(files).toEqual([{ name: 'frame-0.jpg', role: 'frame', contentType: 'image/jpeg' }]);
+      expect(await probeFile(files[0]!.name, 'verify-frame', task.context)).toMatchObject({
+        videoCodec: 'mjpeg',
+        width,
+        height,
+      });
+    }
+    for (const input of [video, videoWithLongAudio]) {
+      const invalid = setup('frames.extract', { mode: 'single', timestamp: 2 }, [input]);
+      await expect(executeBasic(invalid.command, invalid.context)).rejects.toMatchObject({
+        code: 'INPUT_INVALID',
+      });
+    }
+  });
+  it('selects the displayed single VFR frame before, at and after a color change', async () => {
+    const source = join(root, 'vfr.mp4');
+    ffmpeg([
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=red:s=160x90:r=10:d=1',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=blue:s=160x90:r=10:d=0.3',
+      '-filter_complex',
+      "[0:v][1:v]concat=n=2:v=1:a=0,select='eq(n,0)+eq(n,1)+eq(n,2)+gte(n,10)'",
+      '-fps_mode',
+      'vfr',
+      '-c:v',
+      'libx264',
+      '-bf',
+      '0',
+      source,
+    ]);
+    // The red picture at 0.2s stays visible until the blue picture at 1s.
+    for (const timestamp of [0.7, 0.999, 1, 1.29]) {
+      const task = setup('frames.extract', { mode: 'single', timestamp }, [source]);
+      const { files } = await executeBasic(task.command, task.context);
+      const rgb = execFileSync(
+        'ffmpeg',
+        [
+          '-v',
+          'error',
+          '-i',
+          task.files.path(files[0]!.name),
+          '-vf',
+          'scale=1:1',
+          '-pix_fmt',
+          'rgb24',
+          '-f',
+          'rawvideo',
+          'pipe:1',
+        ],
+        { timeout: 10000 },
+      );
+      expect(rgb[timestamp < 1 ? 0 : 2], String(timestamp)).toBeGreaterThan(220);
+    }
+  });
+  it('trims a non-keyframe interval with the original audio track', async () => {
+    const task = setup('video.trim', { startSeconds: 0.3, endSeconds: 1.5 });
+    const { files } = await executeTrim(
+      task.command as Extract<MediaCommand, { operation: 'video.trim' }>,
+      task.context,
+    );
+    expect(files).toEqual([{ name: 'trim.mp4', role: 'primary', contentType: 'video/mp4' }]);
+    const actual = await probeFile(files[0]!.name, 'verify-trim', task.context);
+    expect(actual).toMatchObject({
+      videoCodec: 'h264',
+      audioCodec: 'aac',
+      width: 320,
+      height: 180,
+    });
+    expect(actual.durationSeconds).toBeCloseTo(1.2, 1);
+  });
+  it('trims and changes tempo into a single decodable MP3 without shifting the tone', async () => {
+    const source = join(root, 'tone.wav');
+    ffmpeg(['-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100:duration=3', source]);
+    for (const [operation, parameters, seconds] of [
+      ['audio.trim', { startSeconds: 0.3, endSeconds: 1.5 }, 1.2],
+      ['audio.speed', { speed: 0.5 }, 6],
+      ['audio.speed', { speed: 1.5, preservePitch: true }, 2],
+      ['audio.speed', { speed: 3 }, 1],
+    ] as const) {
+      const task = setup(operation, parameters, [source]);
+      const { files } = await executeBasic(task.command, task.context);
+      expect(files).toEqual([{ name: 'audio.mp3', role: 'audio', contentType: 'audio/mpeg' }]);
+      const actual = await probeFile(files[0]!.name, 'check-edited-audio', task.context);
+      expect(actual).toMatchObject({ hasVideo: false, audioCodec: 'mp3' });
+      expect(Math.abs(actual.durationSeconds - seconds)).toBeLessThan(0.1);
+      const pcm = execFileSync(
+        'ffmpeg',
+        [
+          '-v',
+          'error',
+          '-xerror',
+          '-i',
+          task.files.path(files[0]!.name),
+          '-ac',
+          '1',
+          '-ar',
+          '8000',
+          '-f',
+          's16le',
+          'pipe:1',
+        ],
+        { timeout: 10000 },
+      );
+      expect(Math.abs(pcm.length / 16000 - seconds)).toBeLessThan(0.05);
+      let crossings = 0;
+      // Measure one half-second interval away from encoder delay and padding.
+      for (let i = 2000; i < 6000; i++)
+        if (pcm.readInt16LE(2 * i) <= 0 && pcm.readInt16LE(2 * i + 2) > 0) crossings++;
+      expect(Math.abs(crossings * 2 - 440)).toBeLessThan(5);
+    }
+  });
+  it('bounds the audio source at 600 seconds even for short cuts and half speed', async () => {
+    const source = join(root, 'maximum.wav'),
+      long = join(root, 'beyond.wav');
+    for (const [path, duration] of [
+      [source, '600'],
+      [long, '600.1'],
+    ] as const)
+      ffmpeg(['-f', 'lavfi', '-i', 'anullsrc=r=16000:cl=mono', '-t', duration, path]);
+    for (const [operation, parameters] of [
+      ['audio.trim', { startSeconds: 0, endSeconds: 0.1 }],
+      ['audio.speed', { speed: 0.5 }],
+    ] as const) {
+      const task = setup(operation, parameters, [long]);
+      await expect(executeBasic(task.command, task.context)).rejects.toMatchObject({
+        code: 'INPUT_TOO_LONG',
+      });
+      expect(task.steps).toHaveLength(1);
+    }
+    const invalid = setup('audio.trim', { startSeconds: 0, endSeconds: 0.8 }, [audio]);
+    await expect(executeBasic(invalid.command, invalid.context)).rejects.toMatchObject({
+      code: 'INPUT_INVALID',
+    });
+    const task = setup('audio.speed', { speed: 0.5 }, [source]);
+    const { files } = await executeBasic(task.command, task.context);
+    const probe = await probeFile(files[0]!.name, 'check-long-audio', task.context);
+    expect(Math.abs(probe.durationSeconds - 1200)).toBeLessThan(0.35);
+    expect(statSync(task.files.path(files[0]!.name)).size).toBeLessThan(30 * 1024 ** 2);
+  });
   it('detects real scene boundaries with minimum spacing', async () => {
     const source = join(root, 'scenes.mp4');
     ffmpeg([

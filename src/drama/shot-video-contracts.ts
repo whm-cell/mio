@@ -3,6 +3,7 @@ import type {
   VideoBusinessPreflight,
 } from '../generations/video/business.ts';
 import type {
+  SubtitleRemovalRegion,
   VideoJobState,
   VideoMode,
   VideoRequestParameters,
@@ -41,13 +42,6 @@ export interface ShotVideoGenerationInput {
   readonly parameters: ShotVideoParameters;
   readonly promptOverride?: string;
   readonly onlyWithoutFinalVideo?: boolean;
-}
-
-export interface SubtitleRemovalRegion {
-  readonly x: number;
-  readonly y: number;
-  readonly width: number;
-  readonly height: number;
 }
 
 export type ShotVideoEditInput = Pick<ShotVideoGenerationInput, 'requestId' | 'baseRevision'> & {

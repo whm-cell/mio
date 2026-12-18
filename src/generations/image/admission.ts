@@ -66,6 +66,7 @@ import type {
   ImageRequestRecord,
 } from './store.ts';
 import { GenerationError } from '../errors.ts';
+import { diagnoseWorkbenchEdit } from './mask.ts';
 
 const parameterKinds = {
   prompt: 'string',
@@ -88,10 +89,15 @@ const parameterKinds = {
 
 const workbenchParameterKeys = new Set<string>(WORKBENCH_IMAGE_PARAMETER_KEYS);
 
-function noSceneCandidate(): never {
-  throw new GenerationError(HTTP_STATUS.CONFLICT, 'IMAGE_OPERATION_UNSUPPORTED', undefined, {
-    publicMessage: '当前场景没有模型支持这组参数，请调整尺寸、比例或参考图',
-  });
+function noSceneCandidate(editing: boolean): never {
+  throw new GenerationError(
+    HTTP_STATUS.CONFLICT,
+    editing ? 'SCENE_MODEL_CAPABILITY_MISMATCH' : 'IMAGE_OPERATION_UNSUPPORTED',
+    undefined,
+    {
+      publicMessage: '当前场景没有模型支持这组参数，请调整尺寸、比例或参考图',
+    },
+  );
 }
 
 function inputError(publicMessage?: string): never {
@@ -571,20 +577,13 @@ async function inputAsset(
   id: string,
   asset: ImageInputAsset,
   gcUnavailable: (key: string) => Promise<boolean>,
-  mask: boolean,
   signal?: AbortSignal,
 ): Promise<ImageAssetRef> {
   if (
-    !asset.raw_key.startsWith(
-      asset.asset_kind === 'derived' ? 'mio/derived/' : 'mio/raw/' + id + '/',
-    ) ||
+    (asset.asset_kind === 'original') !== asset.raw_key.startsWith('mio/raw/') ||
     !isValidImageAssetObjectKey(id, asset.raw_key, asset.content_type)
   )
     throw new GenerationError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
-  if (mask && asset.content_type !== 'image/png')
-    throw new GenerationError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND', undefined, {
-      publicMessage: IMAGE_MASK_PNG_REQUIRED_MESSAGE,
-    });
   const size = Number(asset.size_bytes);
   if (!Number.isSafeInteger(size) || size < 1)
     throw new GenerationError(HTTP_STATUS.CONFLICT, 'ASSET_SIZE_MISMATCH');
@@ -629,19 +628,26 @@ export function createGenerationAdmission(
     selection: string | ImageRouteTarget,
     intent: ImageRequestParameters,
     tool?: { signal: AbortSignal },
-    source?: ImageBusinessHistory | 'workbench',
+    source?:
+      | ImageBusinessHistory
+      | 'workbench'
+      | { editPrompt: string; readEditImage(ref: ImageAssetRef): Promise<Uint8Array> },
     persist?: AdmissionTransaction<ImageAdmissionResult>,
   ) => {
-    const workbench = source === 'workbench';
-    const history = workbench ? undefined : source;
+    const edit = typeof source === 'object' && 'editPrompt' in source ? source : undefined;
+    const workbench = source === 'workbench' || edit !== undefined;
+    const history = typeof source === 'object' && 'context' in source ? source : undefined;
     const target =
       typeof selection === 'string' ? { kind: 'model' as const, modelRef: selection } : selection;
     if (!target || (target.kind !== 'model' && target.kind !== 'scene')) inputError();
     const smartUpscale = target.kind === 'scene' && target.sceneKey === 'image.smart_upscale';
     const outpaint = target.kind === 'scene' && target.sceneKey === 'image.outpaint';
+    const inpaint = target.kind === 'scene' && target.sceneKey === 'image.inpaint';
+    const workbenchScene =
+      workbench && (smartUpscale || outpaint || (inpaint && edit !== undefined));
     if (
       target.kind === 'scene' &&
-      ((history === undefined && !(workbench && (smartUpscale || outpaint))) ||
+      ((history === undefined && !workbenchScene) ||
         typeof target.sceneKey !== 'string' ||
         target.sceneKey.length === 0)
     )
@@ -655,9 +661,10 @@ export function createGenerationAdmission(
         : routeIdentity;
     // The application transaction receives parameters already decoded at its HTTP boundary.
     const replayOnly =
+      !edit &&
       persist === undefined &&
       validateRequest(requestId, routeIdentity, intent, workbench && !outpaint, smartUpscale);
-    if (smartUpscale) {
+    if (smartUpscale && !edit) {
       if (
         ['maskAssetId', 'geometry', 'operation', 'async', 'n'].some((key) =>
           Object.hasOwn(intent, key),
@@ -666,7 +673,7 @@ export function createGenerationAdmission(
         inputError();
       if (!isSmartUpscaleSize(intent.size)) inputError('智能超清仅支持指定分辨率档位');
     }
-    if (outpaint) {
+    if (outpaint && !edit) {
       if (
         Object.keys(intent).some(
           (key) => !['prompt', 'imageAssetId', 'imageAssetIds', 'geometry'].includes(key),
@@ -675,8 +682,15 @@ export function createGenerationAdmission(
         inputError();
       if (intent.geometry === undefined) inputError(IMAGE_GEOMETRY_INVALID_MESSAGE);
     }
-    const sceneReferences = smartUpscale || outpaint ? references(intent, false, true) : undefined;
-    if (target.kind === 'scene' && target.sceneKey === 'image.inpaint') {
+    const sceneReferences = edit
+      ? {
+          ids: [intent.imageAssetId!],
+          operation: inpaint ? ('edit' as const) : outpaint ? ('outpaint' as const) : undefined,
+        }
+      : smartUpscale || outpaint
+        ? references(intent, false, true)
+        : undefined;
+    if (inpaint && !edit) {
       if (intent.operation !== undefined && intent.operation !== 'edit') inputError();
       if (intent.maskAssetId === undefined) inputError('局部重绘需要提供编辑蒙版');
     }
@@ -827,13 +841,19 @@ export function createGenerationAdmission(
           throw error;
         }
       });
-      if (routeCandidates.length === 0) noSceneCandidate();
+      if (routeCandidates.length === 0) noSceneCandidate(edit !== undefined);
       if (!sceneReferences && ids.some((id) => !isUuidV4(id))) inputError();
       const maskId = parameters.maskAssetId;
       const assetIds = [...new Set(maskId === undefined ? ids : [...ids, maskId])];
       const assets = await store.imageInputs(actor.userId, assetIds);
       if (assets.size !== assetIds.length)
         throw new GenerationError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+      if (maskId !== undefined && assets.get(maskId)!.content_type !== 'image/png') {
+        if (edit) inputError(IMAGE_MASK_PNG_REQUIRED_MESSAGE);
+        throw new GenerationError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND', undefined, {
+          publicMessage: IMAGE_MASK_PNG_REQUIRED_MESSAGE,
+        });
+      }
       // A scene may retain only candidates that can take every reference. Masks have a separate PNG contract.
       const compatible =
         snapshot.providerKind === 'custom'
@@ -848,7 +868,7 @@ export function createGenerationAdmission(
         (
           await Promise.all(
             assetIds.map((id) =>
-              inputAsset(head, id, assets.get(id)!, gcUnavailable, id === maskId, tool?.signal),
+              inputAsset(head, id, assets.get(id)!, gcUnavailable, tool?.signal),
             ),
           )
         ).map((ref) => [ref.assetId, ref]),
@@ -896,7 +916,7 @@ export function createGenerationAdmission(
         });
       }
       const active = candidates[0];
-      if (!active) noSceneCandidate();
+      if (!active) noSceneCandidate(edit !== undefined);
       const budgetError = diagnoseImageReferenceBudget(active.input);
       if (budgetError)
         throw new GenerationError(
@@ -905,6 +925,15 @@ export function createGenerationAdmission(
           undefined,
           { publicMessage: budgetError },
         );
+      if (edit && (inpaint || outpaint)) {
+        const original = images[0]!;
+        const bytes = await edit.readEditImage(original);
+        const change = mask
+          ? { mask: mask === original ? bytes : await edit.readEditImage(mask) }
+          : { geometry: parameters.geometry! };
+        const issue = await diagnoseWorkbenchEdit(bytes, original.contentType, change);
+        if (issue !== null) inputError(issue);
+      }
       const sceneRouting =
         scene && target.kind === 'scene'
           ? {
@@ -912,6 +941,9 @@ export function createGenerationAdmission(
               sceneRevision: scene.bindingRevision,
               candidateIndex: 0,
               candidates: candidates.map(freezeSceneCandidate),
+              ...(edit && edit.editPrompt !== active.input.prompt
+                ? { editPrompt: edit.editPrompt }
+                : {}),
               ...(workbench && intent.aspect_ratio !== undefined
                 ? { requestedAspectRatio: intent.aspect_ratio }
                 : {}),
@@ -931,7 +963,7 @@ export function createGenerationAdmission(
         ...(businessGeneration && active.input.operation === 'edit'
           ? { businessOperation: 'generate' }
           : {}),
-        ...(workbench ? { source } : {}),
+        ...(workbench ? { source: 'workbench' } : {}),
         ...(sceneRouting === undefined ? {} : { sceneRouting }),
       };
       const commands = [

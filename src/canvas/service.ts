@@ -32,7 +32,7 @@ import { appendManualResult, readNodeResults, selectCurrentResult } from './resu
 import { ownedCanvas, requireActive } from './store.ts';
 import type { CanvasStore } from './store.ts';
 import type { ExecutionView } from './execution-store.ts';
-import type { BrowserTransformProof } from './transform-image.ts';
+import type { BrowserTransformProof } from '../assets/browser-image.ts';
 import { textActor } from './text-prompt.ts';
 import type { CanvasTextPorts } from './text-prompt.ts';
 import {

@@ -15,12 +15,7 @@ import {
   replaceAssetHolders,
 } from '../../asset-library/references.ts';
 import type { VideoAdmissionSnapshot } from '../../providers/contracts.ts';
-import {
-  planUpscaleRoute,
-  selectUpscaleDuration,
-  upscaleRequest,
-  upscaleTarget,
-} from './upscale.ts';
+import { planVideoSceneRoute, selectUpscaleDuration, videoSceneRequest } from './upscale.ts';
 import { publicVideoParameters } from './business.ts';
 import {
   assertAttachedVideoMaterials,
@@ -281,10 +276,9 @@ export class VideoExecutionStore {
     if (!asset) return false;
     const mime = canonicalStoredMime(asset.content_type);
     const { requestId, sceneKey } = row.command.request;
-    const target = upscaleTarget(sceneKey!);
     const next = candidates.find(({ capabilitiesVersion, route }) => {
       if (!upscale.fallbacks.includes(capabilitiesVersion)) return false;
-      const plan = planUpscaleRoute(route, target);
+      const plan = planVideoSceneRoute(route, sceneKey!);
       if (!plan) return false;
       const { allowedInputMedia, durations, referenceDurations } = route.paramSpec.parameters!;
       if (!allowedInputMedia!.video.includes(mime)) return false;
@@ -296,7 +290,7 @@ export class VideoExecutionStore {
     });
     if (!next) return false;
     const { admitted, routeSnapshot, executionSnapshot } = freezeVideoSnapshot(next);
-    const request = upscaleRequest(
+    const request = videoSceneRequest(
       {
         requestId,
         sceneKey: sceneKey!,
@@ -769,12 +763,23 @@ export class VideoExecutionStore {
                   transcript: null,
                   sourceLabel:
                     history?.sourceLabel ??
-                    (request.sceneKey ? '视频智能超清' : edit ? '视频编辑' : '生视频'),
+                    (request.sceneKey === 'video.subtitle_remove'
+                      ? '视频去字幕'
+                      : request.sceneKey
+                        ? '视频智能超清'
+                        : edit
+                          ? '视频编辑'
+                          : '生视频'),
                   sourceSnapshot: workbench
                     ? request.sceneKey
                       ? {
                           sceneKey: request.sceneKey,
-                          parameters: { sourceAssetId: row.command.inputSnapshot[0]!.assetId },
+                          parameters: {
+                            sourceAssetId: row.command.inputSnapshot[0]!.assetId,
+                            ...(row.command.upscale?.region
+                              ? { region: row.command.upscale.region }
+                              : {}),
+                          },
                         }
                       : {
                           modelRef: request.modelRef,

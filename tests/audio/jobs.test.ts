@@ -2633,8 +2633,29 @@ it('rejects unsupported text markers and effect combinations without altering or
   expect(items.find((item: { modelRef: string }) => item.modelRef === f.modelRef)).toMatchObject({
     parameters: {
       voiceModify: { formats: ['mp3'] },
-      emotions: ['happy'],
-      textMarkers: { pause: true, interjections: ['laughs'], segmentedEmotion: false },
+      emotions: ['calm', 'fearful', 'happy', 'sad', 'fluent', 'angry', 'surprised', 'disgusted'],
+      textMarkers: {
+        pause: true,
+        interjections: [
+          'laughs',
+          'chuckle',
+          'coughs',
+          'clear-throat',
+          'groans',
+          'breath',
+          'pant',
+          'inhale',
+          'exhale',
+          'gasps',
+          'sniffs',
+          'sighs',
+          'snorts',
+          'burps',
+          'lip-smacking',
+          'hissing',
+        ],
+        segmentedEmotion: false,
+      },
     },
   });
   expect(
@@ -2649,7 +2670,9 @@ it('rejects unsupported text markers and effect combinations without altering or
     '你好<#0#>再见',
     '你好<#1.001#>再见',
     '你好<#1#><#2#>再见',
-    '你好(lip-smacking)再见',
+    '你好(humming)再见',
+    '你好(emm)再见',
+    '你好(sneezes)再见',
   ]) {
     const denied = await call('/jobs', 'POST', { ...f.body, text });
     expect(denied.status).toBe(400);
@@ -2665,7 +2688,7 @@ it('rejects unsupported text markers and effect combinations without altering or
     [{ format: 'mp3', voiceModify: { pitch: 101 } }, '音色调节参数超出当前模型允许范围'],
     [{ format: 'mp3', voiceModify: { pitch: 0.5 } }, '音色调节参数超出当前模型允许范围'],
     [
-      { format: 'mp3', voiceModify: { soundEffects: 'robotic' } },
+      { format: 'mp3', voiceModify: { soundEffects: 'unverified' } },
       '音色调节参数超出当前模型允许范围',
     ],
     [{ format: 'mp3', emotion: 'unverified' }, '当前配音模型不支持所选情绪'],
@@ -2683,15 +2706,15 @@ it('rejects unsupported text markers and effect combinations without altering or
     mimeType: 'audio/mpeg',
     codec: 'mp3',
   }));
-  const text = '你好(laughs)<#0.10#>她说(he2)平。';
+  const text = '你好(lip-smacking)<#0.10#>她说(he2)平。';
   const payload = {
     ...f.body,
     text,
     parameters: {
       format: 'mp3',
-      emotion: 'happy',
+      emotion: 'fluent',
       pitch: 0,
-      voiceModify: { pitch: 0, intensity: 0, timbre: 0, soundEffects: 'lofi_telephone' },
+      voiceModify: { pitch: 0, intensity: 0, timbre: 0, soundEffects: 'robotic' },
     },
   };
   const accepted = await call('/jobs', 'POST', payload);
@@ -2705,8 +2728,8 @@ it('rejects unsupported text markers and effect combinations without altering or
   await submitAudio(admission, key, input, signal, wire);
   expect(JSON.parse(String(wire.mock.calls[0]![1]?.body))).toMatchObject({
     text,
-    voice_setting: { speed: 1, vol: 1, pitch: 0, emotion: 'happy' },
-    voice_modify: { pitch: 0, intensity: 0, timbre: 0, sound_effects: 'lofi_telephone' },
+    voice_setting: { speed: 1, vol: 1, pitch: 0, emotion: 'fluent' },
+    voice_modify: { pitch: 0, intensity: 0, timbre: 0, sound_effects: 'robotic' },
   });
   const replayed = await call('/jobs', 'POST', payload);
   expect(replayed.status).toBe(200);

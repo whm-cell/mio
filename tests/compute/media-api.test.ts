@@ -250,6 +250,70 @@ it('serves owner scoped create/get/list, canonical idempotency and frozen snapsh
     inputs: [{ key, sizeBytes: 3, etag: expect.stringContaining('etag-') }],
   });
 });
+it('commits workbench admission once with the media outbox and rolls back failures on either side', async () => {
+  const request = { ...body(), operation: 'video.trim' as const };
+  const business = {
+    context: { contextType: 'workbench' },
+    output: { role: 'primary' },
+    sourceLabel: '剪辑',
+    sourceSnapshot: { operation: 'video.trim' },
+  } as const;
+  const submit = (fail: boolean) =>
+    service.createForBusiness(actor, request, business, async (client, jobId) => {
+      expect(head).toHaveBeenCalled();
+      const { rows } = await client.query(
+        "SELECT mode FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory' AND granted",
+      );
+      expect(rows).toEqual([{ mode: 'ExclusiveLock' }]);
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended('mio:creation:'||$1,0))", [
+        actor.userId,
+      ]);
+      await client.query(
+        "INSERT INTO mio_creation_sessions(id,owner_id,title,last_accepted_at) VALUES ($1,$2,'剪辑',now())",
+        [jobId, actor.userId],
+      );
+      if (fail) throw new Error('rejected admission');
+    });
+  await expect(submit(true)).rejects.toThrow('rejected admission');
+  await observer.query(
+    'ALTER TABLE mio_media_outbox ADD CONSTRAINT reject_workbench CHECK(false) NOT VALID',
+  );
+  try {
+    await expect(submit(false)).rejects.toMatchObject({ code: '23514' });
+  } finally {
+    await observer.query('ALTER TABLE mio_media_outbox DROP CONSTRAINT reject_workbench');
+  }
+  expect(
+    (
+      await observer.query(
+        'SELECT id FROM mio_creation_sessions UNION ALL SELECT id FROM mio_media_jobs',
+      )
+    ).rows,
+  ).toEqual([]);
+  expect(publish).not.toHaveBeenCalled();
+  const results = await Promise.all([submit(false), submit(false)]);
+  const jobId = results[0]!.job.jobId;
+  expect(results.filter((result) => result.created)).toHaveLength(1);
+  expect(results[1]!.job.jobId).toBe(jobId);
+  expect(
+    (
+      await observer.query(
+        'SELECT j.id FROM mio_creation_sessions s JOIN mio_media_jobs j USING(id) JOIN mio_media_outbox o ON o.job_id=s.id',
+      )
+    ).rows,
+  ).toEqual([{ id: jobId }]);
+  await expect(
+    service.createForBusiness(
+      actor,
+      { ...request, parameters: { startSeconds: 0, endSeconds: 1 } },
+      business,
+      async () => {
+        throw new Error('should not persist');
+      },
+    ),
+  ).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+  expect((await call('/' + jobId)).status).toBe(404);
+});
 it('returns empty-output mutation snapshots for cancellation and retry without reading file views', async () => {
   const ownerViews = vi.spyOn(store, 'ownerView');
   const created = await service.create(actor, body());

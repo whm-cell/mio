@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createLogger, type LogContext } from '@mio/foundation/logging';
 import { epochMs, monotonicMs } from '@mio/foundation/time';
 import { isRetryableSceneFailure } from '../../providers/scene-routing.ts';
-import { finishUpscale, prepareUpscale, type UpscaleMedia } from './upscale.ts';
+import { finishUpscale, prepareVideoScene, type UpscaleMedia } from './upscale.ts';
 import { requireVideoParameters } from './business.ts';
 import { GenerationError } from '../errors.ts';
 import { MaterialError } from '../../materials/contracts.ts';
@@ -406,7 +406,7 @@ export function createVideoRunner(
     try {
       if (row.command.upscale) {
         if (!transports.media) throw new Error('VIDEO_INPUT_UNAVAILABLE');
-        if (!(await prepareUpscale(transports.media, row))) {
+        if (!(await prepareVideoScene(transports.media, row))) {
           await store.release(row);
           return;
         }

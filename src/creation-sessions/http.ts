@@ -46,7 +46,7 @@ function match(path: string) {
 }
 
 export function createCreationHandler(
-  service: ReturnType<typeof createCreationService>,
+  service: Awaited<ReturnType<typeof createCreationService>>,
   identity: (headers: Headers) => Promise<AssetPrincipal | null>,
   origins: readonly string[],
 ) {

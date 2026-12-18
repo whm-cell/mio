@@ -70,16 +70,20 @@ export interface MediaParameters {
   'video.reference_prepare': Record<string, never>;
   'video.derivatives': { profile: 'ordinary' | 'canvas' | 'poster' };
   'video.trim': { startSeconds: number; endSeconds: number };
-  'frames.extract': {
-    mode: 'first_last' | 'timestamps' | 'interval' | 'scene';
-    timestamps?: number[];
-    intervalSeconds?: number;
-    threshold?: number;
-    maxFrames?: number;
-    width?: number;
-  };
+  'frames.extract':
+    | { mode: 'single'; timestamp: number; maxFrames?: never }
+    | {
+        mode: 'first_last' | 'timestamps' | 'interval' | 'scene';
+        timestamps?: number[];
+        intervalSeconds?: number;
+        threshold?: number;
+        maxFrames?: number;
+        width?: number;
+      };
   'scenes.detect': { threshold?: number; minSceneSeconds?: number };
   'video.split': { boundaries: number[] };
+  'audio.trim': { startSeconds: number; endSeconds: number };
+  'audio.speed': { speed: number; preservePitch?: true };
   'audio.extract': { profile: 'original' | 'asr'; format?: 'wav' | 'mp3' | 'm4a' };
   'audio.waveform': { points?: number };
   'audio.remux': { sourceDurationSeconds?: number };
@@ -123,6 +127,8 @@ export const MEDIA_OPERATIONS: readonly MediaOperation[] = [
   'scenes.detect',
   'video.split',
   'media.probe',
+  'audio.trim',
+  'audio.speed',
   'audio.extract',
   'audio.waveform',
   'audio.remux',
@@ -137,6 +143,8 @@ export const MEDIA_CORE_OPERATIONS: readonly MediaOperation[] = [
   'scenes.detect',
   'video.split',
   'media.export',
+  'audio.trim',
+  'audio.speed',
   'audio.extract',
   'audio.waveform',
   'audio.remux',

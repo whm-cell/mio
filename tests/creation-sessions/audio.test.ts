@@ -304,8 +304,8 @@ it('reads provider state and blocks deletion even when the audio executor is dis
     [sessionId, f.ownerId],
   );
   await f.pool.query(
-    `INSERT INTO mio_creation_turns(id,session_id,sequence,owner_id,request_id,input_hash,media_type,task_id,expected_count,input_snapshot)
-    VALUES($1,$2,1,$3,$4,'existing','audio',$5,1,$6)`,
+    `INSERT INTO mio_creation_turns(id,session_id,sequence,owner_id,request_id,input_hash,media_type,task_kind,task_id,expected_count,input_snapshot)
+    VALUES($1,$2,1,$3,$4,'existing','audio','audio',$5,1,$6)`,
     [turnId, sessionId, f.ownerId, requestId, job.jobId, f.audioInput],
   );
   expect(await (await f.call('/turns/active')).json()).toMatchObject({

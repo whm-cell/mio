@@ -53,9 +53,15 @@ export async function extractFrames(
   context: MediaExecutionContext,
 ): Promise<MediaExecutionResult> {
   if (!probe.hasVideo || probe.durationSeconds <= 0) throw mediaError('INPUT_INVALID');
-  const maximum = parameters.maxFrames ?? 256;
+  const single = parameters.mode === 'single';
+  const maximum = single ? 1 : (parameters.maxFrames ?? 256);
+  const width = single ? Math.min(probe.width!, 1920) : (parameters.width ?? 640);
   let timestamps: number[];
-  if (parameters.mode === 'timestamps') {
+  if (single) {
+    const end = await primaryVideoEnd(probe, context);
+    if (!end || parameters.timestamp >= end) throw mediaError('INPUT_INVALID');
+    timestamps = [parameters.timestamp];
+  } else if (parameters.mode === 'timestamps') {
     timestamps = parameters.timestamps!;
     if (timestamps.some((t) => t < 0 || t >= probe.durationSeconds))
       throw mediaError('INPUT_INVALID');
@@ -80,14 +86,20 @@ export async function extractFrames(
     };
     const end = last ? await primaryVideoEnd(probe, context) : null;
     const seek = last ? Math.max(0, (end ?? 0) - 1) : time;
-    // Keep only one updated image while decoding toward the end of the video stream.
-    const width = parameters.width ?? 640;
-    const filter = `scale=${width}:round(${width}/dar),setsar=1`;
+    // As in composition, keep the picture spanning the seek point. The next VFR
+    // frame may start much later, or this picture may persist until EOF.
+    const sample = single ? 'tpad=stop_mode=clone:stop=-1,fps=1:start_time=0:round=up,' : '';
+    const filter = `${sample}scale=${width}:round(${width}/dar),setsar=1`;
     const step = {
       id: `extract-frame-${index}`,
       tool: 'ffmpeg' as const,
       outputs: [file],
     };
+    const seekArgs = single
+      ? ['-ss', time.toFixed(6), '-noaccurate_seek']
+      : seek
+        ? ['-ss', String(seek)]
+        : [];
     const args = [
       '-i',
       '@file:input-0',
@@ -106,7 +118,7 @@ export async function extractFrames(
     try {
       await context.run({
         ...step,
-        args: ['-v', 'error', ...(seek ? ['-ss', String(seek)] : []), ...args],
+        args: ['-v', 'error', ...seekArgs, ...args],
       });
     } catch (error) {
       // A sparse video may have no decoded frames in the estimated tail window.

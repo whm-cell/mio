@@ -37,6 +37,8 @@ export interface FrozenImageSceneRouting {
   readonly candidateIndex: number;
   readonly candidates: readonly FrozenSceneCandidate[];
   readonly requestedAspectRatio?: string;
+  /** Present when an internal instruction replaces the user's text. */
+  readonly editPrompt?: string;
 }
 
 export function freezeSceneCandidate({

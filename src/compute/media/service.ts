@@ -27,7 +27,7 @@ import type {
   MediaJobRow,
   MediaJobViewRow,
 } from './model.ts';
-import type { MediaStore } from './store.ts';
+import type { MediaPersistence, MediaStore } from './store.ts';
 import { mediaDispatch } from './dispatch.ts';
 import { createHlsPlaylistCache, mediaHls } from './hls.ts';
 
@@ -155,13 +155,17 @@ export function createMediaService(
     request: MediaRequest,
     signal: AbortSignal,
     business?: MediaBusinessContext,
+    persist?: MediaPersistence,
   ) {
     if (!MEDIA_AVAILABLE_OPERATIONS.includes(request.operation))
       throw new MediaError(HTTP_STATUS.BAD_REQUEST, 'MEDIA_OPERATION_UNAVAILABLE');
     const previous = await store.request(actor.userId, request.requestId);
     if (previous) {
       if (previous.request_hash !== mediaRequestHash(request, business))
-        throw new MediaError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
+        throw new MediaError(
+          HTTP_STATUS.CONFLICT,
+          persist ? 'IDEMPOTENCY_CONFLICT' : 'REQUEST_CONFLICT',
+        );
       return {
         created: false,
         job:
@@ -209,7 +213,7 @@ export function createMediaService(
       });
     }
     signal.throwIfAborted();
-    const created = await store.create(actor.userId, request, inputs, business);
+    const created = await store.create(actor.userId, request, inputs, business, persist);
     dispatch.wake();
     return {
       created: created.created,
@@ -225,8 +229,13 @@ export function createMediaService(
         let request: MediaRequest;
         try {
           request = parseMediaRequest(value);
-          if (request.operation === 'media.probe' && request.parameters.sourceRanges)
-            throw new Error('MEDIA_PROBE_PRIVATE_PARAMETER');
+          if (
+            (request.operation === 'media.probe' && request.parameters.sourceRanges) ||
+            (request.operation === 'frames.extract' && request.parameters.mode === 'single') ||
+            request.operation === 'audio.trim' ||
+            request.operation === 'audio.speed'
+          )
+            throw new Error('MEDIA_PRIVATE_PARAMETER');
         } catch {
           throw new MediaError(HTTP_STATUS.BAD_REQUEST, 'MEDIA_INPUT_INVALID');
         }
@@ -237,8 +246,9 @@ export function createMediaService(
       actor: Pick<AssetPrincipal, 'userId'>,
       request: MediaBusinessRequest,
       business: MediaBusinessContext,
+      persist?: MediaPersistence,
     ) {
-      return admit((signal) => start(actor, request, signal, business));
+      return admit((signal) => start(actor, request, signal, business, persist));
     },
     findForBusiness(actor: Pick<AssetPrincipal, 'userId'>, requestId: string) {
       return admit(async () => {

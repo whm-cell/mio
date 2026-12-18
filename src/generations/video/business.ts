@@ -21,6 +21,7 @@ import type {
   VideoAssetReference,
   VideoCreateRequest,
   VideoRequestParameters,
+  VideoUpscaleSceneKey,
 } from './contracts.ts';
 
 export interface VideoBusinessHistory {
@@ -39,6 +40,7 @@ type ProbedVideoInput = {
 
 /** Server-only input. The normal request carries the display prompt and ordinary assets. */
 export interface VideoBusinessCreateRequest extends Omit<VideoCreateRequest, 'parameters'> {
+  readonly sceneKey?: VideoUpscaleSceneKey;
   readonly parameters: Omit<VideoRequestParameters, 'references'> & {
     references?: (VideoAssetReference | { materialId: string })[];
   };

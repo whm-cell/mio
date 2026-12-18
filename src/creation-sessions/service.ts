@@ -1,20 +1,42 @@
 import { HttpError } from '@mio/foundation/errors';
-import type { AssetPrincipal } from '../assets/contracts.ts';
+import type { AssetPrincipal, AssetObjectStore } from '../assets/contracts.ts';
 import type { AssetLibraryService } from '../asset-library/service.ts';
 import type { AudioJobService } from '../audio/jobs/service.ts';
+import type { createMediaService } from '../compute/media/service.ts';
+import type { MediaBusinessRequest } from '../compute/media/model.ts';
 import type { GenerationService } from '../generations/image/service.ts';
 import type { createVideoGenerationService } from '../generations/video/service.ts';
 import { canRecoverResult } from '../generations/video/store.ts';
 import { creationStore } from './store.ts';
 import type { CreationPool, TurnRow, JobFacts } from './store.ts';
-import type { Submission, turnPage } from './input.ts';
+import type { EditRequest, Submission, turnPage } from './input.ts';
 
 type Audio = Pick<AudioJobService, 'workbenchJobs'> & Partial<Pick<AudioJobService, 'createJob'>>;
 type AudioJob = Awaited<ReturnType<Audio['workbenchJobs']>>[number];
 type Preview = Awaited<ReturnType<AssetLibraryService['resolve']>>['assets'][number];
 
+const computeStates = {
+  accepted: 'accepted',
+  queued: 'queued',
+  running: 'processing',
+  cancel_requested: 'processing',
+  reconciling: 'unknown',
+  succeeded: 'completed',
+  failed: 'failed',
+  cancelled: 'cancelled',
+} as const;
+
 function task(row: TurnRow, fact: JobFacts, audio: AudioJob | undefined) {
-  if (row.mediaType === 'audio') {
+  if (row.taskKind === 'local')
+    return { state: 'completed', errorCode: null, errorMessage: null, recoverable: false };
+  if (fact.media_state)
+    return {
+      state: computeStates[fact.media_state],
+      errorCode: fact.error_code,
+      errorMessage: null,
+      recoverable: false,
+    };
+  if (row.taskKind === 'audio') {
     if (audio)
       return {
         state: audio.status,
@@ -58,19 +80,28 @@ function mediaLinks(type: TurnRow['mediaType'], asset: Preview) {
   };
 }
 
-export function createCreationService(
+export async function createCreationService(
   pool: CreationPool,
   images: Pick<GenerationService, 'createImage'>,
   videos: Pick<ReturnType<typeof createVideoGenerationService>, 'create'>,
   audio: Audio,
   library: Pick<AssetLibraryService, 'resolve'>,
+  objects: AssetObjectStore,
+  media?: Pick<ReturnType<typeof createMediaService>, 'createForBusiness'>,
 ) {
-  const store = creationStore(pool);
+  const hasMedia =
+    media !== undefined ||
+    (
+      await pool.query<{ installed: boolean }>(
+        "SELECT to_regclass('mio_media_jobs') IS NOT NULL AS installed",
+      )
+    ).rows[0]!.installed;
+  const store = creationStore(pool, hasMedia);
   const activeAudio = async (owner: string) => {
     return (await audio.workbenchJobs(owner, 'active')).map((job) => job.jobId);
   };
   async function audioFacts(owner: string, rows: TurnRow[]) {
-    const turns = rows.filter((row) => row.mediaType === 'audio');
+    const turns = rows.filter((row) => row.taskKind === 'audio');
     if (!turns.length) return new Map<string, AudioJob>();
     const jobs = await audio.workbenchJobs(
       owner,
@@ -126,11 +157,18 @@ export function createCreationService(
       const { id, sessionId, sequence, requestId, mediaType, taskId, expectedCount, createdAt } =
         row;
       const state =
-        mediaType === 'audio' && job.state === 'ready' && !outputs.has(id + ':0')
+        row.taskKind === 'audio' && job.state === 'ready' && !outputs.has(id + ':0')
           ? 'materializing'
           : job.state;
       const cards = Array.from({ length: expectedCount }, (_, index) => {
-        const slot = { id: id + ':' + index, index, type: mediaType };
+        const slot = {
+          ...(row.taskKind === 'local' || row.taskKind === 'compute.media'
+            ? { recoverable: false }
+            : {}),
+          id: id + ':' + index,
+          index,
+          type: mediaType,
+        };
         const history = outputs.get(slot.id);
         if (!history) {
           const errorCode = fact.errors?.[index] ?? job.errorCode;
@@ -177,6 +215,7 @@ export function createCreationService(
         requestId,
         mediaType,
         taskId,
+        taskKind: row.taskKind,
         state,
         expectedCount,
         input: references ? { ...row.input, references } : row.input,
@@ -204,11 +243,109 @@ export function createCreationService(
     }
   }
 
+  async function edit(actor: AssetPrincipal, request: EditRequest) {
+    const owner = actor.userId;
+    const { requestId, input } = request;
+    const { source, operation, parameters } = input;
+    const sourceAssetId = source.assetId;
+    switch (operation) {
+      case 'image.crop':
+      case 'image.flip':
+        return store.local(owner, request, parameters.resultAssetId, objects);
+      case 'image.upscale':
+      case 'image.outpaint':
+      case 'image.inpaint':
+      case 'image.erase': {
+        const editPrompt = 'prompt' in parameters ? parameters.prompt : '';
+        const prompt =
+          operation === 'image.erase'
+            ? '自然消除蒙版选区内的内容，根据周围环境补全背景。'
+            : operation === 'image.upscale'
+              ? '放大原图并增强清晰度，保留原始内容。'
+              : editPrompt === ''
+                ? '自然延展画面，保持原图内容与风格。'
+                : editPrompt;
+        const sceneKey =
+          operation === 'image.upscale'
+            ? 'image.smart_upscale'
+            : operation === 'image.erase'
+              ? 'image.inpaint'
+              : operation;
+        return images.createImage(
+          actor,
+          requestId,
+          { kind: 'scene', sceneKey },
+          { ...parameters, imageAssetId: sourceAssetId, prompt },
+          { editPrompt },
+          store.image(owner, request),
+        );
+      }
+      case 'video.upscale':
+      case 'video.subtitle_remove':
+        return videos.create(
+          actor,
+          operation === 'video.upscale'
+            ? {
+                requestId,
+                sceneKey:
+                  parameters.resolution === '4k'
+                    ? 'video.smart_upscale_4k'
+                    : 'video.smart_upscale_1080p',
+                parameters: { sourceAssetId },
+              }
+            : { requestId, sceneKey: operation, parameters: { sourceAssetId, ...parameters } },
+          undefined,
+          { source: 'workbench', certifiedSlots: [], persist: store.video(owner, request) },
+        );
+      case 'video.frame_extract':
+      case 'video.trim':
+      case 'audio.trim':
+      case 'audio.speed': {
+        if (!media) throw new HttpError(400, 'MEDIA_OPERATION_UNAVAILABLE');
+        const { source: origin, ...command } = input;
+        const inputs = [{ assetId: origin.assetId }];
+        const job: MediaBusinessRequest =
+          command.operation === 'video.frame_extract'
+            ? {
+                requestId,
+                inputs,
+                operation: 'frames.extract',
+                parameters: { mode: 'single', timestamp: command.parameters.timestamp },
+              }
+            : { requestId, inputs, ...command };
+        const sourceLabel = {
+          'video.frame_extract': '视频选帧',
+          'video.trim': '视频裁剪',
+          'audio.trim': '音频截取',
+          'audio.speed': '音频变速',
+        }[operation];
+        return media.createForBusiness(
+          actor,
+          job,
+          {
+            context: { contextType: 'workbench' },
+            sourceLabel,
+            sourceSnapshot: input,
+            output:
+              operation === 'video.frame_extract'
+                ? { role: 'frame', name: 'frame-0.jpg' }
+                : operation === 'video.trim'
+                  ? { role: 'primary' }
+                  : { role: 'audio' },
+          },
+          store.media(owner, request),
+        );
+      }
+    }
+  }
+
   async function submit(actor: AssetPrincipal, request: Submission) {
     const owner = actor.userId;
     if (await store.existing(owner, request))
       return byRequest(actor, request.requestId, request.hash);
-    if (request.kind === 'audio.generate') {
+    if (request.kind === 'media.edit') {
+      await edit(actor, request);
+    } else if (request.kind === 'audio.generate') {
       if (!audio.createJob) throw new HttpError(503, 'AUDIO_UNAVAILABLE');
       const pending = await store.stageAudio(owner, request);
       if (pending) {

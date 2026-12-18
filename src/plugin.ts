@@ -1091,7 +1091,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             handler: createGenerationHandler(acquired, auth.identity, authConfig.origins),
           }),
         );
-        const creation = createCreationService(
+        const creation = await createCreationService(
           store.pool,
           acquired,
           ownedVideoGenerations,
@@ -1100,6 +1100,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               readWorkbenchJobs(onelinkProviders!.audioStore, owner, ids),
           },
           assetLibrary!,
+          assetResources.objects,
+          media,
         );
         const creationHandler = createCreationHandler(creation, auth.identity, authConfig.origins);
         for (const path of ['/api/v1/creation/sessions', '/api/v1/creation/turns']) {

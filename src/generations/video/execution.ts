@@ -7,6 +7,7 @@ import type {
 } from '../../providers/contracts.ts';
 import type { CertifiedVideoMaterial, VideoBusinessHistory } from './business.ts';
 import type {
+  SubtitleRemovalRegion,
   VideoAssetReference,
   VideoCreateRequest,
   VideoJobView,
@@ -22,7 +23,9 @@ export interface VideoJobCommand {
   certifiedImages?: readonly CertifiedVideoMaterial[];
   history?: VideoBusinessHistory;
   source?: 'workbench';
+  // Existing jobs persist their scene probe and fallback order under this key.
   upscale?: {
+    region?: SubtitleRemovalRegion;
     probeId: string;
     outputProbeId: string;
     postprocessId: string;

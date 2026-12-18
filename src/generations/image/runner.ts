@@ -324,6 +324,7 @@ export function createGenerationRunner(
         await reader(refs[0]!, bounded),
         await reader(input.mask, bounded),
         input.prompt,
+        row.command.source === 'workbench',
       ).catch(() => null);
       if (!prepared) {
         await store.terminal(

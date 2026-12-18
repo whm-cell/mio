@@ -1,9 +1,15 @@
+import { parseMediaParameters } from '@mio/compute-contracts';
 import { HttpError } from '@mio/foundation/errors';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { decodeAudioCreate } from '../audio/jobs/service.ts';
 import { decodeWorkbenchImageParameters } from '../generations/image/admission.ts';
-import { canonicalImageValue } from '../generations/image/contracts.ts';
+import {
+  canonicalImageValue,
+  isSmartUpscaleSize,
+  validImageGeometry,
+  diagnoseImagePrompt,
+} from '../generations/image/contracts.ts';
 import type { ImageRequestParameters } from '../generations/image/contracts.ts';
 import type { ImageRouteTarget } from '../generations/image/execution.ts';
 import { decodeVideoCreateRequest } from '../generations/video/contracts.ts';
@@ -16,6 +22,7 @@ export type Submission = {
   sessionId?: string;
   hash: string;
 } & (
+  | { kind: 'media.edit'; input: ReturnType<typeof parseEdit> }
   | { kind: 'image.generate'; target: string | ImageRouteTarget; input: ImageRequestParameters }
   | { kind: 'video.generate'; input: VideoCreateRequest; certifiedSlots: CertifiedVideoSlot[] }
   | { kind: 'audio.generate'; input: ReturnType<typeof decodeAudioCreate> }
@@ -40,6 +47,145 @@ function uuid(value: unknown): value is string {
   return typeof value === 'string' && isUuidV4(value);
 }
 
+export type EditRequest = Extract<Submission, { kind: 'media.edit' }>;
+
+function editSource(value: unknown, sessionId: string | undefined) {
+  if (!value || typeof value !== 'object' || !('type' in value) || !('assetId' in value)) invalid();
+  const { type, assetId } = value;
+  if (!uuid(assetId)) invalid();
+  if (type === 'creation_turn') {
+    const { turnId, cardIndex } = fields(value, ['type', 'turnId', 'cardIndex', 'assetId']);
+    if (
+      !sessionId ||
+      !uuid(turnId) ||
+      typeof cardIndex !== 'number' ||
+      !Number.isSafeInteger(cardIndex) ||
+      cardIndex < 0 ||
+      cardIndex > 2147483647
+    )
+      invalid();
+    return { type, turnId, cardIndex, assetId } as const;
+  }
+  if (sessionId !== undefined) invalid();
+  if (type === 'generation_history') {
+    const { historyId } = fields(value, ['type', 'assetId', 'historyId']);
+    if (!uuid(historyId)) invalid();
+    return { type, assetId, historyId } as const;
+  }
+  if (type === 'library_item') {
+    const { itemId } = fields(value, ['type', 'assetId', 'itemId']);
+    if (!uuid(itemId)) invalid();
+    return { type, assetId, itemId } as const;
+  }
+  return invalid();
+}
+
+function editPrompt(value: unknown, allowEmpty: boolean) {
+  if (allowEmpty && (value === undefined || (typeof value === 'string' && !value.trim())))
+    return '';
+  if (typeof value !== 'string' || !value.isWellFormed() || value.includes('\0')) invalid();
+  const issue = diagnoseImagePrompt(value);
+  if (issue !== null)
+    throw new HttpError(400, 'IMAGE_INPUT_INVALID', undefined, { publicMessage: issue });
+  return value;
+}
+
+function parseEdit(input: unknown, sessionId: string | undefined) {
+  const {
+    operation,
+    source: raw,
+    parameters,
+  } = fields(input, ['operation', 'source', 'parameters']);
+  const source = editSource(raw, sessionId);
+  switch (operation) {
+    case 'image.upscale': {
+      const { size } = fields(parameters, ['size']);
+      if (!isSmartUpscaleSize(size)) invalid();
+      return { operation, source, parameters: { size } } as const;
+    }
+    case 'image.outpaint': {
+      const { geometry, prompt } = fields(parameters, ['geometry', 'prompt']);
+      if (!validImageGeometry(geometry)) invalid();
+      return {
+        operation,
+        source,
+        parameters: { geometry, prompt: editPrompt(prompt, true) },
+      } as const;
+    }
+    case 'image.inpaint': {
+      const { maskAssetId, prompt } = fields(parameters, ['maskAssetId', 'prompt']);
+      if (!uuid(maskAssetId)) invalid();
+      return {
+        operation,
+        source,
+        parameters: { maskAssetId, prompt: editPrompt(prompt, false) },
+      } as const;
+    }
+    case 'image.erase': {
+      const { maskAssetId } = fields(parameters, ['maskAssetId']);
+      if (!uuid(maskAssetId)) invalid();
+      return { operation, source, parameters: { maskAssetId } } as const;
+    }
+    case 'image.crop':
+    case 'image.flip': {
+      const { resultAssetId } = fields(parameters, ['resultAssetId']);
+      if (!uuid(resultAssetId) || resultAssetId === source.assetId) invalid();
+      return { operation, source, parameters: { resultAssetId } } as const;
+    }
+    case 'video.frame_extract': {
+      const { timestamp } = fields(parameters, ['timestamp']);
+      if (
+        typeof timestamp !== 'number' ||
+        !Number.isFinite(timestamp) ||
+        timestamp < 0 ||
+        timestamp > 3600
+      )
+        invalid();
+      return { operation, source, parameters: { timestamp } } as const;
+    }
+    case 'video.upscale': {
+      const { resolution } = fields(parameters, ['resolution']);
+      if (resolution !== '1080p' && resolution !== '4k') invalid();
+      return { operation, source, parameters: { resolution } } as const;
+    }
+    case 'video.subtitle_remove': {
+      const { region } = fields(parameters, ['region']);
+      if (region === undefined) return { operation, source, parameters: {} } as const;
+      const { x, y, width, height } = fields(region, ['x', 'y', 'width', 'height']);
+      if (
+        typeof x !== 'number' ||
+        typeof y !== 'number' ||
+        typeof width !== 'number' ||
+        typeof height !== 'number' ||
+        !(x >= 0 && y >= 0 && width > 0 && height > 0 && x + width <= 1 && y + height <= 1)
+      )
+        invalid();
+      return { operation, source, parameters: { region: { x, y, width, height } } } as const;
+    }
+    case 'video.trim':
+    case 'audio.trim':
+    case 'audio.speed':
+      try {
+        if (operation === 'audio.speed')
+          return {
+            operation,
+            source,
+            parameters: parseMediaParameters('audio.speed', parameters, 1),
+          } as const;
+        return {
+          operation,
+          source,
+          parameters: parseMediaParameters(operation, parameters, 1),
+        } as const;
+      } catch (error) {
+        if (error instanceof Error && error.message === 'MEDIA_INPUT_INVALID') invalid();
+        throw error;
+      }
+    default:
+      return invalid();
+  }
+}
+
 export function parseSubmission(body: Fields): Submission {
   const { requestId, sessionId, kind, input } = fields(body, [
     'requestId',
@@ -61,6 +207,10 @@ export function parseSubmission(body: Fields): Submission {
     hash: sha256Utf8(JSON.stringify(canonicalImageValue(body))),
   });
   switch (kind) {
+    case 'media.edit': {
+      const edit = parseEdit(input, sessionId);
+      return { ...identity(), kind, input: edit };
+    }
     case 'image.generate': {
       const { modelRef, sceneKey, parameters } = fields(input, [
         'modelRef',

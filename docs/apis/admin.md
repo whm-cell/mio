@@ -380,7 +380,7 @@
 
 输入：无查询参数。
 
-成功：200 `{items}`。注册表包含图片智能超清 `image.smart_upscale`、局部涂抹重绘 `image.inpaint`、智能扩图 `image.outpaint`、视频智能超清 1080P `video.smart_upscale_1080p` 和视频智能超清 4K `video.smart_upscale_4k`。每项为 `{sceneKey,label,domain,requiredOperation,consumerStatus,description,enabled,revision,primaryModelId,fallbackModelIds,modelStates,updatedBy,updatedAt}`。尚未保存过的场景返回 `enabled:false`、`revision:0`、`primaryModelId:null`、`fallbackModelIds:[]`。选模列表复用 `GET /api/v1/admin/models`。`modelStates` 仅按主备顺序返回已绑定模型的来源、可见性、探测命中和路由状态。图片场景要求路由启用且可解析为 `image.generate`，具体请求的协议兼容性由[图片准入](../providers.md#图片场景选模)判断。两个视频场景均为 `domain=video`、`requiredOperation=video.generate`、`consumerStatus=active`，按下方保存规则检查路由是否就绪。符合要求的模型状态为 `ready`，其余为 `unavailable` 并附 `reason`。
+成功：200 `{items}`。注册表包含图片智能超清 `image.smart_upscale`、局部涂抹重绘 `image.inpaint`、智能扩图 `image.outpaint`、视频智能超清 1080P `video.smart_upscale_1080p`、视频智能超清 4K `video.smart_upscale_4k` 和视频去字幕 `video.subtitle_remove`。每项为 `{sceneKey,label,domain,requiredOperation,consumerStatus,description,enabled,revision,primaryModelId,fallbackModelIds,modelStates,updatedBy,updatedAt}`。尚未保存过的场景返回 `enabled:false`、`revision:0`、`primaryModelId:null`、`fallbackModelIds:[]`。选模列表复用 `GET /api/v1/admin/models`。`modelStates` 仅按主备顺序返回已绑定模型的来源、可见性、探测命中和路由状态。图片场景要求路由启用且可解析为 `image.generate`，具体请求的协议兼容性由[图片准入](../providers.md#图片场景选模)判断。三个视频场景均为 `domain=video`、`requiredOperation=video.generate`、`consumerStatus=active`，按下方保存规则检查路由是否就绪。符合要求的模型状态为 `ready`，其余为 `unavailable` 并附 `reason`。
 
 错误：400 `QUERY_INVALID`；其余见共同约定。
 
@@ -396,7 +396,7 @@
 
 启用图片场景时，主备模型均须有已启用且合法的 `image.generate` 路由。绑定时不按尺寸、参考图、蒙版、扩图路径或异步能力筛选。
 
-启用视频场景时，每个主备模型都须有已启用、可解析且运行时就绪的 `video.generate` 路由。两档均允许绑定满足这些条件的任意平台视频模型。停用场景时允许保留已停用或缺失的路由绑定。管理端的 `ready` 表示路由就绪。所选模型是否支持目标清晰度和视频输入由[模型目录](providers.md)和提交入口按当前声明判断。
+启用视频场景时，每个主备模型都须有已启用、可解析且运行时就绪的 `video.generate` 路由。两档超清和去字幕均可绑定满足这些条件的平台视频模型。停用场景时允许保留已停用或缺失的路由绑定。管理端的 `ready` 表示路由就绪。[模型目录](providers.md)和提交入口会继续核对视频输入及各场景的能力要求。超清需要支持目标清晰度，去字幕需要能通过 `video_edit` 原生保留音轨。
 
 错误：非法输入返回 400 `ADMIN_INPUT_INVALID`。未知场景返回 404 `SCENE_NOT_FOUND`，模型不存在返回 404 `MODEL_NOT_FOUND`。修订号冲突返回 409 `SETTINGS_CONFLICT`。启用场景时，缺少可解析的路由或视频运行时未就绪返回 409 `ADAPTER_PENDING`，路由停用返回 409 `MODEL_ROUTE_DISABLED`。
 

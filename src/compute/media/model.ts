@@ -1,7 +1,7 @@
 import { MEDIA_VERSION } from '@mio/compute-contracts';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { HttpError } from '@mio/foundation/errors';
-import type { HistoryContext } from '../../asset-library/contracts.ts';
+import type { HistoryContext, HistoryRegistration } from '../../asset-library/contracts.ts';
 import type {
   MediaCommand,
   MediaData,
@@ -21,6 +21,8 @@ export type MediaBusinessRequest = Extract<
       | 'frames.extract'
       | 'video.trim'
       | 'composition.render'
+      | 'audio.trim'
+      | 'audio.speed'
       | 'audio.waveform'
       | 'audio.remux'
       | 'media.probe';
@@ -28,9 +30,10 @@ export type MediaBusinessRequest = Extract<
 >;
 
 interface PublishedMediaContext {
-  readonly context: HistoryContext;
+  readonly context: NonNullable<HistoryRegistration['context']>;
   readonly output:
     | { readonly role: 'primary' }
+    | { readonly role: 'audio' }
     | { readonly role: 'frame'; readonly name: 'frame-0.jpg' | 'frame-1.jpg' };
   readonly sourceLabel: string;
   readonly sourceSnapshot: Readonly<Record<string, unknown>>;
@@ -122,6 +125,7 @@ export function businessOutput(
   { output }: MediaBusinessContext,
 ): boolean {
   if (output === null) return false;
+  if (output.role === 'audio') return file.role === 'audio' && file.contentType === 'audio/mpeg';
   if (output.role === 'primary')
     return file.role === 'primary' && file.contentType.startsWith('video/');
   return (

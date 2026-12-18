@@ -1,7 +1,11 @@
 import type { Pool, PoolClient } from 'pg';
 import { HttpError } from '@mio/foundation/errors';
+import { inspectBrowserPng } from '../assets/browser-image.ts';
+import type { AssetObjectStore } from '../assets/contracts.ts';
 import { createId } from '@mio/foundation/identifiers';
 import { utcISOString } from '@mio/foundation/time';
+import { registerAssetHistory, turnHistorySQL } from '../asset-library/history.ts';
+import type { MediaJobRow } from '../compute/media/model.ts';
 import type { MediaType, HistoryState } from '../asset-library/contracts.ts';
 import {
   addAssetHolders,
@@ -17,10 +21,17 @@ import type { ImageAdmissionResult } from '../generations/image/store.ts';
 import type { VideoJobCommand, VideoCheckpoint } from '../generations/video/execution.ts';
 import { publicVideoParameters } from '../generations/video/business.ts';
 import type { VideoJobView, VideoAssetReference } from '../generations/video/contracts.ts';
-import type { sessionPage, turnPage, Submission } from './input.ts';
+import type { sessionPage, turnPage, Submission, EditRequest } from './input.ts';
 
 export type CreationPool = Pool;
-type Session = { id: string; title: string; lastAcceptedAt: string; createdAt: string };
+type Session = {
+  sessionType: 'normal' | 'daily_edit';
+  businessDate: string | null;
+  id: string;
+  title: string;
+  lastAcceptedAt: string;
+  createdAt: string;
+};
 type Reference = VideoAssetReference | { materialId: string; mediaType?: MediaType };
 export interface TurnRow {
   id: string;
@@ -28,29 +39,23 @@ export interface TurnRow {
   sequence: number;
   requestId: string;
   mediaType: MediaType;
+  taskKind: MediaType | 'local' | 'compute.media';
   taskId: string | null;
   expectedCount: number;
   input: Record<string, unknown> & { references?: Reference[] };
   createdAt: Date;
 }
 
-const sessionFields = `id,title,to_char(last_accepted_at AT TIME ZONE 'UTC',
+const sessionFields = `id,title,session_type AS "sessionType",to_char(business_date,'YYYY-MM-DD') AS "businessDate",to_char(last_accepted_at AT TIME ZONE 'UTC',
   'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "lastAcceptedAt",
   to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAt"`;
 const turnFields = `t.id,t.session_id AS "sessionId",t.sequence,t.request_id AS "requestId",
-  t.media_type AS "mediaType",t.task_id AS "taskId",t.expected_count AS "expectedCount",
+  t.media_type AS "mediaType",t.task_kind AS "taskKind",t.task_id AS "taskId",t.expected_count AS "expectedCount",
   t.input_snapshot AS input,t.created_at AS "createdAt"`;
 const joinedTurns = `FROM mio_creation_turns t JOIN mio_creation_sessions s
   ON s.id=t.session_id AND s.owner_id=t.owner_id`;
 const visibleTurns = `${joinedTurns} AND s.deleted_at IS NULL`;
 const activeStates = "('accepted','submitted','processing','materializing','unknown')";
-const activeTasks = `(t.task_id IS NULL OR
-  (t.media_type='image' AND EXISTS (SELECT 1 FROM mio_image_jobs i
-    WHERE i.owner_id=t.owner_id AND i.id=t.task_id AND i.state IN ${activeStates})) OR
-  (t.media_type='video' AND EXISTS (SELECT 1 FROM mio_video_jobs v
-    WHERE v.owner_id=t.owner_id AND v.id=t.task_id AND v.state IN ${activeStates})) OR
-  (t.media_type='audio' AND t.task_id=ANY($3::uuid[])))`;
-
 function encodeCursor(data: object) {
   return Buffer.from(JSON.stringify(data)).toString('base64url');
 }
@@ -84,9 +89,26 @@ async function beginTurn(
   ]);
   const prior = await existing(client, owner, submission);
   if (prior) return { replay: prior } as const;
-  const id = submission.sessionId;
-  let sessionId: string;
-  if (id === undefined) {
+  let sessionId = submission.sessionId;
+  let day: { date: string; title: string } | undefined;
+  if (sessionId !== undefined) {
+    if (!(await session(client, owner, sessionId, true)))
+      throw new HttpError(409, 'SESSION_DELETED');
+  } else if (submission.kind === 'media.edit') {
+    // Freeze a single database instant under the account lock, even across midnight.
+    const { rows } = await client.query<{ date: string; title: string; id: string | null }>(
+      `
+      WITH business AS (SELECT (clock_timestamp() AT TIME ZONE 'Asia/Shanghai')::date AS d)
+      SELECT to_char(d,'YYYY-MM-DD') AS date,to_char(d,'二次编辑 · FMMM月FMDD日') AS title,
+        (SELECT id FROM mio_creation_sessions
+          WHERE owner_id=$1 AND session_type='daily_edit' AND business_date=d AND deleted_at IS NULL FOR UPDATE) AS id
+      FROM business`,
+      [owner],
+    );
+    day = rows[0]!;
+    if (rows[0]!.id) sessionId = rows[0]!.id;
+  }
+  if (sessionId === undefined) {
     const { rows } = await client.query<{ total: number }>(
       'SELECT count(*)::int AS total FROM mio_creation_sessions WHERE owner_id=$1 AND deleted_at IS NULL',
       [owner],
@@ -94,13 +116,16 @@ async function beginTurn(
     if (rows[0]!.total >= 100) throw new HttpError(409, 'SESSION_LIMIT_REACHED');
     sessionId = createId();
     await client.query(
-      `INSERT INTO mio_creation_sessions(id,owner_id,title,last_accepted_at)
-      VALUES($1,$2,$3,clock_timestamp())`,
-      [sessionId, owner, defaultTitle(media, text)],
+      `INSERT INTO mio_creation_sessions(id,owner_id,title,last_accepted_at,session_type,business_date)
+      VALUES($1,$2,$3,clock_timestamp(),$4,$5)`,
+      [
+        sessionId,
+        owner,
+        day ? day.title : defaultTitle(media, text),
+        day ? 'daily_edit' : 'normal',
+        day ? day.date : null,
+      ],
     );
-  } else {
-    if (!(await session(client, owner, id, true))) throw new HttpError(409, 'SESSION_DELETED');
-    sessionId = id;
   }
   const { rows } = await client.query<{ sequence: number }>(
     `SELECT COALESCE(max(sequence),0)+1 AS sequence
@@ -136,16 +161,17 @@ async function insertTurn(
   position: Position,
   media: MediaType,
   job: Admission,
+  taskKind: TurnRow['taskKind'] = media,
 ) {
   const { turnId, sessionId, sequence } = position;
   await client.query(
     `WITH added AS (
       INSERT INTO mio_creation_turns
-        (id,session_id,owner_id,sequence,request_id,input_hash,media_type,task_id,expected_count,input_snapshot,created_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,clock_timestamp())
+        (id,session_id,owner_id,sequence,request_id,input_hash,media_type,task_id,expected_count,input_snapshot,task_kind,created_at)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,clock_timestamp())
       RETURNING created_at,task_id
     ) UPDATE mio_creation_sessions SET last_accepted_at=added.created_at FROM added
-      WHERE id=$2 AND owner_id=$3 AND added.task_id IS NOT NULL`,
+      WHERE id=$2 AND owner_id=$3 AND ($11='local' OR added.task_id IS NOT NULL)`,
     [
       turnId,
       sessionId,
@@ -157,6 +183,7 @@ async function insertTurn(
       job.taskId,
       job.expectedCount,
       job.references.length ? { ...job.input, references: job.references } : job.input,
+      taskKind,
     ],
   );
   const assetIds = job.references.flatMap((ref) => ('assetId' in ref ? [ref.assetId] : []));
@@ -164,6 +191,52 @@ async function insertTurn(
     await addAssetHolders(client, owner, [{ type: 'creation_turn_input', id: turnId, assetIds }]);
     await handoffAssetBootstrap(client, owner, assetIds, { ownerLocked: true });
   }
+}
+
+function sourceMedia(operation: EditRequest['input']['operation']): MediaType {
+  if (operation.startsWith('video.')) return 'video';
+  if (operation.startsWith('audio.')) return 'audio';
+  return 'image';
+}
+
+async function authorizeSource(pool: Pool, owner: string, request: EditRequest) {
+  const { source, operation } = request.input;
+  const keys = [owner, source.assetId, sourceMedia(operation)];
+  const result =
+    source.type === 'creation_turn'
+      ? await pool.query(
+          `SELECT h.duration_seconds ${visibleTurns} JOIN mio_asset_history h ON ${turnHistorySQL}
+        WHERE t.owner_id=$1 AND h.asset_id=$2 AND h.media_type=$3 AND h.state='active'
+          AND t.session_id=$4 AND t.id=$5 AND h.output_index=$6`,
+          [...keys, request.sessionId, source.turnId, source.cardIndex],
+        )
+      : await pool.query(
+          `SELECT duration_seconds FROM ${source.type === 'library_item' ? 'mio_personal_items' : 'mio_asset_history'}
+        WHERE owner_id=$1 AND asset_id=$2 AND media_type=$3 AND id=$4 AND state='active'`,
+          [...keys, source.type === 'library_item' ? source.itemId : source.historyId],
+        );
+  if (!result.rowCount) throw new HttpError(404, 'ASSET_NOT_FOUND');
+  const duration: number | null = result.rows[0].duration_seconds;
+  if (duration !== null) {
+    const { operation, parameters } = request.input;
+    if (
+      (operation === 'video.frame_extract' && parameters.timestamp >= duration) ||
+      ((operation === 'audio.trim' || operation === 'audio.speed') && duration > 600) ||
+      ((operation === 'video.trim' || operation === 'audio.trim') &&
+        parameters.endSeconds > duration)
+    )
+      throw new HttpError(400, 'MEDIA_INPUT_INVALID', undefined, {
+        publicMessage: '编辑范围或素材时长超出限制',
+      });
+  }
+}
+
+function editSnapshot(request: EditRequest, taskId: string | null): Admission {
+  const { source, operation, parameters } = request.input;
+  const references: Reference[] = [{ assetId: source.assetId, mediaType: sourceMedia(operation) }];
+  if ('maskAssetId' in parameters)
+    references.push({ assetId: parameters.maskAssetId, mediaType: 'image', role: 'mask' });
+  return { taskId, expectedCount: 1, input: request.input, references };
 }
 
 async function imageSnapshot(
@@ -239,6 +312,7 @@ async function videoSnapshot(
 
 export type JobFacts = {
   turn_id: string;
+  media_state: MediaJobRow['state'] | null;
   image_state: string | null;
   video_state: VideoJobView['state'] | null;
   error_code: string | null;
@@ -259,16 +333,31 @@ type Output = {
   duration_seconds: number | null;
 };
 
-export function creationStore(pool: Pool) {
+export function creationStore(pool: Pool, hasMedia: boolean) {
+  // Compute has an independent migration. Generation-only profiles have no media table.
+  const activeTasks = `((t.task_kind='audio' AND t.task_id IS NULL) OR
+  ${
+    hasMedia
+      ? `(t.task_kind='compute.media' AND EXISTS (SELECT 1 FROM mio_media_jobs m
+    WHERE m.owner_id=t.owner_id AND m.id=t.task_id AND m.state IN ('accepted','queued','running','reconciling','cancel_requested'))) OR`
+      : ''
+  }
+  (t.task_kind='image' AND EXISTS (SELECT 1 FROM mio_image_jobs i
+    WHERE i.owner_id=t.owner_id AND i.id=t.task_id AND i.state IN ${activeStates})) OR
+  (t.task_kind='video' AND EXISTS (SELECT 1 FROM mio_video_jobs v
+    WHERE v.owner_id=t.owner_id AND v.id=t.task_id AND v.state IN ${activeStates})) OR
+  (t.task_kind='audio' AND t.task_id=ANY($3::uuid[])))`;
+
   return {
     async facts(owner: string, ids: string[]) {
       // A completion can commit between separate reads of job state and sparse history slots.
       const { rows } = await pool.query<JobFacts & { outputs: Output[] }>(
         `
         SELECT t.id AS turn_id,j.state AS image_state,v.state AS video_state,
-          CASE WHEN t.media_type='video' THEN v.error_code
+          ${hasMedia ? 'm.state' : 'NULL'} AS media_state,
+          CASE ${hasMedia ? "WHEN t.task_kind='compute.media' THEN m.error_code" : ''} WHEN t.task_kind='video' THEN v.error_code
             WHEN j.state<>'processing' THEN j.error_code END AS error_code,
-          CASE WHEN t.media_type='video' THEN v.error_message
+          CASE WHEN t.task_kind='video' THEN v.error_message
             WHEN j.state<>'processing' THEN j.error_message END AS error_message,
           ${imageRecoverableSQL} AS image_recoverable,x.phase,x.checkpoint,
           ARRAY(SELECT output_index FROM mio_video_outputs WHERE job_id=v.id AND phase='registered') AS registered,
@@ -276,14 +365,14 @@ export function creationStore(pool: Pool) {
             WHERE job_id=v.id AND error_code IS NOT NULL) AS errors,
           COALESCE((SELECT json_agg(h) FROM (
             SELECT id,state,output_index,asset_id,width,height,duration_seconds
-            FROM mio_asset_history
-            WHERE owner_id=t.owner_id AND producer_kind=t.media_type
-              AND business_task_id=t.task_id::text AND output_index<t.expected_count
+            FROM mio_asset_history h
+            WHERE ${turnHistorySQL}
           ) h),'[]'::json) AS outputs
         ${visibleTurns}
-        LEFT JOIN mio_image_jobs j ON t.media_type='image' AND j.id=t.task_id AND j.owner_id=t.owner_id
+        ${hasMedia ? "LEFT JOIN mio_media_jobs m ON t.task_kind='compute.media' AND m.id=t.task_id AND m.owner_id=t.owner_id" : ''}
+        LEFT JOIN mio_image_jobs j ON t.task_kind='image' AND j.id=t.task_id AND j.owner_id=t.owner_id
         LEFT JOIN mio_image_executions e ON e.job_id=j.id
-        LEFT JOIN mio_video_jobs v ON t.media_type='video' AND v.id=t.task_id AND v.owner_id=t.owner_id
+        LEFT JOIN mio_video_jobs v ON t.task_kind='video' AND v.id=t.task_id AND v.owner_id=t.owner_id
         LEFT JOIN mio_video_executions x ON x.job_id=v.id
         WHERE t.owner_id=$1 AND t.id=ANY($2::uuid[])`,
         [owner, ids],
@@ -335,7 +424,7 @@ export function creationStore(pool: Pool) {
     async pendingAudioRequests(owner: string, id: string) {
       const { rows } = await pool.query<{ request_id: string }>(
         `SELECT t.request_id ${visibleTurns}
-         WHERE t.owner_id=$1 AND t.session_id=$2 AND t.media_type='audio' AND t.task_id IS NULL`,
+         WHERE t.owner_id=$1 AND t.session_id=$2 AND t.task_kind='audio' AND t.task_id IS NULL`,
         [owner, id],
       );
       return rows.map((row) => row.request_id);
@@ -398,7 +487,7 @@ export function creationStore(pool: Pool) {
         throw new HttpError(404, 'TURN_NOT_FOUND');
       }
       if (row.deleted) {
-        if (submitted) throw new HttpError(409, 'SESSION_DELETED');
+        if (byRequest) throw new HttpError(409, 'SESSION_DELETED');
         throw new HttpError(404, 'TURN_NOT_FOUND');
       }
       if (submitted && row.input_hash !== key.hash)
@@ -421,19 +510,28 @@ export function creationStore(pool: Pool) {
     },
     async existing(owner: string, submission: Submission) {
       const previous = await existing(pool, owner, submission);
-      if (!previous && submission.sessionId && !(await session(pool, owner, submission.sessionId)))
+      if (previous) return previous;
+      if (submission.kind === 'media.edit') {
+        await authorizeSource(pool, owner, submission);
+      } else if (submission.sessionId && !(await session(pool, owner, submission.sessionId)))
         throw new HttpError(409, 'SESSION_DELETED');
-      return previous;
+      return undefined;
     },
     image(
       owner: string,
-      request: Extract<Submission, { kind: 'image.generate' }>,
+      request: Extract<Submission, { kind: 'image.generate' }> | EditRequest,
     ): AdmissionTransaction<ImageAdmissionResult> {
       return (write, signal) =>
         transaction(
           pool,
           async (client) => {
-            const position = await beginTurn(client, owner, request, 'image', request.input.prompt);
+            const position = await beginTurn(
+              client,
+              owner,
+              request,
+              'image',
+              request.kind === 'media.edit' ? '' : request.input.prompt,
+            );
             if (position.replay) return { id: position.replay.task_id!, created: false };
             const job = await write(client);
             if (!job.created) throw new HttpError(409, 'IDEMPOTENCY_CONFLICT');
@@ -443,7 +541,9 @@ export function creationStore(pool: Pool) {
               request,
               position,
               'image',
-              await imageSnapshot(client, owner, job.id),
+              request.kind === 'media.edit'
+                ? editSnapshot(request, job.id)
+                : await imageSnapshot(client, owner, job.id),
             );
             return job;
           },
@@ -452,7 +552,7 @@ export function creationStore(pool: Pool) {
     },
     video(
       owner: string,
-      request: Extract<Submission, { kind: 'video.generate' }>,
+      request: Extract<Submission, { kind: 'video.generate' }> | EditRequest,
     ): AdmissionTransaction<{ jobId: string; created: boolean }> {
       return (write, signal) =>
         transaction(
@@ -463,7 +563,7 @@ export function creationStore(pool: Pool) {
               owner,
               request,
               'video',
-              request.input.parameters.prompt,
+              request.kind === 'media.edit' ? '' : request.input.parameters.prompt,
             );
             if (position.replay) return { jobId: position.replay.task_id!, created: false };
             const job = await write(client);
@@ -474,12 +574,103 @@ export function creationStore(pool: Pool) {
               request,
               position,
               'video',
-              await videoSnapshot(client, owner, job.jobId),
+              request.kind === 'media.edit'
+                ? editSnapshot(request, job.jobId)
+                : await videoSnapshot(client, owner, job.jobId),
             );
             return job;
           },
           signal,
         );
+    },
+    media(owner: string, request: EditRequest) {
+      return async (client: PoolClient, jobId: string) => {
+        const media =
+          request.input.operation === 'video.frame_extract'
+            ? 'image'
+            : sourceMedia(request.input.operation);
+        const position = await beginTurn(client, owner, request, media, '');
+        if (position.replay) throw new HttpError(409, 'IDEMPOTENCY_CONFLICT');
+        await insertTurn(
+          client,
+          owner,
+          request,
+          position,
+          media,
+          editSnapshot(request, jobId),
+          'compute.media',
+        );
+      };
+    },
+    async local(owner: string, request: EditRequest, assetId: string, objects: AssetObjectStore) {
+      const {
+        rows: [upload],
+      } = await pool.query<{ rawKey: string; size: number; content_type: string }>(
+        `
+        SELECT raw_key AS "rawKey",size_bytes::int AS size,content_type FROM mio_assets
+        WHERE owner_id=$1 AND id=$2 AND state='ready' AND raw_key IS NOT NULL`,
+        [owner, assetId],
+      );
+      if (!upload) throw new HttpError(404, 'ASSET_NOT_FOUND');
+      if (upload.content_type !== 'image/png') throw new HttpError(409, 'ASSET_SOURCE_CHANGED');
+      const proof = upload.size < 46 ? null : await inspectBrowserPng(objects, upload);
+      if (!proof)
+        throw new HttpError(400, 'IMAGE_INPUT_INVALID', undefined, {
+          publicMessage: '请上传有效的 PNG 编辑结果',
+        });
+
+      return transaction(pool, async (client) => {
+        const position = await beginTurn(client, owner, request, 'image', '');
+        if (position.replay) return;
+        await insertTurn(
+          client,
+          owner,
+          request,
+          position,
+          'image',
+          editSnapshot(request, null),
+          'local',
+        );
+        // insertTurn holds the owner's asset lock until commit. A second claim cannot race the handoff.
+        const { rows } = await client.query<{ direct: boolean }>(
+          `
+          SELECT (
+            (a.staging_key='mio/staging/'||a.id OR (a.staging_key=a.raw_key AND a.expires_at>a.created_at))
+            AND a.raw_key LIKE 'mio/raw/'||a.id||'/%'
+            AND NOT EXISTS(SELECT 1 FROM mio_personal_uploads u WHERE u.owner_id=a.owner_id AND u.asset_id=a.id)
+            AND EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=a.owner_id
+              AND h.asset_id=a.id AND h.holder_type='asset' AND h.holder_id=a.id::text)
+          ) AS direct FROM mio_assets a
+          WHERE a.owner_id=$1 AND a.id=$2 AND a.state='ready' AND a.raw_key=$3
+            AND a.size_bytes=$4 AND a.content_type='image/png' FOR UPDATE`,
+          [owner, assetId, proof.rawKey, proof.size],
+        );
+        if (!rows[0]) throw new HttpError(409, 'ASSET_SOURCE_CHANGED');
+        if (!rows[0].direct) throw new HttpError(409, 'UPLOAD_ORIGIN_REQUIRED');
+        await registerAssetHistory(
+          client,
+          {
+            ownerId: owner,
+            producerKind: 'creation.local_edit',
+            businessTaskId: position.turnId,
+            outputIndex: 0,
+            assetId,
+            mediaType: 'image',
+            completedAt: utcISOString(),
+            outputKind: 'edit',
+            displayPrompt: null,
+            transcript: null,
+            sourceLabel: request.input.operation === 'image.crop' ? '图片裁剪' : '图片翻转',
+            sourceSnapshot: request.input,
+            context: { contextType: 'workbench' },
+            width: proof.width,
+            height: proof.height,
+            durationSeconds: null,
+          },
+          { ownerLocked: true },
+        );
+        await handoffAssetBootstrap(client, owner, [assetId], { ownerLocked: true });
+      });
     },
     stageAudio(owner: string, request: Extract<Submission, { kind: 'audio.generate' }>) {
       return transaction(pool, async (client) => {
@@ -517,7 +708,7 @@ export function creationStore(pool: Pool) {
         `WITH linked AS (
         UPDATE mio_creation_turns t SET task_id=j."jobId",input_snapshot=j.input
           FROM jsonb_to_recordset($2::jsonb) j("requestId" uuid,"turnId" uuid,"jobId" uuid,input jsonb)
-          WHERE t.owner_id=$1 AND t.request_id=j."requestId" AND t.id=j."turnId" AND t.task_id IS NULL AND t.media_type='audio'
+          WHERE t.owner_id=$1 AND t.request_id=j."requestId" AND t.id=j."turnId" AND t.task_id IS NULL AND t.task_kind='audio'
           RETURNING t.session_id,t.created_at
         ) UPDATE mio_creation_sessions s SET last_accepted_at=greatest(s.last_accepted_at,l.accepted)
           FROM (SELECT session_id,max(created_at) AS accepted FROM linked GROUP BY session_id) l

@@ -6,7 +6,8 @@ import type { VideoAdmissionSnapshot, VideoRouteConfig } from '../../providers/c
 import type {
   VideoCreateRequest,
   VideoRequestParameters,
-  VideoUpscaleRequest,
+  VideoSceneRequest,
+  SubtitleRemovalRegion,
 } from './contracts.ts';
 import {
   VideoInputRejected,
@@ -68,12 +69,38 @@ export function planUpscaleRoute(
   } as const;
 }
 
-export function upscaleRequest(
-  input: VideoUpscaleRequest,
+export function planVideoSceneRoute(route: VideoRouteConfig, sceneKey: string) {
+  if (sceneKey !== 'video.subtitle_remove') return planUpscaleRoute(route, upscaleTarget(sceneKey));
+  const { parameters, supportedModes } = route.paramSpec;
+  // Only the HappyHorse editor encodes audio_setting. It keeps the source ratio and duration.
+  if (
+    route.driver !== 'happyhorse-videos' ||
+    !parameters ||
+    !supportedModes.includes('video_edit') ||
+    !parameters.audioSettings.includes('origin') ||
+    parameters.maxVideos < 1 ||
+    parameters.maxInputs < 1
+  )
+    return;
+  const resolution =
+    parameters.resolutions.find((value) => value.toLowerCase() === '1080p') ??
+    parameters.resolutions[0];
+  if (parameters.requiresResolution && resolution === undefined) return;
+  return {
+    mode: 'video_edit',
+    resolution,
+    preserveAudioNatively: true,
+    needsRatio: false,
+    needsDuration: false,
+  } as const;
+}
+
+export function videoSceneRequest<T extends VideoSceneRequest>(
+  input: T,
   snapshot: VideoAdmissionSnapshot,
-): VideoCreateRequest {
+): VideoCreateRequest & { sceneKey: T['sceneKey'] } {
   const spec = snapshot.route.paramSpec.parameters!;
-  const plan = planUpscaleRoute(snapshot.route, upscaleTarget(input.sceneKey))!;
+  const plan = planVideoSceneRoute(snapshot.route, input.sceneKey)!;
   return {
     requestId: input.requestId,
     sceneKey: input.sceneKey,
@@ -82,7 +109,7 @@ export function upscaleRequest(
     parameters: {
       mode: plan.mode,
       prompt: '',
-      resolution: plan.resolution,
+      ...(plan.resolution === undefined ? {} : { resolution: plan.resolution }),
       references: [
         { assetId: input.parameters.sourceAssetId, mediaType: 'video', role: 'reference_video' },
       ],
@@ -94,6 +121,15 @@ export function upscaleRequest(
       ...(spec.watermark ? { watermark: snapshot.defaultVideoWatermark } : {}),
     },
   };
+}
+
+export function subtitleRemovalPrompt(region: SubtitleRemovalRegion | undefined) {
+  const base =
+    '去除参考视频画面中的字幕、标题、贴字和其它叠加文字。以周边真实画面填补遮挡，保持纹理、光照、透视、运镜及其余画面元素连续，保留原始音轨和时长。';
+  if (!region) return base;
+  const { x, y, width, height } = region;
+  const percent = (value: number) => `${Math.round(Math.min(1, value) * 100)}%`;
+  return `${base}\n优先处理框选区域（横向 ${percent(x)}〜${percent(x + width)}，纵向 ${percent(y)}〜${percent(y + height)}）；框外若有其它字幕也一并清除。`;
 }
 
 export function upscalePrompt(resolution: string) {
@@ -168,7 +204,7 @@ export function isAtUpscaleTarget(width: number, height: number, is4k: boolean) 
   );
 }
 
-export async function prepareUpscale(media: UpscaleMedia, row: VideoExecution) {
+export async function prepareVideoScene(media: UpscaleMedia, row: VideoExecution) {
   const { command, owner_id: ownerId } = row;
   const upscale = command.upscale!;
   const { assetId } = command.inputSnapshot[0]!;
@@ -209,15 +245,18 @@ export async function prepareUpscale(media: UpscaleMedia, row: VideoExecution) {
       'VIDEO_UPSCALE_SOURCE_INVALID',
     );
   const { width, height, hasAudio } = probe;
-  const target = upscaleTarget(command.request.sceneKey!);
+  const sceneKey = command.request.sceneKey!;
+  const target = upscaleTarget(sceneKey);
   const { route } = row.route_snapshot;
-  const plan = planUpscaleRoute(route, target);
+  const plan = planVideoSceneRoute(route, sceneKey);
   if (!plan)
     throw new VideoInputRejected(
-      '绑定的模型不支持该清晰度或视频超清能力',
+      sceneKey === 'video.subtitle_remove'
+        ? '绑定的模型不支持视频编辑和原声保留'
+        : '绑定的模型不支持该清晰度或视频超清能力',
       'SCENE_MODEL_CAPABILITY_MISMATCH',
     );
-  if (isAtUpscaleTarget(width, height, target === '4k'))
+  if (target && isAtUpscaleTarget(width, height, target === '4k'))
     throw new VideoInputRejected('原视频已达到目标清晰度', 'VIDEO_UPSCALE_ALREADY_AT_TARGET');
   const { ratios, durations, referenceDurations } = route.paramSpec.parameters!;
   const format = selectUpscaleFormat(

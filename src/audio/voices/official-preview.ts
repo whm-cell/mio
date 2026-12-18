@@ -9,13 +9,30 @@ import { publishVoiceReference, voiceReferenceAssetId } from '../jobs/video-refe
 import { AudioError } from '../contracts.ts';
 import { VoiceError } from './contracts.ts';
 
-/** Only private staging keys cross the existing compute boundary. Neither key is a user asset. */
+import type { Recording, OfficialPreview } from './contracts.ts';
+
+/** Object identity comes from an already authorized row, never from the request. */
+export async function readOfficialAudio(
+  objects: Pick<AssetObjectStore, 'readAudio'> | undefined,
+  file: Recording,
+  signal = AbortSignal.timeout(30000),
+) {
+  if (!objects?.readAudio) throw new VoiceError(503, 'AUDIO_STORAGE_UNAVAILABLE');
+  const bytes = Buffer.from(
+    await objects.readAudio(file.key, file.etag, file.sizeBytes, signal).catch(() => {
+      throw new VoiceError(503, 'AUDIO_STORAGE_UNAVAILABLE');
+    }),
+  );
+  if (bytes.length !== file.sizeBytes || sha256Bytes(bytes) !== file.sha256)
+    throw new VoiceError(503, 'AUDIO_INPUT_CHANGED');
+  return bytes;
+}
+
 export async function prepareOfficialPreview(
   objects: Pick<AssetObjectStore, 'putAudio' | 'readAudio' | 'delete'>,
   media: Pick<AudioInspector, 'inspect'>,
   mp3: Buffer,
-  generationAuthorized: boolean,
-) {
+): Promise<OfficialPreview> {
   if (!objects.putAudio || !objects.readAudio)
     throw new VoiceError(503, 'AUDIO_STORAGE_UNAVAILABLE');
   const assetId = createId();
@@ -23,48 +40,44 @@ export async function prepareOfficialPreview(
   const sampleId = voiceReferenceAssetId(assetId);
   const sha256 = sha256Bytes(mp3);
   const signal = AbortSignal.timeout(120_000);
-  // Pre-register the derived key so a lost worker reply also gets cleaned up.
-  const temporary = generationAuthorized ? [key, audioVideoReferenceKey(sampleId)] : [key];
   try {
     const { etag } = await objects.putAudio(key, mp3, 'mp3', sha256, signal);
+    const file = { key, etag, sha256, sizeBytes: mp3.length };
     const inspection = await media.inspect(
       {
         jobId: createId(),
         assetId,
-        key,
-        etag,
-        sha256,
-        sizeBytes: mp3.length,
+        ...file,
         purpose: 'output',
-        ...(generationAuthorized
-          ? {
-              videoReferenceAssetId: sampleId,
-              videoReferenceExpiresAt: epochMs() + AUDIO_VIDEO_REFERENCE.writeWindowMs,
-            }
-          : {}),
+        videoReferenceAssetId: sampleId,
+        videoReferenceExpiresAt: epochMs() + AUDIO_VIDEO_REFERENCE.writeWindowMs,
       },
       signal,
     );
     const { durationMs, videoReference } = inspection;
     if (inspection.format !== 'mp3' || inspection.codec !== 'mp3' || durationMs > 300_000)
       throw new VoiceError(400, 'VOICE_PREVIEW_AUDIO_INVALID');
-    if (!generationAuthorized || durationMs < AUDIO_VIDEO_REFERENCE.minDurationMs)
-      return { sample: null, durationMs: null };
-    if (durationMs <= AUDIO_VIDEO_REFERENCE.maxDurationMs) return { sample: mp3, durationMs };
+    const preview = { ...file, durationMs };
+    if (durationMs < AUDIO_VIDEO_REFERENCE.minDurationMs) return { preview, sample: null };
+    if (durationMs <= AUDIO_VIDEO_REFERENCE.maxDurationMs) return { preview, sample: preview };
     if (videoReference?.assetId !== sampleId)
       throw new VoiceError(503, 'AUDIO_PROCESSING_UNAVAILABLE');
-    const sample = Buffer.from(
-      await objects.readAudio(
-        audioVideoReferenceKey(sampleId),
-        videoReference.etag,
-        videoReference.sizeBytes,
-        signal,
+    const sample = {
+      key: audioVideoReferenceKey(sampleId),
+      etag: videoReference.etag,
+      sha256: videoReference.sha256,
+      sizeBytes: videoReference.sizeBytes,
+      durationMs: videoReference.durationMs,
+    };
+    await readOfficialAudio(objects, sample, signal);
+    return { preview, sample };
+  } catch (error) {
+    // Both keys are fresh and unbound. A lost worker reply may still have written the cut.
+    await Promise.allSettled(
+      [key, audioVideoReferenceKey(sampleId)].map((k) =>
+        objects.delete(k, AbortSignal.timeout(10000)),
       ),
     );
-    if (sha256Bytes(sample) !== videoReference.sha256)
-      throw new VoiceError(503, 'AUDIO_INPUT_CHANGED');
-    return { sample, durationMs: videoReference.durationMs };
-  } catch (error) {
     if (error instanceof VoiceError) throw error;
     if (
       error instanceof AudioError &&
@@ -72,12 +85,6 @@ export async function prepareOfficialPreview(
     )
       throw new VoiceError(400, 'VOICE_PREVIEW_AUDIO_INVALID');
     throw new VoiceError(503, 'AUDIO_PROCESSING_UNAVAILABLE');
-  } finally {
-    const removed = await Promise.allSettled(
-      temporary.map((k) => objects.delete(k, AbortSignal.timeout(10000))),
-    );
-    if (removed.some((r) => r.status === 'rejected'))
-      throw new VoiceError(503, 'AUDIO_STORAGE_UNAVAILABLE');
   }
 }
 
@@ -86,55 +93,52 @@ export async function prepareOfficialPreview(
 export async function officialVoiceReferences(
   store: AudioStore,
   assets: AudioAssets,
-  objects: Pick<AssetObjectStore, 'putAudio' | 'ensureAudioPrivate' | 'head'>,
+  objects: Pick<AssetObjectStore, 'putAudio' | 'ensureAudioPrivate' | 'head' | 'readAudio'>,
   owner: string,
   refs: readonly string[],
   signal: AbortSignal,
 ) {
-  // Each row carries MP3 bytes. An episode may contain many distinct speakers.
-  for (let i = 0; i < refs.length; i += 8) {
-    const missing = await store.officialSamples(owner, refs.slice(i, i + 8));
-    for (const row of missing) {
-      if (!objects.putAudio || !objects.ensureAudioPrivate)
-        throw new AudioError(503, 'AUDIO_STORAGE_UNAVAILABLE');
-      const assetId = voiceReferenceAssetId(row.id + '/' + row.version);
-      const key = audioVideoReferenceKey(assetId);
-      const sha256 = sha256Bytes(row.sample);
-      const sizeBytes = row.sample.length;
-      await assets.rememberObject(owner, key);
-      let etag: string;
-      try {
-        etag = (await objects.putAudio(key, row.sample, 'mp3', sha256, signal)).etag;
-      } catch (error) {
-        if ((error as { statusCode?: number })?.statusCode !== 409) throw error;
-        const current = await objects.head(key, signal);
-        if (current.size !== sizeBytes || current.sha256 !== sha256)
-          throw new AudioError(409, 'AUDIO_OUTPUT_MISMATCH');
-        etag = current.etag;
-        await assets.checkAudioPublicationIdentity({
-          assetId,
-          ownerId: owner,
-          filename: AUDIO_VIDEO_REFERENCE.filename,
-          contentType: 'audio/mpeg',
-          sizeBytes,
-          key,
-          etag,
-        });
-      }
-      await objects.ensureAudioPrivate(key, { etag, sizeBytes, sha256 }, signal);
-      await publishVoiceReference(assets, owner, {
+  const missing = await store.officialSamples(owner, refs);
+  for (const row of missing) {
+    if (!objects.putAudio || !objects.ensureAudioPrivate)
+      throw new AudioError(503, 'AUDIO_STORAGE_UNAVAILABLE');
+    const assetId = voiceReferenceAssetId(row.id + '/' + row.version);
+    const key = audioVideoReferenceKey(assetId);
+    const { sha256, sizeBytes } = row;
+    const sample = await readOfficialAudio(objects, row, signal);
+    await assets.rememberObject(owner, key);
+    let etag: string;
+    try {
+      etag = (await objects.putAudio(key, sample, 'mp3', sha256, signal)).etag;
+    } catch (error) {
+      if ((error as { statusCode?: number })?.statusCode !== 409) throw error;
+      const current = await objects.head(key, signal);
+      if (current.size !== sizeBytes || current.sha256 !== sha256)
+        throw new AudioError(409, 'AUDIO_OUTPUT_MISMATCH');
+      etag = current.etag;
+      await assets.checkAudioPublicationIdentity({
         assetId,
-        durationMs: row.duration_ms,
+        ownerId: owner,
+        filename: AUDIO_VIDEO_REFERENCE.filename,
+        contentType: 'audio/mpeg',
         sizeBytes,
+        key,
         etag,
-        sha256,
       });
-      const eventId = await store.bindOfficialSample(owner, row.id, row.version, assetId);
-      if (eventId)
-        await store.assetOutbox.deliverVoiceImports([eventId], (id, event) =>
-          assets.applyAudioAssetEvent(id, event),
-        );
     }
+    await objects.ensureAudioPrivate(key, { etag, sizeBytes, sha256 }, signal);
+    await publishVoiceReference(assets, owner, {
+      assetId,
+      durationMs: row.duration_ms,
+      sizeBytes,
+      etag,
+      sha256,
+    });
+    const eventId = await store.bindOfficialSample(owner, row.id, row.version, assetId);
+    if (eventId)
+      await store.assetOutbox.deliverVoiceImports([eventId], (id, event) =>
+        assets.applyAudioAssetEvent(id, event),
+      );
   }
   return store.voiceReferenceAssets(owner, refs);
 }

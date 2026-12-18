@@ -519,8 +519,7 @@ export function createAudioJobService(
 
   return {
     drainAccount: (owner: string) => ownerWork.drain(owner),
-    preparePreview: (mp3: Buffer, generationAuthorized: boolean) =>
-      track(() => prepareOfficialPreview(objects, media, mp3, generationAuthorized)),
+    preparePreview: (mp3: Buffer) => track(() => prepareOfficialPreview(objects, media, mp3)),
     voiceReferenceAssets: (owner: string, refs: readonly string[], mode?: 'plan' | 'read') =>
       track(() =>
         mode

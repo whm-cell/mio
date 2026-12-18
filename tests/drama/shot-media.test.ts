@@ -1556,13 +1556,9 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
     `WITH catalog AS (
        INSERT INTO mio_official_voices(upstream_id,name,published)
        VALUES('narrator-voice','旁白',true) RETURNING id
-     ), approved AS (
-       INSERT INTO mio_official_voice_models(voice_id,catalog_model_key,evidence)
-       SELECT c.id,m.model_key,'fixture' FROM catalog c,mio_provider_catalog_models m
-       WHERE m.raw_model_id=$2 RETURNING voice_id
-     ) UPDATE mio_provider_voices SET official_voice_id=(SELECT voice_id FROM approved)
+     ) UPDATE mio_provider_voices SET official_voice_id=(SELECT id FROM catalog)
        WHERE id=$1`,
-    [narrator, rawModel],
+    [narrator],
   );
   const p = await project(owner, narrator);
   const subject = await character(owner, p.id, roleVoice);

@@ -1,3 +1,5 @@
+import { readOfficialAudio } from './voices/official-preview.ts';
+import type { AssetObjectStore } from '../assets/contracts.ts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { readJsonBody, RequestBodyError } from '../http-request.ts';
@@ -36,6 +38,7 @@ export function createAudioHandler(
   identity: (headers: Headers) => Promise<ProviderPrincipal | null>,
   origins: readonly string[],
   jobs?: AudioJobService,
+  voiceObjects?: Pick<AssetObjectStore, 'readAudio'>,
 ) {
   const allowed = new Set(origins);
   const generationEnabled = Boolean(jobs);
@@ -152,7 +155,8 @@ export function createAudioHandler(
       }
       if (preview) {
         if (!service.voices.preview) return fail(404, 'VOICE_NOT_FOUND');
-        const bytes = await service.voices.preview(actor.userId, preview[1]!);
+        const file = await service.voices.preview(actor.userId, preview[1]!);
+        const bytes = await readOfficialAudio(voiceObjects, file);
         response.writeHead(200, {
           'content-type': 'audio/mpeg',
           'content-length': bytes.length,

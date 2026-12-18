@@ -2,6 +2,18 @@ import { HttpError } from '@mio/foundation/errors';
 
 export const VOICE_SOURCES = ['system', 'voice_cloning', 'voice_generation'] as const;
 export type VoiceSource = (typeof VOICE_SOURCES)[number];
+export interface Recording {
+  key: string;
+  etag: string;
+  sha256: string;
+  sizeBytes: number;
+}
+type TimedRecording = Recording & { durationMs: number };
+export interface OfficialPreview {
+  preview: TimedRecording;
+  sample: TimedRecording | null;
+}
+
 export interface CatalogVoice {
   upstreamId: string;
   source: VoiceSource;

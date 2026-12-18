@@ -70,7 +70,6 @@ export interface PlannedVoicePreview extends StagedVoicePreview {
 interface SystemVoiceRegistration {
   readonly upstreamId: string;
   readonly name: string;
-  readonly sourceVoiceRef: string;
 }
 
 export interface VoicePreviewPlan {
@@ -510,8 +509,10 @@ export async function planAllVoicePreviewMigrations(
      ORDER BY c.owner_id`,
     [options.modelId],
   );
+  // Only propagate explicitly attested legacy identities to a different account.
+  // Published official voices never enter this path.
   const verified = await pool.query<SystemVoiceRegistration>(
-    `SELECT DISTINCT ON(v.upstream_id) v.upstream_id AS "upstreamId",v.name,v.id AS "sourceVoiceRef"
+    `SELECT DISTINCT ON(v.upstream_id) v.upstream_id AS "upstreamId",v.name
      FROM mio_provider_voices v JOIN mio_provider_models m ON m.model_key=v.registration_model_key
       AND m.provider_id=v.provider_id
      JOIN mio_provider_configs p ON p.id=v.provider_id

@@ -676,8 +676,6 @@ export class ProviderStore {
     models: DiscoveredModel[],
   ): Promise<void> {
     await this.transaction(async (client) => {
-      if (discovery.status === 'connected')
-        await client.query('LOCK TABLE mio_official_voices IN SHARE MODE');
       const row = await this.locked(client, owner);
       if (row.id !== start.id || row.credential_version !== start.credential_version)
         throw new ProviderError(HTTP_STATUS.CONFLICT, 'PROVIDER_CREDENTIAL_CHANGED');
@@ -734,14 +732,14 @@ export class ProviderStore {
       );
     });
   }
-  /** Records one independently reviewed system voice for one owner and exact TTS model. */
+  /** Registers a legacy owner-scoped system voice outside the official catalog. */
   async registerSystemVoice(
     input: {
       ownerId: string;
       modelRef: string;
       upstreamId: string;
       name: string;
-      evidence: string;
+      evidence?: string;
     },
     apply: boolean,
     onlyMissing = false,
@@ -751,7 +749,7 @@ export class ProviderStore {
       [input.modelRef, 256],
       [input.upstreamId, 256],
       [input.name, 100],
-      [input.evidence, 500],
+      ...(input.evidence === undefined ? [] : [[input.evidence, 500] as const]),
     ] as const) {
       if (
         typeof value !== 'string' ||
@@ -815,19 +813,24 @@ export class ProviderStore {
              ? 'DO NOTHING'
              : `DO UPDATE SET name=EXCLUDED.name,present=true,
            registration_model_key=EXCLUDED.registration_model_key,
-           registration_evidence=EXCLUDED.registration_evidence,updated_at=now()
-         WHERE (mio_provider_voices.name,mio_provider_voices.present,
+           registration_evidence=COALESCE(EXCLUDED.registration_evidence,mio_provider_voices.registration_evidence),updated_at=now()
+         WHERE mio_provider_voices.official_voice_id IS NULL AND (mio_provider_voices.name,mio_provider_voices.present,
                 mio_provider_voices.registration_model_key,mio_provider_voices.registration_evidence)
-           IS DISTINCT FROM (EXCLUDED.name,true,EXCLUDED.registration_model_key,EXCLUDED.registration_evidence)`
+           IS DISTINCT FROM (EXCLUDED.name,true,EXCLUDED.registration_model_key,COALESCE(EXCLUDED.registration_evidence,mio_provider_voices.registration_evidence))`
          }
          RETURNING id`,
-        [state.id, input.upstreamId, input.name.trim(), model.model_key, input.evidence.trim()],
+        [
+          state.id,
+          input.upstreamId,
+          input.name.trim(),
+          model.model_key,
+          input.evidence?.trim() ?? null,
+        ],
       );
       return { ...result, voiceRef: saved.rows[0]?.id ?? existing?.id ?? null };
     };
     return apply
       ? this.transaction(async (client) => {
-          await client.query('LOCK TABLE mio_official_voices IN SHARE MODE');
           await client.query('SELECT id FROM mio_provider_configs WHERE owner_id=$1 FOR UPDATE', [
             input.ownerId,
           ]);

@@ -48,8 +48,6 @@ const ERROR_MESSAGES: Record<string, string> = {
   MODEL_ROUTE_DISABLED: 'Target model route is disabled',
   MODEL_ROUTE_REQUIRED: 'Model requires at least one enabled route before becoming visible',
   VOICE_ALREADY_EXISTS: '此上游 ID 已存在',
-  VOICE_MODEL_REQUIRED: '已上架音色至少要保留一个已核验型号，请先下架音色或增加其他适配',
-  VOICE_MODEL_UNAVAILABLE: '型号已变更或不可用，请刷新并重新核验 MiniMax 文字转语音型号',
   VOICE_NOT_FOUND: '未找到官方音色',
   VOICE_PREVIEW_NOT_FOUND: '该音色尚未上传试听',
   VOICE_PREVIEW_AUDIO_INVALID: '试听需为不超过 5 分钟的有效 MP3 音频',
@@ -300,6 +298,7 @@ const DYNAMIC_SCENE_ITEM_PATH = /^\/dynamic-models\/([a-z0-9][a-z0-9._-]{1,63})$
 
 function voiceRoute(path: string | null) {
   if (path === '/voice-library') return { methods: ['GET', 'POST'], id: null };
+  if (path === '/voice-library/batch') return { methods: ['POST'], id: null, action: 'batch' };
   if (path === '/voice-library/import') return { methods: ['POST'], id: null, action: 'import' };
   const match = path && /^\/voice-library\/([^/]+)(?:\/(audit|preview))?$/.exec(path);
   if (!match || !match[1] || !isUuidV4(match[1])) return;
@@ -320,6 +319,7 @@ async function handleVoiceRequest(
       const mp3 = await service.readVoicePreview(id);
       response.setHeader('Content-Type', 'audio/mpeg');
       response.setHeader('Content-Length', mp3.length);
+      response.setHeader('Cache-Control', 'private, no-store');
       response.end(mp3);
       return;
     }
@@ -330,21 +330,23 @@ async function handleVoiceRequest(
     );
     return;
   }
+  if (action === 'batch') {
+    const { principal, body } = await readAuthJson(['ids', 'published'], 1024 * 1024);
+    sendJson(response, HTTP_STATUS.OK, await service.publishVoices(principal, body));
+    return;
+  }
   if (action === 'import') {
-    const { principal, body } = await readAuthJson(['items'], 1024 * 1024);
+    const { principal, body } = await readAuthJson(['items', 'published'], 1024 * 1024);
     sendJson(response, HTTP_STATUS.OK, await service.importVoices(principal, body));
     return;
   }
   if (id && action === 'preview') {
-    const { principal, body } = await readAuthJson(
-      ['mp3Base64', 'playbackAuthorized', 'generationAuthorized'],
-      previewBodyLimit,
-    );
+    const { principal, body } = await readAuthJson(['mp3Base64'], previewBodyLimit);
     sendJson(response, HTTP_STATUS.OK, await service.replaceVoicePreview(principal, id, body));
     return;
   }
   const { principal, body } = await readAuthJson(
-    id ? [...voiceFields, 'models', 'published'] : [...voiceFields, 'upstreamId'],
+    id ? [...voiceFields, 'published'] : [...voiceFields, 'upstreamId'],
   );
   if (id) sendJson(response, HTTP_STATUS.OK, await service.updateVoice(principal, id, body));
   else sendJson(response, HTTP_STATUS.CREATED, await service.createVoice(principal, body));

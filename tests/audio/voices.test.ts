@@ -24,6 +24,7 @@ beforeAll(async () => {
 }, 30000);
 afterEach(async () => {
   await Promise.all(services.splice(0).map((service) => service.close()));
+  await pool.query('UPDATE mio_official_voices SET published=false WHERE published');
   vi.restoreAllMocks();
 });
 afterAll(async () => {
@@ -554,8 +555,6 @@ it('registers only one reviewed voice from CLI for the current owner and exact m
     'reviewed-voice',
     '--name',
     '已核对的音色',
-    '--evidence',
-    'regression synthetic known candidate',
   ];
   const run = (...flags: string[]) =>
     spawnSync(process.execPath, ['scripts/service/import-system-voice.ts', ...input, ...flags], {
@@ -573,7 +572,7 @@ it('registers only one reviewed voice from CLI for the current owner and exact m
   expect(applied.status, applied.stderr).toBe(0);
   const first = JSON.parse(applied.stdout) as { voiceRef: string };
   await f.service.voices.favorite(f.actor.userId, first.voiceRef, true);
-  const replay = run('--apply');
+  const replay = run('--apply', '--evidence', 'regression synthetic known candidate');
   expect(replay.status, replay.stderr).toBe(0);
   expect(JSON.parse(replay.stdout)).toMatchObject({ voiceRef: first.voiceRef, exists: true });
   expect((await f.list()).items).toMatchObject([
@@ -678,7 +677,7 @@ it('reports only current, exact operation verification and requires current disc
   );
 });
 
-async function publishVoice(upstreamId: string, modelIds: string[], name = '新闻女声') {
+async function publishVoice(upstreamId: string, name = '新闻女声') {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -689,13 +688,7 @@ async function publishVoice(upstreamId: string, modelIds: string[], name = '新�
       VALUES ($1,$2,true,'中文','普通话','女','青年') ON CONFLICT(upstream_id) DO UPDATE SET published=true,name=$2 RETURNING id`,
       [upstreamId, name],
     );
-    await client.query('DELETE FROM mio_official_voice_models WHERE voice_id=$1', [row!.id]);
-    await client.query(
-      `INSERT INTO mio_official_voice_models(voice_id,catalog_model_key,evidence)
-       SELECT $1,model_key,'isolated proof' FROM mio_provider_catalog_models WHERE raw_model_id=ANY($2::text[])`,
-      [row!.id, modelIds],
-    );
-    await linkOfficialVoices(client, { voiceId: row!.id });
+    await linkOfficialVoices(client, { voiceIds: [row!.id] });
     await client.query('COMMIT');
     return row!.id;
   } catch (error) {
@@ -706,7 +699,7 @@ async function publishVoice(upstreamId: string, modelIds: string[], name = '新�
   }
 }
 
-it('preserves unbound legacy use until all prior models are covered and keeps stable per-owner refs on rediscovery', async () => {
+it('adopts legacy refs and dynamically applies all current MiniMax TTS models per owner', async () => {
   const f = await fixture();
   const a = f.route.rawModelId,
     b = randomUUID(),
@@ -716,28 +709,33 @@ it('preserves unbound legacy use until all prior models are covered and keeps st
   await f.service.discover(f.actor);
   const before = (await f.list('search=voice-a')).items[0]!;
   await f.service.voices.favorite(f.actor.userId, before.voiceRef, true);
-  await publishVoice('voice-a', [a]);
+  const id = await publishVoice('voice-a');
   f.setModels([a]);
-  await f.service.discover(f.actor);
-  f.setModels([a, b]);
   await f.service.discover(f.actor);
   const voice = () => f.service.voices.get(f.actor.userId, before.voiceRef);
   expect(await voice()).toMatchObject({
     favorite: true,
-    name: 'voice-a',
+    name: '新闻女声',
+    modelRefs: [f.modelRef],
     generationAvailable: true,
   });
-  const id = await publishVoice('voice-a', [a, b]);
+  f.setModels([a, b]);
+  await f.service.discover(f.actor);
   const managed = await voice();
   expect(managed).toMatchObject({ name: '新闻女声', favorite: true, voiceRef: before.voiceRef });
   expect(managed.modelRefs).toHaveLength(2);
+  const preview = {
+    key: `mio/raw/${randomUUID()}/voice-preview.mp3`,
+    etag: '"fixture"',
+    sha256: 'a'.repeat(64),
+    sizeBytes: 256,
+  };
   await pool.query(
-    'UPDATE mio_official_voices SET preview_data=$1,preview_version=gen_random_uuid() WHERE id=$2',
-    [Buffer.from('audio'), id],
+    `UPDATE mio_official_voices SET preview_key=$1,preview_etag=$2,preview_sha256=$3,preview_size=$4,
+      preview_version=gen_random_uuid(),preview_duration_ms=1000 WHERE id=$5`,
+    [preview.key, preview.etag, preview.sha256, preview.sizeBytes, id],
   );
-  expect(await f.service.voices.preview(f.actor.userId, before.voiceRef)).toEqual(
-    Buffer.from('audio'),
-  );
+  expect(await f.service.voices.preview(f.actor.userId, before.voiceRef)).toEqual(preview);
   const other = await fixture();
   await other.seed([]);
   other.setModels([b]);
@@ -760,15 +758,23 @@ it('preserves unbound legacy use until all prior models are covered and keeps st
   for (const raw of [a, b, c]) {
     const admission = await f.service.snapshotAudio(f.actor, getRef(raw), 'tts');
     const resolve = f.service.resolveAudioVoice(f.actor.userId, before.voiceRef, admission);
-    if (raw === c) await expect(resolve).rejects.toThrow('VOICE_NOT_FOUND');
-    else await expect(resolve).resolves.toMatchObject({ name: '新闻女声' });
+    await expect(resolve).resolves.toMatchObject({ name: '新闻女声' });
     const page = await f.list(
       'language=中文&accent=普通话&gender=女&age=青年&modelRef=' + getRef(raw),
     );
-    expect(page.total).toBe(raw === c ? 0 : 1);
+    expect(page.total).toBe(1);
+    expect(page.items[0]?.modelRefs).toHaveLength(3);
   }
-  await publishVoice('voice-a', [b], '更名');
+  await publishVoice('voice-a', '更名');
+  await f.store.importRoutes({ ...f.ttsRoute, enabled: false });
+  await pool.query(
+    `INSERT INTO mio_provider_model_preferences(provider_id,raw_model_id,usage,enabled,is_default)
+     VALUES($1,$2,'voice',false,false)`,
+    [f.providerId, c],
+  );
   expect(await voice()).toMatchObject({ name: '更名', modelRefs: [getRef(b)] });
+  expect((await f.list('language=中文&modelRef=' + getRef(c))).total).toBe(0);
+  expect((await f.list('language=中文&modelRef=' + getRef(a))).total).toBe(0);
   const admitted = await f.service.snapshotAudio(f.actor, getRef(b), 'tts');
   await pool.query('UPDATE mio_official_voices SET published=false WHERE id=$1', [id]);
   expect(await voice()).toMatchObject({
@@ -804,7 +810,7 @@ it('preserves unbound legacy use until all prior models are covered and keeps st
   await expect(
     f.service.resolveAudioVoice(f.actor.userId, before.voiceRef, admitted, 'admitted-shot'),
   ).resolves.toMatchObject({ upstream_id: 'voice-a' });
-  await publishVoice('voice-a', [b]);
+  await publishVoice('voice-a');
   expect(await voice()).toMatchObject({
     favorite: true,
     voiceRef: before.voiceRef,
@@ -813,8 +819,7 @@ it('preserves unbound legacy use until all prior models are covered and keeps st
 });
 
 it('applies facets before pagination, protects disabled rows and never adopts a private voice with the same ID', async () => {
-  const f = await fixture(),
-    model = f.route.rawModelId;
+  const f = await fixture();
   await f.seed([
     { source: 'system', upstreamId: 'disabled' },
     { source: 'voice_cloning', upstreamId: 'private' },
@@ -823,7 +828,7 @@ it('applies facets before pagination, protects disabled rows and never adopts a 
     "UPDATE mio_provider_voices SET present=false WHERE provider_id=$1 AND upstream_id='disabled'",
     [f.providerId],
   );
-  for (const id of ['disabled', 'private', 'new']) await publishVoice(id, [model]);
+  for (const id of ['disabled', 'private', 'new']) await publishVoice(id);
   const page = await f.list('source=system&language=中文&limit=1');
   expect(page).toMatchObject({
     filterOptions: { languages: ['中文'], accents: ['普通话'], ages: ['青年'], genders: ['女'] },
@@ -836,4 +841,128 @@ it('applies facets before pagination, protects disabled rows and never adopts a 
   expect((await f.list('source=voice_cloning')).items[0]).toMatchObject({ name: 'private' });
   expect((await f.list('source=system&age=老年')).total).toBe(0);
   await expect(f.list('language=中文&language=英文')).rejects.toThrow('QUERY_INVALID');
+});
+
+it('fills a missed publication on the first page when onboarding overlaps the publishing transaction', async () => {
+  const publishing = await pool.connect();
+  const f = await fixture();
+  await f.seed([]);
+  f.setModels([]);
+  await f.service.discover(f.actor);
+  try {
+    await publishing.query('BEGIN');
+    const { rows } = await publishing.query<{ id: string }>(
+      `INSERT INTO mio_official_voices(upstream_id,name,published,language)
+       VALUES ('during-1','甲',true,'中文'),('during-2','乙',true,'中文') RETURNING id`,
+    );
+    await linkOfficialVoices(publishing, { voiceIds: rows.map((row) => row.id) });
+    // Discovery cannot see the uncommitted voices; publication saw no TTS model.
+    f.setModels([f.route.rawModelId]);
+    await f.service.discover(f.actor);
+    await publishing.query('COMMIT');
+  } finally {
+    publishing.release(true);
+  }
+  const links = async () =>
+    (
+      await pool.query(
+        'SELECT id,xmin::text FROM mio_provider_voices WHERE provider_id=$1 ORDER BY id',
+        [f.providerId],
+      )
+    ).rows;
+  expect(await links()).toEqual([]);
+  const first = await f.list('source=system&language=中文&limit=1');
+  expect(first.total).toBe(2);
+  const linked = await links();
+  expect(linked).toHaveLength(2);
+  const next = await f.list('source=system&language=中文&limit=1&cursor=' + first.nextCursor);
+  expect(next.items[0]!.voiceRef).not.toBe(first.items[0]!.voiceRef);
+  expect((await f.list()).total).toBe(2);
+  await f.service.discover(f.actor);
+  expect(await links()).toEqual(linked);
+});
+
+it('defers allocating references without an enabled TTS route and sees a late route without rediscovery', async () => {
+  const f = await fixture();
+  await f.seed([]);
+  await f.store.importRoutes({ ...f.ttsRoute, enabled: false });
+  await publishVoice('late-route');
+  expect((await f.list()).total).toBe(0);
+  await f.store.importRoutes(f.ttsRoute);
+  f.calls.mockClear();
+  expect((await f.list()).items).toMatchObject([{ name: '新闻女声', modelRefs: [f.modelRef] }]);
+  expect(f.calls).not.toHaveBeenCalled();
+});
+
+it('orders a concurrent first-page repair and discovery before inserting the same provider reference', async () => {
+  const f = await fixture();
+  await f.seed([]);
+  await pool.query(
+    "INSERT INTO mio_official_voices(upstream_id,name,published) VALUES('concurrent','并发',true)",
+  );
+  const discovery = await pool.connect();
+  const reader = await pool.connect();
+  const scope = { providerId: f.providerId };
+  try {
+    const { pid } = (await reader.query('SELECT pg_backend_pid() AS pid')).rows[0];
+    await discovery.query('BEGIN');
+    await discovery.query('SELECT id FROM mio_provider_configs WHERE id=$1 FOR UPDATE', [
+      f.providerId,
+    ]);
+    const repair = Promise.allSettled([linkOfficialVoices(reader, scope)]);
+    try {
+      await vi.waitFor(async () => {
+        const state = await discovery.query(
+          'SELECT pg_backend_pid()=ANY(pg_blocking_pids($1)) AS waiting',
+          [pid],
+        );
+        expect(state.rows[0].waiting).toBe(true);
+      });
+      await linkOfficialVoices(discovery, scope);
+      await discovery.query('COMMIT');
+    } finally {
+      await discovery.query('ROLLBACK');
+      const [result] = await repair;
+      if (result.status === 'rejected') throw result.reason;
+    }
+  } finally {
+    discovery.release(true);
+    reader.release(true);
+  }
+  expect((await f.list()).items).toMatchObject([{ name: '并发' }]);
+});
+
+it('paginates all 592 published voices and applies the selected model and facets before counting', async () => {
+  const f = await fixture();
+  await f.seed([]);
+  const { rows } = await pool.query<{ id: string }>(
+    `INSERT INTO mio_official_voices(upstream_id,name,published,language,gender,age)
+     SELECT 'official-'||i,'音色'||i,true,
+       CASE WHEN i%2=0 THEN '中文' ELSE '英语' END,
+       CASE WHEN i%3=0 THEN '女' ELSE '男' END,
+       CASE WHEN i%4=0 THEN '青年' ELSE '中年' END
+     FROM generate_series(1,592) i RETURNING id`,
+  );
+  await linkOfficialVoices(pool, { voiceIds: rows.map((row) => row.id) });
+  for (const [filter, limit, total] of [
+    ['', 100, 592],
+    ['&language=中文&gender=女&age=青年', 13, 49],
+  ] as const) {
+    const seen = new Set<string>();
+    let cursor = '';
+    for (let offset = 0; offset < total; offset += limit) {
+      const page = await f.list(
+        `source=system&modelRef=${f.modelRef}&limit=${limit}${filter}${cursor}`,
+      );
+      expect(page.total).toBe(total);
+      expect(page.items).toHaveLength(Math.min(limit, total - offset));
+      for (const item of page.items) {
+        if (filter) expect(item).toMatchObject({ language: '中文', gender: '女', age: '青年' });
+        seen.add(item.voiceRef);
+      }
+      expect(Boolean(page.nextCursor)).toBe(offset + limit < total);
+      cursor = '&cursor=' + page.nextCursor;
+    }
+    expect(seen.size).toBe(total);
+  }
 });

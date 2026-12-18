@@ -1,7 +1,8 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
+import type { OfficialPreview } from '../audio/voices/contracts.ts';
 import { VoiceError } from '../audio/voices/contracts.ts';
-import { AdminError, adminErrorFromProvider, isValidRawModelId } from './contracts.ts';
+import { AdminError, adminErrorFromProvider } from './contracts.ts';
 
 const attributes = ['language', 'accent', 'gender', 'age', 'style', 'description'] as const;
 export const voiceFields = ['name', ...attributes, 'tags'] as const;
@@ -13,15 +14,8 @@ type VoiceMetadata = Record<(typeof attributes)[number], string | null> & {
   tags: string[];
 };
 export type VoiceInput = VoiceMetadata & { upstreamId: string };
-export type VoiceBinding = { modelId: string; catalogModelKey: string; evidence: string };
-export type VoicePatch = Partial<VoiceMetadata> & { models?: VoiceBinding[]; published?: boolean };
-export type PreparePreview = (
-  mp3: Buffer,
-  generationAuthorized: boolean,
-) => Promise<{
-  sample: Buffer | null;
-  durationMs: number | null;
-}>;
+export type VoicePatch = Partial<VoiceMetadata> & { published?: boolean };
+export type PreparePreview = (mp3: Buffer) => Promise<OfficialPreview>;
 
 function invalid(publicMessage: string): never {
   throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID', undefined, {
@@ -78,6 +72,21 @@ export function parseVoice(value: unknown): VoiceInput {
   };
 }
 
+export function publication(value: unknown) {
+  if (typeof value !== 'boolean') invalid('published 必须为布尔值');
+  return value;
+}
+
+export function voiceIds(value: unknown) {
+  if (
+    !Array.isArray(value) ||
+    !value.length ||
+    value.some((id) => typeof id !== 'string' || !isUuidV4(id))
+  )
+    invalid('请选择有效的音色');
+  return [...new Set<string>(value)];
+}
+
 export async function importVoices(
   items: unknown,
   insert: (voices: VoiceInput[]) => Promise<Map<string, string>>,
@@ -109,39 +118,17 @@ export async function importVoices(
 }
 
 export function parseVoicePatch(input: Record<string, unknown>) {
-  record(input, [...voiceFields, 'models', 'published']);
+  record(input, [...voiceFields, 'published']);
   if (!Object.keys(input).length) invalid('至少提交一项修改');
   const patch: VoicePatch = metadata(input);
-  if (input.published !== undefined) {
-    if (typeof input.published !== 'boolean') invalid('published 必须为布尔值');
-    patch.published = input.published;
-  }
-  if (input.models !== undefined) {
-    if (!Array.isArray(input.models)) invalid('models 必须为数组');
-    const seen = new Set<string>();
-    patch.models = input.models.map((value: unknown) => {
-      const { modelId, catalogModelKey, evidence } = record(value, [
-        'modelId',
-        'catalogModelKey',
-        'evidence',
-      ]);
-      if (!isValidRawModelId(modelId) || !modelId.isWellFormed() || seen.has(modelId))
-        invalid('无效或重复的 modelId');
-      if (typeof catalogModelKey !== 'string' || !isUuidV4(catalogModelKey))
-        invalid('catalogModelKey 必须是平台型号 UUID');
-      seen.add(modelId);
-      return { modelId, catalogModelKey, evidence: text(evidence, 'evidence', 1000) };
-    });
-  }
+  if (input.published !== undefined) patch.published = publication(input.published);
   return patch;
 }
 
 export async function prepareVoicePreview(
-  { playbackAuthorized, generationAuthorized, mp3Base64 }: Record<string, unknown>,
+  { mp3Base64 }: Record<string, unknown>,
   prepare: PreparePreview | undefined,
 ) {
-  if (playbackAuthorized !== true || typeof generationAuthorized !== 'boolean')
-    invalid('请确认试听授权并明确生成授权');
   if (typeof mp3Base64 !== 'string' || !mp3Base64) invalid('需要 Base64 编码的 MP3');
   const mp3 = Buffer.from(mp3Base64, 'base64');
   if (mp3.length > maxPreviewBytes)
@@ -149,13 +136,7 @@ export async function prepareVoicePreview(
   if (mp3.toString('base64') !== mp3Base64) invalid('需要纯 Base64 编码的 MP3');
   if (!prepare) throw new AdminError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ADMIN_UNAVAILABLE');
   try {
-    const { sample, durationMs } = await prepare(mp3, generationAuthorized);
-    return {
-      mp3,
-      generationAuthorized,
-      sample: generationAuthorized ? sample : null,
-      durationMs: generationAuthorized ? durationMs : null,
-    };
+    return await prepare(mp3);
   } catch (error) {
     if (error instanceof VoiceError) throw adminErrorFromProvider(error);
     throw error;

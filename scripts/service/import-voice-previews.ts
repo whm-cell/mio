@@ -171,7 +171,6 @@ export async function runVoicePreviewImport(argv: string[]): Promise<number> {
               modelRef: 'onelink:model:' + plan.modelKey,
               upstreamId: voice.upstreamId,
               name: voice.name,
-              evidence: 'Existing verified system voice registration ' + voice.sourceVoiceRef,
             },
             true,
             true,

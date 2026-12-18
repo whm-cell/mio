@@ -1,3 +1,6 @@
+import { createLogger } from '@mio/foundation/logging';
+import { readOfficialAudio } from '../audio/voices/official-preview.ts';
+import type { AssetObjectStore } from '../assets/contracts.ts';
 import { exportFormatPatch, previewFormatPatch, publishFormatPatch } from './input-format-patch.ts';
 import type { FormatPatchItem } from './input-format-patch.ts';
 import { fetchInputFormats } from '../integrations/input-formats.ts';
@@ -7,7 +10,14 @@ import { createDramaSettingsSnapshot, validateDramaSettingsUpdate } from './dram
 import { validateMaterialAuthUpdate } from './material-auth-settings.ts';
 import type { MaterialAuthRuntime } from './material-auth-settings.ts';
 import { validateDynamicSceneUpdate } from './dynamic-models.ts';
-import { importVoices, parseVoice, parseVoicePatch, prepareVoicePreview } from './voice-library.ts';
+import {
+  importVoices,
+  parseVoice,
+  parseVoicePatch,
+  prepareVoicePreview,
+  publication,
+  voiceIds,
+} from './voice-library.ts';
 import type { PreparePreview } from './voice-library.ts';
 import {
   createSiteDisplayHandler,
@@ -516,6 +526,7 @@ export function createAdminService(
   customProviderPolicy?: CustomProviderPolicyPort,
   materialAuth: MaterialAuthRuntime = { available: false, environmentOrigin: null },
   preparePreview?: PreparePreview,
+  voiceObjects?: Pick<AssetObjectStore, 'readAudio' | 'delete'>,
 ) {
   const creationRetention = createCreationRetentionSnapshot(store);
   const storagePolicy = createStoragePolicySnapshot(store);
@@ -1075,9 +1086,19 @@ export function createAdminService(
       return store.readVoiceAudit(id);
     },
 
-    readVoicePreview(id: string) {
+    async readVoicePreview(id: string) {
       assertOpen();
-      return store.readVoicePreview(id);
+      const file = await store.readVoicePreview(id);
+      return readOfficialAudio(voiceObjects, file);
+    },
+
+    publishVoices(principal: AdminPrincipal, input: Record<string, unknown>) {
+      assertOpen();
+      return store.publishVoices(
+        principal.admin,
+        voiceIds(input.ids),
+        publication(input.published),
+      );
     },
 
     createVoice(principal: AdminPrincipal, input: Record<string, unknown>) {
@@ -1087,7 +1108,10 @@ export function createAdminService(
 
     importVoices(principal: AdminPrincipal, input: Record<string, unknown>) {
       assertOpen();
-      return importVoices(input.items, (voices) => store.insertVoices(principal.admin, voices));
+      const published = input.published === undefined ? false : publication(input.published);
+      return importVoices(input.items, (voices) =>
+        store.insertVoices(principal.admin, voices, published),
+      );
     },
 
     updateVoice(principal: AdminPrincipal, id: string, input: Record<string, unknown>) {
@@ -1104,7 +1128,26 @@ export function createAdminService(
       // Never send a missing voice for conversion or hold a transaction during audio processing.
       await store.assertVoiceExists(id);
       const preview = await prepareVoicePreview(input, preparePreview);
-      return store.replaceVoicePreview(principal.admin, id, preview);
+      let unused = [preview.preview.key];
+      if (preview.sample) unused.push(preview.sample.key);
+      try {
+        const saved = await store.replaceVoicePreview(principal.admin, id, preview);
+        unused = saved.previousKeys;
+        return saved.voice;
+      } finally {
+        // Recheck after commit or rollback, including an ambiguous commit response.
+        if (voiceObjects && unused.length) {
+          try {
+            const keys = await store.unusedVoiceKeys(unused);
+            await Promise.all(
+              keys.map((key) => voiceObjects.delete(key, AbortSignal.timeout(10000))),
+            );
+          } catch {
+            // A failed cleanup must not report a committed replacement as failed.
+            createLogger('app', 'admin').warn('OFFICIAL_VOICE_OBJECT_CLEANUP_FAILED');
+          }
+        }
+      }
     },
 
     async listModels(filters: {

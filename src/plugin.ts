@@ -820,7 +820,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           ctx.webServer.register({
             kind: 'prefix',
             path: '/api/v1/audio',
-            handler: createAudioHandler(acquired, auth.identity, authConfig.origins, ownedAudio),
+            handler: createAudioHandler(
+              acquired,
+              auth.identity,
+              authConfig.origins,
+              ownedAudio,
+              assetResources?.objects,
+            ),
           }),
         );
       } catch (error) {
@@ -864,6 +870,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               { read: readCustomProviderPolicy, write: writeCustomProviderPolicy },
               { available: Boolean(materialConfig), environmentOrigin },
               audio?.preparePreview,
+              assetResources?.objects,
             ));
         ctx.effect(
           () => () =>

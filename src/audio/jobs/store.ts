@@ -1,3 +1,4 @@
+import type { Recording } from '../voices/contracts.ts';
 import { createAudioCreationOutbox, enqueueAudioCreationLog } from './creation-outbox.ts';
 import {
   createAudioAssetOutbox,
@@ -226,12 +227,12 @@ export function createAudioStore(
     async officialSamples(owner: string, refs: readonly string[]) {
       if (!refs.length) return [];
       return (
-        await query<{ id: string; version: string; sample: Buffer; duration_ms: number }>(
+        await query<Recording & { id: string; version: string; duration_ms: number }>(
           `${eligibleOfficialVoices(whitelist)}
-         SELECT v.id,o.preview_version AS version,o.sample_data AS sample,o.sample_duration_ms AS duration_ms
+         SELECT v.id,o.preview_version AS version,o.sample_key AS key,o.sample_etag AS etag,o.sample_sha256 AS sha256,o.sample_size AS "sizeBytes",o.sample_duration_ms AS duration_ms
          FROM eligible_official e JOIN mio_provider_voices v ON v.id=e.id
          JOIN mio_official_voices o ON o.id=e.official_voice_id
-         WHERE o.sample_data IS NOT NULL AND v.sample_preview_version IS DISTINCT FROM o.preview_version`,
+         WHERE o.sample_key IS NOT NULL AND v.sample_preview_version IS DISTINCT FROM o.preview_version`,
           [owner, refs],
         )
       ).rows;
@@ -241,7 +242,7 @@ export function createAudioStore(
         const changed = await q(
           `${eligibleOfficialVoices(whitelist)}, current_sample AS (
             SELECT o.id, o.sample_duration_ms FROM mio_official_voices o JOIN eligible_official e ON e.official_voice_id=o.id
-            WHERE o.published AND o.preview_version=$3 AND o.sample_data IS NOT NULL FOR SHARE OF o
+            WHERE o.published AND o.preview_version=$3 AND o.sample_key IS NOT NULL FOR SHARE OF o
           )
           UPDATE mio_provider_voices v SET video_reference_asset_id=$4,
             video_reference_duration_ms=o.sample_duration_ms,sample_preview_version=$3,updated_at=now()
@@ -282,9 +283,9 @@ export function createAudioStore(
       }>(
         `${eligibleOfficialVoices(whitelist)}
          SELECT v.id,
-         CASE WHEN o.sample_data IS NOT NULL AND v.sample_preview_version IS DISTINCT FROM o.preview_version THEN o.preview_version END AS next_version,
+         CASE WHEN o.sample_key IS NOT NULL AND v.sample_preview_version IS DISTINCT FROM o.preview_version THEN o.preview_version END AS next_version,
          o.sample_duration_ms AS next_duration,
-         CASE WHEN o.preview_version IS NULL OR (o.sample_data IS NOT NULL AND v.sample_preview_version=o.preview_version)
+         CASE WHEN o.preview_version IS NULL OR (o.sample_key IS NOT NULL AND v.sample_preview_version=o.preview_version)
            THEN v.video_reference_asset_id END AS asset_id,
          v.video_reference_duration_ms AS duration_ms
          FROM mio_provider_voices v JOIN mio_provider_configs p ON p.id=v.provider_id
@@ -375,11 +376,6 @@ export function createAudioStore(
         await q("SELECT pg_advisory_xact_lock(hashtextextended('mio:audio:intake:'||$1,0))", [
           owner,
         ]);
-        // Order all catalog access ahead of the provider/configuration locks,
-        // including legacy voices that may have just been adopted.
-        const systemVoice =
-          admission.providerKind !== 'custom' && kind === 'tts' && input.voiceSource === 'system';
-        if (systemVoice) await q('LOCK TABLE mio_official_voices IN SHARE MODE');
         const config =
           admission.providerKind === 'custom'
             ? undefined
@@ -393,7 +389,7 @@ export function createAudioStore(
                   credential_auth_state: string;
                 }>(
                   `SELECT id,credential_version,catalog_version,catalog_credential_version,enabled,credential_auth_state
-             FROM mio_provider_configs WHERE owner_id=$1 FOR UPDATE`,
+             FROM mio_provider_configs WHERE owner_id=$1 FOR NO KEY UPDATE`,
                   [owner],
                 )
               ).rows[0];
@@ -417,7 +413,7 @@ export function createAudioStore(
            WHERE m.provider_id=$1 AND m.model_key=$2 AND m.raw_model_id=$3
              AND m.membership_state='current' AND m.unavailable_reason IS NULL
              AND m.credential_version=$4 AND m.catalog_version=$5
-             AND r.operation=$6 AND r.enabled AND r.declaration_version=$7 AND r.submit_path=$8
+             AND r.vendor='minimax' AND r.operation=$6 AND r.enabled AND r.declaration_version=$7 AND r.submit_path=$8
              AND COALESCE((
                SELECT cat.user_visible FROM mio_provider_catalog_models cat
                WHERE cat.provider_type=r.provider_type AND cat.raw_model_id=r.raw_model_id FOR SHARE
@@ -441,21 +437,14 @@ export function createAudioStore(
             ],
           );
           if (!route.rows.length) throw new AudioError(409, 'AUDIO_OPERATION_UNAVAILABLE');
-          if (systemVoice) {
-            const invalid = await q(
-              `SELECT 1 FROM mio_provider_voices v JOIN mio_official_voices o ON o.id=v.official_voice_id
-              WHERE v.provider_id=$1 AND v.id=$2 AND CASE WHEN o.published THEN NOT EXISTS (
-                SELECT 1 FROM mio_official_voice_models b JOIN mio_provider_catalog_models c ON c.model_key=b.catalog_model_key
-                WHERE b.voice_id=o.id AND c.raw_model_id=$3)
-               ELSE NOT $4::boolean END`,
-              [
-                admission.providerConfigId,
-                input.voiceRef,
-                admission.modelId,
-                input.history !== undefined,
-              ],
+          // A shot's frozen lines were already admitted together before this per-line job.
+          if (kind === 'tts' && input.voiceSource === 'system' && !input.history) {
+            const voice = await q<{ published: boolean }>(
+              `SELECT o.published FROM mio_provider_voices v JOIN mio_official_voices o ON o.id=v.official_voice_id
+               WHERE v.provider_id=$1 AND v.id=$2 FOR SHARE OF o`,
+              [admission.providerConfigId, input.voiceRef],
             );
-            if (invalid.rowCount) throw new AudioError(409, 'VOICE_UNAVAILABLE');
+            if (voice.rows[0]?.published === false) throw new AudioError(409, 'VOICE_UNAVAILABLE');
           }
         }
         if (await atCapacity(owner, q)) throw new AudioError(429, 'AUDIO_CONCURRENCY_LIMIT');

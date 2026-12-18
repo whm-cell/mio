@@ -7,14 +7,13 @@ import { readDynamicScenes, saveDynamicScene } from './dynamic-models.ts';
 import type { DynamicSceneUpdateInput } from './dynamic-models.ts';
 import {
   createVoice,
-  guardVoiceModelRemoval,
+  publishVoices,
   insertVoices,
   readVoiceAudit,
   readVoiceLibrary,
   readVoicePreview,
   replaceVoicePreview,
   updateVoice,
-  voiceWriteLock,
 } from './voice-library-store.ts';
 import type { VoiceInput, VoicePatch, prepareVoicePreview } from './voice-library.ts';
 import { readStorageSettings, saveStorageSettings } from './storage-store.ts';
@@ -1423,9 +1422,7 @@ export class AdminStore {
     },
   ): Promise<number> {
     return this.transaction(async (client) => {
-      await client.query(voiceWriteLock);
       const before = await lockCatalogModel(client, input.rawModelId);
-      await guardVoiceModelRemoval(client, actor, before.model_key);
       const deletedRoutes = await deleteProviderRoutes(client, input.rawModelId, {
         actorType: 'admin',
         actorId: actor.id,
@@ -1485,8 +1482,12 @@ export class AdminStore {
     return this.transaction((client) => createVoice(client, actor, voice));
   }
 
-  insertVoices(actor: AdminAccountView, voices: VoiceInput[]) {
-    return this.transaction((client) => insertVoices(client, actor, voices));
+  publishVoices(actor: AdminAccountView, ids: string[], published: boolean) {
+    return this.transaction((client) => publishVoices(client, actor, ids, published));
+  }
+
+  insertVoices(actor: AdminAccountView, voices: VoiceInput[], published: boolean) {
+    return this.transaction((client) => insertVoices(client, actor, voices, published));
   }
 
   updateVoice(actor: AdminAccountView, id: string, patch: VoicePatch) {
@@ -1496,6 +1497,15 @@ export class AdminStore {
   async assertVoiceExists(id: string) {
     const result = await this.pool.query('SELECT 1 FROM mio_official_voices WHERE id=$1', [id]);
     if (!result.rows.length) throw new AdminError(HTTP_STATUS.NOT_FOUND, 'VOICE_NOT_FOUND');
+  }
+
+  async unusedVoiceKeys(keys: string[]) {
+    const result = await this.pool.query<{ key: string }>(
+      `SELECT DISTINCT key FROM unnest($1::text[]) AS key
+       WHERE NOT EXISTS (SELECT 1 FROM mio_official_voices WHERE preview_key=key OR sample_key=key)`,
+      [keys],
+    );
+    return result.rows.map((row) => row.key);
   }
 
   replaceVoicePreview(

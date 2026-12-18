@@ -9,19 +9,18 @@ CREATE TABLE IF NOT EXISTS mio_official_voices (
   language text, accent text, gender text, age text, style text, description text,
   tags jsonb NOT NULL DEFAULT '[]' CHECK(jsonb_typeof(tags)='array'),
   published boolean NOT NULL DEFAULT false,
-  preview_data bytea, preview_version uuid, sample_data bytea, sample_duration_ms integer,
-  CHECK ((preview_data IS NULL)=(preview_version IS NULL)),
-  CHECK ((sample_data IS NULL)=(sample_duration_ms IS NULL)
-    AND (sample_data IS NULL OR (sample_duration_ms BETWEEN 2000 AND 5000 AND preview_data IS NOT NULL))),
-  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
+  preview_version uuid, preview_key text, preview_etag text, preview_sha256 text,
+  preview_size integer, preview_duration_ms integer,
+  sample_key text, sample_etag text, sample_sha256 text, sample_size integer, sample_duration_ms integer,
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT official_recordings CHECK (
+    num_nonnulls(preview_version,preview_key,preview_etag,preview_sha256,preview_size,preview_duration_ms) IN (0,6)
+    AND preview_size BETWEEN 1 AND 5242880 AND preview_duration_ms BETWEEN 1 AND 300000
+    AND num_nonnulls(sample_key,sample_etag,sample_sha256,sample_size,sample_duration_ms) IN (0,5)
+    AND sample_size>0 AND sample_duration_ms BETWEEN 2000 AND 5000
+    AND (sample_key IS NOT NULL)=COALESCE(preview_duration_ms>=2000,false)
+  )
 );
-CREATE TABLE IF NOT EXISTS mio_official_voice_models (
-  voice_id uuid NOT NULL REFERENCES mio_official_voices(id),
-  catalog_model_key uuid NOT NULL REFERENCES mio_provider_catalog_models(model_key) ON DELETE CASCADE,
-  evidence text NOT NULL CHECK(length(btrim(evidence))>0),
-  PRIMARY KEY(voice_id,catalog_model_key)
-);
-CREATE INDEX IF NOT EXISTS mio_official_voice_models_model ON mio_official_voice_models(catalog_model_key);
 CREATE TABLE IF NOT EXISTS mio_provider_voice_catalogs (
   provider_id uuid PRIMARY KEY REFERENCES mio_provider_configs(id),
   latest_seq integer NOT NULL DEFAULT 0 CHECK(latest_seq>=0),
@@ -92,12 +91,11 @@ export async function checkVoiceSchema(database: {
 }): Promise<void> {
   for (const [sql, types] of [
     [
-      'SELECT id,upstream_id,name,language,accent,gender,age,style,description,tags,published,preview_data,preview_version,sample_data,sample_duration_ms,created_at,updated_at FROM mio_official_voices LIMIT 0',
-      [2950, 25, 25, 25, 25, 25, 25, 25, 25, 3802, 16, 17, 2950, 17, 23, 1184, 1184],
-    ],
-    [
-      'SELECT voice_id,catalog_model_key,evidence FROM mio_official_voice_models LIMIT 0',
-      [2950, 2950, 25],
+      'SELECT id,upstream_id,name,language,accent,gender,age,style,description,tags,published,preview_key,preview_etag,preview_sha256,preview_size,preview_duration_ms,preview_version,sample_key,sample_etag,sample_sha256,sample_size,sample_duration_ms,created_at,updated_at FROM mio_official_voices LIMIT 0',
+      [
+        2950, 25, 25, 25, 25, 25, 25, 25, 25, 3802, 16, 25, 25, 25, 23, 23, 2950, 25, 25, 25, 23,
+        23, 1184, 1184,
+      ],
     ],
     [
       'SELECT official_voice_id,sample_preview_version FROM mio_provider_voices LIMIT 0',

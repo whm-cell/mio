@@ -225,16 +225,16 @@ OneLink 目录验证来自当前用户本人的成功运行观察。chat 采用�
 
 语音目录路由接受空参数规格。配音与复刻规格必须声明 `speed`、`volume`、`pitch` 的 `{min,max,default}`、`formats`、`defaultFormat`、`textMaxCodePoints`、`textMaxBytes`、`sampleMaxBytes`、`sampleMinSeconds`、`sampleMaxSeconds`。路由只能收紧服务端预算。固定协议仅接受上述路径，`editPath` 与 `queryPathTemplate` 留空，`requestDefaults`、`outputSpec` 和 `capabilityMetadata` 保持空对象。[OneLink 语音协议](integrations/onelink.md#使用经验与适用条件)
 
-通过[后台音色库](apis/admin.md#get-apiv1adminvoice-library)管理 OneLink MiniMax 官方系统音色。目录按上游 ID 唯一，适配按平台型号目录键记录独立依据。发布或更新适配、本人成功发现型号时关联账号引用。只有在已有登记型号或未绑定记录的历史 TTS 型号以及实际已用型号均获覆盖时才原地接管。换 Key 后暂时不可见的历史型号仍需核对。未核清、已停用和非系统来源保留现状。下架保留关联和收藏，新请求继续核对平台适配及本人凭据、权限、用途、路由。删除型号使其适配失效，同名重建须按新目录键重新核验。
+通过[后台音色库](apis/admin.md#get-apiv1adminvoice-library)管理 MiniMax 官方系统音色。上游 ID 在平台唯一，上架后适用于账号当前可用的所有已启用 MiniMax TTS 路由。删除、重建或新增型号仅影响可用型号集合。发布、型号发现和必要的首页补齐按本人 OneLink 配置原地关联同 ID 的活跃系统音色，保留 `voiceRef`、收藏和历史绑定。已停用、复刻与自定义卡不接管。下架阻止新选用，既有绑定按[漫剧约定](apis/drama.md)保留。
 
-管理员提供有播放授权的 MP3。生成授权独立确认。平台在供应商库保存当前试听版本和可用短样本，上传时通过私有暂存对象复用计算服务的解码和裁切。漫剧仅为实际选中的短样本按本人引用和版本创建私有资产，沿音频 outbox 交接持有。替换或撤销生成授权使旧样本不能用于新任务，已受理任务保留原持有。
+官方试听、短样本只保存在[项目私有 COS](integrations/cos.md)。供应商库保存当前版本、对象键和校验元数据。上传时复用计算服务解码和裁切。漫剧仅按选中的本人引用和版本建立任务所需的私有资产，通过音频 outbox 交接持有。已受理任务保留原持有。
 
 以下运维登记仅用于平台目录外的旧音色，不得通过旧登记或跨账号补录绕开下架。已关联的音色由后台管理试听。
 
-在测试账号下确认一个上游系统音色 ID 对应精确 TTS 模型可用后，使用下面的入口预览登记，增加 `--apply` 写入。`--evidence` 填脱敏的实际运行或已有授权记录引用。前端展示清单可用于寻找待核实的音色。
+在测试账号下确认一个上游系统音色 ID 对应精确 TTS 模型可用后，使用下面的入口预览登记，增加 `--apply` 写入。可选 `--evidence` 记录脱敏的来源，省略时保留旧值。前端展示清单可用于寻找待核实的音色。
 
 ```sh
-pnpm audio:voices:import --owner-id <id> --model-ref <ref> --voice-id <id> --name <label> --evidence <reference>
+pnpm audio:voices:import --owner-id <id> --model-ref <ref> --voice-id <id> --name <label> [--evidence <reference>]
 ```
 
 登记限定为本人配置、一个上游音色和已发现的 TTS 模型。同身份重放保留 `voiceRef`、收藏和试听。换 Key 后保留目录条目和收藏，重新发现且路由仍启用时恢复相应系统音色的使用资格。复刻音色需属于本人有效凭据或已有的当前目录快照。用户刷新只读取本地音色。

@@ -12,7 +12,7 @@
 
 每个 `voiceRef` 是本人配置下的稳定 UUID，按来源和上游 ID 区分。来源可为 system、voice_cloning、voice_generation。轮换 Key 保留引用、收藏和历史元数据。列表、详情及收藏返回相同的选声信息。只有当前可用、具备 TTS 资格且已装配配音任务时，`generationAvailable` 才为 true。仅启用 providers 时仍可查音色。
 
-- [平台官方音色](admin.md#get-apiv1adminvoice-library)的 `modelRefs` 是已核验适配与本人当前可执行型号的交集，`registrationModelRef` 为 null。每个账号使用自己的模型引用。同一音色只占一张卡，选定型号须在数组内。空数组表示不可用于新配音。详情仍可回显下架引用。未接管的 OneLink 旧记录保留单值或空值 `registrationModelRef` 与原资格。
+- [平台官方音色](admin.md#get-apiv1adminvoice-library)的 `modelRefs` 包含本人当前可用的所有已启用 MiniMax TTS 型号（`vendor=minimax`、`operation=audio.tts`），`registrationModelRef` 为 null。每个账号使用自己的模型引用。同一音色只占一张卡，选定型号须在数组内。空数组表示不可用于新配音。详情仍可回显下架引用。未接管的 OneLink 旧记录保留单值或空值 `registrationModelRef` 与原资格。
 - `language`、`accent`、`gender`、`age`、官方音色的 `style` 可为空，`tags` 为标签数组。有官方试听时按 `previewUrl` 登录播放，`previewAssetId` 置空。其余音色仍可通过本人已验证的试听资产播放。缺试听不影响配音资格。
 - 漫剧的 2–5 秒短样本由服务端按生成授权持有。独立样本为账号私有的内部衍生资产，不计个人存储配额，不返回给选声端。
 
@@ -58,7 +58,7 @@
 
 错误：共同错误。503 VOICE_UNAVAILABLE。显式 modelRef 的模型不存在、用途不支持、模型或卡片停用分别保留对应的 409 错误；策略封禁为 403 CUSTOM_PROVIDER_DISABLED / CUSTOM_PROVIDER_LOOPBACK_DISABLED。
 
-副作用：只读本地。旧供应商查询错误或刷新租期不影响本地目录状态。系统音色 available 由 present、本人配置、音色对应型号和当前 MiniMax TTS 路由资格判断。凭据轮换后，重新发现有效 TTS 模型即可恢复系统音色使用资格。账户私有音色仍保留凭据版本及归属校验。
+副作用：在 OneLink 目录首页按需补齐该账号于发布和发现并发时遗漏的系统引用，保留原有收藏和身份。旧供应商查询错误或刷新租期不影响本地目录状态。系统音色 available 由 present、本人配置、音色对应型号和当前 MiniMax TTS 路由资格判断。凭据轮换后，重新发现有效 TTS 模型即可恢复系统音色使用资格。账户私有音色仍保留凭据版本及归属校验。
 
 ## GET /api/v1/audio/voices/{voiceRef}
 
@@ -82,7 +82,7 @@
 
 错误：引用越权、未上架、当前无适配资格或无官方试听统一返回 404 `VOICE_NOT_FOUND`。
 
-副作用：只读平台已核验的 MP3，不提交生成任务。
+副作用：鉴权后由服务端从项目私有 COS 读取当前完整 MP3，校验长度和 SHA-256，不公开对象键或签名链接，不提交生成任务。
 
 ## PATCH /api/v1/audio/voices/{voiceRef}
 

@@ -1,3 +1,4 @@
+import { prepareOfficialPreview, officialVoiceReferences } from '../voices/official-preview.ts';
 import { createOwnerWork } from '../../account-deletion/owner-work.ts';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { isDeepStrictEqual } from 'node:util';
@@ -49,7 +50,8 @@ export interface AudioJobProvider extends AudioExecutionProvider {
     owner: string,
     voiceRef: string,
     admission: AudioAdmission,
-  ): Promise<Pick<VoiceRow, 'upstream_id' | 'name' | 'source'>>;
+    use?: 'admitted-shot',
+  ): Promise<Pick<VoiceRow, 'upstream_id' | 'name' | 'source' | 'official_voice_id'>>;
   listAudioModels: ProviderService['listAudioModels'];
   ttsModelCatalog: ProviderService['ttsModelCatalog'];
   voices: {
@@ -334,7 +336,9 @@ export function createAudioJobService(
       );
       parameters = audioParameters(params, admission.capabilities);
       if (source === 'workbench') checkWorkbenchAudioMarkers(text, admission.capabilities);
-      voice = await providers.resolveAudioVoice(actor.userId, voiceRef, admission);
+      voice = history
+        ? await providers.resolveAudioVoice(actor.userId, voiceRef, admission, 'admitted-shot')
+        : await providers.resolveAudioVoice(actor.userId, voiceRef, admission);
     } catch (error) {
       if (
         error instanceof AudioError ||
@@ -515,6 +519,14 @@ export function createAudioJobService(
 
   return {
     drainAccount: (owner: string) => ownerWork.drain(owner),
+    preparePreview: (mp3: Buffer, generationAuthorized: boolean) =>
+      track(() => prepareOfficialPreview(objects, media, mp3, generationAuthorized)),
+    voiceReferenceAssets: (owner: string, refs: readonly string[], mode?: 'plan' | 'read') =>
+      track(() =>
+        mode
+          ? store.voiceReferenceAssets(owner, refs, mode)
+          : officialVoiceReferences(store, assets, objects, owner, refs, stop.signal),
+      ),
     listModels(actor: { userId: string }, operation: AudioOperation) {
       return track(() => providers.listAudioModels(actor, operation));
     },
@@ -545,7 +557,8 @@ export function createAudioJobService(
     ) {
       return track(async () => {
         const admission = await providers.snapshotAudio(actor, modelRef, 'tts');
-        for (const voiceRef of voiceRefs) {
+        const refs = [...voiceRefs];
+        for (const voiceRef of refs) {
           try {
             await providers.resolveAudioVoice(actor.userId, voiceRef, admission);
           } catch (error) {
@@ -560,7 +573,9 @@ export function createAudioJobService(
             return voiceRef;
           }
         }
-        return null;
+        return admission.providerKind !== 'custom' && admission.modelKey
+          ? store.firstUnavailableOfficial(actor.userId, refs, admission.modelKey)
+          : null;
       });
     },
     create(actor: { userId: string }, value: unknown, origin?: { source: 'workbench' }) {

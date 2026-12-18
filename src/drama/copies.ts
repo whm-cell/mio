@@ -144,6 +144,13 @@ export class CopyStore {
           references,
           subjectIds,
         );
+        const voices = new Set([
+          project.narratorVoiceRef,
+          ...subjects.subjects.map((subject) => subject.voiceRef),
+        ]);
+        for (const shot of imports.storyboard.shots)
+          for (const line of shot.dialogues) if (line.voiceRef) voices.add(line.voiceRef);
+        for (const id of voices) if (id) await this.db.checkVoice(ownerId, id);
         for (const candidate of subjects.candidates) {
           const positionId = `subject/${candidate.subjectId}`;
           copiedReferences.push({ positionId, assetId: candidate.assetId });

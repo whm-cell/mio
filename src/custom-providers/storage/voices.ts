@@ -40,6 +40,10 @@ export function createCustomVoiceStore(query: VoiceQuery, mutate: VoiceMutation)
     async list(owner: string, filters: VoiceFilters, providerIds: readonly string[]) {
       if (!providerIds.length) return { items: [], total: 0, catalogTotal: 0 };
       const { search, source, favorite, before, limit } = filters;
+      // Custom voices have no indexed platform metadata; they cannot match an exact facet.
+      const hasDimension = Boolean(
+        filters.language || filters.accent || filters.gender || filters.age,
+      );
       const escaped = search.replace(/[\\%_]/g, '\\$&');
       const { rows } = await query<{
         items: CustomVoiceRow[];
@@ -50,7 +54,7 @@ export function createCustomVoiceStore(query: VoiceQuery, mutate: VoiceMutation)
           SELECT ${columns} FROM mio_custom_provider_voices v
           WHERE v.owner_id=$1 AND v.provider_id=ANY($2::uuid[]) AND v.present
         ), matching AS (
-          SELECT * FROM catalog v WHERE ($3::text='' OR v.name ILIKE '%'||$3||'%' OR v.upstream_id ILIKE '%'||$3||'%'
+          SELECT * FROM catalog v WHERE ${hasDimension ? 'false AND' : ''} ($3::text='' OR v.name ILIKE '%'||$3||'%' OR v.upstream_id ILIKE '%'||$3||'%'
               OR EXISTS(SELECT 1 FROM jsonb_array_elements_text(v.descriptions) d WHERE d ILIKE '%'||$3||'%'))
             AND ($4::text IS NULL OR v.source=$4) AND ($5::boolean IS NULL OR v.favorite=$5)
         ) SELECT (SELECT count(*)::integer FROM catalog) AS "catalogTotal",

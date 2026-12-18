@@ -225,6 +225,12 @@ OneLink 目录验证来自当前用户本人的成功运行观察。chat 采用�
 
 语音目录路由接受空参数规格。配音与复刻规格必须声明 `speed`、`volume`、`pitch` 的 `{min,max,default}`、`formats`、`defaultFormat`、`textMaxCodePoints`、`textMaxBytes`、`sampleMaxBytes`、`sampleMinSeconds`、`sampleMaxSeconds`。路由只能收紧服务端预算。固定协议仅接受上述路径，`editPath` 与 `queryPathTemplate` 留空，`requestDefaults`、`outputSpec` 和 `capabilityMetadata` 保持空对象。[OneLink 语音协议](integrations/onelink.md#使用经验与适用条件)
 
+通过[后台音色库](apis/admin.md#get-apiv1adminvoice-library)管理 OneLink MiniMax 官方系统音色。目录按上游 ID 唯一，适配按平台型号目录键记录独立依据。发布或更新适配、本人成功发现型号时关联账号引用。只有在已有登记型号或未绑定记录的历史 TTS 型号以及实际已用型号均获覆盖时才原地接管。换 Key 后暂时不可见的历史型号仍需核对。未核清、已停用和非系统来源保留现状。下架保留关联和收藏，新请求继续核对平台适配及本人凭据、权限、用途、路由。删除型号使其适配失效，同名重建须按新目录键重新核验。
+
+管理员提供有播放授权的 MP3。生成授权独立确认。平台在供应商库保存当前试听版本和可用短样本，上传时通过私有暂存对象复用计算服务的解码和裁切。漫剧仅为实际选中的短样本按本人引用和版本创建私有资产，沿音频 outbox 交接持有。替换或撤销生成授权使旧样本不能用于新任务，已受理任务保留原持有。
+
+以下运维登记仅用于平台目录外的旧音色，不得通过旧登记或跨账号补录绕开下架。已关联的音色由后台管理试听。
+
 在测试账号下确认一个上游系统音色 ID 对应精确 TTS 模型可用后，使用下面的入口预览登记，增加 `--apply` 写入。`--evidence` 填脱敏的实际运行或已有授权记录引用。前端展示清单可用于寻找待核实的音色。
 
 ```sh

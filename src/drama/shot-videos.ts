@@ -162,7 +162,7 @@ export class ShotVideoStore {
         (shot) => !input.onlyWithoutFinalVideo || shot.finalVideoCandidateId === null,
       );
       const style = await db.style(client, ownerId, scene.project.visualStyle);
-      const planned = await planShotVideos(
+      const finishPlan = await planShotVideos(
         client,
         scene.project,
         selected,
@@ -172,10 +172,11 @@ export class ShotVideoStore {
         batch,
         resolveVoiceAssets,
       );
-      return { scene, planned };
+      return { scene, finishPlan };
     });
     if ('previous' in local) return local.previous;
-    const { scene, planned, edit } = local;
+    const { scene, edit } = local;
+    const planned = local.finishPlan ? await local.finishPlan(db.pool) : local.planned;
     const requests = planned.targets.flatMap(({ request }) => (request === null ? [] : [request]));
     let preflight: VideoBusinessPreflight | null = null;
     try {
@@ -205,6 +206,8 @@ export class ShotVideoStore {
           ...(edit === undefined ? {} : { edit }),
         };
         await this.checkCurrent(client, ownerId, scene.project.id, plan, scope, input.baseRevision);
+        // Only samples used by this plan need to survive the external preflight.
+        if ('verifySamples' in planned) await planned.verifySamples?.(client);
         const taskId = createId();
         await holdVideoInputs(client, {
           id: taskId,

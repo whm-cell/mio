@@ -10,7 +10,11 @@
 
 写入要求精确允许 Origin。带正文的写入使用 application/json，读取正文前完成单次会话鉴权。删除音色使用无正文请求，单次鉴权即放行。GET 若提供 Origin 也须允许。OPTIONS 无需登录但须允许 Origin，返回 204 和实际支持的方法。JSON 上限 160 KiB、期限 10 秒，拒绝额外字段。未知路径 404 NOT_FOUND、错误方法 405 METHOD_NOT_ALLOWED、错误媒体类型 415 JSON_REQUIRED。未登录 401 UNAUTHORIZED，Origin 缺失/不允许分别 403 ORIGIN_REQUIRED/ORIGIN_DENIED，正文/查询错误 400 BODY_INVALID/QUERY_INVALID。正文读取错误沿[请求原语](index.md#运行时公共能力)。
 
-voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是不同引用。来源是 system、voice_cloning、voice_generation。 声音列表和详情提供可空的 registrationModelRef。受控登记绑定某一型号时，客户端可用它与所选 TTS modelRef 筛选。资源归属不绑定 Key 指纹。轮换保留引用、收藏和历史元数据，当前可用性另行判断。列表、详情及收藏响应的 generationAvailable 同时要求音色当前可用、具有 TTS 路由资格且当前服务已装配配音任务。仅启用 providers 时，音色仍可查，generationAvailable 为 false。previewAssetId 仅引用已验证试听。 供漫剧视频使用的 2–5 秒短音色样本由服务端持有，独立样本按内部衍生资产登记且不计入个人存储配额。未知语言、口音、性别、年龄为 null，标签取自本地元数据。
+每个 `voiceRef` 是本人配置下的稳定 UUID，按来源和上游 ID 区分。来源可为 system、voice_cloning、voice_generation。轮换 Key 保留引用、收藏和历史元数据。列表、详情及收藏返回相同的选声信息。只有当前可用、具备 TTS 资格且已装配配音任务时，`generationAvailable` 才为 true。仅启用 providers 时仍可查音色。
+
+- [平台官方音色](admin.md#get-apiv1adminvoice-library)的 `modelRefs` 是已核验适配与本人当前可执行型号的交集，`registrationModelRef` 为 null。每个账号使用自己的模型引用。同一音色只占一张卡，选定型号须在数组内。空数组表示不可用于新配音。详情仍可回显下架引用。未接管的 OneLink 旧记录保留单值或空值 `registrationModelRef` 与原资格。
+- `language`、`accent`、`gender`、`age`、官方音色的 `style` 可为空，`tags` 为标签数组。有官方试听时按 `previewUrl` 登录播放，`previewAssetId` 置空。其余音色仍可通过本人已验证的试听资产播放。缺试听不影响配音资格。
+- 漫剧的 2–5 秒短样本由服务端按生成授权持有。独立样本为账号私有的内部衍生资产，不计个人存储配额，不返回给选声端。
 
 自定义音色的列表项、详情、收藏和[手动补充](providers.md#post-apiv1providerscustomvoices)响应均含 `providerId`，值为本人卡片的 UUID。切换模型或恢复草稿时，可用它核对音色与自定义 TTS 模型是否属于同一张卡。服务端仍按登录身份、`modelRef` 和 `voiceRef` 校验归属。OneLink 音色不返回该字段。
 
@@ -48,9 +52,9 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 
 身份：本人登录会话。
 
-输入：可选 search（最多 100 Unicode 码点）、source（三种封闭来源）、favorite（true/false）、limit（1..100，默认 30）、cursor 及可选 modelRef。拒绝未知、重复查询键、非法引用和游标。搜索将百分号、下划线、反斜线视为字面字符。
+输入：可选 search（最多 100 Unicode 码点）、source（三种封闭来源）、favorite（true/false）、limit（1..100，默认 30）、cursor、modelRef，以及精确筛选 language、accent、gender、age（每项 1 至 100 个 Unicode 码点，拒绝全空白和控制字符）。拒绝未知、重复查询键、非法引用和游标。搜索将百分号、下划线、反斜线视为字面字符。
 
-成功：200 `{catalog,total,items,nextCursor}`。传自定义 modelRef 时只读对应卡，传 OneLink modelRef 时只读 OneLink；省略时聚合 OneLink 与当前允许且有有效语音模型的自定义卡。total 为当前筛选条件下的完整匹配数，不受分页和 cursor 影响。catalog 为 {status,errorCode,succeededAt,current,stale}，按未筛选的本地 present 音色计算：有记录则 connected/current=true，否则 empty/current=false。errorCode=null、stale=false，OneLink 的 succeededAt 为本地最新更新时间，自定义聚合不伪造刷新时间。items 提供共同音色字段及 favorite、available、createdAt，自定义行另含 manual。克隆音色还返回 `cloneStatus`（`pending`、`ready`、`failed`）、`tags`、可空的 `notes`、脱敏 `errorCode` 和 `errorMessage: string | null`。仅失败的本人克隆音色从对应失败任务读取公开说明，其他情况为 `null`，模型工具不返回该字段。处理中和失败音色保留在列表内，`generationAvailable=false`。墓碑在筛选、计数和分页前排除。按不可变 created_at DESC/id DESC 分页，游标保留微秒。改变过滤条件须丢弃游标。分页表达当前集合，不是并发收藏变化的历史快照。无配置/无音色为 empty 和空列表。
+成功：200 `{catalog,total,items,nextCursor,filterOptions?}`。含 OneLink 结果的首页可附 `filterOptions`，按来源和型号给出 `languages`、`accents`、`genders`、`ages` 去重数组。先按型号和维度筛选，再计算完整匹配数和分页。下架的官方音色从列表移除。传自定义 modelRef 时只读对应卡，传 OneLink modelRef 时只读 OneLink；省略时聚合 OneLink 与当前允许且有有效语音模型的自定义卡。total 为当前筛选条件下的完整匹配数，不受分页和 cursor 影响。catalog 为 {status,errorCode,succeededAt,current,stale}，按未筛选的本地 present 音色计算：有记录则 connected/current=true，否则 empty/current=false。errorCode=null、stale=false，OneLink 的 succeededAt 为本地最新更新时间，自定义聚合不伪造刷新时间。items 提供共同音色字段及 favorite、available、createdAt，自定义行另含 manual。克隆音色还返回 `cloneStatus`（`pending`、`ready`、`failed`）、`tags`、可空的 `notes`、脱敏 `errorCode` 和 `errorMessage: string | null`。仅失败的本人克隆音色从对应失败任务读取公开说明，其他情况为 `null`，模型工具不返回该字段。处理中和失败音色保留在列表内，`generationAvailable=false`。墓碑在筛选、计数和分页前排除。按不可变 created_at DESC/id DESC 分页，游标保留微秒。改变过滤条件须丢弃游标。分页表达当前集合，不是并发收藏变化的历史快照。无配置/无音色为 empty 和空列表。
 
 错误：共同错误。503 VOICE_UNAVAILABLE。显式 modelRef 的模型不存在、用途不支持、模型或卡片停用分别保留对应的 409 错误；策略封禁为 403 CUSTOM_PROVIDER_DISABLED / CUSTOM_PROVIDER_LOOPBACK_DISABLED。
 
@@ -67,6 +71,18 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 错误：共同错误。非法、不存在与越权引用统一 404 VOICE_NOT_FOUND。503 VOICE_UNAVAILABLE。
 
 副作用：只读本地，无供应商查询。
+
+## GET /api/v1/audio/voices/{voiceRef}/preview
+
+身份：本人登录会话。
+
+输入：`previewUrl` 中的 UUID `voiceRef`，不接受查询参数。
+
+成功：200 `audio/mpeg`，指定 `Cache-Control: private, no-store`。
+
+错误：引用越权、未上架、当前无适配资格或无官方试听统一返回 404 `VOICE_NOT_FOUND`。
+
+副作用：只读平台已核验的 MP3，不提交生成任务。
 
 ## PATCH /api/v1/audio/voices/{voiceRef}
 

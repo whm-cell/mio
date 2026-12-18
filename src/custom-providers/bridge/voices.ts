@@ -86,7 +86,7 @@ export function createCustomVoiceFacade(onelink: ProviderService, custom: Custom
         const { query, modelRef } = selectedQuery(input);
         if (modelRef && !modelRef.startsWith(CUSTOM_MODEL_PREFIX)) {
           await onelink.snapshotAudio({ userId: owner }, modelRef, 'tts');
-          return onelink.voices.list(owner, query, generationEnabled);
+          return onelink.voices.list(owner, input, generationEnabled);
         }
         const filters = parseVoiceFilters(query);
         const selected = modelRef
@@ -123,6 +123,7 @@ export function createCustomVoiceFacade(onelink: ProviderService, custom: Custom
         const hasCatalog = local?.catalog.current === true || rows.catalogTotal > 0;
         return {
           items: page,
+          ...(local?.filterOptions ? { filterOptions: local.filterOptions } : {}),
           total,
           catalog: {
             status: hasCatalog ? ('connected' as const) : ('empty' as const),
@@ -138,6 +139,7 @@ export function createCustomVoiceFacade(onelink: ProviderService, custom: Custom
         };
       });
     },
+    preview: onelink.voices.preview,
     get(owner: string, id: string, generationEnabled = true) {
       return admit(() => get(owner, id, generationEnabled));
     },

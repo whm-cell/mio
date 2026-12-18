@@ -50,10 +50,26 @@ export class StoryboardEditor {
     this.store = store;
   }
 
-  private async checkDialogueVoices(ownerId: string, dialogues: ShotFields['dialogues']) {
-    const voices = new Set(
-      dialogues.flatMap(({ voiceRef }) => (voiceRef === undefined ? [] : [voiceRef])),
-    );
+  private async checkDialogueVoices(
+    ownerId: string,
+    dialogues: ShotFields['dialogues'],
+    previous: ShotFields['dialogues'] = [],
+  ) {
+    // Lines have no persistent ID. Match prior bindings once per speaker so a
+    // deletion or a text edit retains them, but a copy or reassignment is new.
+    const key = (line: ShotFields['dialogues'][number]) =>
+      JSON.stringify([line.subjectId ?? null, line.speaker, line.voiceRef]);
+    const retained = new Map<string, number>();
+    for (const line of previous)
+      if (line.voiceRef) retained.set(key(line), (retained.get(key(line)) ?? 0) + 1);
+    const voices = new Set<string>();
+    for (const line of dialogues) {
+      if (!line.voiceRef) continue;
+      const binding = key(line);
+      const remaining = retained.get(binding) ?? 0;
+      if (remaining) retained.set(binding, remaining - 1);
+      else voices.add(line.voiceRef);
+    }
     for (const voice of voices) await this.store.db.checkVoice(ownerId, voice);
   }
 
@@ -109,7 +125,7 @@ export class StoryboardEditor {
               }),
         });
         if (input.fields.dialogues !== undefined)
-          await this.checkDialogueVoices(ownerId, input.fields.dialogues);
+          await this.checkDialogueVoices(ownerId, input.fields.dialogues, shot.dialogues);
         const updated = { ...shot, ...fields };
         if (isDeepStrictEqual(updated, shot)) return { ...shot, setRevision: set.revision };
         const saved = await writeShotFields(client, ownerId, shot.projectId, [updated]);
@@ -144,6 +160,7 @@ export class StoryboardEditor {
       db.replay(client, ownerId, `shot-copy:${shotId}`, input.requestId, input, async () => {
         const { shot } = await this.store.loadShot(client, ownerId, shotId);
         checkRevision(shot.revision, input.baseRevision);
+        await this.checkDialogueVoices(ownerId, shot.dialogues);
         const positions = (
           await client.query<{ id: string; number: number }>(
             'SELECT id,shot_number AS number FROM mio_drama_shots WHERE set_id=$1 ORDER BY sort_order',

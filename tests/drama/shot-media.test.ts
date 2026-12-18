@@ -1534,6 +1534,30 @@ it('appends a frame and a queued trim accepted on the same revision across a dra
   );
 }, 30_000);
 
+it('allows editing retained unavailable dialogue voices but rejects copying a binding', async () => {
+  const { userId: owner } = f.other;
+  const p = await project(owner);
+  const voiceRef = randomUUID();
+  const retained = { speaker: '旁白', text: '已经天亮。', voiceRef };
+  const s = await storyboard(owner, p.id, [
+    fields(1, { dialogues: [retained, { speaker: '旁白', text: '天晴。' }] }),
+  ]);
+  const shot = s.shots[0]!;
+  const patch = (baseRevision: number, dialogues: ShotFields['dialogues']) =>
+    s.editor.patch(owner, shot.id, {
+      requestId: randomUUID(),
+      baseRevision,
+      fields: { dialogues },
+    });
+  const edited = await patch(shot.revision, [retained, { speaker: '旁白', text: '天晴了。' }]);
+  expect(edited.dialogues[0]?.voiceRef).toBe(voiceRef);
+  await expect(
+    patch(edited.revision, [retained, { ...retained, text: '另一句。' }]),
+  ).rejects.toMatchObject({ status: 404 });
+  const cleared = await patch(edited.revision, [{ speaker: '旁白', text: '已清除。' }]);
+  await expect(patch(cleared.revision, [retained])).rejects.toMatchObject({ status: 404 });
+});
+
 it('freezes TTS lines and both voices, preserves one native history per clip, and marks a deleted shot on late delivery', async () => {
   const { userId: owner } = f.other;
   const rawModel = 'drama-tts-fixture';
@@ -1552,6 +1576,18 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
   const roleVoice = voices.get('character-voice')!,
     narrator = voices.get('narrator-voice')!,
     explicit = voices.get('explicit-voice')!;
+  await f.pool.query(
+    `WITH catalog AS (
+       INSERT INTO mio_official_voices(upstream_id,name,published)
+       VALUES('narrator-voice','旁白',true) RETURNING id
+     ), approved AS (
+       INSERT INTO mio_official_voice_models(voice_id,catalog_model_key,evidence)
+       SELECT c.id,m.model_key,'fixture' FROM catalog c,mio_provider_catalog_models m
+       WHERE m.raw_model_id=$2 RETURNING voice_id
+     ) UPDATE mio_provider_voices SET official_voice_id=(SELECT voice_id FROM approved)
+       WHERE id=$1`,
+    [narrator, rawModel],
+  );
   const p = await project(owner, narrator);
   const subject = await character(owner, p.id, roleVoice);
   const s = await storyboard(owner, p.id, [
@@ -1577,6 +1613,20 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
   };
   const { jobs, deliver, submit } = audio;
   const job = await s.media.createAudios(owner, { episodeId: s.episode.id }, input, jobs);
+  // No sentence has reached the provider yet. A new batch must fail while every
+  // sentence of the accepted batch can still use its frozen voice and receipt.
+  await f.pool.query(
+    "UPDATE mio_official_voices SET published=false WHERE upstream_id='narrator-voice'",
+  );
+  await expect(
+    s.media.createAudios(
+      owner,
+      { episodeId: s.episode.id },
+      { ...input, requestId: randomUUID() },
+      jobs,
+    ),
+  ).rejects.toMatchObject({ code: 'SHOT_VOICE_MODEL_MISMATCH' });
+  expect(submit).not.toHaveBeenCalled();
   await f.dramaStore.subjects.patch(owner, subject.id, {
     baseRevision: subject.revision,
     voiceRef: null,
@@ -1704,6 +1754,9 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
         source_deleted: true,
       },
     ]);
+    await f.pool.query(
+      "UPDATE mio_official_voices SET published=true WHERE upstream_id='narrator-voice'",
+    );
     await f.dramaStore.projects.patch(owner, p.id, {
       baseRevision: cleared.revision,
       narratorVoiceRef: narrator,

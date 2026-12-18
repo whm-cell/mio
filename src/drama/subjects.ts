@@ -114,10 +114,11 @@ export class SubjectStore {
     ownerId: string,
     kind: SubjectRow['kind'],
     fields: Pick<SubjectPatch, 'voiceRef' | 'materialId'>,
+    original?: string | null,
   ) {
     if (kind !== 'character' && (fields.voiceRef != null || fields.materialId != null))
       throw new DramaError(HTTP_STATUS.CONFLICT, 'CHARACTER_BINDING_REQUIRED');
-    if (fields.voiceRef !== undefined && fields.voiceRef !== null)
+    if (fields.voiceRef !== undefined && fields.voiceRef !== null && fields.voiceRef !== original)
       await this.db.checkVoice(ownerId, fields.voiceRef);
     if (fields.materialId !== undefined && fields.materialId !== null)
       await this.checkMaterial(ownerId, fields.materialId);
@@ -143,7 +144,7 @@ export class SubjectStore {
     return this.db.write(ownerId, async (client) => {
       const row = await this.load(client, ownerId, id, true);
       checkRevision(row.revision, input.baseRevision);
-      await this.bindings(ownerId, row.kind, input);
+      await this.bindings(ownerId, row.kind, input, row.voiceRef);
       const fields = { ...row, ...input };
       return subjectView(
         (
@@ -190,6 +191,7 @@ export class SubjectStore {
       this.db.replay(client, ownerId, `subject-copy:${id}`, input.requestId, input, async () => {
         const row = await this.load(client, ownerId, id, true);
         checkRevision(row.revision, input.baseRevision);
+        if (row.voiceRef) await this.db.checkVoice(ownerId, row.voiceRef);
         if (!(await this.db.portraitBindingsCurrent(client, ownerId, [row])))
           throw new DramaError(HTTP_STATUS.CONFLICT, 'MATERIAL_NOT_ACTIVE');
         const target = createId();

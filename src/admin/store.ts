@@ -5,6 +5,18 @@ import { readMaterialAuthSettings, saveMaterialAuthSettings } from './material-a
 import type { MaterialAuthRuntime, validateMaterialAuthUpdate } from './material-auth-settings.ts';
 import { readDynamicScenes, saveDynamicScene } from './dynamic-models.ts';
 import type { DynamicSceneUpdateInput } from './dynamic-models.ts';
+import {
+  createVoice,
+  guardVoiceModelRemoval,
+  insertVoices,
+  readVoiceAudit,
+  readVoiceLibrary,
+  readVoicePreview,
+  replaceVoicePreview,
+  updateVoice,
+  voiceWriteLock,
+} from './voice-library-store.ts';
+import type { VoiceInput, VoicePatch, prepareVoicePreview } from './voice-library.ts';
 import { readStorageSettings, saveStorageSettings } from './storage-store.ts';
 import type { StorageSettings } from './storage.ts';
 import type { validateStorageSettingsUpdate } from './storage-store.ts';
@@ -1411,7 +1423,9 @@ export class AdminStore {
     },
   ): Promise<number> {
     return this.transaction(async (client) => {
+      await client.query(voiceWriteLock);
       const before = await lockCatalogModel(client, input.rawModelId);
+      await guardVoiceModelRemoval(client, actor, before.model_key);
       const deletedRoutes = await deleteProviderRoutes(client, input.rawModelId, {
         actorType: 'admin',
         actorId: actor.id,
@@ -1453,6 +1467,43 @@ export class AdminStore {
       );
       return deletedRoutes.length;
     });
+  }
+
+  readVoiceLibrary() {
+    return readVoiceLibrary(this.pool);
+  }
+
+  readVoiceAudit(id: string) {
+    return readVoiceAudit(this.pool, id);
+  }
+
+  readVoicePreview(id: string) {
+    return readVoicePreview(this.pool, id);
+  }
+
+  createVoice(actor: AdminAccountView, voice: VoiceInput) {
+    return this.transaction((client) => createVoice(client, actor, voice));
+  }
+
+  insertVoices(actor: AdminAccountView, voices: VoiceInput[]) {
+    return this.transaction((client) => insertVoices(client, actor, voices));
+  }
+
+  updateVoice(actor: AdminAccountView, id: string, patch: VoicePatch) {
+    return this.transaction((client) => updateVoice(client, actor, id, patch));
+  }
+
+  async assertVoiceExists(id: string) {
+    const result = await this.pool.query('SELECT 1 FROM mio_official_voices WHERE id=$1', [id]);
+    if (!result.rows.length) throw new AdminError(HTTP_STATUS.NOT_FOUND, 'VOICE_NOT_FOUND');
+  }
+
+  replaceVoicePreview(
+    actor: AdminAccountView,
+    id: string,
+    preview: Awaited<ReturnType<typeof prepareVoicePreview>>,
+  ) {
+    return this.transaction((client) => replaceVoicePreview(client, actor, id, preview));
   }
 
   async listTemplates(): Promise<AdminRouteTemplateView[]> {

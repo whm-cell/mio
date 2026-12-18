@@ -201,9 +201,14 @@ export function createProviderBridge(
       modelRef.startsWith(CUSTOM_MODEL_PREFIX)
         ? snapshotCustomAudio(custom, actor.userId, modelRef, operation)
         : onelink.snapshotAudio(actor, modelRef, operation),
-    async resolveAudioVoice(owner: string, voiceRef: string, admission: AudioAdmission) {
+    async resolveAudioVoice(
+      owner: string,
+      voiceRef: string,
+      admission: AudioAdmission,
+      use?: 'admitted-shot',
+    ) {
       if (admission.providerKind !== 'custom')
-        return onelink.resolveAudioVoice(owner, voiceRef, admission);
+        return onelink.resolveAudioVoice(owner, voiceRef, admission, use);
       if (admission.operation !== 'tts' || !isUuidV4(voiceRef))
         throw new VoiceError(HTTP_STATUS.NOT_FOUND, 'VOICE_NOT_FOUND');
       const row = await custom.voices.owned(owner, voiceRef, admission.providerConfigId);

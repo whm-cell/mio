@@ -6,7 +6,7 @@
 
 管理员身份独立于普通用户会话，仅由 HttpOnly Cookie `mio.admin_session`（`SameSite=Lax; Path=/api/v1/admin`，HTTPS Origin 下附加 `Secure`）提供；普通用户登录 Cookie 与 Foundation 服务 Bearer 均不能替代管理员会话。
 
-所有 `POST`、`PUT`、`PATCH`、`DELETE` 请求必须携带允许列表内的精确 `Origin`（合并 `MIO_AUTH_ALLOWED_ORIGINS`、`MIO_AUTH_BASE_URL` 与可选 `MIO_ADMIN_ALLOWED_ORIGINS`）；携带正文的接口要求 `application/json`，常规接口上限 16384 字节，计算 Worker 动态调限写入上限 4096 字节，路由与模板写入上限 65536 字节，批量模型导入上限 262144 字节，读取期限均为 10 秒。`GET` 提供 `Origin` 时也须匹配。`OPTIONS` 预检无需登录但须匹配允许的 `Origin`。携带正文的受保护入口在读取正文前完成单次管理员会话鉴权。
+所有 `POST`、`PUT`、`PATCH`、`DELETE` 请求必须携带允许列表内的精确 `Origin`（合并 `MIO_AUTH_ALLOWED_ORIGINS`、`MIO_AUTH_BASE_URL` 与可选 `MIO_ADMIN_ALLOWED_ORIGINS`）；携带正文的接口要求 `application/json`，常规接口上限 16384 字节，计算 Worker 动态调限写入上限 4096 字节，路由与模板写入上限 65536 字节，批量模型导入上限 262144 字节，官方音色批量导入上限 1048576 字节，试听上传正文上限 6991532 字节，读取期限均为 10 秒。`GET` 提供 `Origin` 时也须匹配。`OPTIONS` 预检无需登录但须匹配允许的 `Origin`。携带正文的受保护入口在读取正文前完成单次管理员会话鉴权。
 
 计算 Worker 观测与调限接口（`/api/v1/admin/compute/*`）均为纯 JSON 管理接口，由独立管理前端 `mio-admin-web`（「计算 Worker」一级菜单）消费，本后端不托管任何静态前端页。只要配置 `MIO_COMPUTE_WORKER_INSTANCE_IDS`，A 即持续消费并落盘 Worker 遥测以防队列积压；启用 `MIO_ADMIN_ENABLED=true` 后经同一 `/api/v1/admin` 前缀开放查询与动态调限。启用管理后台但未配置计算 Worker 实例时，`/api/v1/admin/compute/*` 的 `OPTIONS` 仍返回合法 CORS 预检，其余请求先完成管理员会话鉴权（未登录严格返回 401 `ADMIN_UNAUTHORIZED`，不泄露配置状态），鉴权通过后返回 503 `COMPUTE_OPS_UNAVAILABLE`。Worker 观测跟踪最近一次观测和 A 接收时间，按 5 秒采样与轮询，超过 15 秒为过期，超过 60 秒为离线；`PUT /api/v1/admin/compute/workers/{id}/limits` 的审计操作人 `requestedBy` 记录当前管理员用户名 `admin.username`。
 
@@ -263,6 +263,119 @@
 
 副作用：从 `mio_admin_ignored_models` 移除指定型号，使其在候选列表恢复为待导入状态，并登记 `onelink.candidates.unignore` 审计日志。
 
+## GET /api/v1/admin/voice-library
+
+身份：当前登录管理员。下列官方音色接口均要求独立管理员会话，写入须携带精确匹配的 `Origin`。普通用户 Cookie 和服务令牌均无管理权限。
+
+输入：无查询参数。仅管理通过 OneLink 使用的 MiniMax 官方系统音色。列表返回完整目录，前端可按上游 ID、名称、型号与上架状态筛选。
+
+成功：200 `{items: Voice[], models: {modelId,catalogModelKey,name,enabled}[]}`。音色按更新时间、ID 降序返回。型号按精确 `modelId` 升序排列。`catalogModelKey` 为当前平台目录条目的 UUID，删除后以相同型号名重建会分配新 UUID。型号来自 OneLink 的 MiniMax `audio.tts` 路由，平台对用户可见且路由启用、可解析时 `enabled=true`。路由删除后，仍有适配的型号保留为不可新增的选项。
+
+每个 `Voice` 包含以下字段。
+
+| 字段                                                          | 内容                                                                                                          |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `id`、`upstreamId`、`name`                                    | 平台官方音色 UUID、区分大小写的上游音色 ID、展示名                                                            |
+| `language`、`accent`、`gender`、`age`、`style`、`description` | 字符串或 `null`                                                                                               |
+| `tags`                                                        | 字符串数组                                                                                                    |
+| `models`                                                      | `{modelId,catalogModelKey,evidence}[]`，每项记录精确平台型号 `raw_model_id`、平台目录 UUID 和此组合的核验依据 |
+| `published`、`hasPreview`、`hasSample`                        | 是否上架、是否有试听、是否有授权的生成短样本                                                                  |
+| `updatedAt`                                                   | ISO 8601 UTC 更新时间                                                                                         |
+| `linkedCount`、`unlinkedCount`、`unlinkedReasons`             | 已关联数、未关联数、未关联原因汇总 `{reason,count}[]`。原因包括未发布、停用或已删除、身份冲突与原型号尚未核清 |
+
+仅统计 OneLink 配置中上游 ID 相同且 `source=system` 的账号引用。已关联数表示引用归属，当前能否使用仍需按[用户端音色契约](audio.md)判断。列表不返回个人账号、收藏、备注、历史资产、音频或凭据。
+
+错误：本组接口均拒绝查询参数，返回 400 `QUERY_INVALID`。下文 `{id}` 均使用返回的官方音色 UUID，目标不存在返回 404 `VOICE_NOT_FOUND`。其他错误沿用共同约定。
+
+副作用：只读。目录查询、录入、发布和撤回均不调用供应商同步、合成或试音。
+
+## POST /api/v1/admin/voice-library
+
+身份：当前登录管理员。
+
+输入：JSON `{upstreamId,name,language?,accent?,gender?,age?,style?,description?,tags?}`。上游 ID 和名称必填。上游 ID 最多 256 个 UTF-8 字节，名称最多 100 个字符。语言、口音、性别、年龄、风格各最多 100 个字符，描述最多 2000 个字符。这六个选填文本字段均可为 `null`。标签为最多 50 项的字符串数组，每项最多 100 个字符。文本禁止控制字符，去除首尾空白后须非空，按 Unicode 码点计数。拒绝额外字段。
+
+成功：201 [Voice](#get-apiv1adminvoice-library)。初始未上架，无型号、试听或短样本。
+
+错误：输入非法返回 400 `ADMIN_INPUT_INVALID`，上游 ID 重复返回 409 `VOICE_ALREADY_EXISTS`。
+
+副作用：在管理与供应商共用的数据库事务内新增音色和 `voice.create` 审计。每个上游 ID 只建一条。所有音色写入都在同一事务中记录操作人和前后状态，审计写入失败则回滚并返回 503 `ADMIN_UNAVAILABLE`。
+
+## POST /api/v1/admin/voice-library/import
+
+身份：当前登录管理员。
+
+输入：仅接受 UTF-8 JSON 对象 `{items:[...]}`，1 至 1000 项，正文总计最多 1 MiB。每项与[手工录入](#post-apiv1adminvoice-library)字段相同。
+
+```json
+{
+  "items": [
+    {
+      "upstreamId": "example-news-01",
+      "name": "新闻女声",
+      "language": "普通话",
+      "tags": ["新闻"]
+    }
+  ]
+}
+```
+
+成功：200 `{items:[{index,status,reason?}]}`。按原顺序逐项返回，`index` 从 0 开始。`created` 为新增，`duplicate` 为库内或本批之前有效行已存在，`failed` 为行格式非法。后两类均有原因。坏行不占用 ID，重复行不覆盖已有资料。
+
+错误：外层结构、项目数非法返回 400 `ADMIN_INPUT_INVALID`，正文超限返回 413 `BODY_TOO_LARGE`。存储或审计失败时整批回滚，返回 503 `ADMIN_UNAVAILABLE`。
+
+副作用：仅为新增的未上架音色逐条写入 `voice.create`，不自动建立用户引用或授予型号资格。
+
+## PATCH /api/v1/admin/voice-library/{id}
+
+身份：当前登录管理员。
+
+输入：JSON 至少提交一个字段。允许[录入字段](#post-apiv1adminvoice-library)中除 `upstreamId` 外的字段，以及 `models`、布尔值 `published`。省略字段保持不变。`null` 清空选填文本，`[]` 清空标签或适配。变更上游 ID 需另建音色。
+
+`models` 是完整的适配列表 `{modelId,catalogModelKey,evidence}[]`，同一型号不可重复。每项都须原样提交核验时选定的 `modelId` 和 `catalogModelKey`。旧页面提交前不可按同名型号替换 UUID。每项核验依据须为 1 至 1000 个字符的非空文本。型号验证通过不能代替具体音色与型号组合的核验。不可新增已隐藏或停用的型号，已有适配可保留。上架必须至少保留一个已核验适配，可无试听。
+
+成功：200 更新后的 [Voice](#get-apiv1adminvoice-library)。
+
+错误：输入非法、缺少目录 UUID 或 UUID 格式错误返回 400 `ADMIN_INPUT_INVALID`。型号不存在、不适用于 MiniMax TTS、不可新增或 UUID 与当前型号不匹配时返回 409 `VOICE_MODEL_UNAVAILABLE`。同名重建后需刷新目录并重新核验，旧页面整次修改不生效。已上架且无适配时返回 409 `VOICE_MODEL_REQUIRED`，需先下架或补充其他适配。
+
+副作用：事务内锁定平台型号并核对其目录 UUID，再更新官方资料、适配和发布状态。上架或更新已上架音色的适配时按本人 OneLink 配置关联可核实引用。保留引用 ID、收藏、已有资产和历史绑定。下架保留关联，禁止通过原登记资格恢复使用。发布状态变化写 `voice.publish` 或 `voice.unpublish`，其他修改写 `voice.update`。同值提交或仅调整适配顺序不重复写入。
+
+## POST /api/v1/admin/voice-library/{id}/preview
+
+身份：当前登录管理员。
+
+输入：仅接受 JSON `{mp3Base64,playbackAuthorized:true,generationAuthorized:boolean}`。必须明确两项授权。上传标准 Base64 文本，不含数据 URL 前缀或空白。解码后的 MP3 最多 5 MiB、最长 300 秒，含 Base64 的请求体上限 6991532 字节。
+
+成功：200 更新后的 [Voice](#get-apiv1adminvoice-library)。仅获播放授权或音频不足 2 秒时只保留试听。获准生成且时长足够时保存匹配的 2 至 5 秒短样本。
+
+错误：字段、授权或编码不符返回 400 `ADMIN_INPUT_INVALID`，文件非法返回 400 `VOICE_PREVIEW_AUDIO_INVALID`，超限返回 413 `BODY_TOO_LARGE`。处理服务未装配返回 503 `ADMIN_UNAVAILABLE`，存储或处理失败返回 503 `AUDIO_STORAGE_UNAVAILABLE`、`AUDIO_PROCESSING_UNAVAILABLE` 或 `AUDIO_INPUT_CHANGED`。失败保留原版本。
+
+副作用：通过现有私有对象存储和计算服务校验音频、按授权准备样本。处理成功后在事务内替换试听、样本和版本并写 `voice.preview`。仅获播放授权时清空旧生成样本。审计记录版本、授权和可用状态，不含音频。替换不删除在途任务持有的个人资产。
+
+## GET /api/v1/admin/voice-library/{id}/preview
+
+身份：当前登录管理员。
+
+输入：无查询参数，无正文。
+
+成功：200 `audio/mpeg` 原始 MP3，带 `Cache-Control: no-store`。
+
+错误：目标存在但尚无试听返回 404 `VOICE_PREVIEW_NOT_FOUND`。其余同[列表接口](#get-apiv1adminvoice-library)。
+
+副作用：只读，不返回对象存储地址。
+
+## GET /api/v1/admin/voice-library/{id}/audit
+
+身份：当前登录管理员。
+
+输入：无查询参数，无正文。
+
+成功：200 `{items:[{actorName,action,createdAt,before,after}]}`。按时间倒序返回当前音色的五类变更记录，含管理员用户名、动作、UTC 时间和前后状态。新增前态为 `null`。资料变更包含官方字段、型号与发布状态。平台型号删除引起的适配变更仅记录 `models`。试听变更记录 `previewVersion`、`hasPreview`、`hasSample`，后态另含 `playbackAuthorized` 与 `generationAuthorized`。
+
+错误：同[列表接口](#get-apiv1adminvoice-library)。
+
+副作用：只读。仅按音色 ID 和音色动作读取 `mio_admin_audit_logs`，不返回同目标字符串下的其他业务日志。
+
 ## GET /api/v1/admin/dynamic-models
 
 身份：当前登录管理员。
@@ -479,9 +592,9 @@
 
 成功：200 `{ok:true,rawModelId,deletedRoutesCount}`。
 
-错误：目标不存在返回 404 `MODEL_NOT_FOUND`；删除平台默认引用的型号返回 409 `PLATFORM_DEFAULT_IN_USE`；删除仍被垂直业务动态模型绑定的型号返回 409 `SCENE_BINDING_IN_USE`；其余见共同约定。
+错误：目标不存在返回 404 `MODEL_NOT_FOUND`；删除平台默认引用的型号返回 409 `PLATFORM_DEFAULT_IN_USE`；删除仍被垂直业务动态模型绑定的型号返回 409 `SCENE_BINDING_IN_USE`。若删除会使已上架官方音色失去最后一个适配，返回 409 `VOICE_MODEL_REQUIRED`，请先下架该音色或增加其他适配。其余见共同约定。
 
-副作用：级联删除该模型关联的平台路由（追加 `action='delete'` 修订快照），从 `mio_provider_catalog_models` 移除该模型，用户目录立即移除该型号并阻止新调用，可选写入 `mio_admin_ignored_models` 防止后续预览默认勾选，并记录删除审计。
+副作用：级联删除该模型关联的平台路由（追加 `action='delete'` 修订快照），从 `mio_provider_catalog_models` 移除该模型，用户目录立即移除该型号并阻止新调用，可选写入 `mio_admin_ignored_models` 防止后续预览默认勾选，并记录删除审计。关联的官方音色适配随目录主键删除，按受影响音色记录 `voice.update`。同名重建的型号使用新主键，原核验依据不自动恢复。
 
 ## POST /api/v1/admin/routes/preview
 

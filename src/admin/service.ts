@@ -7,6 +7,8 @@ import { createDramaSettingsSnapshot, validateDramaSettingsUpdate } from './dram
 import { validateMaterialAuthUpdate } from './material-auth-settings.ts';
 import type { MaterialAuthRuntime } from './material-auth-settings.ts';
 import { validateDynamicSceneUpdate } from './dynamic-models.ts';
+import { importVoices, parseVoice, parseVoicePatch, prepareVoicePreview } from './voice-library.ts';
+import type { PreparePreview } from './voice-library.ts';
 import {
   createSiteDisplayHandler,
   createSiteDisplaySnapshot,
@@ -513,6 +515,7 @@ export function createAdminService(
   oneLinkSso?: AdminOneLinkSsoRuntimeOptions,
   customProviderPolicy?: CustomProviderPolicyPort,
   materialAuth: MaterialAuthRuntime = { available: false, environmentOrigin: null },
+  preparePreview?: PreparePreview,
 ) {
   const creationRetention = createCreationRetentionSnapshot(store);
   const storagePolicy = createStoragePolicySnapshot(store);
@@ -1060,6 +1063,48 @@ export function createAdminService(
         rawModelId: input.rawModelId,
         deletedRoutesCount,
       };
+    },
+
+    readVoiceLibrary() {
+      assertOpen();
+      return store.readVoiceLibrary();
+    },
+
+    readVoiceAudit(id: string) {
+      assertOpen();
+      return store.readVoiceAudit(id);
+    },
+
+    readVoicePreview(id: string) {
+      assertOpen();
+      return store.readVoicePreview(id);
+    },
+
+    createVoice(principal: AdminPrincipal, input: Record<string, unknown>) {
+      assertOpen();
+      return store.createVoice(principal.admin, parseVoice(input));
+    },
+
+    importVoices(principal: AdminPrincipal, input: Record<string, unknown>) {
+      assertOpen();
+      return importVoices(input.items, (voices) => store.insertVoices(principal.admin, voices));
+    },
+
+    updateVoice(principal: AdminPrincipal, id: string, input: Record<string, unknown>) {
+      assertOpen();
+      return store.updateVoice(principal.admin, id, parseVoicePatch(input));
+    },
+
+    async replaceVoicePreview(
+      principal: AdminPrincipal,
+      id: string,
+      input: Record<string, unknown>,
+    ) {
+      assertOpen();
+      // Never send a missing voice for conversion or hold a transaction during audio processing.
+      await store.assertVoiceExists(id);
+      const preview = await prepareVoicePreview(input, preparePreview);
+      return store.replaceVoicePreview(principal.admin, id, preview);
     },
 
     async listModels(filters: {

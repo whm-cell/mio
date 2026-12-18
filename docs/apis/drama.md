@@ -944,7 +944,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 错误：400 BODY_INVALID/SHOT_REFERENCE_INVALID、404 SHOT_NOT_FOUND/SUBJECT_NOT_FOUND/ASSET_NOT_FOUND/VOICE_NOT_FOUND、409 REVISION_CONFLICT/STORYBOARD_NOT_CURRENT/SHOT_NUMBER_CONFLICT/VOICE_UNAVAILABLE。
 
-副作用：新请求先校验镜头版本、主体引用和本次提交的对白音色。内容未变时只登记请求回执，重放仍返回原结果。内容有变时在同一事务更新字段、主体引用和相关草稿槽持有，镜头与当前分镜的 revision 各加 1。候选和历史保留。
+副作用：新请求先校验镜头版本、主体引用和新增的对白音色。已保存的同一说话人、主体和音色绑定可按原数量保留，即使音色已下架也可改文字、删句或清除。项目旁白与角色默认音色原样保留时同理。复制项目、角色、镜头或新指定音色均须重新校验。内容未变时只登记请求回执，重放仍返回原结果。内容有变时在同一事务更新字段、主体引用和相关草稿槽持有，镜头与当前分镜的 revision 各加 1。候选和历史保留。
 
 ## DELETE /api/v1/drama-shots/{shotId}
 
@@ -1155,7 +1155,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 错误：404 EPISODE_NOT_FOUND、409 REVISION_CONFLICT、409 SHOT_VOICE_REQUIRED、409 SHOT_VOICE_MODEL_MISMATCH、503 AUDIO_UNAVAILABLE。音色错误提示和其他音频服务错误同单镜配音。
 
-副作用：整集共用一个 `modelRef`。按镜头顺序冻结本批次全部对白及音色，跨镜去重核验。任一镜头的音色错配则整集拒绝，不创建任务或提交生成。受理后复用单镜执行、逐句回执和同源历史。
+副作用：整集共用一个 `modelRef`。按镜头顺序冻结本批次全部对白及音色，跨镜去重核验。任一镜头的音色错配则整集拒绝，不创建任务或提交生成。受理后复用单镜执行、逐句回执和同源历史。单镜和整集以漫剧任务受理为界。此后下架不阻断已冻结但尚未提交的后续句，账号权限、凭据、模型及取消规则仍生效。结果未知先查原请求回执，重新发起按当前资格校验。
 
 ## DELETE /api/v1/drama-shots/{shotId}/audios/{clipId}
 
@@ -1224,6 +1224,8 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 错误：400 BODY_INVALID/VIDEO_MODE_UNSUPPORTED/VIDEO_INPUT_INVALID、404 SHOT_NOT_FOUND/MATERIAL_NOT_FOUND、409 REVISION_CONFLICT/SHOT_VIDEO_FRAME_REQUIRED/SHOT_VIDEO_REFERENCES_REQUIRED/VIDEO_CAPABILITIES_STALE/MATERIAL_NOT_ACTIVE。认证核验暂不可用时返回对应上游错误，503 VIDEO_UNAVAILABLE 表示视频服务未挂载。
 
 副作用：首帧、尾帧、首尾帧模式冻结相应草稿槽。全能多参在支持认证素材的所选路由验证本地 materialId 和上游状态，受理时保护在途素材。私有入模提示以中文自然句和「台词与旁白」「配音要求」拼接。全能多参且路由支持参考音频时，使用与当前台词和音色匹配的音频片段，按实际提交的音频引用顺序编号，相同资产复用编号。无匹配引用、语速或情感时分别省略该项。接口及原生历史保留用户可见显示词和已登记业务 ID。历史由原生视频生产者登记。原生任务部分成功后显式恢复时，按原始索引只追加新登记的输出，已删除的候选不会恢复。受理后修改镜头或并发新增候选不影响追加。仅项目归档、镜头删除或原分镜集不再是当前版本时发生版本冲突（`conflicted / REVISION_CONFLICT`）。已删除镜头的迟到历史标为 sourceDeleted。
+
+下架或解除原生成型号适配后，匹配镜头、句序、原文、当前实际音色引用及语速且资产可用的历史片段仍可供视频和剪映导出复用。下架或失去本人适配资格的音色不再提供新短样本引用。新任务按实际选用的样本复核权限、版本及持有，预检期间失效则返回 409 `REVISION_CONFLICT` 并要求重新发起。
 
 全能多参先按用户选取顺序接入手工素材，再补同镜匹配音色、文本及语速的逐句配音。漏句可复用已接入的同音色配音，或使用本人活跃音色已就绪且由该音色持有的短样本。复用与短样本标为「参考音频N音色」，台词沿本镜对白。每个资产只提交一次。手工音频占用音频和素材名额。Seedance 2.0 和 2.5 的自动参考均接收实测 2–15 秒的 MP3 或 WAV，音频数、总素材数和视觉要求取自路由。Seedance 2.0 的自动配音与短样本合计至多 15 秒。当前 Seedance 2.5 路由允许 10 条音频、16 条素材。开启声音且仍有自动音频容量时，若本人活跃音色缺少合规样本，单镜返回 409 `SHOT_VIDEO_VOICE_SAMPLE_REQUIRED`，整集只标记该镜头失败。关闭声音时跳过自动音频查找和台词提示。其他模式沿自身能力。
 

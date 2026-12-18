@@ -1,3 +1,4 @@
+import { linkOfficialVoices } from '../audio/voices/official.ts';
 import { readMaterialAuthSettings } from '../admin/material-auth-settings.ts';
 import { AudioError } from '../audio/contracts.ts';
 import { createAudioStore } from '../audio/jobs/store.ts';
@@ -675,6 +676,8 @@ export class ProviderStore {
     models: DiscoveredModel[],
   ): Promise<void> {
     await this.transaction(async (client) => {
+      if (discovery.status === 'connected')
+        await client.query('LOCK TABLE mio_official_voices IN SHARE MODE');
       const row = await this.locked(client, owner);
       if (row.id !== start.id || row.credential_version !== start.credential_version)
         throw new ProviderError(HTTP_STATUS.CONFLICT, 'PROVIDER_CREDENTIAL_CHANGED');
@@ -717,6 +720,7 @@ export class ProviderStore {
           "UPDATE mio_provider_model_verifications SET verification_status='unverified' WHERE provider_id=$1 AND operation LIKE 'audio.%'",
           [row.id],
         );
+        await linkOfficialVoices(client, { providerId: row.id });
       } else if (discovery.error === 'UPSTREAM_AUTH_REJECTED') {
         await client.query(
           "UPDATE mio_provider_configs SET credential_auth_state='rejected' WHERE id=$1",
@@ -777,13 +781,24 @@ export class ProviderStore {
       if (input.modelRef !== modelReference(model.model_key))
         throw new VoiceError(HTTP_STATUS.BAD_REQUEST, 'VOICE_REGISTRATION_INVALID');
       const existing = (
-        await client.query<{ id: string; registration_model_key: string | null }>(
-          `SELECT id,registration_model_key FROM mio_provider_voices
+        await client.query<{
+          id: string;
+          registration_model_key: string | null;
+          official_voice_id: string | null;
+        }>(
+          `SELECT id,registration_model_key,official_voice_id FROM mio_provider_voices
          WHERE provider_id=$1 AND source='system' AND upstream_id=$2`,
           [state.id, input.upstreamId],
         )
       ).rows[0];
-      if (existing?.registration_model_key && existing.registration_model_key !== model.model_key)
+      const managed = await client.query('SELECT 1 FROM mio_official_voices WHERE upstream_id=$1', [
+        input.upstreamId,
+      ]);
+      if (
+        managed.rowCount ||
+        existing?.official_voice_id ||
+        (existing?.registration_model_key && existing.registration_model_key !== model.model_key)
+      )
         throw new VoiceError(HTTP_STATUS.CONFLICT, 'VOICE_REGISTRATION_MODEL_CONFLICT');
       const result = {
         modelRef: input.modelRef,
@@ -812,6 +827,7 @@ export class ProviderStore {
     };
     return apply
       ? this.transaction(async (client) => {
+          await client.query('LOCK TABLE mio_official_voices IN SHARE MODE');
           await client.query('SELECT id FROM mio_provider_configs WHERE owner_id=$1 FOR UPDATE', [
             input.ownerId,
           ]);

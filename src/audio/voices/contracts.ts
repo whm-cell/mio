@@ -8,7 +8,18 @@ export interface CatalogVoice {
   name: string;
   descriptions: string[];
 }
+export interface VoiceFilterOptions {
+  languages: string[];
+  accents: string[];
+  genders: string[];
+  ages: string[];
+}
 export interface VoiceFilters {
+  modelKey?: string;
+  language?: string;
+  accent?: string;
+  gender?: string;
+  age?: string;
   search: string;
   source: VoiceSource | null;
   favorite: boolean | null;
@@ -29,6 +40,14 @@ export interface VoiceRow {
   error_message?: string | null;
   preview_asset_id?: string | null;
   registration_model_key?: string | null;
+  official_voice_id?: string | null;
+  model_keys?: string[] | null;
+  has_preview?: boolean;
+  language?: string | null;
+  accent?: string | null;
+  gender?: string | null;
+  age?: string | null;
+  style?: string | null;
   generation_available?: boolean;
   available: boolean;
   created_at: string;

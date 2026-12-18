@@ -863,6 +863,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               },
               { read: readCustomProviderPolicy, write: writeCustomProviderPolicy },
               { available: Boolean(materialConfig), environmentOrigin },
+              audio?.preparePreview,
             ));
         ctx.effect(
           () => () =>
@@ -1366,7 +1367,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           ...(admin ? { subjectImageConcurrency: admin.getSubjectImageConcurrency } : {}),
           audio: () => audio,
           speechRecords: () => onelinkProviders?.audioStore.speechRecords,
-          voiceReferenceAssets: () => onelinkProviders?.audioStore.voiceReferenceAssets,
+          voiceReferenceAssets: () =>
+            audio?.voiceReferenceAssets ?? onelinkProviders?.audioStore.voiceReferenceAssets,
           videos: () =>
             videoGenerations && providers && generationConfig?.videoEnabled && computeConfig
               ? videoGenerations

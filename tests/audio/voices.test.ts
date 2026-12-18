@@ -1,3 +1,4 @@
+import { linkOfficialVoices } from '../../src/audio/voices/official.ts';
 import { spawnSync } from 'node:child_process';
 import { makeAudioRouteFixture } from '../providers/fixtures/onelink-audio-route.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -675,4 +676,164 @@ it('reports only current, exact operation verification and requires current disc
   await expect(f.service.snapshotAudio(f.actor, f.modelRef, 'tts')).rejects.toThrow(
     'MODEL_REMOVED',
   );
+});
+
+async function publishVoice(upstreamId: string, modelIds: string[], name = '新闻女声') {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const {
+      rows: [row],
+    } = await client.query<{ id: string }>(
+      `INSERT INTO mio_official_voices (upstream_id,name,published,language,accent,gender,age)
+      VALUES ($1,$2,true,'中文','普通话','女','青年') ON CONFLICT(upstream_id) DO UPDATE SET published=true,name=$2 RETURNING id`,
+      [upstreamId, name],
+    );
+    await client.query('DELETE FROM mio_official_voice_models WHERE voice_id=$1', [row!.id]);
+    await client.query(
+      `INSERT INTO mio_official_voice_models(voice_id,catalog_model_key,evidence)
+       SELECT $1,model_key,'isolated proof' FROM mio_provider_catalog_models WHERE raw_model_id=ANY($2::text[])`,
+      [row!.id, modelIds],
+    );
+    await linkOfficialVoices(client, { voiceId: row!.id });
+    await client.query('COMMIT');
+    return row!.id;
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+it('preserves unbound legacy use until all prior models are covered and keeps stable per-owner refs on rediscovery', async () => {
+  const f = await fixture();
+  const a = f.route.rawModelId,
+    b = randomUUID(),
+    c = randomUUID();
+  await f.store.importRoutes([makeAudioRouteFixture(b), makeAudioRouteFixture(c)]);
+  f.setModels([a, b]);
+  await f.service.discover(f.actor);
+  const before = (await f.list('search=voice-a')).items[0]!;
+  await f.service.voices.favorite(f.actor.userId, before.voiceRef, true);
+  await publishVoice('voice-a', [a]);
+  f.setModels([a]);
+  await f.service.discover(f.actor);
+  f.setModels([a, b]);
+  await f.service.discover(f.actor);
+  const voice = () => f.service.voices.get(f.actor.userId, before.voiceRef);
+  expect(await voice()).toMatchObject({
+    favorite: true,
+    name: 'voice-a',
+    generationAvailable: true,
+  });
+  const id = await publishVoice('voice-a', [a, b]);
+  const managed = await voice();
+  expect(managed).toMatchObject({ name: '新闻女声', favorite: true, voiceRef: before.voiceRef });
+  expect(managed.modelRefs).toHaveLength(2);
+  await pool.query(
+    'UPDATE mio_official_voices SET preview_data=$1,preview_version=gen_random_uuid() WHERE id=$2',
+    [Buffer.from('audio'), id],
+  );
+  expect(await f.service.voices.preview(f.actor.userId, before.voiceRef)).toEqual(
+    Buffer.from('audio'),
+  );
+  const other = await fixture();
+  await other.seed([]);
+  other.setModels([b]);
+  await other.service.discover(other.actor);
+  const second = (await other.list()).items[0]!;
+  expect(second).toMatchObject({ name: '新闻女声', favorite: false });
+  expect(second.voiceRef).not.toBe(before.voiceRef);
+  expect(second.modelRefs).toHaveLength(1);
+  await expect(other.service.voices.preview(other.actor.userId, before.voiceRef)).rejects.toThrow(
+    'VOICE_NOT_FOUND',
+  );
+  expect(managed.modelRefs).not.toContain(second.modelRefs![0]);
+  await expect(other.service.voices.get(other.actor.userId, before.voiceRef)).rejects.toThrow(
+    'VOICE_NOT_FOUND',
+  );
+  f.setModels([a, b, c]);
+  await f.service.discover(f.actor);
+  const models = await f.service.listAudioModels(f.actor, 'tts');
+  const getRef = (modelId: string) => models.find((m) => m.modelId === modelId)!.modelRef;
+  for (const raw of [a, b, c]) {
+    const admission = await f.service.snapshotAudio(f.actor, getRef(raw), 'tts');
+    const resolve = f.service.resolveAudioVoice(f.actor.userId, before.voiceRef, admission);
+    if (raw === c) await expect(resolve).rejects.toThrow('VOICE_NOT_FOUND');
+    else await expect(resolve).resolves.toMatchObject({ name: '新闻女声' });
+    const page = await f.list(
+      'language=中文&accent=普通话&gender=女&age=青年&modelRef=' + getRef(raw),
+    );
+    expect(page.total).toBe(raw === c ? 0 : 1);
+  }
+  await publishVoice('voice-a', [b], '更名');
+  expect(await voice()).toMatchObject({ name: '更名', modelRefs: [getRef(b)] });
+  const admitted = await f.service.snapshotAudio(f.actor, getRef(b), 'tts');
+  await pool.query('UPDATE mio_official_voices SET published=false WHERE id=$1', [id]);
+  expect(await voice()).toMatchObject({
+    generationAvailable: false,
+    available: false,
+    modelRefs: [],
+  });
+  expect((await f.list('favorite=true')).items).toEqual([]);
+  await expect(f.service.voices.preview(f.actor.userId, before.voiceRef)).rejects.toThrow(
+    'VOICE_NOT_FOUND',
+  );
+  const later = await fixture();
+  await later.seed([]);
+  later.setModels([b]);
+  await later.service.discover(later.actor);
+  const lateModel = (await later.service.listAudioModels(later.actor, 'tts'))[0]!;
+  await expect(
+    later.store.registerSystemVoice(
+      {
+        ownerId: later.actor.userId,
+        modelRef: lateModel.modelRef,
+        upstreamId: 'voice-a',
+        name: 'stale import',
+        evidence: 'stale registration',
+      },
+      true,
+    ),
+  ).rejects.toThrow('VOICE_REGISTRATION_MODEL_CONFLICT');
+  expect((await later.list()).total).toBe(0);
+  await expect(
+    f.service.resolveAudioVoice(f.actor.userId, before.voiceRef, admitted),
+  ).rejects.toThrow('VOICE_NOT_FOUND');
+  await expect(
+    f.service.resolveAudioVoice(f.actor.userId, before.voiceRef, admitted, 'admitted-shot'),
+  ).resolves.toMatchObject({ upstream_id: 'voice-a' });
+  await publishVoice('voice-a', [b]);
+  expect(await voice()).toMatchObject({
+    favorite: true,
+    voiceRef: before.voiceRef,
+    generationAvailable: true,
+  });
+});
+
+it('applies facets before pagination, protects disabled rows and never adopts a private voice with the same ID', async () => {
+  const f = await fixture(),
+    model = f.route.rawModelId;
+  await f.seed([
+    { source: 'system', upstreamId: 'disabled' },
+    { source: 'voice_cloning', upstreamId: 'private' },
+  ]);
+  await pool.query(
+    "UPDATE mio_provider_voices SET present=false WHERE provider_id=$1 AND upstream_id='disabled'",
+    [f.providerId],
+  );
+  for (const id of ['disabled', 'private', 'new']) await publishVoice(id, [model]);
+  const page = await f.list('source=system&language=中文&limit=1');
+  expect(page).toMatchObject({
+    filterOptions: { languages: ['中文'], accents: ['普通话'], ages: ['青年'], genders: ['女'] },
+    total: 2,
+  });
+  const next = await f.list('source=system&language=中文&limit=1&cursor=' + page.nextCursor);
+  expect(next.total).toBe(2);
+  expect(next.items[0]!.voiceRef).not.toBe(page.items[0]!.voiceRef);
+  expect(next.nextCursor).toBeNull();
+  expect((await f.list('source=voice_cloning')).items[0]).toMatchObject({ name: 'private' });
+  expect((await f.list('source=system&age=老年')).total).toBe(0);
+  await expect(f.list('language=中文&language=英文')).rejects.toThrow('QUERY_INVALID');
 });

@@ -2,6 +2,26 @@ const currentVideoReferenceConstraint = `CHECK ((((video_reference_asset_id IS N
 
 /** Owned by the provider pool/migration: upstream voice identities are account resources. */
 export const voiceSchemaSQL = `
+CREATE TABLE IF NOT EXISTS mio_official_voices (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  upstream_id text COLLATE "C" NOT NULL UNIQUE CHECK(octet_length(upstream_id) BETWEEN 1 AND 256 AND upstream_id !~ '[[:cntrl:]]'),
+  name text NOT NULL CHECK(char_length(name) BETWEEN 1 AND 100),
+  language text, accent text, gender text, age text, style text, description text,
+  tags jsonb NOT NULL DEFAULT '[]' CHECK(jsonb_typeof(tags)='array'),
+  published boolean NOT NULL DEFAULT false,
+  preview_data bytea, preview_version uuid, sample_data bytea, sample_duration_ms integer,
+  CHECK ((preview_data IS NULL)=(preview_version IS NULL)),
+  CHECK ((sample_data IS NULL)=(sample_duration_ms IS NULL)
+    AND (sample_data IS NULL OR (sample_duration_ms BETWEEN 2000 AND 5000 AND preview_data IS NOT NULL))),
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS mio_official_voice_models (
+  voice_id uuid NOT NULL REFERENCES mio_official_voices(id),
+  catalog_model_key uuid NOT NULL REFERENCES mio_provider_catalog_models(model_key) ON DELETE CASCADE,
+  evidence text NOT NULL CHECK(length(btrim(evidence))>0),
+  PRIMARY KEY(voice_id,catalog_model_key)
+);
+CREATE INDEX IF NOT EXISTS mio_official_voice_models_model ON mio_official_voice_models(catalog_model_key);
 CREATE TABLE IF NOT EXISTS mio_provider_voice_catalogs (
   provider_id uuid PRIMARY KEY REFERENCES mio_provider_configs(id),
   latest_seq integer NOT NULL DEFAULT 0 CHECK(latest_seq>=0),
@@ -43,7 +63,10 @@ ALTER TABLE mio_provider_voices
   ADD COLUMN IF NOT EXISTS video_reference_asset_id uuid,
   ADD COLUMN IF NOT EXISTS video_reference_duration_ms integer,
   ADD COLUMN IF NOT EXISTS registration_model_key uuid,
-  ADD COLUMN IF NOT EXISTS registration_evidence text;
+  ADD COLUMN IF NOT EXISTS registration_evidence text,
+  ADD COLUMN IF NOT EXISTS official_voice_id uuid REFERENCES mio_official_voices(id) CHECK(official_voice_id IS NULL OR source='system'),
+  ADD COLUMN IF NOT EXISTS sample_preview_version uuid;
+CREATE INDEX IF NOT EXISTS mio_provider_voices_official ON mio_provider_voices(official_voice_id) WHERE official_voice_id IS NOT NULL;
 DO $$ BEGIN
   IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='mio_provider_voices'::regclass
       AND conname='mio_provider_voices_upstream_id_ready') THEN
@@ -68,6 +91,18 @@ export async function checkVoiceSchema(database: {
   ): Promise<{ fields: { dataTypeID: number }[]; rows: Record<string, unknown>[] }>;
 }): Promise<void> {
   for (const [sql, types] of [
+    [
+      'SELECT id,upstream_id,name,language,accent,gender,age,style,description,tags,published,preview_data,preview_version,sample_data,sample_duration_ms,created_at,updated_at FROM mio_official_voices LIMIT 0',
+      [2950, 25, 25, 25, 25, 25, 25, 25, 25, 3802, 16, 17, 2950, 17, 23, 1184, 1184],
+    ],
+    [
+      'SELECT voice_id,catalog_model_key,evidence FROM mio_official_voice_models LIMIT 0',
+      [2950, 2950, 25],
+    ],
+    [
+      'SELECT official_voice_id,sample_preview_version FROM mio_provider_voices LIMIT 0',
+      [2950, 2950],
+    ],
     [
       'SELECT provider_id,latest_seq,last_status,last_error,started_at,finished_at,lease_until,succeeded_seq,succeeded_at,credential_version,catalog_version,model_key,raw_model_id,declaration_version FROM mio_provider_voice_catalogs LIMIT 0',
       [2950, 23, 25, 25, 1184, 1184, 1184, 23, 1184, 23, 23, 2950, 25, 23],

@@ -40,6 +40,11 @@
       "identity": "docs/tasks/web-admin-console/changes/admin-user-management/change.md",
       "kind": "change",
       "path": "docs/tasks/web-admin-console/changes/admin-user-management/change.md"
+    },
+    {
+      "identity": "docs/tasks/web-admin-console/changes/admin-voice-library/change.md",
+      "kind": "change",
+      "path": "docs/tasks/web-admin-console/changes/admin-voice-library/change.md"
     }
   ]
 }

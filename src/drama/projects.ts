@@ -108,7 +108,11 @@ export class ProjectStore {
       checkRevision(project.revision, input.baseRevision);
       const fields = { ...project, ...input };
       if (input.visualStyle !== undefined) await this.db.style(client, ownerId, input.visualStyle);
-      if (input.narratorVoiceRef !== undefined && input.narratorVoiceRef !== null)
+      if (
+        input.narratorVoiceRef !== undefined &&
+        input.narratorVoiceRef !== null &&
+        input.narratorVoiceRef !== project.narratorVoiceRef
+      )
         await this.db.checkVoice(ownerId, input.narratorVoiceRef);
       if (input.coverAssetId !== undefined)
         await syncDramaReferences(client, ownerId, id, [

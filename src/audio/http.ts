@@ -18,6 +18,7 @@ type AudioHttpProvider = Pick<ProviderService, 'listVoiceModels'> & {
       generationEnabled?: boolean,
     ): ReturnType<ProviderService['voices']['list']>;
     get: ProviderService['voices']['get'];
+    preview?: ProviderService['voices']['preview'];
     favorite: ProviderService['voices']['favorite'];
     delete: ProviderService['voices']['delete'];
     refresh(
@@ -63,8 +64,9 @@ export function createAudioHandler(
       const list = url.pathname === `${BASE}/voices`;
       const refresh = url.pathname === `${BASE}/voices/refresh`;
       const match = /^\/api\/v1\/audio\/voices\/([0-9a-f-]{36})$/.exec(url.pathname);
+      const preview = /^\/api\/v1\/audio\/voices\/([0-9a-f-]{36})\/preview$/.exec(url.pathname);
       const methods =
-        model || list || records || record || (job && !job[2])
+        preview || model || list || records || record || (job && !job[2])
           ? ['GET']
           : refresh || create || clone || job
             ? ['POST']
@@ -147,6 +149,17 @@ export function createAudioHandler(
             ? await jobs.records(actor, url.searchParams)
             : await jobs.record(actor, record![1]!),
         );
+      }
+      if (preview) {
+        if (!service.voices.preview) return fail(404, 'VOICE_NOT_FOUND');
+        const bytes = await service.voices.preview(actor.userId, preview[1]!);
+        response.writeHead(200, {
+          'content-type': 'audio/mpeg',
+          'content-length': bytes.length,
+          'cache-control': 'private, no-store',
+        });
+        response.end(bytes);
+        return;
       }
       if (list)
         return send(await service.voices.list(actor.userId, url.searchParams, generationEnabled));

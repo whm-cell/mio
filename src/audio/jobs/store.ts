@@ -8,6 +8,7 @@ import {
 import { voiceReferenceAssetId, voiceReferenceForInspection } from './video-reference.ts';
 import { audioVideoReferenceKey } from '@mio/compute-contracts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { eligibleOfficialVoices } from '../voices/store.ts';
 import { VoiceError } from '../voices/contracts.ts';
 import { createId } from '@mio/foundation/identifiers';
 import { AudioError } from '../contracts.ts';
@@ -128,7 +129,8 @@ export interface AudioRecordRow {
 }
 
 export type VoiceReferenceAsset =
-  { state: 'ready'; assetId: string; durationMs: number } | { state: 'missing_sample' };
+  | { state: 'ready'; assetId: string; durationMs: number; pending?: true }
+  | { state: 'missing_sample' };
 
 function releaseCloneReference(previewAssetId: string) {
   const assetId = voiceReferenceAssetId(previewAssetId);
@@ -208,21 +210,105 @@ export function createAudioStore(
       );
       return new Map(rows.map((row) => [row.recordId, row]));
     },
-    async voiceReferenceAssets(owner: string, voiceRefs: readonly string[]) {
+    // One statement is the admission point for the entire set, including voices
+    // that changed between individual model checks. Preserve first-use order.
+    async firstUnavailableOfficial(owner: string, refs: string[], modelKey: string) {
+      const { rows } = await query<{ id: string }>(
+        `${eligibleOfficialVoices(whitelist, true)}
+         SELECT v.id FROM unnest($2::uuid[]) WITH ORDINALITY AS wanted(id,position)
+         JOIN mio_provider_voices v ON v.id=wanted.id JOIN owned_provider p ON p.id=v.provider_id
+         WHERE v.official_voice_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM eligible_official e WHERE e.id=v.id)
+         ORDER BY wanted.position LIMIT 1`,
+        [owner, refs, modelKey],
+      );
+      return rows[0]?.id ?? null;
+    },
+    async officialSamples(owner: string, refs: readonly string[]) {
+      if (!refs.length) return [];
+      return (
+        await query<{ id: string; version: string; sample: Buffer; duration_ms: number }>(
+          `${eligibleOfficialVoices(whitelist)}
+         SELECT v.id,o.preview_version AS version,o.sample_data AS sample,o.sample_duration_ms AS duration_ms
+         FROM eligible_official e JOIN mio_provider_voices v ON v.id=e.id
+         JOIN mio_official_voices o ON o.id=e.official_voice_id
+         WHERE o.sample_data IS NOT NULL AND v.sample_preview_version IS DISTINCT FROM o.preview_version`,
+          [owner, refs],
+        )
+      ).rows;
+    },
+    async bindOfficialSample(owner: string, voiceId: string, version: string, assetId: string) {
+      return transaction(async (q) => {
+        const changed = await q(
+          `${eligibleOfficialVoices(whitelist)}, current_sample AS (
+            SELECT o.id, o.sample_duration_ms FROM mio_official_voices o JOIN eligible_official e ON e.official_voice_id=o.id
+            WHERE o.published AND o.preview_version=$3 AND o.sample_data IS NOT NULL FOR SHARE OF o
+          )
+          UPDATE mio_provider_voices v SET video_reference_asset_id=$4,
+            video_reference_duration_ms=o.sample_duration_ms,sample_preview_version=$3,updated_at=now()
+          FROM current_sample o,mio_provider_configs c
+          WHERE v.id=ANY($2::uuid[]) AND c.id=v.provider_id AND c.owner_id=$1 AND v.official_voice_id=o.id
+            AND v.present AND v.deleted_at IS NULL AND v.clone_status='ready' AND v.sample_preview_version IS DISTINCT FROM $3`,
+          [owner, [voiceId], version, assetId],
+        );
+        if (changed.rowCount) return enqueueAudioVoiceAssets(q, voiceId);
+        // A concurrent upload or withdrawal invalidated this copy. If another
+        // writer already bound it, its own outbox event owns the handoff.
+        const bound = await q(
+          'SELECT 1 FROM mio_provider_voices WHERE id=$1 AND video_reference_asset_id=$2',
+          [voiceId, assetId],
+        );
+        if (!bound.rowCount)
+          return enqueueAudioAssetEvent(q, {
+            ownerId: owner,
+            bootstrapAssetIds: [assetId],
+            holders: [],
+          });
+        return undefined;
+      });
+    },
+    async voiceReferenceAssets(
+      owner: string,
+      voiceRefs: readonly string[],
+      mode?: 'plan' | 'read',
+    ) {
       const voices = new Map<string, VoiceReferenceAsset>();
       if (voiceRefs.length === 0) return voices;
       const { rows } = await query<{
         id: string;
         asset_id: string | null;
         duration_ms: number | null;
+        next_version: string | null;
+        next_duration: number | null;
       }>(
-        `SELECT v.id,v.video_reference_asset_id AS asset_id,v.video_reference_duration_ms AS duration_ms
+        `${eligibleOfficialVoices(whitelist)}
+         SELECT v.id,
+         CASE WHEN o.sample_data IS NOT NULL AND v.sample_preview_version IS DISTINCT FROM o.preview_version THEN o.preview_version END AS next_version,
+         o.sample_duration_ms AS next_duration,
+         CASE WHEN o.preview_version IS NULL OR (o.sample_data IS NOT NULL AND v.sample_preview_version=o.preview_version)
+           THEN v.video_reference_asset_id END AS asset_id,
+         v.video_reference_duration_ms AS duration_ms
          FROM mio_provider_voices v JOIN mio_provider_configs p ON p.id=v.provider_id
+         LEFT JOIN mio_official_voices o ON o.id=v.official_voice_id
          WHERE p.owner_id=$1 AND v.id=ANY($2::uuid[]) AND v.clone_status='ready'
-           AND v.present AND v.deleted_at IS NULL`,
+           AND v.present AND v.deleted_at IS NULL AND (v.official_voice_id IS NULL OR EXISTS(SELECT 1 FROM eligible_official e WHERE e.id=v.id))`,
         [owner, voiceRefs],
       );
-      for (const { id, asset_id: assetId, duration_ms: durationMs } of rows) {
+      for (const {
+        id,
+        asset_id: assetId,
+        duration_ms: durationMs,
+        next_version,
+        next_duration,
+      } of rows) {
+        if (mode === 'plan' && next_version && next_duration) {
+          voices.set(id, {
+            state: 'ready',
+            assetId: voiceReferenceAssetId(id + '/' + next_version),
+            durationMs: next_duration,
+            pending: true,
+          });
+          continue;
+        }
         voices.set(
           id,
           assetId !== null && durationMs !== null
@@ -289,6 +375,11 @@ export function createAudioStore(
         await q("SELECT pg_advisory_xact_lock(hashtextextended('mio:audio:intake:'||$1,0))", [
           owner,
         ]);
+        // Order all catalog access ahead of the provider/configuration locks,
+        // including legacy voices that may have just been adopted.
+        const systemVoice =
+          admission.providerKind !== 'custom' && kind === 'tts' && input.voiceSource === 'system';
+        if (systemVoice) await q('LOCK TABLE mio_official_voices IN SHARE MODE');
         const config =
           admission.providerKind === 'custom'
             ? undefined
@@ -350,6 +441,22 @@ export function createAudioStore(
             ],
           );
           if (!route.rows.length) throw new AudioError(409, 'AUDIO_OPERATION_UNAVAILABLE');
+          if (systemVoice) {
+            const invalid = await q(
+              `SELECT 1 FROM mio_provider_voices v JOIN mio_official_voices o ON o.id=v.official_voice_id
+              WHERE v.provider_id=$1 AND v.id=$2 AND CASE WHEN o.published THEN NOT EXISTS (
+                SELECT 1 FROM mio_official_voice_models b JOIN mio_provider_catalog_models c ON c.model_key=b.catalog_model_key
+                WHERE b.voice_id=o.id AND c.raw_model_id=$3)
+               ELSE NOT $4::boolean END`,
+              [
+                admission.providerConfigId,
+                input.voiceRef,
+                admission.modelId,
+                input.history !== undefined,
+              ],
+            );
+            if (invalid.rowCount) throw new AudioError(409, 'VOICE_UNAVAILABLE');
+          }
         }
         if (await atCapacity(owner, q)) throw new AudioError(429, 'AUDIO_CONCURRENCY_LIMIT');
         const id = createId();

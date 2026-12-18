@@ -156,11 +156,16 @@ export function createProviderAudioService(
         capabilities: adaptation.capabilities,
       };
     },
-    resolveAudioVoice(ownerId: string, voiceRef: string, admission: AudioAdmission) {
+    resolveAudioVoice(
+      ownerId: string,
+      voiceRef: string,
+      admission: AudioAdmission,
+      use?: 'admitted-shot',
+    ) {
       assertOpen();
       if (admission.operation !== 'tts' || !admission.modelKey || !isUuidV4(voiceRef))
         throw new VoiceError(HTTP_STATUS.NOT_FOUND, 'VOICE_NOT_FOUND');
-      return store.voices.owned(ownerId, voiceRef, admission);
+      return store.voices.owned(ownerId, voiceRef, admission, use);
     },
     openAudioSnapshot(ownerId: string, snapshot: AudioAdmission) {
       assertOpen();

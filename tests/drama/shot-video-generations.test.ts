@@ -79,8 +79,12 @@ function shotFields(shotNumber: number, fields: Partial<ShotFields> = {}): ShotF
   };
 }
 
-async function existingSpeech(ownerId: string, label: string, contentType = 'audio/wav') {
-  const assetId = randomUUID();
+async function existingSpeech(
+  ownerId: string,
+  label: string,
+  contentType = 'audio/wav',
+  assetId: string = randomUUID(),
+) {
   const key = `mio/raw/${assetId}/${randomUUID()}`;
   const bytes = Buffer.concat([Buffer.from('RIFF\x20\x00\x00\x00WAVE'), Buffer.from(label)]);
   const etag = randomUUID();
@@ -1433,6 +1437,95 @@ it.each([
   },
   30_000,
 );
+
+it('only prepares short samples that fit and rejects a withdrawal during video preflight', async () => {
+  const v = await nativeShotVideoFixture(f, { integrated: true });
+  try {
+    const owner = v.actor.userId;
+    const voiceRefs = await Promise.all(Array.from({ length: 5 }, () => v.voice()));
+    const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'pink' } })
+      .png()
+      .toBuffer();
+    const visual = await f.uploadOriginal('visual.png', 'image/png', png, v.owner);
+    const { shots } = await scene(v, async () => [
+      shotFields(1, {
+        creationForm: {
+          ...emptyCreationForm,
+          references: [{ assetId: visual, mediaType: 'image' }],
+        },
+        dialogues: voiceRefs.map((voiceRef, i) => ({
+          speaker: '角色' + i,
+          voiceRef,
+          text: '你好。',
+        })),
+      }),
+    ]);
+    const shot = shots[0]!;
+    const ids = new Map<string, string>();
+    for (const ref of voiceRefs) ids.set(ref, randomUUID());
+    const prepared: string[] = [];
+    let withdrawn = false;
+    const check = v.native.preflightForBusiness;
+    vi.spyOn(v.native, 'preflightForBusiness').mockImplementationOnce(async (...args) => {
+      const checked = await check(...args);
+      withdrawn = true;
+      return checked;
+    });
+    await expect(
+      f.dramaStore.shotVideos.create(
+        owner,
+        { shotId: shot.id },
+        {
+          requestId: randomUUID(),
+          baseRevision: shot.revision,
+          modelRef: v.modelRef,
+          expectedCapabilitiesVersion: v.capabilitiesVersion,
+          parameters: { mode: 'full', durationSeconds: 4, generateAudio: true },
+        },
+        v.native,
+        async (_, refs, mode) => {
+          if (withdrawn) return new Map();
+          if (!mode) {
+            prepared.push(...refs);
+            for (const ref of refs) {
+              const assetId = ids.get(ref)!;
+              await existingSpeech(owner, 'sample', 'audio/wav', assetId);
+              const assets = new AssetStore(f.pool);
+              await assets.applyAudioAssetEvent(randomUUID(), {
+                ownerId: owner,
+                holders: [{ holderType: 'provider_voice', holderId: ref, assetIds: [assetId] }],
+              });
+            }
+          }
+          return new Map(
+            refs.map((ref) => [
+              ref,
+              {
+                state: 'ready' as const,
+                assetId: ids.get(ref)!,
+                durationMs: 5000,
+                ...(mode === 'plan' ? { pending: true as const } : {}),
+              },
+            ]),
+          );
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'REVISION_CONFLICT' });
+    expect(prepared).toEqual(voiceRefs.slice(0, 3));
+    expect(withdrawn).toBe(true);
+    expect(v.submissions).toEqual([]);
+    expect(
+      (
+        await f.pool.query(
+          "SELECT id FROM mio_drama_tasks WHERE owner_id=$1 AND action='shot_video'",
+          [owner],
+        )
+      ).rows,
+    ).toEqual([]);
+  } finally {
+    await v.close();
+  }
+}, 30000);
 
 it('rejects a missing own sample for a sound-enabled shot, accepts mute, and isolates the failure in an episode', async () => {
   const v = await nativeShotVideoFixture(f, { integrated: true });

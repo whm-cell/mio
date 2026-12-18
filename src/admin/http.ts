@@ -4,6 +4,7 @@ import { isSafeRouteIdentifier } from '../generations/image/contracts.ts';
 import { isPatchSource } from './input-format-patch.ts';
 import type { FormatPatchItem } from './input-format-patch.ts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { RequestBodyError, readJsonBody } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
@@ -12,6 +13,7 @@ import type { AdminPrincipal } from './contracts.ts';
 import type { AdminService } from './service.ts';
 import { announcementMethods, handleAnnouncementRequest } from './announcements.ts';
 import { handleUserRequest, userRoute } from './users.ts';
+import { previewBodyLimit, voiceFields } from './voice-library.ts';
 import type { Authentication } from '../auth/service.ts';
 import { NotificationError } from '../notifications/contracts.ts';
 import type { NotificationService } from '../notifications/service.ts';
@@ -45,6 +47,15 @@ const ERROR_MESSAGES: Record<string, string> = {
   ADAPTER_PENDING: 'Target model adapter is unavailable for this usage',
   MODEL_ROUTE_DISABLED: 'Target model route is disabled',
   MODEL_ROUTE_REQUIRED: 'Model requires at least one enabled route before becoming visible',
+  VOICE_ALREADY_EXISTS: '此上游 ID 已存在',
+  VOICE_MODEL_REQUIRED: '已上架音色至少要保留一个已核验型号，请先下架音色或增加其他适配',
+  VOICE_MODEL_UNAVAILABLE: '型号已变更或不可用，请刷新并重新核验 MiniMax 文字转语音型号',
+  VOICE_NOT_FOUND: '未找到官方音色',
+  VOICE_PREVIEW_NOT_FOUND: '该音色尚未上传试听',
+  VOICE_PREVIEW_AUDIO_INVALID: '试听需为不超过 5 分钟的有效 MP3 音频',
+  AUDIO_STORAGE_UNAVAILABLE: '试听存储暂不可用',
+  AUDIO_PROCESSING_UNAVAILABLE: '音频处理暂不可用',
+  AUDIO_INPUT_CHANGED: '音频处理结果未通过一致性校验，请重新上传',
   MODEL_CONTEXT_WINDOW_REQUIRED: 'A chat platform default requires a valid context window',
   MODEL_MAX_OUTPUT_TOKENS_REQUIRED:
     'A chat platform default requires an explicit maxOutputTokens value',
@@ -286,6 +297,58 @@ interface RouteContext {
 }
 
 const DYNAMIC_SCENE_ITEM_PATH = /^\/dynamic-models\/([a-z0-9][a-z0-9._-]{1,63})$/;
+
+function voiceRoute(path: string | null) {
+  if (path === '/voice-library') return { methods: ['GET', 'POST'], id: null };
+  if (path === '/voice-library/import') return { methods: ['POST'], id: null, action: 'import' };
+  const match = path && /^\/voice-library\/([^/]+)(?:\/(audit|preview))?$/.exec(path);
+  if (!match || !match[1] || !isUuidV4(match[1])) return;
+  const action = match[2];
+  const methods = action === 'preview' ? ['GET', 'POST'] : action === 'audit' ? ['GET'] : ['PATCH'];
+  return { methods, id: match[1], action };
+}
+
+async function handleVoiceRequest(
+  route: NonNullable<ReturnType<typeof voiceRoute>>,
+  { request, response, url, service, requireAdmin, readAuthJson }: RouteContext,
+) {
+  const { id, action } = route;
+  assertAllowedQuery(url, []);
+  if (request.method === 'GET') {
+    await requireAdmin();
+    if (id && action === 'preview') {
+      const mp3 = await service.readVoicePreview(id);
+      response.setHeader('Content-Type', 'audio/mpeg');
+      response.setHeader('Content-Length', mp3.length);
+      response.end(mp3);
+      return;
+    }
+    sendJson(
+      response,
+      HTTP_STATUS.OK,
+      id ? await service.readVoiceAudit(id) : await service.readVoiceLibrary(),
+    );
+    return;
+  }
+  if (action === 'import') {
+    const { principal, body } = await readAuthJson(['items'], 1024 * 1024);
+    sendJson(response, HTTP_STATUS.OK, await service.importVoices(principal, body));
+    return;
+  }
+  if (id && action === 'preview') {
+    const { principal, body } = await readAuthJson(
+      ['mp3Base64', 'playbackAuthorized', 'generationAuthorized'],
+      previewBodyLimit,
+    );
+    sendJson(response, HTTP_STATUS.OK, await service.replaceVoicePreview(principal, id, body));
+    return;
+  }
+  const { principal, body } = await readAuthJson(
+    id ? [...voiceFields, 'models', 'published'] : [...voiceFields, 'upstreamId'],
+  );
+  if (id) sendJson(response, HTTP_STATUS.OK, await service.updateVoice(principal, id, body));
+  else sendJson(response, HTTP_STATUS.CREATED, await service.createVoice(principal, body));
+}
 
 function matchDynamicSceneKey(subPath: string | null): string | null {
   if (!subPath) return null;
@@ -763,10 +826,12 @@ export function createAdminHandler(
     try {
       const userPrincipal = usersPath && method !== 'OPTIONS' ? await requireAdmin() : undefined;
       const users = usersPath ? userRoute(usersPath) : undefined;
+      const voice = voiceRoute(subPath);
       const notificationMethods = subPath ? announcementMethods(subPath) : undefined;
       const dynamicSceneKey = matchDynamicSceneKey(subPath);
       const methods =
         users?.methods ??
+        voice?.methods ??
         notificationMethods ??
         (dynamicSceneKey ? (['PUT'] as const) : undefined) ??
         (subPath ? KNOWN_ROUTES[subPath] : undefined);
@@ -807,11 +872,23 @@ export function createAdminHandler(
           throw new AdminError(HTTP_STATUS.UNSUPPORTED_MEDIA_TYPE, 'JSON_REQUIRED');
         }
         const principal = await requireAdmin();
-        const body = await readJsonBody(request, maxBytes);
+        const body = await readJsonBody(request, maxBytes, !!voice);
         assertExactKeys(body, allowedKeys);
         return { principal, body };
       };
 
+      if (voice) {
+        await handleVoiceRequest(voice, {
+          request,
+          response,
+          url,
+          rawOrigin,
+          service,
+          requireAdmin,
+          readAuthJson,
+        });
+        return;
+      }
       if (users && userPrincipal) {
         const result = await handleUserRequest(auth, users, {
           request,

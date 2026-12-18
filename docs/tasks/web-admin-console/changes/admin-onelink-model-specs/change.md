@@ -4,7 +4,7 @@
 {"version":1,"type":"feature","section":"3.1 Unit 1：web-admin-console（后台管理 API、模型策略与独立 Web 控制台）"}
 ```
 
-> **文档状态**　Unit A 与 Unit B 已形成通过指定本地验证的实施候选。独立审查按两仓受审提交记录。后端全量远端 CI 与人工浏览器验收待完成。
+> **文档状态**　Unit A 与 Unit B 已形成通过指定本地验证的实施候选。独立审查按两仓受审提交记录。后端全量远端 CI 与人工浏览器验收待完成。单模型抽屉内的按钮已由[模型字段一键回填](../admin-model-field-autofill/change.md)合并取代，本文的接口契约与批量弹窗仍有效。
 
 管理员在「基础模型配置」通过 Key 探测 `/v1/models` 并导入模型后，当前仍需手动前往 OneLink 官网或运行本地脚本查取对话模型的上下文窗口（`contextWindow`）、最大输出（`maxOutputTokens`）及视觉输入能力（`inputModalities`）。本变更将“模型规格拉取”拆分为独立的手动按需只读动作：由 `mio` 后端内化轻量 HTTP 客户端直连固定 OneLink 官网公开模型接口并做数据体检，前端支持单模型抽屉预填与多模型批量预览确认，最终一律经既有路由发布与审计链路落库。
 

@@ -1,6 +1,7 @@
 import { HttpError } from '@mio/foundation/errors';
 import type { AuthRuntimePolicy, AuthSmsMode } from '../auth/config.ts';
 import type { OneLinkModelSpecItem } from '../integrations/onelink/model-specs.ts';
+import type { AutofillItem } from '../integrations/model-autofill.ts';
 import type {
   Category,
   PlatformCatalogModelRecord,
@@ -85,6 +86,11 @@ export interface AdminProbeDiscoveryResult {
 export interface AdminOneLinkModelSpecsResult {
   readonly fetchedAt: string;
   readonly items: readonly OneLinkModelSpecItem[];
+}
+
+export interface AdminModelAutofillResult {
+  readonly fetchedAt: string;
+  readonly items: readonly AutofillItem[];
 }
 
 export interface AdminModelSceneBindingRef {

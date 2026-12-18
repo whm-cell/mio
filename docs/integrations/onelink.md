@@ -43,6 +43,12 @@
 
 优先采用活跃线路已知额度的最小值和差异区间，缺少线路窗口时采用详情模型级窗口，其次采用列表级窗口。活跃线路的 `supportsImageRecognition` 全为 `true` 才建议启用视觉，任一活跃线路明确为 `false` 则建议关闭，其余返回 `null`。窗口为正数且不超过 `8 k` 时返回 `CONTEXT_UNIT_SUSPECT` 并清空窗口建议及区间。线路输出超过本线路窗口或补用的模型级窗口时返回 `MAX_OUTPUT_EXCEEDS_CONTEXT` 并清空输出建议及区间。线路均缺输出返回 `MAX_OUTPUT_MISSING`，有效线路的额度不同返回 `CHANNEL_LIMITS_DIVERGED`。
 
+[批量规格查询](../apis/admin.md#post-apiv1adminonelinkmodel-specs)继续返回原有的九个成功字段。仅[一键回填](../apis/admin.md#post-apiv1adminmodelsautofill)读取详情里的模型级 `inputMethods` 和 `featureReasoning`。这两项的内容或格式异常不影响批量查询。回填要求前者为字符串数组，忽略未知方法，后者为布尔值。缺失、`null`、空数组或过滤后为空均视作未声明。仅显式 `featureReasoning:true` 建议开启推理，不推断档位。
+
+回填先按精确型号去重查询 OneLink，再按有效模态选择官网。请求可带 `draft` 协议，只有未传草稿的目标使用已保存路由。只有对话请求需要补查窗口列表。补查失败会报告 `onelink.status='failed'`，详情里已经确认的能力仍生效。仅对话条目透传上述四类额度告警与非空的 `contextRange`、`maxOutputRange`。详情判断视觉时，优先使用活跃线路结论，其次看非空的已知 `inputMethods` 是否包含 `image`。关闭时跳过官网，返回 `officialDocs.status='skipped'`，原因和告警均为 `VISION_DISABLED_BY_ONELINK`。开启时直接查询图片格式，即使旧路由是纯文本也可一次补齐。
+
+中转站未确认时不自动开启媒体输入，仅对已开启的模态补官网格式和适用的参考图张数，视频上限仅提示。返回未确认的官网建议时附 `ONELINK_UNCONFIRMED`。被明确排除的视频参考模态对应空格式列表和零上限。火山 Seedance 仅在输入能力已确认且收窄后三项上限均不超过 16 时可写入现有视频草稿参数，任一超过 16 时只提示人工换算。官方页、版本匹配与草稿规则见[模型字段自动回填](model-autofill.md)。两种批量接口和单模型回填均不自动发布。
+
 ## 使用经验与适用条件
 
 聊天只允许固定 origin 下经路由校验的相对提交路径：`openai-chat` 要求以 `/v1/` 开头且以 `/chat/completions` 结尾（默认 `/v1/chat/completions`），`anthropic-messages` 固定为 `/v1/messages`（兼容固定 Anthropic SDK 精确的 `?beta=true` 查询），不放行 `..`、`//` 或其他路径/查询。两协议统一 Bearer，SDK x-api-key 被移除，无 ambient/native credential 回退。重定向为 error。SDK 通用重试和 Anthropic strict-tool 自动降级重发均关闭。鉴权、端点、并发快照不通过共享环境变量切换。正常响应保留公开 PiAi 编码语义。

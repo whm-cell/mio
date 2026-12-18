@@ -5,6 +5,8 @@ import { exportFormatPatch, previewFormatPatch, publishFormatPatch } from './inp
 import type { FormatPatchItem } from './input-format-patch.ts';
 import { fetchInputFormats } from '../integrations/input-formats.ts';
 import type { FormatTarget } from '../integrations/input-formats.ts';
+import { fetchModelAutofill } from '../integrations/model-autofill.ts';
+import type { AutofillTarget } from '../integrations/model-autofill.ts';
 import { createCreationRetentionSnapshot } from './creation-logs.ts';
 import { createDramaSettingsSnapshot, validateDramaSettingsUpdate } from './drama-settings.ts';
 import { validateMaterialAuthUpdate } from './material-auth-settings.ts';
@@ -81,6 +83,7 @@ import type {
   AdminDiscoveryCandidateItem,
   AdminDynamicSceneView,
   AdminGlobalSettingsView,
+  AdminModelAutofillResult,
   AdminModelCatalogItem,
   AdminModelSceneBindingRef,
   AdminOneLinkModelSpecsResult,
@@ -848,6 +851,25 @@ export function createAdminService(
       activeModelRequests.add(task);
       try {
         return { items: await task };
+      } finally {
+        activeModelRequests.delete(task);
+      }
+    },
+
+    async fetchModelAutofill(
+      targets: readonly AutofillTarget[],
+    ): Promise<AdminModelAutofillResult> {
+      assertOpen();
+      const routes = targets.some((target) => !target.draft)
+        ? store.modelRoutes()
+        : Promise.resolve([]);
+      const task = routes.then((rows) =>
+        fetchModelAutofill(targets, rows, cancellation.signal, transport),
+      );
+      activeModelRequests.add(task);
+      try {
+        const { items } = await task;
+        return { fetchedAt: utcISOString(), items };
       } finally {
         activeModelRequests.delete(task);
       }

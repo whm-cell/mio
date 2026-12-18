@@ -1,5 +1,6 @@
 import { isProviderOperation } from '../providers/contracts.ts';
 import type { InputMediaFormats } from '../assets/media-formats.ts';
+import type { AutofillDraft } from '../integrations/model-autofill.ts';
 import { isSafeRouteIdentifier } from '../generations/image/contracts.ts';
 import { isPatchSource } from './input-format-patch.ts';
 import type { FormatPatchItem } from './input-format-patch.ts';
@@ -181,6 +182,43 @@ function formatEntries(value: unknown, limit: number) {
     return { row, rawModelId, operation };
   });
 }
+
+function parseAutofillDraft(value: unknown): AutofillDraft {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) invalidFormatsBody();
+  const draft = value as Record<string, unknown>;
+  assertExactKeys(draft, [
+    'vendor',
+    'driver',
+    'submitPath',
+    'acceptsReferences',
+    'videoMediaKinds',
+  ]);
+  const { vendor, driver, submitPath, acceptsReferences, videoMediaKinds } = draft;
+  if (
+    !isSafeRouteIdentifier(vendor) ||
+    !isSafeRouteIdentifier(driver) ||
+    typeof submitPath !== 'string' ||
+    !/^\/[A-Za-z0-9._:/{}-]{1,255}$/.test(submitPath) ||
+    submitPath.includes('//') ||
+    submitPath.split('/').some((part) => part === '.' || part === '..') ||
+    (acceptsReferences !== undefined && typeof acceptsReferences !== 'boolean') ||
+    (videoMediaKinds !== undefined &&
+      (!Array.isArray(videoMediaKinds) ||
+        !videoMediaKinds.every(
+          (kind) => kind === 'image' || kind === 'video' || kind === 'audio',
+        ) ||
+        new Set(videoMediaKinds).size !== videoMediaKinds.length))
+  )
+    invalidFormatsBody();
+  return {
+    vendor,
+    driver,
+    submitPath,
+    ...(acceptsReferences !== undefined ? { acceptsReferences } : {}),
+    ...(videoMediaKinds !== undefined ? { videoMediaKinds } : {}),
+  };
+}
+
 function readFormatLists(value: unknown): InputMediaFormats | null {
   if (
     !value ||
@@ -248,6 +286,7 @@ function parseFormatPatch(body: Record<string, unknown>, mode: 'preview' | 'publ
 }
 const KNOWN_ROUTES: Record<string, readonly string[]> = {
   '/models/fetch-input-formats': ['POST'],
+  '/models/autofill': ['POST'],
   '/models/input-formats/export': ['GET'],
   '/models/input-formats/preview': ['POST'],
   '/models/input-formats/publish': ['POST'],
@@ -442,6 +481,19 @@ const ROUTE_HANDLERS: Record<string, (ctx: RouteContext) => Promise<void>> = {
       return { rawModelId, operation };
     });
     sendJson(response, HTTP_STATUS.OK, await service.fetchInputFormats(targets));
+  },
+  'POST /models/autofill': async ({ response, url, service, readAuthJson }) => {
+    assertAllowedQuery(url, []);
+    const { body } = await readAuthJson(['targets'], ROUTE_IMPORT_BODY_LIMIT);
+    const targets = formatEntries(body.targets, 100).map(({ row, rawModelId, operation }) => {
+      assertExactKeys(row, ['rawModelId', 'operation', 'draft']);
+      if (!rawModelId.isWellFormed() || rawModelId === '.' || rawModelId === '..')
+        invalidFormatsBody();
+      return row.draft === undefined
+        ? { rawModelId, operation }
+        : { rawModelId, operation, draft: parseAutofillDraft(row.draft) };
+    });
+    sendJson(response, HTTP_STATUS.OK, await service.fetchModelAutofill(targets));
   },
   'GET /models/input-formats/export': async ({ response, url, service, requireAdmin }) => {
     assertAllowedQuery(url, []);

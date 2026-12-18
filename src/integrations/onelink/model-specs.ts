@@ -38,6 +38,13 @@ type AvailableSpec = {
 export type OneLinkModelSpecItem =
   AvailableSpec | ({ rawModelId: string } & ({ status: 'not_found' } | SpecFailure));
 
+type DeclaredInputMethod = 'text' | 'image' | 'video' | 'audio' | 'file';
+export type OneLinkAutofillSpec = OneLinkModelSpecItem & {
+  inputMethods?: readonly DeclaredInputMethod[];
+  reasoningSupported?: true;
+  windowFailure?: SpecFailure;
+};
+
 type JsonObject = Record<string, unknown>;
 type ContextDeclaration = { value: number | null; suspect: boolean };
 const INVALID_FIELD = Symbol('invalid OneLink specification field');
@@ -198,6 +205,19 @@ function applyContext(
   return { ...spec, contextWindow: context.value };
 }
 
+function declaredInputMethods(
+  model: JsonObject,
+): DeclaredInputMethod[] | null | typeof INVALID_FIELD {
+  const { inputMethods } = model;
+  if (inputMethods == null) return null;
+  if (!Array.isArray(inputMethods) || inputMethods.some((item) => typeof item !== 'string')) {
+    return INVALID_FIELD;
+  }
+  const known: DeclaredInputMethod[] = ['text', 'image', 'video', 'audio', 'file'];
+  // Unknown future methods are ignored: they cannot widen a Mio media declaration.
+  return known.filter((method) => inputMethods.includes(method));
+}
+
 function normalizeDetail(
   rawModelId: string,
   model: JsonObject,
@@ -272,7 +292,8 @@ async function fetchDetail(
   rawModelId: string,
   cancellation: AbortSignal,
   transport: ModelTransport,
-): Promise<OneLinkModelSpecItem> {
+  purpose: 'specs' | 'autofill',
+): Promise<OneLinkAutofillSpec> {
   const result = await requestJson(
     `${MODELS_PATH}/${encodeURIComponent(rawModelId)}`,
     DETAIL_BYTES,
@@ -292,7 +313,21 @@ async function fetchDetail(
   ) {
     return { rawModelId, ...INVALID_RESPONSE };
   }
-  return normalizeDetail(rawModelId, data, data.resources);
+  const spec = normalizeDetail(rawModelId, data, data.resources);
+  if (purpose === 'specs' || spec.status !== 'ok') return spec;
+
+  const inputMethods = declaredInputMethods(data);
+  const { featureReasoning } = data;
+  if (
+    inputMethods === INVALID_FIELD ||
+    (featureReasoning != null && typeof featureReasoning !== 'boolean')
+  )
+    return { rawModelId, ...INVALID_RESPONSE };
+  return {
+    ...spec,
+    ...(inputMethods === null ? {} : { inputMethods }),
+    ...(featureReasoning === true ? { reasoningSupported: true } : {}),
+  };
 }
 
 async function fetchList(
@@ -317,28 +352,38 @@ async function fetchList(
   return { status: 'ok', windows };
 }
 
-function needsList(item: OneLinkModelSpecItem): item is AvailableSpec {
+function needsList(
+  item: OneLinkModelSpecItem,
+  chatIds?: ReadonlySet<string>,
+): item is AvailableSpec {
   return (
     item.status === 'ok' &&
+    (!chatIds || chatIds.has(item.rawModelId)) &&
     item.contextWindow === null &&
     !item.warnings.includes('CONTEXT_UNIT_SUSPECT')
   );
 }
 
-export async function fetchModelSpecs(
+async function fetchSpecs(
   rawModelIds: readonly string[],
   cancellation: AbortSignal,
-  transport: ModelTransport = fetch,
-): Promise<OneLinkModelSpecItem[]> {
-  const items: OneLinkModelSpecItem[] = [];
+  transport: ModelTransport,
+  autofillChatIds?: ReadonlySet<string>,
+): Promise<OneLinkAutofillSpec[]> {
+  const items: OneLinkAutofillSpec[] = [];
   let nextIndex = 0;
   let list: Promise<ListResult> | undefined;
   const worker = async () => {
     while (nextIndex < rawModelIds.length) {
       const index = nextIndex++;
-      const item = await fetchDetail(rawModelIds[index]!, cancellation, transport);
+      const item = await fetchDetail(
+        rawModelIds[index]!,
+        cancellation,
+        transport,
+        autofillChatIds ? 'autofill' : 'specs',
+      );
       items[index] = item;
-      if (needsList(item) && !list) {
+      if (!list && needsList(item, autofillChatIds)) {
         // The worker owns this slot until the shared list request settles.
         list = fetchList(cancellation, transport);
         await list;
@@ -349,10 +394,32 @@ export async function fetchModelSpecs(
   if (!list) return items;
   const result = await list;
   return items.map((item) => {
-    if (!needsList(item)) return item;
-    if (result.status === 'failed') return { rawModelId: item.rawModelId, ...result };
-    const context = result.windows.get(item.rawModelId);
-    if (context === INVALID_FIELD) return { rawModelId: item.rawModelId, ...INVALID_RESPONSE };
-    return context ? applyContext(item, context) : item;
+    if (!needsList(item, autofillChatIds)) return item;
+    if (result.status === 'ok') {
+      const context = result.windows.get(item.rawModelId);
+      if (context !== INVALID_FIELD) return context ? applyContext(item, context) : item;
+    }
+    // A failed window lookup must not erase an explicit media veto from the detail.
+    const failure = result.status === 'failed' ? result : INVALID_RESPONSE;
+    return autofillChatIds
+      ? { ...item, windowFailure: failure }
+      : { rawModelId: item.rawModelId, ...failure };
   });
+}
+
+export function fetchModelSpecs(
+  rawModelIds: readonly string[],
+  cancellation: AbortSignal,
+  transport: ModelTransport = fetch,
+): Promise<OneLinkModelSpecItem[]> {
+  return fetchSpecs(rawModelIds, cancellation, transport);
+}
+
+export function fetchOneLinkAutofillSpecs(
+  rawModelIds: readonly string[],
+  chatIds: ReadonlySet<string>,
+  cancellation: AbortSignal,
+  transport: ModelTransport,
+) {
+  return fetchSpecs(rawModelIds, cancellation, transport, chatIds);
 }

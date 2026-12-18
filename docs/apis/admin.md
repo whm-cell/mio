@@ -461,6 +461,45 @@
 
 副作用：只访问固定官方页面，不自动发布或修改路由。
 
+## POST /api/v1/admin/models/autofill
+
+身份：当前登录管理员，携带会话 Cookie 和精确允许的 `Origin`。
+
+输入：请求不带查询参数，JSON 正文上限 65536 字节。正文仅允许 `{targets:[{rawModelId,operation,draft?}]}`，含 1 至 100 项，型号 ID 和操作的组合不得重复。精确型号 ID 沿用[规格查询](#post-apiv1adminonelinkmodel-specs)的单段路径约束，`operation` 须为平台路由操作。
+
+`draft` 仅允许以下协议字段。传入时按草稿选择文档，支持未发布的模板和已修改的路由。缺省时才按型号与操作查已保存的路由。服务端只按固定映射选页，绝不接收外部 URL、凭据或自定义请求头。
+
+| 字段                | 取值                                                                                                                                                                                                       |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `vendor`、`driver`  | 必填，分别为 1 至 64 位小写英文字母、数字或连字符组成的安全标识符                                                                                                                                          |
+| `submitPath`        | 必填，以单个 `/` 开始，后接 1 至 255 个英文字母、数字或 `._:/{}-` 中的字符。允许 `/v1beta/models/{model}:generateContent` 和 `/v1beta/models/{model}:predictLongRunning`。禁止连续斜杠、`.` 和 `..` 路径段 |
+| `acceptsReferences` | 可选布尔值，表示对话草稿当前是否开启视觉，或图片生成草稿是否接受参考图。省略时按未开启处理                                                                                                                 |
+| `videoMediaKinds`   | 可选数组，给出视频草稿当前开启的 `image`、`video`、`audio` 子集，可为空，不可重复                                                                                                                          |
+
+先对每个不同型号查询一次 OneLink 详情。只为缺少上下文窗口的对话型号按批次补查至多一次列表。再按有效媒体能力查[固定官方文档](#post-apiv1adminmodelsfetch-input-formats)。两阶段各自最多并发 4 个，官网按目标共用 10 秒期限，含最多 3 次同厂商白名单内的 HTTPS 跳转和正文读取，单页上限 2 MiB，不重试。
+
+成功：HTTP 200 `{fetchedAt,items}`。`fetchedAt` 为查询完成时的 UTC 时间。`items` 保持输入顺序，逐项返回 `rawModelId`、`operation`、`status`、`fields`、`onelink`、`officialDocs`、`warnings` 及以下适用的可选信息。`status` 为 `ok` 表示有字段或视频参考上限建议，`failed` 表示无可用建议。是否实际更新以草稿前后差异为准。
+
+| 操作             | 可选的 `fields` 字段                                                                        | 规则                                                                                                |
+| ---------------- | ------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `chat`           | `contextWindow`、`maxOutputTokens`、`inputModalities`、`reasoningSupported`、`inputFormats` | 额度为正整数 token。模态仅 `['text']` 或 `['text','image']`。只返回显式的 `reasoningSupported:true` |
+| `image.generate` | `inputFormats`、`maxReferenceImages`                                                        | 接受参考图时可读取 OpenAI 编辑参考声明的 1 至 16 张上限                                             |
+| `video.generate` | `inputFormats`                                                                              | 另在条目顶层返回可选的 `videoReferences:{maxImages,maxVideos,maxAudios}`                            |
+| `audio.clone`    | `inputFormats`                                                                              | 只涉及音频样本。当前未核实可解析的 MiniMax 文档                                                     |
+
+- `onelink` 为 `{status:'ok'}`、`{status:'not_found'}` 或 `{status:'failed',errorCode}`。错误码沿用[规格查询](#post-apiv1adminonelinkmodel-specs)。列表补查失败时保留详情已确认的独立声明。
+- 按模态采用「中转站未确认不扩权」。OneLink 详情明确支持时才可自动开启相应输入，明确否决时排除该模态。型号未找到、详情失败或没有有效声明（包括空 `inputMethods`）时能力未知。此时仅为原已开启的输入补 MIME 或参考图张数，视频上限仅提示。只要返回这类未确认的官网建议，`warnings` 就包含 `ONELINK_UNCONFIRMED`。只返回 OneLink 额度或未取得任何官网字段时不加此告警。
+- 仅 `chat` 透传 OneLink 额度告警 `MAX_OUTPUT_MISSING`、`CONTEXT_UNIT_SUSPECT`、`MAX_OUTPUT_EXCEEDS_CONTEXT`、`CHANNEL_LIMITS_DIVERGED`。非空的 `contextRange` 和 `maxOutputRange` 分别在条目顶层以 `[min,max]` 返回。缺失或被规格校验排除的额度不覆盖草稿。实际草稿输出超窗时保留数值并由表单提示核对。
+- 线路视觉声明优先。仅在线路没有结论时，以非空的已知 `inputMethods` 判断是否包含 `image`。确认关闭视觉时不请求官网，返回 `officialDocs:{status:'skipped',reason:'VISION_DISABLED_BY_ONELINK'}`，`warnings` 包含同名告警。确认开启时即使原路由仅支持文本也在本次请求内获取图片格式。未知时保留原开关，纯文本草稿不访问视觉页。
+- 无有效输入时，只有已识别的火山 Seedance 系列且 OneLink 明确支持至少一种媒体输入，才读取视频参考上限。其余已映射路由直接返回 `officialDocs:{status:'unsupported_vendor',reason:'NO_MEDIA_INPUT'}`。未命中参考上限且无可补格式时返回 `parse_failed`，无字段建议时条目为 `failed`。
+- 官网成功返回 `officialDocs:{status:'ok',sourceUrl,sourceVersion}`，失败返回 `{status,reason}`，状态沿用 `unsupported_vendor`、`upstream_unreachable`、`parse_failed`。必需模态缺少格式时不返回残缺的 `inputFormats`，已明确解析的数字上限可独立保留。
+- `inputFormats` 使用 `{image,video,audio}` 规范 MIME 列表。超出执行能力的格式放进非空的 `ignoredFormats` 并给出 `UPSTREAM_FORMATS_FILTERED`。仅当路由已开启该模态或命中的视频上限对它为正，且 OneLink 明确排除时，才给出对应的 `ONELINK_REJECTS_IMAGE`、`ONELINK_REJECTS_VIDEO` 或 `ONELINK_REJECTS_AUDIO`。视频建议中相应格式为空、对应上限归零。无有效格式时省略整个 `inputFormats`。
+- 火山 Seedance 按相同主次版本的精确变体或系列通用声明选取上限。仅当 `onelink.status='ok'`、无 `ONELINK_UNCONFIRMED`、收窄后三项最大值不超过 16 且已有视频参数对象时，抽屉写入三项，联动提升 `maxInputs` 并同步 `allowedInputMedia`。未确认时保留所有原上限，超过 16 时提示人工换算。两种情况下，已开启模态的格式仍可独立更新。详见[字段映射](../integrations/model-autofill.md)。
+
+错误：请求结构非法返回 400 `ADMIN_INPUT_INVALID`，查询参数非法返回 400 `QUERY_INVALID`，正文超限返回 413 `BODY_TOO_LARGE`。会话和来源错误见共同约定。
+
+副作用：回填只读，不保存或发布路由，不改写草稿的 `sourceKind`、`source`、`sourceVersion`。管理员复核后沿既有发布与审计链路保存。
+
 ## GET /api/v1/admin/models/input-formats/export
 
 身份：当前登录管理员。

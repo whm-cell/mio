@@ -118,8 +118,12 @@ export class SubjectStore {
   ) {
     if (kind !== 'character' && (fields.voiceRef != null || fields.materialId != null))
       throw new DramaError(HTTP_STATUS.CONFLICT, 'CHARACTER_BINDING_REQUIRED');
-    if (fields.voiceRef !== undefined && fields.voiceRef !== null && fields.voiceRef !== original)
-      await this.db.checkVoice(ownerId, fields.voiceRef);
+    if (fields.voiceRef != null)
+      await this.db.checkVoice(
+        ownerId,
+        fields.voiceRef,
+        fields.voiceRef === original ? 'retain-official' : undefined,
+      );
     if (fields.materialId !== undefined && fields.materialId !== null)
       await this.checkMaterial(ownerId, fields.materialId);
   }

@@ -62,15 +62,16 @@ export class StoryboardEditor {
     const retained = new Map<string, number>();
     for (const line of previous)
       if (line.voiceRef) retained.set(key(line), (retained.get(key(line)) ?? 0) + 1);
-    const voices = new Set<string>();
+    const voices = new Map<string, boolean>();
     for (const line of dialogues) {
       if (!line.voiceRef) continue;
       const binding = key(line);
       const remaining = retained.get(binding) ?? 0;
       if (remaining) retained.set(binding, remaining - 1);
-      else voices.add(line.voiceRef);
+      voices.set(line.voiceRef, remaining > 0 && voices.get(line.voiceRef) !== false);
     }
-    for (const voice of voices) await this.store.db.checkVoice(ownerId, voice);
+    for (const [voice, unchanged] of voices)
+      await this.store.db.checkVoice(ownerId, voice, unchanged ? 'retain-official' : undefined);
   }
 
   create(ownerId: string, episodeId: string, input: ShotCreateInput) {

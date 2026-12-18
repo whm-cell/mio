@@ -944,7 +944,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 错误：400 BODY_INVALID/SHOT_REFERENCE_INVALID、404 SHOT_NOT_FOUND/SUBJECT_NOT_FOUND/ASSET_NOT_FOUND/VOICE_NOT_FOUND、409 REVISION_CONFLICT/STORYBOARD_NOT_CURRENT/SHOT_NUMBER_CONFLICT/VOICE_UNAVAILABLE。
 
-副作用：新请求先校验镜头版本、主体引用和新增的对白音色。已保存的同一说话人、主体和音色绑定可按原数量保留，即使音色已下架也可改文字、删句或清除。项目旁白与角色默认音色原样保留时同理。复制项目、角色、镜头或新指定音色均须重新校验。内容未变时只登记请求回执，重放仍返回原结果。内容有变时在同一事务更新字段、主体引用和相关草稿槽持有，镜头与当前分镜的 revision 各加 1。候选和历史保留。
+副作用：新请求先校验镜头版本、主体引用和新增的对白音色。本人已保存的同一说话人、主体和官方音色绑定可按原数量保留，即使该官方音色已下架也可改文字、删句或清除。未接管、私有和自定义音色保留原有校验。项目旁白与角色默认音色原样保留时同理。复制项目、角色、镜头或新指定音色均须重新校验。内容未变时只登记请求回执，重放仍返回原结果。内容有变时在同一事务更新字段、主体引用和相关草稿槽持有，镜头与当前分镜的 revision 各加 1。候选和历史保留。
 
 ## DELETE /api/v1/drama-shots/{shotId}
 

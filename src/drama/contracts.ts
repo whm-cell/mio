@@ -105,4 +105,8 @@ export interface OperationRow {
   readonly state: 'pending' | 'succeeded' | 'failed';
   readonly errorCode: string | null;
 }
-export type VoiceCheck = (ownerId: string, voiceRef: string) => Promise<void>;
+export type VoiceCheck = (
+  ownerId: string,
+  voiceRef: string,
+  use?: 'retain-official',
+) => Promise<void>;

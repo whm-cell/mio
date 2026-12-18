@@ -1534,30 +1534,6 @@ it('appends a frame and a queued trim accepted on the same revision across a dra
   );
 }, 30_000);
 
-it('allows editing retained unavailable dialogue voices but rejects copying a binding', async () => {
-  const { userId: owner } = f.other;
-  const p = await project(owner);
-  const voiceRef = randomUUID();
-  const retained = { speaker: '旁白', text: '已经天亮。', voiceRef };
-  const s = await storyboard(owner, p.id, [
-    fields(1, { dialogues: [retained, { speaker: '旁白', text: '天晴。' }] }),
-  ]);
-  const shot = s.shots[0]!;
-  const patch = (baseRevision: number, dialogues: ShotFields['dialogues']) =>
-    s.editor.patch(owner, shot.id, {
-      requestId: randomUUID(),
-      baseRevision,
-      fields: { dialogues },
-    });
-  const edited = await patch(shot.revision, [retained, { speaker: '旁白', text: '天晴了。' }]);
-  expect(edited.dialogues[0]?.voiceRef).toBe(voiceRef);
-  await expect(
-    patch(edited.revision, [retained, { ...retained, text: '另一句。' }]),
-  ).rejects.toMatchObject({ status: 404 });
-  const cleared = await patch(edited.revision, [{ speaker: '旁白', text: '已清除。' }]);
-  await expect(patch(cleared.revision, [retained])).rejects.toMatchObject({ status: 404 });
-});
-
 it('freezes TTS lines and both voices, preserves one native history per clip, and marks a deleted shot on late delivery', async () => {
   const { userId: owner } = f.other;
   const rawModel = 'drama-tts-fixture';

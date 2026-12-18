@@ -1339,10 +1339,14 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     if (assetConfig) {
       const store = await createDramaStore(
         assetConfig.databaseURL,
-        async (ownerId, voiceRef) => {
+        async (ownerId, voiceRef, use) => {
           if (!providers)
             throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VOICE_UNAVAILABLE');
           const voice = await providers.voices.get(ownerId, voiceRef);
+          // Ownership checks still apply. An unavailable legacy, private or
+          // custom voice must keep the existing validation behavior.
+          if (use === 'retain-official' && 'modelRefs' in voice && Array.isArray(voice.modelRefs))
+            return;
           if (!voice.available || !voice.generationAvailable)
             throw new DramaError(HTTP_STATUS.CONFLICT, 'VOICE_UNAVAILABLE');
         },

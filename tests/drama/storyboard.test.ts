@@ -310,6 +310,85 @@ it('admits one concurrent manual first shot and requires the current revision fo
   });
 });
 
+it('retains an owned delisted official voice only for its saved bindings, including a whole dialogue PATCH', async () => {
+  const { episodePath, projectPath, project } = await projectEpisode();
+  const voiceRef = await f.voice();
+  const bound = await json<ProjectRow>(
+    await call(
+      projectPath,
+      { baseRevision: project.revision, narratorVoiceRef: voiceRef },
+      'PATCH',
+    ),
+  );
+  const role = await json<{ id: string; revision: number }>(
+    await call(projectPath + '/subjects', {
+      ...requestId(),
+      kind: 'character',
+      name: '阿青',
+      voiceRef,
+    }),
+    201,
+  );
+  const retained = { speaker: '旁白', text: '天亮了。', voiceRef };
+  const shot = await json<ShotRow>(
+    await call(episodePath + '/shots', {
+      ...requestId(),
+      ...defaults,
+      dialogues: [retained, { speaker: '旁白', text: '天晴。' }],
+    }),
+    201,
+  );
+  await f.pool.query(
+    `WITH catalog AS (
+    INSERT INTO mio_official_voices(upstream_id,name,published)
+    SELECT upstream_id,name,false FROM mio_provider_voices WHERE id=$1 RETURNING id
+  ) UPDATE mio_provider_voices SET official_voice_id=(SELECT id FROM catalog) WHERE id=$1`,
+    [voiceRef],
+  );
+  expect(
+    await json(
+      await call(
+        projectPath,
+        { baseRevision: bound.revision, narratorVoiceRef: voiceRef, name: '保留旁白' },
+        'PATCH',
+      ),
+    ),
+  ).toMatchObject({ narratorVoiceRef: voiceRef, name: '保留旁白' });
+  expect(
+    await json(
+      await call(
+        '/api/v1/drama-subjects/' + role.id,
+        { baseRevision: role.revision, voiceRef, description: '保留绑定' },
+        'PATCH',
+      ),
+    ),
+  ).toMatchObject({ voiceRef, description: '保留绑定' });
+  expect(
+    await json(
+      await call(shotPath(shot.id) + '/copies', { ...requestId(), baseRevision: shot.revision }),
+      409,
+    ),
+  ).toMatchObject({ error: { code: 'VOICE_UNAVAILABLE' } });
+  const patch = (baseRevision: number, dialogues: ShotRow['dialogues']) =>
+    call(shotPath(shot.id), { ...requestId(), baseRevision, dialogues }, 'PATCH');
+  const edited = await json<ShotRow>(
+    await patch(shot.revision, [retained, { speaker: '旁白', text: '天晴了。' }]),
+  );
+  expect(edited.dialogues[0]?.voiceRef).toBe(voiceRef);
+  expect(
+    await json(await patch(edited.revision, [retained, { ...retained, text: '另一句。' }]), 409),
+  ).toMatchObject({ error: { code: 'VOICE_UNAVAILABLE' } });
+  expect(
+    await json(await patch(edited.revision, [{ ...retained, voiceRef: randomUUID() }]), 404),
+  ).toMatchObject({ error: { code: 'VOICE_NOT_FOUND' } });
+  const cleared = await json<ShotRow>(
+    await patch(edited.revision, [{ speaker: '旁白', text: '已清除。' }]),
+  );
+  expect(await json(await patch(cleared.revision, [retained]), 409)).toMatchObject({
+    error: { code: 'VOICE_UNAVAILABLE' },
+  });
+});
+
 it('replays a normalized no-op PATCH without advancing either revision and still checks voices', async () => {
   const { projectPath, episodePath, board } = await projectEpisode();
   const subject = await json<{ id: string }>(

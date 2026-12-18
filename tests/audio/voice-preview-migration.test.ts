@@ -20,10 +20,12 @@ import {
 import {
   officialVoiceReferences,
   prepareOfficialPreview,
+  readOfficialAudio,
 } from '../../src/audio/voices/official-preview.ts';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
 import { createAudioStore } from '../../src/audio/jobs/store.ts';
+import { AssetError } from '../../src/assets/contracts.ts';
 import { createMediaAssetGc } from '../../src/assets/gc.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
@@ -1072,6 +1074,23 @@ it('drops the new anchor when a saved clone is deleted between upload and bindin
       ])
     ).rows,
   ).toEqual([{ video_reference_asset_id: null }]);
+});
+
+it('distinguishes changed official COS objects from storage failures on read', async () => {
+  const file = { key: 'preview.mp3', etag: 'original', sizeBytes: 3, sha256: 'unused' };
+  const readAudio = vi.fn<FakeObjects['readAudio']>();
+  for (const error of [{ statusCode: 412 }, new AssetError(409, 'ASSET_SIZE_MISMATCH')]) {
+    readAudio.mockRejectedValueOnce(error);
+    await expect(readOfficialAudio({ readAudio }, file)).rejects.toMatchObject({
+      status: 503,
+      code: 'AUDIO_INPUT_CHANGED',
+    });
+  }
+  readAudio.mockRejectedValueOnce(new MissingObjectError());
+  await expect(readOfficialAudio({ readAudio }, file)).rejects.toMatchObject({
+    status: 503,
+    code: 'AUDIO_STORAGE_UNAVAILABLE',
+  });
 });
 
 it('keeps official recordings in private storage and materializes a versioned private sample only for the requesting owner', async () => {

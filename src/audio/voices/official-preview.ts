@@ -2,6 +2,7 @@ import { AUDIO_VIDEO_REFERENCE, audioVideoReferenceKey } from '@mio/compute-cont
 import { createId } from '@mio/foundation/identifiers';
 import { sha256Bytes } from '@mio/foundation/hash';
 import { epochMs } from '@mio/foundation/time';
+import { AssetError } from '../../assets/contracts.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
 import type { AudioAssets, AudioInspector } from '../jobs/execution.ts';
 import type { AudioStore } from '../jobs/store.ts';
@@ -19,7 +20,10 @@ export async function readOfficialAudio(
 ) {
   if (!objects?.readAudio) throw new VoiceError(503, 'AUDIO_STORAGE_UNAVAILABLE');
   const bytes = Buffer.from(
-    await objects.readAudio(file.key, file.etag, file.sizeBytes, signal).catch(() => {
+    await objects.readAudio(file.key, file.etag, file.sizeBytes, signal).catch((error: unknown) => {
+      const status = (error as { statusCode?: number } | null)?.statusCode;
+      if (status === 412 || (error instanceof AssetError && error.status === 409))
+        throw new VoiceError(503, 'AUDIO_INPUT_CHANGED');
       throw new VoiceError(503, 'AUDIO_STORAGE_UNAVAILABLE');
     }),
   );

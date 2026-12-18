@@ -42,7 +42,7 @@ import { resultJsonSQL } from './rows.ts';
 import { ownedCanvas, ownedNode, requireActive } from './store.ts';
 import { prepareText } from './text-prompt.ts';
 import { requestTextCancellation } from './text-state.ts';
-import type { BrowserTransformProof } from './transform-image.ts';
+import type { BrowserTransformProof } from '../assets/browser-image.ts';
 import type { CanvasStore } from './store.ts';
 
 const outputProjection = `COALESCE((

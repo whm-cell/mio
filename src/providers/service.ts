@@ -482,7 +482,10 @@ export function createProviderService(
       if ('snapshotVideo' in state) return state.snapshotVideo();
       if ('scene' in state && state.resolution.code === 'SCENE_MODEL_CAPABILITY_MISMATCH') {
         throw new ProviderError(HTTP_STATUS.CONFLICT, state.resolution.code, undefined, {
-          publicMessage: `${state.scene.label} 场景绑定的模型不支持该清晰度或视频超清能力，请联系管理员检查配置`,
+          publicMessage:
+            state.scene.sceneKey === 'video.subtitle_remove'
+              ? '视频去字幕场景绑定的模型不支持视频编辑和原声保留，请联系管理员检查配置'
+              : `${state.scene.label} 场景绑定的模型不支持该清晰度或视频超清能力，请联系管理员检查配置`,
         });
       }
       throw sceneRouteError(state.resolution.code);

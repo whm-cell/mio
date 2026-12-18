@@ -4,7 +4,7 @@ import type {
   MediaExecutionContext,
   MediaExecutionResult,
 } from '../media-execution.ts';
-import { concatAudio, extractAudio, remuxAudio, waveform } from './audio.ts';
+import { concatAudio, editAudio, extractAudio, remuxAudio, waveform } from './audio.ts';
 import { exportMedia } from './export.ts';
 import { detectScenes, extractFrames } from './frames.ts';
 import { mediaError, primaryStreamRange, probeInput } from './probe.ts';
@@ -139,6 +139,9 @@ export async function executeBasic(
       };
     case 'video.split':
       return splitVideo(command.parameters.boundaries, probe, context);
+    case 'audio.trim':
+    case 'audio.speed':
+      return editAudio(command.parameters, probe, context);
     case 'audio.extract':
       return extractAudio(command.parameters, probe, context);
     case 'audio.waveform':

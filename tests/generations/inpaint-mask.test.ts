@@ -167,6 +167,84 @@ async function inpaintFixture(download?: GenerationTransports['download']) {
   return { f, edit };
 }
 
+it('checks a full-size workbench selection before admission and composites in display coordinates', async () => {
+  const { f } = await inpaintFixture();
+  const source = await f.addImageSource(
+    await sharp(f.bytes).withMetadata({ orientation: 6 }).png().toBuffer(),
+  );
+  const target = { kind: 'scene', sceneKey: 'image.inpaint' } as const;
+  const submit = (maskAssetId: string) =>
+    f.service.createImage(
+      f.actor,
+      randomUUID(),
+      target,
+      { prompt: '消除选区并填充背景', imageAssetId: source.assetId, maskAssetId },
+      { editPrompt: '' },
+    );
+  const invalid = [
+    [await maskPng(3, 2, () => 0), '蒙版与原图尺寸不符'],
+    [await maskPng(2, 3, () => 255), '选择编辑区域'],
+    [await maskPng(2, 3, () => 128), '选择编辑区域'],
+    [await sharp(f.bytes).rotate(90).removeAlpha().png().toBuffer(), '选择编辑区域'],
+    [await sharp(f.bytes).jpeg().toBuffer(), 'PNG'],
+  ] as const;
+  for (const [bytes, message] of invalid) {
+    const mask = await f.addImageSource(bytes);
+    await expect(submit(mask.assetId)).rejects.toMatchObject({
+      status: 400,
+      code: 'IMAGE_INPUT_INVALID',
+      publicMessage: expect.stringContaining(message),
+    });
+  }
+  const wrongType = await f.addImageSource(await sharp(f.bytes).jpeg().toBuffer(), 'image/jpeg');
+  await expect(submit(wrongType.assetId)).rejects.toMatchObject({
+    status: 400,
+    code: 'IMAGE_INPUT_INVALID',
+  });
+  expect((await f.pool.query('SELECT id FROM mio_image_jobs')).rows).toEqual([]);
+  expect(f.transport).not.toHaveBeenCalled();
+
+  // EXIF 6 moves the top-left pixel of the encoded mask to the top right on display.
+  const mask = await f.addImageSource(
+    await sharp(await maskPng(3, 2, (x, y) => (x === 0 && y === 0 ? 127 : 255)))
+      .withMetadata({ orientation: 6 })
+      .png()
+      .toBuffer(),
+  );
+  const red = await sharp({ create: { width: 2, height: 3, channels: 3, background: '#ff0000' } })
+    .png()
+    .toBuffer();
+  f.transport.mockResolvedValueOnce(
+    Response.json({ data: [{ b64_json: red.toString('base64') }] }),
+  );
+  const { jobId } = await submit(mask.assetId);
+  await expect
+    .poll(() => f.service.getImage(f.actor, jobId), { timeout: 6000 })
+    .toMatchObject({ status: 'completed' });
+  const form = f.transport.mock.calls[0]![1]!.body as FormData;
+  const sent = Buffer.from(await (form.get('mask') as File).arrayBuffer());
+  expect(await sharp(sent).extractChannel('alpha').raw().toBuffer()).toEqual(
+    Buffer.from([255, 0, 255, 255, 255, 255]),
+  );
+  const { rows } = await f.pool.query(
+    `SELECT h.source_snapshot,h.display_prompt,h.width,h.height,a.raw_key FROM mio_asset_history h
+       JOIN mio_assets a ON a.id=h.asset_id WHERE h.business_task_id=$1 AND h.context_type='workbench'`,
+    [jobId],
+  );
+  expect(rows).toMatchObject([
+    {
+      source_snapshot: { sceneKey: target.sceneKey, parameters: { prompt: '' } },
+      display_prompt: null,
+      width: 2,
+      height: 3,
+    },
+  ]);
+  const pixels = await sharp(f.stored.get(rows[0].raw_key)!.bytes).raw().toBuffer();
+  const expected = await sharp(f.bytes).raw().toBuffer();
+  expected.writeUInt32BE(0xff0000ff, 4);
+  expect(pixels).toEqual(expected);
+});
+
 it('rejects empty, corrupt and over-limit inputs before submitting or sending anything', async () => {
   const { f, edit } = await inpaintFixture();
   const submitting = vi.spyOn(f.store, 'submitting');

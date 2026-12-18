@@ -336,7 +336,9 @@ it('holds each input on admission, batches signed thumbnails, and releases only 
   expect((await f.call(path, {}, 'DELETE')).status).toBe(404);
   expect((await f.call(path, { title: 'renamed' }, 'PATCH')).status).toBe(404);
   expect((await f.call('/turns/' + turn.id)).status).toBe(404);
-  expect((await f.call('/turns/by-request/' + body.requestId)).status).toBe(404);
+  const removed = await f.call('/turns/by-request/' + body.requestId);
+  expect(removed.status).toBe(409);
+  expect(await removed.json()).toMatchObject({ error: { code: 'SESSION_DELETED' } });
   expect(await (await f.call('/sessions')).json()).toEqual({
     items: [],
     total: 0,

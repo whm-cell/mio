@@ -177,9 +177,9 @@ it('paginates turns backwards, scopes lookups and watched turns, and renames wit
      executions AS (
        INSERT INTO mio_video_executions(job_id,phase,snapshot) SELECT id,'done','{}' FROM jobs)
      INSERT INTO mio_creation_turns(id,session_id,owner_id,sequence,request_id,input_hash,
-       media_type,task_id,expected_count,input_snapshot)
+       media_type,task_kind,task_id,expected_count,input_snapshot)
       SELECT gen_random_uuid(),$2,j.owner_id,1+row_number() OVER (),j.request_id,j.input_hash,
-       'video',j.id,1,t.input_snapshot FROM jobs j CROSS JOIN mio_creation_turns t WHERE t.id=$3`,
+       'video','video',j.id,1,t.input_snapshot FROM jobs j CROSS JOIN mio_creation_turns t WHERE t.id=$3`,
     [turn.taskId, session.id, turn.id],
   );
   const renamed = await f.call(path, { title: '已改名' }, 'PATCH');
@@ -340,7 +340,7 @@ it('distinguishes deletion between commit and submit lookup from a missing or co
     409,
     'SESSION_DELETED',
   );
-  await rejected(await f.call('/turns/by-request/' + body.requestId), 404, 'TURN_NOT_FOUND');
+  await rejected(await f.call('/turns/by-request/' + body.requestId), 409, 'SESSION_DELETED');
   expect(f.transport).toHaveBeenCalledTimes(1);
 });
 

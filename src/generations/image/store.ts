@@ -762,7 +762,7 @@ export class GenerationStore {
         ? {
             sceneKey: scene.sceneKey,
             parameters: {
-              prompt,
+              prompt: scene.editPrompt ?? prompt,
               size: row.command.input.size,
               imageAssetIds,
               ...(scene.requestedAspectRatio === undefined

@@ -20,7 +20,7 @@ OneLink 表使用 `mio_provider_` 前缀。`configs` 保存账号归属、凭据
 
 `mio_provider_platform_defaults` 由供应商显式迁移创建。主键 `(provider_type, usage)` 为 OneLink 的 chat、image、video、voice、music 分别保留一个位置。升级扩大用途 CHECK 并保留已有平台默认和个人偏好。精确的 `(provider_type, raw_model_id)` 外键指向平台目录并限制删除。记录包含可空的 `updated_by` 和必填的 `updated_at`。供应商启动只读核对列类型、用途 CHECK 和组合主外键。管理服务关闭时，供应商仍读取同一张表。
 
-`mio_provider_scene_bindings` 与 `mio_provider_scene_binding_models` 由供应商显式迁移创建，启动时只读核对。闭合注册表包含智能超清 `image.smart_upscale`、局部涂抹重绘 `image.inpaint` 和扩图 `image.outpaint`。绑定保存启停、修订、主模型（`priority=0`）及至多 5 个按优先级排列的备选。明细以 `(scene_key, raw_model_id)` 防止重复绑定，并以 `ON DELETE RESTRICT` 外键指向平台模型。
+`mio_provider_scene_bindings` 与 `mio_provider_scene_binding_models` 由供应商显式迁移创建，启动时只读核对。图片和视频的可用场景及绑定要求见[动态模型注册表](apis/admin.md#get-apiv1admindynamic-models)。绑定保存启停、修订、主模型（`priority=0`）及至多 5 个按优先级排列的备选。明细以 `(scene_key, raw_model_id)` 防止重复绑定，并以 `ON DELETE RESTRICT` 外键指向平台模型。
 
 升级幂等回填平台 UUID 和偏好、实测的 raw ID，删除旧补录开关及旧人工补行的合成元数据，保留这些行的历史 UUID 和用户覆盖。无启用路由的可见模型在迁移中下架。历史 `model_policies` 与匹配启用路由的 `model_adaptations` 继续先回填再退役。新写入模型默认下架；初次由路由导入登记的模型按该批是否有启用路由决定初始可见性。
 

@@ -85,7 +85,7 @@ export function cloneMetadata(body: Record<string, unknown>): CloneMetadata {
   };
 }
 
-const interjections = new Set([
+const verifiedInterjections = [
   'laughs',
   'chuckle',
   'coughs',
@@ -101,11 +101,9 @@ const interjections = new Set([
   'snorts',
   'burps',
   'lip-smacking',
-  'humming',
   'hissing',
-  'emm',
-  'sneezes',
-]);
+];
+const interjections = new Set([...verifiedInterjections, 'humming', 'emm', 'sneezes']);
 const modificationRange = { min: -100, max: 100 };
 
 export function workbenchAudioCapabilities(
@@ -123,14 +121,16 @@ export function workbenchAudioCapabilities(
             pitch: modificationRange,
             intensity: modificationRange,
             timbre: modificationRange,
-            soundEffects: ['lofi_telephone'],
+            soundEffects: ['spacious_echo', 'auditorium_echo', 'lofi_telephone', 'robotic'],
             formats: ['mp3'],
           }
         : null,
-    emotions: observed ? ['happy'] : [],
+    emotions: observed
+      ? ['calm', 'fearful', 'happy', 'sad', 'fluent', 'angry', 'surprised', 'disgusted']
+      : [],
     textMarkers: {
       pause: observed,
-      interjections: observed ? ['laughs'] : [],
+      interjections: observed ? [...verifiedInterjections] : [],
       segmentedEmotion: false,
     },
   };

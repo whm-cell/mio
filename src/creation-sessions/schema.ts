@@ -10,6 +10,15 @@ CREATE TABLE IF NOT EXISTS mio_creation_sessions (
   last_accepted_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
   deleted_at timestamptz
 );
+ALTER TABLE mio_creation_sessions
+  ADD COLUMN IF NOT EXISTS session_type text NOT NULL DEFAULT 'normal'
+    CHECK (session_type IN ('normal','daily_edit')),
+  ADD COLUMN IF NOT EXISTS business_date date
+    CHECK ((session_type='normal' AND business_date IS NULL)
+        OR (session_type='daily_edit' AND business_date IS NOT NULL));
+CREATE UNIQUE INDEX IF NOT EXISTS mio_creation_sessions_daily
+  ON mio_creation_sessions(owner_id,business_date)
+  WHERE session_type='daily_edit' AND deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS mio_creation_sessions_page
   ON mio_creation_sessions(owner_id,last_accepted_at DESC,id DESC) WHERE deleted_at IS NULL;
 CREATE TABLE IF NOT EXISTS mio_creation_turns (
@@ -21,6 +30,10 @@ CREATE TABLE IF NOT EXISTS mio_creation_turns (
   input_snapshot jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE(owner_id,request_id), UNIQUE(session_id,sequence)
 );
+ALTER TABLE mio_creation_turns ADD COLUMN IF NOT EXISTS task_kind text
+  CHECK (task_kind IN ('image','video','audio','compute.media','local'));
+UPDATE mio_creation_turns SET task_kind=media_type WHERE task_kind IS NULL;
+ALTER TABLE mio_creation_turns ALTER COLUMN task_kind SET NOT NULL;
 CREATE INDEX IF NOT EXISTS mio_creation_turns_page ON mio_creation_turns(session_id,sequence DESC);
 CREATE INDEX IF NOT EXISTS mio_creation_turns_owner ON mio_creation_turns(owner_id,created_at DESC);
 ${accountClosureSchemaSQL(tables.map((table) => [table, 'owner_id']))}`;
@@ -28,13 +41,13 @@ ${accountClosureSchemaSQL(tables.map((table) => [table, 'owner_id']))}`;
 export async function checkCreationSessionSchema(pool: Pick<Pool, 'query'>): Promise<void> {
   for (const [sql, types] of [
     [
-      'SELECT id,owner_id,title,last_accepted_at,created_at,deleted_at FROM mio_creation_sessions LIMIT 0',
-      [2950, 25, 25, 1184, 1184, 1184],
+      'SELECT id,owner_id,title,last_accepted_at,created_at,deleted_at,session_type,business_date FROM mio_creation_sessions LIMIT 0',
+      [2950, 25, 25, 1184, 1184, 1184, 25, 1082],
     ],
     [
       `SELECT id,session_id,owner_id,sequence,request_id,input_hash,media_type,task_id,expected_count,
-        input_snapshot,created_at FROM mio_creation_turns LIMIT 0`,
-      [2950, 2950, 25, 23, 2950, 25, 25, 2950, 23, 3802, 1184],
+        input_snapshot,created_at,task_kind FROM mio_creation_turns LIMIT 0`,
+      [2950, 2950, 25, 23, 2950, 25, 25, 2950, 23, 3802, 1184, 25],
     ],
   ] as const) {
     const result = await pool.query(sql);
@@ -50,9 +63,13 @@ export async function checkCreationSessionSchema(pool: Pick<Pool, 'query'>): Pro
     throw new Error('CREATION_SESSION_SCHEMA: account closure fences required');
   const constraints = await pool.query<{ definition: string }>(
     `SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint
-      WHERE conrelid='mio_creation_turns'::regclass AND convalidated`,
+      WHERE conrelid=ANY($1::regclass[]) AND convalidated`,
+    [tables],
   );
   for (const key of [
+    "CHECK ((session_type = ANY (ARRAY['normal'::text, 'daily_edit'::text])))",
+    "CHECK ((((session_type = 'normal'::text) AND (business_date IS NULL)) OR ((session_type = 'daily_edit'::text) AND (business_date IS NOT NULL))))",
+    "CHECK ((task_kind = ANY (ARRAY['image'::text, 'video'::text, 'audio'::text, 'compute.media'::text, 'local'::text])))",
     'UNIQUE (owner_id, request_id)',
     'UNIQUE (session_id, sequence)',
     'FOREIGN KEY (session_id) REFERENCES mio_creation_sessions(id)',
@@ -60,11 +77,31 @@ export async function checkCreationSessionSchema(pool: Pick<Pool, 'query'>): Pro
     if (!constraints.rows.some((row) => row.definition === key))
       throw new Error('CREATION_SESSION_SCHEMA: missing turn identity');
   }
+  const columns = await pool.query(
+    `SELECT 1 FROM pg_attribute a
+    LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+    WHERE a.attnotnull AND NOT a.attisdropped AND (
+      (a.attrelid='mio_creation_sessions'::regclass AND a.attname='session_type' AND pg_get_expr(d.adbin,d.adrelid)=$1)
+      OR (a.attrelid='mio_creation_turns'::regclass AND a.attname='task_kind'))`,
+    ["'normal'::text"],
+  );
+  if (columns.rowCount !== 2)
+    throw new Error('CREATION_SESSION_SCHEMA: missing session or task type');
   const indexes = await pool.query<{ definition: string }>(
     `SELECT pg_get_indexdef(indexrelid) AS definition FROM pg_index
       WHERE indrelid=ANY($1::regclass[]) AND indisvalid AND indisready`,
     [tables],
   );
+  if (
+    !indexes.rows.some(
+      (row) =>
+        row.definition.startsWith('CREATE UNIQUE INDEX ') &&
+        row.definition.endsWith(
+          "mio_creation_sessions USING btree (owner_id, business_date) WHERE ((session_type = 'daily_edit'::text) AND (deleted_at IS NULL))",
+        ),
+    )
+  )
+    throw new Error('CREATION_SESSION_SCHEMA: missing daily session uniqueness');
   for (const index of [
     'mio_creation_sessions USING btree (owner_id, last_accepted_at DESC, id DESC) WHERE (deleted_at IS NULL)',
     'mio_creation_turns USING btree (session_id, sequence DESC)',

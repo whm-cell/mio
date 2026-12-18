@@ -39,7 +39,7 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 撤销回环权限后，回环卡的对话、图片、视频和语音模型退出 `items` 与有效默认。未装配视频执行器时，自定义视频模型也不参与目录和默认选择。卡内已保存的声明和偏好继续可读。
 
-`scenes` 独立于 `category` 筛选。视频智能超清 1080P 和 4K 沿用下文 `GET /api/v1/providers/onelink/models` 的可用状态和错误原因。视频场景只使用 OneLink，忽略自定义卡和图片默认模型。
+`scenes` 独立于 `category` 筛选。视频智能超清 1080P、4K 和去字幕沿用下文 `GET /api/v1/providers/onelink/models` 的可用状态和错误原因。视频场景只使用 OneLink，忽略自定义卡和图片默认模型。
 
 图片智能超清、局部涂抹重绘和扩图须先启用场景。本人 OneLink 账号就绪，且至少一个主备模型有已启用且合法的 `image.generate` 路由时，场景可用，优先选择 OneLink。OneLink 未满足上述条件且自定义总开关开启时，扩图先选首个启用且能力合格的专用扩图模型，无专用模型才检查当前生效的图片默认；局部涂抹重绘和智能超清仅检查该默认。自定义候选不匹配后台槽位名称，每次只有一个模型，不跨模型降级。可用时返回 `{available:true,resolvedSource}`。OneLink 的 `resolvedSource` 为 `{providerKind:'onelink',providerName:'OneLinkAI'}`，自定义卡为 `{providerKind:'custom',providerName,modelName}`，其中 `modelName` 为选中模型的展示名。智能超清另返回 `supportedSizes`。OneLink 固定返回 `["2K","3K","4K"]`，自定义卡仅返回所选模型支持的档位。
 
@@ -261,12 +261,12 @@ OpenAI Images 模板默认 `1K`，声明 `generate`、`edit` 和同步 `outpaint
 
 `scenes` 按场景键返回完整注册表的可用状态，独立于 `category` 筛选。本人账号就绪、场景启用且至少一个绑定模型有已启用且合法的 `image.generate` 路由时，局部涂抹重绘 `image.inpaint` 和智能扩图 `image.outpaint` 返回 `{available:true}`。智能超清 `image.smart_upscale` 可用时固定返回 `{available:true,supportedSizes:["2K","3K","4K"]}`，不按路由的 `allowedSizes` 过滤。
 
-视频智能超清 `video.smart_upscale_1080p` 和 `video.smart_upscale_4k` 分别返回 `{available:true}` 或 `{available:false,reason}`。两档仅指定目标清晰度。场景视图省略模型标识和绑定顺序，隐藏模型仍可用于场景。模型目录与提交入口共用以下顺序。
+视频智能超清 `video.smart_upscale_1080p`、`video.smart_upscale_4k` 和去字幕 `video.subtitle_remove` 分别返回 `{available:true}` 或 `{available:false,reason}`。场景视图省略模型标识和绑定顺序，隐藏模型仍可用于场景。模型目录与提交入口共用以下顺序。
 
 1. 依次检查 `PROVIDER_NOT_CONFIGURED`、`PROVIDER_DISABLED`、`PROVIDER_AUTH_REJECTED`、`SCENE_NOT_ENABLED`。
 2. 按绑定优先级升序选取已启用、可解析且运行时就绪的 `video.generate` 路由。没有就绪路由或视频执行器未装配时返回 `SCENE_MODEL_UNAVAILABLE`。
-3. 首个就绪路由必须声明 `parameters`，其中 `maxVideos` 和 `maxInputs` 均至少为 1，`resolutions` 包含目标清晰度（忽略大小写）。`supportedModes` 须含 `video_edit` 或 `video_ref`，同时支持时优先编辑。`ratios` 非空时须有 `adaptive` 或由两个正数组成的 `w:h`。`durations` 非空时须有正整数秒档，若 `referenceDurations` 也非空，该档须同时出现在两个列表中。任一条件不满足时该档不可用，原因为 `SCENE_MODEL_CAPABILITY_MISMATCH`。即使有匹配的备选，提交也返回同码的 409 和对应档位的中文提示，不向供应商发起生成。
-4. 首个就绪路由匹配后，按相同能力条件筛选后续备选。提交时从同一次读取冻结有序候选、账号凭据和默认视频水印。生成前仍须校验[输入、参数和降级条件](compute.md#post-apiv1computevideos)。
+3. 首个就绪路由必须声明 `parameters`，其中 `maxVideos` 和 `maxInputs` 均至少为 1。超清场景还要求 `resolutions` 包含目标清晰度（忽略大小写）。`supportedModes` 须含 `video_edit` 或 `video_ref`，同时支持时优先编辑。`ratios` 非空时须有 `adaptive` 或由两个正数组成的 `w:h`。`durations` 非空时须有正整数秒档，若 `referenceDurations` 也非空，该档须同时出现在两个列表中。去字幕场景要求 HappyHorse 路由声明 `video_edit` 和 `audioSettings` 中的 `origin`，沿用原片画幅和时长。清晰度优先选声明中的 1080p，否则使用声明的首档。若无可选档位，仅在 `requiresResolution=false` 时省略清晰度。未满足对应场景要求时不可用，原因为 `SCENE_MODEL_CAPABILITY_MISMATCH`。即使有匹配的备选，提交也返回同码的 409 和对应场景的中文提示，不向供应商发起生成。
+4. 首个就绪路由匹配后，按相同能力条件筛选后续备选。提交时从同一次读取冻结有序候选、账号凭据和默认视频水印。生成前仍须校验[输入、参数和降级条件](compute.md#post-apiv1computevideos)。去字幕仅从[创作轮次](creation.md)提交，优先处理框选区域，框外字幕也可能被清除。
 
 [智能超清](../providers.md#智能超清) · [局部涂抹重绘](../providers.md#局部涂抹重绘)
 

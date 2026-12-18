@@ -10,6 +10,10 @@ import { legacyVideoRouteEntries } from '../../scripts/service/legacy-video-rout
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { createAudioJobService, readWorkbenchJobs } from '../../src/audio/jobs/service.ts';
+import { ComputeBroker } from '../../src/integrations/rabbitmq.ts';
+import { computeSchemaSQL } from '../../src/compute/schema.ts';
+import { createMediaService } from '../../src/compute/media/service.ts';
+import { MediaStore } from '../../src/compute/media/store.ts';
 import { createCreationHandler } from '../../src/creation-sessions/http.ts';
 import { createCreationService } from '../../src/creation-sessions/service.ts';
 import { createGenerationService } from '../../src/generations/image/service.ts';
@@ -29,7 +33,7 @@ import { listenLoopback } from '../support/http-server.ts';
 const origin = 'https://workbench.invalid';
 const imageId = 'gpt-image-2';
 const videoId = 'vega-1.5-pro';
-const audioId = 'creation-test-tts';
+const audioId = 'speech-2.8-turbo';
 
 async function providerFixture(actor: { userId: string; sessionId: string }) {
   const database = await authDatabase();
@@ -92,7 +96,9 @@ async function providerFixture(actor: { userId: string; sessionId: string }) {
 }
 
 /** Keep the two stores separate. Only the remote object, protocol and media transports are synthetic. */
-export async function creationFixture(mode: 'enabled' | 'read-only' = 'enabled') {
+export async function creationFixture(
+  mode: 'enabled' | 'read-only' | 'compute' | 'mp3' = 'enabled',
+) {
   const f = await libraryFixture();
   await f.pool.query(generationSchemaSQL);
   const p = await providerFixture(f.actor);
@@ -101,9 +107,11 @@ export async function creationFixture(mode: 'enabled' | 'read-only' = 'enabled')
   const png = await sharp({ create: { width: 16, height: 9, channels: 4, background: '#7799bb' } })
     .png()
     .toBuffer();
+  const content = new Map<string, Buffer>();
   const stored = new Map<string, { size: number; etag: string; sha256: string }>();
   const put = async (key: string, bytes: Uint8Array, contentType: string, sha256: string) => {
     const etag = randomUUID();
+    content.set(key, Buffer.from(bytes));
     stored.set(key, { size: bytes.length, etag, sha256 });
     return { key, sizeBytes: bytes.length, etag, contentType, sha256 };
   };
@@ -114,25 +122,35 @@ export async function creationFixture(mode: 'enabled' | 'read-only' = 'enabled')
       if (!item) throw Object.assign(new Error('missing'), { statusCode: 404 });
       return item;
     },
-    readImage: async () => png,
-    readPrefix: async (_key, _etag, size, limit) => png.subarray(0, Math.min(size - 1, limit)),
+    readImage: async (key) => content.get(key)!,
+    readMedia: async (key) => content.get(key)!,
+    readPrefix: async (key, _etag, size, limit) =>
+      content.get(key)!.subarray(0, Math.min(size - 1, limit)),
     materialUrl: (key) => 'https://material.invalid/' + key,
     putImage: (key, bytes, format, hash) => put(key, bytes, 'image/' + format, hash),
     putAudio: (key, bytes, format, hash) => put(key, bytes, 'audio/' + format, hash),
   };
-  const reference = async () => {
+  const reference = async (bytes = png, contentType = 'image/png', frameKey?: string) => {
     const assetId = randomUUID();
-    const key = `mio/raw/${assetId}/${randomUUID()}`;
+    const key = frameKey ?? `mio/raw/${assetId}/${randomUUID()}`;
     const metadata = await put(
       key,
-      png,
-      'image/png',
-      createHash('sha256').update(png).digest('hex'),
+      bytes,
+      contentType,
+      createHash('sha256').update(bytes).digest('hex'),
     );
     await f.pool.query(
-      `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,expires_at)
-      VALUES($1,$2,'ref.png','image/png',$3,$4,$4,'ready',$5,now())`,
-      [assetId, f.ownerId, png.length, key, metadata.etag],
+      `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,expires_at,asset_kind)
+      VALUES($1,$2,'ref.png',$6,$3,CASE WHEN $7='derived' THEN NULL ELSE $4 END,$4,'ready',$5,now()+interval '1 day',$7)`,
+      [
+        assetId,
+        f.ownerId,
+        bytes.length,
+        key,
+        metadata.etag,
+        contentType,
+        frameKey ? 'derived' : 'original',
+      ],
     );
     await f.pool.query(
       `INSERT INTO mio_asset_thumbnails(asset_id,owner_id,thumbnail_key,content_type,size_bytes,width,height)
@@ -176,9 +194,9 @@ export async function creationFixture(mode: 'enabled' | 'read-only' = 'enabled')
     objects,
     {
       inspect: async () => ({
-        format: 'wav',
-        codec: 'pcm_s16le',
-        mimeType: 'audio/wav',
+        format: mode === 'mp3' ? 'mp3' : 'wav',
+        codec: mode === 'mp3' ? 'mp3' : 'pcm_s16le',
+        mimeType: mode === 'mp3' ? 'audio/mpeg' : 'audio/wav',
         durationMs: 1500,
         channels: 1,
         sampleRate: 32000,
@@ -196,16 +214,38 @@ export async function creationFixture(mode: 'enabled' | 'read-only' = 'enabled')
     },
   );
   onTestFinished(() => audio.close());
-  const service = createCreationService(
+  let media: ReturnType<typeof createMediaService> | undefined;
+  if (mode === 'compute') {
+    await f.pool.query(computeSchemaSQL);
+    const connect = vi.spyOn(ComputeBroker, 'connect').mockResolvedValue({
+      onClose: () => {},
+      consumeMedia: async () => {},
+      publishMedia: async () => {},
+      close: async () => {},
+    } as unknown as ComputeBroker);
+    const instance = createMediaService(
+      new MediaStore(new Pool({ connectionString: f.database.url })),
+      objects,
+      { brokerURL: 'amqp://127.0.0.1/test', brokerUser: 'a', expectedResultUser: 'b' },
+    );
+    media = instance;
+    onTestFinished(async () => {
+      await instance.close();
+      connect.mockRestore();
+    });
+  }
+  const service = await createCreationService(
     f.pool,
     images,
     videos,
-    mode === 'enabled'
+    mode !== 'read-only'
       ? audio
       : {
           workbenchJobs: (owner, ids) => readWorkbenchJobs(p.provider.audioStore, owner, ids),
         },
     f.service,
+    objects,
+    media,
   );
   const handler = createCreationHandler(
     service,
@@ -250,6 +290,7 @@ export async function creationFixture(mode: 'enabled' | 'read-only' = 'enabled')
   return {
     ...p,
     ...f,
+    objects,
     base,
     call,
     libraryCall: f.call,

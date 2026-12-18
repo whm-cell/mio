@@ -21,6 +21,7 @@ import type { VideoRequestParameters } from '../../src/generations/video/contrac
 import { ProviderError } from '../../src/providers/contracts.ts';
 import {
   planUpscaleRoute,
+  planVideoSceneRoute,
   selectUpscaleDuration,
   selectUpscaleFormat,
   upscaleTarget,
@@ -802,6 +803,44 @@ it('only applies upscale admission to the two known video upscale scenes', () =>
       readySceneBindingModels({ ...binding, scene_key: sceneKey }, { ...scene, sceneKey }, true),
     ).toMatchObject([{ model }]);
   }
+});
+
+it('requires video editing and native audio on a subtitle-removal route, independently of upscale size', () => {
+  const key = 'video.subtitle_remove';
+  const edit = route('happyhorse-1.0-video-edit');
+  const plan = (patch: Partial<NonNullable<VideoRouteConfig['paramSpec']['parameters']>>) =>
+    planVideoSceneRoute(
+      {
+        ...edit,
+        paramSpec: { ...edit.paramSpec, parameters: { ...edit.paramSpec.parameters!, ...patch } },
+      },
+      key,
+    );
+  expect(plan({ resolutions: ['720p'], ratios: ['16:9'], durations: [5] })).toEqual({
+    mode: 'video_edit',
+    resolution: '720p',
+    preserveAudioNatively: true,
+    needsRatio: false,
+    needsDuration: false,
+  });
+  expect(plan({ resolutions: [], requiresResolution: false })).toMatchObject({
+    mode: 'video_edit',
+    resolution: undefined,
+  });
+  for (const patch of [
+    { resolutions: [], requiresResolution: true },
+    { audioSettings: ['auto'] },
+    { maxVideos: 0 },
+    { maxInputs: 0 },
+  ])
+    expect(plan(patch)).toBeUndefined();
+  expect(planVideoSceneRoute({ ...edit, driver: 'wanxiang-videos' }, key)).toBeUndefined();
+  expect(
+    planVideoSceneRoute(
+      { ...edit, paramSpec: { ...edit.paramSpec, supportedModes: ['video_ref'] } },
+      key,
+    ),
+  ).toBeUndefined();
 });
 
 it('requires a selectable format whenever an upscale route declares ratios or durations', () => {

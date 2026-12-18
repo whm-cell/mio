@@ -113,9 +113,24 @@ export interface VideoUpscaleRequest {
   parameters: { sourceAssetId: string };
 }
 
+export interface SubtitleRemovalRegion {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export type VideoSceneRequest =
+  | VideoUpscaleRequest
+  | {
+      requestId: string;
+      sceneKey: 'video.subtitle_remove';
+      parameters: { sourceAssetId: string; region?: SubtitleRemovalRegion };
+    };
+
 export interface VideoCreateRequest {
   /** Set only by server-side scene planning. */
-  sceneKey?: VideoUpscaleSceneKey;
+  sceneKey?: VideoSceneRequest['sceneKey'];
   requestId: string;
   modelRef: string;
   expectedCapabilitiesVersion: string;
@@ -531,7 +546,7 @@ export function isVideoModelRef(ref: string) {
 
 /** Keep the serialized bytes used before the first persisted video request. */
 export function videoRequestHash(
-  request: VideoCreateRequest | VideoUpscaleRequest,
+  request: VideoCreateRequest | VideoSceneRequest,
   certified: readonly CertifiedVideoSlot[] = [],
 ): string {
   return sha256Utf8(JSON.stringify(certified.length ? [request, certified] : request));

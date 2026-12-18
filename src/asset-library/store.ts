@@ -17,6 +17,7 @@ import { createLogger } from '@mio/foundation/logging';
 import { checkAssetSchema } from '../assets/schema.ts';
 import type { ResolveInput } from './contracts.ts';
 import { businessHolderType } from './references.ts';
+import { turnHistorySQL } from './history.ts';
 import { HistoryStore, RecycleStore } from './history-store.ts';
 import { PersonalLibraryStore } from '../personal-library/store.ts';
 import { PersonalUploadStore } from '../personal-library/upload-store.ts';
@@ -108,17 +109,15 @@ export class AssetLibraryStore {
          WHEN $10::uuid[] IS NOT NULL THEN
            a.content_type ~* '^(image|video|audio)/' AND a.id IN (
              WITH turns AS (
-               SELECT t.id,t.media_type,t.task_id FROM mio_creation_turns t
+               SELECT t.id,t.owner_id,t.task_kind,t.task_id,t.expected_count FROM mio_creation_turns t
                JOIN mio_creation_sessions s ON s.id=t.session_id AND s.owner_id=t.owner_id
                WHERE t.owner_id=$1 AND t.id=ANY($10) AND s.deleted_at IS NULL
              )
              SELECT r.asset_id FROM turns t JOIN mio_asset_holders r
                ON r.owner_id=$1 AND r.holder_type='creation_turn_input' AND r.holder_id=t.id::text
              UNION ALL
-             SELECT output.asset_id FROM turns t JOIN mio_asset_history output
-               ON output.owner_id=$1 AND output.producer_kind=t.media_type
-                 AND output.business_task_id=t.task_id::text
-             WHERE $11::boolean AND output.state='active'
+             SELECT h.asset_id FROM turns t JOIN mio_asset_history h ON ${turnHistorySQL}
+             WHERE $11::boolean AND h.state='active'
            )
          WHEN $3::text IS NOT NULL THEN EXISTS(
            SELECT 1 FROM mio_asset_holders r WHERE r.owner_id=a.owner_id AND r.asset_id=a.id AND r.holder_type=$3

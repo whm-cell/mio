@@ -10,6 +10,7 @@ import {
   finishUpscalePlan,
   isAtUpscaleTarget,
   selectUpscaleFormat,
+  subtitleRemovalPrompt,
 } from '../generations/video/upscale.ts';
 import type { VideoJobView } from '../generations/video/contracts.ts';
 import { DramaError } from './contracts.ts';
@@ -108,17 +109,6 @@ export async function planShotVideoEdit(
     durations: spec.durations,
   };
   return { request, edit };
-}
-
-function subtitleRemovalPrompt(
-  region: Extract<ShotVideoEditInput, { mode: 'subtitle_remove' }>['region'],
-) {
-  const base =
-    '去除参考视频画面中的字幕、标题、贴字和其它叠加文字。以周边真实画面填补遮挡，保持纹理、光照、透视、运镜及其余画面元素连续，保留原始音轨和时长。';
-  if (!region) return base;
-  const { x, y, width, height } = region;
-  const percent = (value: number) => `${Math.round(Math.min(1, value) * 100)}%`;
-  return `${base}\n优先处理框选区域（横向 ${percent(x)}〜${percent(x + width)}，纵向 ${percent(y)}〜${percent(y + height)}）；框外若有其它字幕也一并清除。`;
 }
 
 export async function probeShotVideoEdit(

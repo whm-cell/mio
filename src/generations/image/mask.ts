@@ -1,10 +1,46 @@
 import sharp from 'sharp';
+import type { ImageAssetRef, ImageGeometry } from './contracts.ts';
 
 const MASK_EDITABLE_ALPHA_THRESHOLD = 128;
 const MASK_FEATHER_RATIO = 0.006;
 const MASK_FEATHER_MIN_RADIUS = 2;
 const MASK_FEATHER_MAX_RADIUS = 12;
 const MAX_IMAGE_PIXELS = 64_000_000;
+
+/** Workbench edits check the immutable objects before a paid job is accepted. */
+export async function diagnoseWorkbenchEdit(
+  original: Uint8Array,
+  contentType: ImageAssetRef['contentType'],
+  change: { geometry: ImageGeometry } | { mask: Uint8Array },
+): Promise<string | null> {
+  const source = await sharp(original, { limitInputPixels: MAX_IMAGE_PIXELS })
+    .metadata()
+    .catch(() => null);
+  if (!source || 'image/' + source.format !== contentType) return '原图格式或尺寸无效，请重新上传';
+  const { width, height } = source.autoOrient;
+  if ('geometry' in change) {
+    const { left, right, top, bottom } = change.geometry;
+    return (width + left + right) * (height + top + bottom) > 3 * width * height
+      ? '扩图后总面积不能超过原图的 3 倍'
+      : null;
+  }
+  const mask = sharp(change.mask, { limitInputPixels: MAX_IMAGE_PIXELS });
+  const metadata = await mask.metadata().catch(() => null);
+  if (metadata?.format !== 'png') return '编辑蒙版必须为有效的 PNG 图片';
+  if (metadata.autoOrient.width !== width || metadata.autoOrient.height !== height)
+    return '蒙版与原图尺寸不符，请重新绘制蒙版';
+  if (metadata.hasAlpha) {
+    const alpha = await mask
+      .extractChannel('alpha')
+      .raw()
+      .toBuffer()
+      .catch(() => null);
+    if (!alpha) return '编辑蒙版损坏，请重新绘制蒙版';
+    for (let i = 0; i < alpha.length; i++)
+      if (alpha[i]! < MASK_EDITABLE_ALPHA_THRESHOLD) return null;
+  }
+  return '请在蒙版上选择编辑区域';
+}
 
 export interface InpaintContext {
   readonly width: number;
@@ -18,6 +54,7 @@ export async function prepareInpaint(
   sourceBytes: Uint8Array,
   maskBytes: Uint8Array,
   prompt: string,
+  fullSizeMask = false,
 ) {
   const { data: source, info } = await sharp(sourceBytes, { limitInputPixels: MAX_IMAGE_PIXELS })
     .autoOrient()
@@ -26,12 +63,10 @@ export async function prepareInpaint(
     .toBuffer({ resolveWithObject: true });
   const { width, height } = info;
   const hasAlpha = info.channels === 4;
-  const editable = await sharp(maskBytes, { limitInputPixels: MAX_IMAGE_PIXELS })
-    .ensureAlpha()
-    .resize(width, height, { kernel: 'nearest', fit: 'fill' })
-    .extractChannel('alpha')
-    .raw()
-    .toBuffer();
+  const mask = sharp(maskBytes, { limitInputPixels: MAX_IMAGE_PIXELS }).ensureAlpha();
+  if (fullSizeMask) mask.autoOrient();
+  else mask.resize(width, height, { kernel: 'nearest', fit: 'fill' });
+  const editable = await mask.extractChannel('alpha').raw().toBuffer();
   for (let i = 0; i < editable.length; i++)
     editable[i] = editable[i]! < MASK_EDITABLE_ALPHA_THRESHOLD ? 255 : 0;
   if (!editable.includes(255)) return null;

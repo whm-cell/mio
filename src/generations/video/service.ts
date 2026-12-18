@@ -39,9 +39,9 @@ import type {
   VideoCreateRequest,
   VideoCapabilitiesView,
   VideoMode,
-  VideoUpscaleRequest,
+  VideoSceneRequest,
 } from './contracts.ts';
-import { upscalePrompt, upscaleRequest } from './upscale.ts';
+import { subtitleRemovalPrompt, upscalePrompt, videoSceneRequest } from './upscale.ts';
 import { freezeVideoSnapshot, type VideoJobCommand } from './execution.ts';
 import type { VideoJobCursor } from './store.ts';
 
@@ -270,7 +270,7 @@ export function createVideoGenerationService(
 
   const create = async (
     actor: Pick<ProviderPrincipal, 'userId'>,
-    input: VideoCreateRequest | VideoUpscaleRequest,
+    input: VideoCreateRequest | VideoSceneRequest,
     turnSignal: AbortSignal | undefined,
     {
       toolSnapshot,
@@ -312,7 +312,7 @@ export function createVideoGenerationService(
       if (!('modelRef' in input)) {
         candidates = await sceneCandidates(actor, input.sceneKey);
         snapshot = candidates[0]!;
-        request = upscaleRequest(input, snapshot);
+        request = videoSceneRequest(input, snapshot);
       } else {
         request = input;
         snapshot =
@@ -410,9 +410,14 @@ export function createVideoGenerationService(
       ...(workbench === undefined ? {} : { source: workbench.source }),
     };
     if (candidates) {
-      command.providerPrompt = upscalePrompt(effective.resolution!);
+      const region = 'region' in input.parameters ? input.parameters.region : undefined;
+      command.providerPrompt =
+        request.sceneKey === 'video.subtitle_remove'
+          ? subtitleRemovalPrompt(region)
+          : upscalePrompt(effective.resolution!);
       if (sceneHistory) command.history = sceneHistory;
       command.upscale = {
+        ...(region === undefined ? {} : { region }),
         probeId: createId(),
         outputProbeId: createId(),
         postprocessId: createId(),
@@ -530,7 +535,10 @@ export function createVideoGenerationService(
           resolution === '4k' ? 'video.smart_upscale_4k' : 'video.smart_upscale_1080p';
         const candidates = await sceneCandidates(actor, sceneKey);
         return {
-          ...upscaleRequest({ requestId, sceneKey, parameters: { sourceAssetId } }, candidates[0]!),
+          ...videoSceneRequest(
+            { requestId, sceneKey, parameters: { sourceAssetId } },
+            candidates[0]!,
+          ),
           history,
           providerPrompt: upscalePrompt(resolution),
         };
@@ -660,7 +668,7 @@ export function createVideoGenerationService(
     },
     create(
       actor: Pick<ProviderPrincipal, 'userId'>,
-      request: VideoCreateRequest | VideoUpscaleRequest,
+      request: VideoCreateRequest | VideoSceneRequest,
       turnSignal?: AbortSignal,
       workbench?: WorkbenchVideoAdmission,
     ) {

@@ -4,7 +4,7 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createLogger } from '@mio/foundation/logging';
 import { epochMs } from '@mio/foundation/time';
 import { isUuidV4 } from '@mio/foundation/identifiers';
-import type { ImageRequestParameters } from './contracts.ts';
+import type { ImageAssetRef, ImageRequestParameters } from './contracts.ts';
 import type { ProviderService } from '../../providers/service.ts';
 import { waitForObjectHead } from '../../assets/contracts.ts';
 import type { AssetPrincipal } from '../../assets/contracts.ts';
@@ -75,6 +75,16 @@ export async function createGenerationService(
     provider,
     transports.asyncTransport !== undefined,
   );
+  async function readEditImage(ref: ImageAssetRef) {
+    if (!objects.readImage)
+      throw new GenerationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'COMPUTE_STORAGE_UNAVAILABLE');
+    const bounded = AbortSignal.any([stop.signal, AbortSignal.timeout(180_000)]);
+    return objects.readImage(ref.key, ref.etag, ref.sizeBytes, bounded).catch((error: unknown) => {
+      if (error && typeof error === 'object' && 'statusCode' in error && error.statusCode === 412)
+        throw new GenerationError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+      throw error;
+    });
+  }
   let cleanup: Promise<void> | undefined;
   let cleanupCursor: string | undefined;
   const clean = () => {
@@ -169,17 +179,22 @@ export async function createGenerationService(
       requestId: string,
       target: string | ImageRouteTarget,
       parameters: ImageRequestParameters,
-      invocation?: { signal: AbortSignal } | 'workbench',
+      invocation?: { signal: AbortSignal } | 'workbench' | { editPrompt: string },
       persist?: AdmissionTransaction<ImageAdmissionResult>,
     ) {
       return admit(async () => {
+        const source =
+          typeof invocation === 'object' && 'editPrompt' in invocation
+            ? { ...invocation, readEditImage }
+            : invocation;
+        const tool = typeof source === 'object' && 'signal' in source;
         const job = await create(
           actor,
           requestId,
           target,
           parameters,
-          invocation === 'workbench' ? undefined : invocation,
-          invocation === 'workbench' ? invocation : undefined,
+          tool ? source : undefined,
+          tool ? undefined : source,
           persist,
         );
         setImmediate(pump);

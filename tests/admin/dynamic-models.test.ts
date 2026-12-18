@@ -978,6 +978,7 @@ it('binds any image driver for outpaint without changing ordinary image model el
 it('saves ready video routes and checks the first ready selection on projection and admission', async () => {
   const hd = 'video.smart_upscale_1080p';
   const uhd = 'video.smart_upscale_4k';
+  const subtitles = 'video.subtitle_remove';
   const edit = 'happyhorse-1.0-video-edit';
   const reference = 'doubao-seedance-2.0';
   const text = 'happyhorse-1.0-t2v';
@@ -999,6 +1000,16 @@ it('saves ready video routes and checks the first ready selection on projection 
     });
   const saveHD = await bind(hd, edit, [text, fallback.rawModelId]);
   const saveUHD = await bind(uhd, reference, [edit]);
+  const saveSubtitles = await bind(subtitles, edit, [reference, fallback.rawModelId]);
+  expect(saveSubtitles.status).toBe(200);
+  expect((await saveSubtitles.json()).item).toMatchObject({
+    sceneKey: subtitles,
+    label: '视频去字幕',
+    domain: 'video',
+    requiredOperation: 'video.generate',
+    consumerStatus: 'active',
+    revision: 1,
+  });
   expect(saveHD.status).toBe(200);
   expect(saveUHD.status).toBe(200);
   expect((await saveHD.json()).item).toMatchObject({
@@ -1045,11 +1056,13 @@ it('saves ready video routes and checks the first ready selection on projection 
   const catalog = (await response.json()) as Awaited<ReturnType<typeof providerService.catalog>>;
   expect(catalog.items.map(({ modelId }) => modelId)).not.toContain(edit);
   const offline = catalogView(await providerStore.catalogState(userId), 'video', false, false);
-  for (const key of [hd, uhd]) {
+  for (const key of [hd, uhd, subtitles]) {
     expect(catalog.scenes[key]).toEqual({ available: true });
     expect(offline.scenes[key]).toEqual({ available: false, reason: 'SCENE_MODEL_UNAVAILABLE' });
   }
 
+  const subtitleCandidates = await providerService.snapshotSceneVideo(actor, subtitles);
+  expect(subtitleCandidates.map(({ modelId }) => modelId)).toEqual([edit, fallback.rawModelId]);
   const snapshots = await providerService.snapshotSceneVideo(actor, hd);
   expect(snapshots.map(({ modelId }) => modelId)).toEqual([edit, fallback.rawModelId]);
   for (const snapshot of snapshots) {
@@ -1080,6 +1093,7 @@ it('saves ready video routes and checks the first ready selection on projection 
   for (const [key, primaryModelId, secondary, label] of [
     [hd, text, fallback.rawModelId, '1080P'],
     [uhd, edit, reference, '4K'],
+    [subtitles, reference, edit, '视频去字幕'],
   ] as const) {
     const saved = await api('/api/v1/admin/dynamic-models/' + key, 'PUT', {
       expectedRevision: 1,

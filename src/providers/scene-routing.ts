@@ -1,6 +1,6 @@
 import { isKlingExpandRoute, SMART_UPSCALE_SIZES } from '../generations/image/contracts.ts';
 import type { ImageRouteConfig } from '../generations/image/contracts.ts';
-import { planUpscaleRoute, upscaleTarget } from '../generations/video/upscale.ts';
+import { planVideoSceneRoute, upscaleTarget } from '../generations/video/upscale.ts';
 import { hasDefaultRouteAsyncTransport } from '../integrations/onelink/router.ts';
 import type {
   AdaptationCapabilityMetadata,
@@ -78,6 +78,14 @@ export const DYNAMIC_SCENE_REGISTRY: readonly DynamicSceneDefinition[] = [
     requiredOperation: 'video.generate',
     consumerStatus: 'active',
     description: '视频 4K 超清模型与降级链',
+  },
+  {
+    sceneKey: 'video.subtitle_remove',
+    label: '视频去字幕',
+    domain: 'video',
+    requiredOperation: 'video.generate',
+    consumerStatus: 'active',
+    description: '保留原声的视频去字幕模型与降级链',
   },
 ] as const;
 
@@ -249,8 +257,8 @@ export function readySceneBindingModels(
     if (typeof declaration === 'string') continue;
     if (
       declaration?.operation === 'video.generate' &&
-      target &&
-      !planUpscaleRoute(declaration.route, target)
+      (target || scene.sceneKey === 'video.subtitle_remove') &&
+      !planVideoSceneRoute(declaration.route, scene.sceneKey)
     ) {
       // A fallback can recover a failed submission, never replace an incompatible selection.
       if (!ready.length) return 'SCENE_MODEL_CAPABILITY_MISMATCH';

@@ -10,6 +10,53 @@ import type {
   MediaExecutionResult,
 } from '../media-execution.ts';
 import { mediaError, primaryVideoEnd, probeFile, probeInput } from './probe.ts';
+import { audioTempo } from './render-video.ts';
+
+export async function editAudio(
+  parameters: MediaParameters['audio.trim' | 'audio.speed'],
+  probe: MediaProbe,
+  context: MediaExecutionContext,
+): Promise<MediaExecutionResult> {
+  if (!probe.hasAudio || probe.hasVideo) throw mediaError('INPUT_INVALID');
+  if (probe.durationSeconds > 600) throw mediaError('INPUT_TOO_LONG');
+  const file: LocalMediaFile = { name: 'audio.mp3', role: 'audio', contentType: 'audio/mpeg' };
+  const args = ['-v', 'error', '-xerror', '-i', '@file:input-0', '-map', '0:a:0', '-vn'];
+  let duration: number;
+  if ('speed' in parameters) {
+    duration = probe.durationSeconds / parameters.speed;
+    args.push('-af', audioTempo(parameters.speed));
+  } else {
+    if (parameters.endSeconds > probe.durationSeconds) throw mediaError('INPUT_INVALID');
+    duration = parameters.endSeconds - parameters.startSeconds;
+    args.push('-ss', String(parameters.startSeconds));
+  }
+  args.push(
+    '-t',
+    String(duration),
+    '-map_metadata',
+    '-1',
+    '-c:a',
+    'libmp3lame',
+    '-b:a',
+    '192k',
+    '@file:audio.mp3',
+  );
+  await context.run({
+    id: 'edit-audio',
+    tool: 'ffmpeg',
+    durationSeconds: duration,
+    args,
+    outputs: [file],
+  });
+  const actual = await probeFile(file.name, 'verify-audio', context);
+  if (
+    actual.audioCodec !== 'mp3' ||
+    actual.hasVideo ||
+    Math.abs(actual.durationSeconds - duration) > 0.35
+  )
+    throw mediaError('OUTPUT_INVALID');
+  return { files: [file], data: {} };
+}
 
 export async function extractAudio(
   parameters: MediaParameters['audio.extract'],

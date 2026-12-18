@@ -16,6 +16,10 @@ import { probeVideoFile } from '../../compute/src/adapters/media.ts';
 import { mediaTemplateSeeds } from '../../src/admin/media-protocols.ts';
 import { MAX_ASSET_BYTES } from '../../src/assets/contracts.ts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
+import { AssetLibraryStore } from '../../src/asset-library/store.ts';
+import { createAssetLibraryService } from '../../src/asset-library/service.ts';
+import { createCreationHandler } from '../../src/creation-sessions/http.ts';
+import { createCreationService } from '../../src/creation-sessions/service.ts';
 import { HistoryStore } from '../../src/asset-library/history-store.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { createAssetStore } from '../../src/assets/store.ts';
@@ -590,7 +594,7 @@ async function startAssetHttpFixture(
   const request = (
     references: VideoAssetReference[],
     id: string = randomUUID(),
-  ): VideoCreateRequest => ({
+  ): Omit<VideoCreateRequest, 'sceneKey'> => ({
     requestId: id,
     modelRef,
     expectedCapabilitiesVersion: capabilitiesVersion,
@@ -3303,7 +3307,8 @@ describe('video asset admission over HTTP', () => {
   );
 });
 
-describe('workbench smart video upscale', () => {
+describe('workbench video editing scenes', () => {
+  const subtitles = 'video.subtitle_remove';
   const hd = 'video.smart_upscale_1080p';
   const uhd = 'video.smart_upscale_4k';
   const happyHorse = 'happyhorse-1.0-video-edit';
@@ -3313,11 +3318,11 @@ describe('workbench smart video upscale', () => {
   const resultVideo = measuredVideo(4.46, 1920, 1078, false);
 
   async function setup(
-    sceneKey: typeof hd | typeof uhd,
+    sceneKey: typeof hd | typeof uhd | typeof subtitles,
     source: MediaProbe,
     output: MediaProbe,
     remux: 'success' | 'failure' = 'success',
-    models = sceneKey === hd ? [happyHorse] : [seedance, fallback],
+    models = sceneKey === uhd ? [seedance, fallback] : [happyHorse],
   ) {
     const f = await assetHttpFixture({ providerModelIds: models, workbenchPath: sceneKey === hd });
     onTestFinished(f.close);
@@ -3493,6 +3498,140 @@ describe('workbench smart video upscale', () => {
     };
   }
 
+  it.each([
+    [hd, 'video.upscale', { resolution: '1080p' }],
+    [uhd, 'video.upscale', { resolution: '4k' }],
+    [subtitles, 'video.subtitle_remove', {}],
+    [subtitles, 'video.subtitle_remove', { region: { x: 0.2, y: 0.8, width: 0.6, height: 0.1 } }],
+  ] as const)(
+    'runs a library edit through the creation endpoint and %s with %j %j',
+    async (sceneKey, operation, parameters) => {
+      const source = sceneKey === subtitles ? measuredVideo(4.5, 1920, 1080, true) : sourceVideo;
+      const output =
+        sceneKey === uhd
+          ? measuredVideo(4.5, 3840, 2160, false)
+          : measuredVideo(4.5, 1920, 1080, true);
+      const t = await setup(sceneKey, source, output);
+      const { f, assetId } = t;
+      const itemId = randomUUID();
+      await f.pool.query(
+        `WITH item AS (
+        INSERT INTO mio_personal_items(id,owner_id,name,asset_id,media_type,source)
+        VALUES ($1,$2,'original.mp4',$3,'video','{"kind":"test"}') RETURNING *
+      )
+      INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+      SELECT owner_id,asset_id,'personal_item',id::text FROM item`,
+        [itemId, actor.userId, assetId],
+      );
+      const library = createAssetLibraryService(
+        new AssetLibraryStore(f.pool, {
+          materials: false,
+          derivatives: false,
+          automaticDerivatives: false,
+        }),
+        { ...f.objects, originalUrl: (key) => 'https://cos.fixture/' + key },
+        false,
+      );
+      const creation = await createCreationService(
+        f.pool,
+        {
+          createImage: async () => {
+            throw new Error('unexpected image call');
+          },
+        },
+        f.service,
+        {
+          workbenchJobs: async () => {
+            throw new Error('unexpected audio call');
+          },
+        },
+        library,
+        f.objects,
+      );
+      const handler = createCreationHandler(creation, async () => actor, [origin]);
+      const body = {
+        requestId: randomUUID(),
+        kind: 'media.edit',
+        input: { operation, source: { type: 'library_item', assetId, itemId }, parameters },
+      };
+      const url = '/api/v1/creation/turns';
+      const submit = (value: object) =>
+        send(
+          handler,
+          'POST',
+          url,
+          { origin, 'content-type': 'application/json' },
+          JSON.stringify(value),
+        );
+      if ('region' in parameters) {
+        const invalid = await submit({
+          ...body,
+          input: { ...body.input, parameters: { region: { ...parameters.region, height: 0.25 } } },
+        });
+        expect(invalid.status).toBe(400);
+        expect(JSON.parse(invalid.body).error.code).toBe('BODY_INVALID');
+        expect((await f.pool.query('SELECT id FROM mio_video_jobs')).rows).toEqual([]);
+      }
+      const accepted = await submit(body);
+      expect(accepted.status, accepted.body).toBe(202);
+      const { turn, session } = JSON.parse(accepted.body);
+      expect(session.sessionType).toBe('daily_edit');
+      expect(turn).toMatchObject({
+        taskKind: 'video',
+        mediaType: 'video',
+        state: 'accepted',
+        input: body.input,
+      });
+      expect(turn.input).not.toHaveProperty('modelRef');
+      const created = await t.read(turn.taskId);
+      await f.runNext();
+      expect(f.upstream).not.toHaveBeenCalled();
+      await t.advance(created.id);
+      const done = await t.publish(created.id);
+      const payload = JSON.parse(String(f.upstream.mock.calls[0]![1]?.body));
+      const prompt = sceneKey === uhd ? payload.content[0].text : payload.input.prompt;
+      if (sceneKey === subtitles) {
+        expect(done.mode).toBe('video_edit');
+        expect(payload).toMatchObject({
+          model: happyHorse,
+          input: { media: [{ type: 'video', url: expect.stringContaining(t.key) }] },
+          parameters: { audio_setting: 'origin', resolution: '1080P' },
+        });
+        expect(prompt).toContain('去除参考视频画面中的字幕');
+        if ('region' in parameters)
+          expect(prompt).toContain('优先处理框选区域（横向 20%〜80%，纵向 80%〜90%）');
+        else expect(prompt).not.toContain('框选');
+        expect(t.commands).toHaveLength(1);
+      } else expect(prompt).toContain(sceneKey === hd ? '1080P' : '4K');
+      const finalId = await t.checkFinal(created, done, prompt);
+      const [history] = await t.history();
+      if (sceneKey === subtitles)
+        expect(history.source_snapshot.parameters).toEqual({
+          sourceAssetId: assetId,
+          ...parameters,
+        });
+      const replay = await submit(body);
+      expect(replay.status).toBe(202);
+      expect(JSON.parse(replay.body)).toMatchObject({
+        session: { id: session.id },
+        turn: {
+          id: turn.id,
+          taskId: created.id,
+          state: 'completed',
+          cards: [{ status: 'ready', historyId: expect.any(String), assetId: finalId }],
+        },
+      });
+      const lookup = await send(handler, 'GET', url + '/by-request/' + body.requestId, { origin });
+      expect(lookup.status).toBe(200);
+      expect(JSON.parse(lookup.body)).toEqual(JSON.parse(replay.body));
+      expect(lookup.body).not.toContain(prompt);
+      expect((await f.pool.query('SELECT id FROM mio_video_jobs')).rows).toEqual([
+        { id: created.id },
+      ]);
+      expect(await t.history()).toHaveLength(1);
+    },
+  );
+
   it.each([429, 503])('defers the same source probe after media HTTP %i', async (status) => {
     const t = await setup(hd, sourceVideo, resultVideo);
     const create = vi
@@ -3535,6 +3674,7 @@ describe('workbench smart video upscale', () => {
       { modelRef: f.modelRef },
       { expectedCapabilitiesVersion: 'fixture' },
       { sceneKey: 'video.smart_upscale_720p' },
+      { sceneKey: subtitles },
       { parameters: { ...body.parameters, prompt: 'override' } },
       { parameters: { ...body.parameters, modelRef: f.modelRef } },
       { parameters: { sourceAssetId: 'not-a-uuid' } },

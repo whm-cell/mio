@@ -55,6 +55,8 @@ const historySources: Readonly<Record<MediaOperation, string | null>> = {
   'video.trim': '剪辑',
   'frames.extract': '抽帧',
   'video.split': '视频分段',
+  'audio.trim': null,
+  'audio.speed': null,
   'audio.extract': '提取音频',
   'audio.remux': '音频封装',
   'audio.concat': '音频合成',
@@ -87,6 +89,8 @@ interface ReadyImage {
   assetId: string;
   file: MediaManifest['files'][number];
 }
+
+export type MediaPersistence = (client: PoolClient, jobId: string) => Promise<void>;
 
 export class MediaStore {
   private readonly pool: Pool;
@@ -253,6 +257,7 @@ export class MediaStore {
     request: MediaRequest,
     inputs: MediaInputSnapshot[],
     business?: MediaBusinessContext,
+    persist?: MediaPersistence,
   ) {
     const hash = mediaRequestHash(request, business);
     return computeTransaction(this.pool, async (client) => {
@@ -265,7 +270,10 @@ export class MediaStore {
       ).rows[0];
       if (previous) {
         if (previous.request_hash !== hash)
-          throw new MediaError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
+          throw new MediaError(
+            HTTP_STATUS.CONFLICT,
+            persist ? 'IDEMPOTENCY_CONFLICT' : 'REQUEST_CONFLICT',
+          );
         return { created: false, job: previous };
       }
       await checkComputeCapacity(client, owner);
@@ -276,7 +284,7 @@ export class MediaStore {
         throw new MediaError(HTTP_STATUS.BAD_REQUEST, 'MEDIA_INPUT_INVALID');
       return {
         created: true,
-        job: await insertMedia(client, owner, request, hash, inputs, business),
+        job: await insertMedia(client, owner, request, hash, inputs, business, persist),
       };
     });
   }
@@ -457,7 +465,11 @@ async function insertMedia(
   hash: string,
   inputs: MediaInputSnapshot[],
   business: MediaBusinessContext | undefined,
+  persist: MediaPersistence | undefined,
 ) {
+  // Capacity → creation owner → asset owner. Roll back the turn if any job write fails.
+  const jobId = createId();
+  if (persist) await persist(client, jobId);
   await lockAssetOwner(client, owner);
   // Lock assets in stable order without changing the order of the input snapshot.
   const ids = inputs.map((input) => input.assetId).sort();
@@ -481,7 +493,7 @@ async function insertMedia(
       `INSERT INTO mio_media_jobs(id,owner_id,request_id,request_hash,operation,parameters,inputs,profile,state,attempt,attempt_id,command_id,business_context)
      VALUES($1,$2,$3,$4,$5,$6,$7,$8,'accepted',1,$9,$10,$11) RETURNING *`,
       [
-        createId(),
+        jobId,
         owner,
         request.requestId,
         hash,
@@ -644,7 +656,7 @@ async function registerFiles(
   const sourceLabel =
     business === null ? historySources[job.operation] : (published?.sourceLabel ?? null);
   if (sourceLabel !== null) {
-    // Keep the manifest ordinal, including gaps left by internal files, as output identity.
+    // One workbench card per turn. Other callers retain the manifest ordinal including gaps.
     for (const [outputIndex, file] of manifest.files.entries()) {
       const publish = business
         ? businessOutput(file, business)
@@ -658,7 +670,7 @@ async function registerFiles(
         ownerId: job.owner_id,
         producerKind: 'compute.media',
         businessTaskId: job.id,
-        outputIndex,
+        outputIndex: published?.context.contextType === 'workbench' ? 0 : outputIndex,
         assetId: ids[outputIndex]!,
         mediaType,
         completedAt: completed.completed_at,

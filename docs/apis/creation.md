@@ -4,12 +4,12 @@
 
 ## 本域共同约定
 
-服务启用生成能力时挂载会话路由。部署前在资产库执行 `pnpm assets:migrate --apply`，再沿用图片、视频和配音的现行迁移。会话和轮次随资产迁移安装，启动只读核对结构与销户写入围栏。已有工作台历史仍由资产库提供，不自动生成会话。
+服务启用生成能力时挂载会话路由。部署前在资产库执行 `pnpm assets:migrate --apply`，再沿用图片、视频和配音的现行迁移。媒体计算需先升级全部 Compute Worker，再开放服务端编辑提交。会话和轮次随资产迁移安装，启动只读核对结构与销户写入围栏。已有工作台历史仍由资产库提供，不自动生成会话。
 
 各接口使用本人登录 Cookie。写请求须携带精确匹配的 Origin 和 `Content-Type: application/json`。字段名使用 camelCase，标识符采用小写 UUID v4。请求体多余字段返回 400，重复或未知查询参数返回 `400 QUERY_INVALID`。响应均设 `Cache-Control: no-store`。错误格式为 `{error:{code,message,requestId}}`，其中服务端请求号与响应头 `X-Request-Id` 相同。未登录返回 401，Origin 不符或写请求缺少 Origin 返回 403，写请求媒体类型错误返回 415。未知路由返回 404，方法错误返回 405。
 
-- `Session` 含 `{id,title,lastAcceptedAt,createdAt}`，时间为 UTC 字符串。
-- `Turn` 含 `{id,sessionId,sequence,requestId,mediaType,taskId,state,expectedCount,input,cards,createdAt}`。序号从 1 开始。任务状态沿用各生成服务的 `accepted`、`queued`、`submitted`、`processing`、`materializing`、`completed`、`ready`、`partial`、`failed`、`cancelled`、`unknown` 或 `materialization_failed`。生成服务派发时的 `rejected` 在此显示为 `failed`，保留错误码。
+- `Session` 含 `{id,title,sessionType,businessDate,lastAcceptedAt,createdAt}`。时间戳为 UTC 字符串，普通会话为 `normal` 和 `null`，每日专用会话为 `daily_edit` 和上海自然日 `YYYY-MM-DD`。
+- `Turn` 含 `{id,sessionId,sequence,requestId,mediaType,taskKind,taskId,state,expectedCount,input,cards,createdAt}`。序号从 1 开始。任务状态沿用各生成服务的 `accepted`、`queued`、`submitted`、`processing`、`materializing`、`completed`、`ready`、`partial`、`failed`、`cancelled`、`unknown` 或 `materialization_failed`。生成服务派发时的 `rejected` 在此显示为 `failed`，保留错误码。
 - `input` 为准入时生效的公开参数。输入参考按原顺序放入 `input.references`，每项携带 `assetId` 或 `materialId`，按实际媒体保留 `mediaType` 和 `role`。主体参考保留主体名称 `name`。首尾帧的角色分别为 `first_frame` 和 `last_frame`。读取时同批签出可用的 `thumbnailUrl`，图片缺少缩略图时使用原图，视频使用封面。重新编辑时可按 [turnId 重签](assets.md#post-apiv1assetsresolve)。
 - `cards` 按 `index` 从 0 排到 `expectedCount - 1`。槽位数以轮次受理时的记录为准，图片使用准入张数，配音与视频各为 1。卡片基础字段为 `{id,index,type,status}`，`id` 由轮次 ID 和索引组成，`type` 与 `mediaType` 同为 `image`、`video` 或 `audio`。
 - 同一账号、生产方、任务和输出索引的活动历史返回 `status="ready"`、`historyId`、`assetId`、`previewUrl`、`originalUrl`，按媒体和已有元数据补充 `posterUrl`、`thumbnailUrl`、`videoUrl`、`audioUrl`、`width`、`height`、`durationSeconds`。回收或彻底删除时只保留基础字段，`status="deleted"`。恢复后原槽位重新可见。
@@ -95,7 +95,7 @@
 
 成功：200 `{requestId,session,turn}`。还没有供应商库受理记录的配音占位返回 `taskId:null`、`state:"unknown"`，卡片为 `recoverable:false`。`input` 保留已解析的模型、音色、文本、标准模式和参数。找到同一轮次的受理记录后，按任务回填标识与生效参数。
 
-错误：找不到本人可见轮次返回 `404 TURN_NOT_FOUND`。
+错误：本人已受理请求所属会话已删除时返回 `409 SESSION_DELETED`，应终止待确认流程。未受理或其他账号的请求号返回 `404 TURN_NOT_FOUND`。
 
 副作用：只读查回。仅当配音占位尚未关联且供应商库已有同账号、请求号和轮次的受理凭据时，补齐任务 ID 与规整输入。
 
@@ -103,16 +103,50 @@
 
 身份：当前用户。一次只能向本人一个会话提交一轮。
 
-输入：仅 `{requestId,sessionId?,kind,input}`。不传 `sessionId` 新建会话。请求号仅放在外层。
+输入：仅 `{requestId,sessionId?,kind,input}`。生成请求不传 `sessionId` 新建普通会话，编辑请求按以下来源定位。请求号仅放在外层。
 
 | kind             | input                                                                                                                                                                                                                                                                                                                 |
 | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `image.generate` | `{modelRef,parameters}` 或 `{sceneKey,parameters}`。普通生图采用 `prompt` 及可选的 `aspectRatio`、`size`、`n`、`imageAssetIds`。多机位以模型、源图和视角提示词提交。仅支持 `image.smart_upscale` 和 `image.outpaint` 两种场景，遵循[图片准入规则](compute.md#post-apiv1computeimages)，比例字段统一为 `aspectRatio`。 |
 | `video.generate` | `{modelRef,expectedCapabilitiesVersion,parameters}`，模式、首尾帧、参考资产、认证素材等见[视频准入规则](compute.md#post-apiv1computevideos)。                                                                                                                                                                         |
 | `audio.generate` | `{modelRef,voiceRef,text,mode:"standard",parameters?}`。语速、音调、音量、格式及音色效果见[配音准入规则](audio.md#post-apiv1audiojobs)。                                                                                                                                                                              |
+| `media.edit`     | 仅 `{operation,source,parameters}`，每次编辑一件，详见下表。                                                                                                                                                                                                                                                          |
 
-成功：202 `{requestId,session,turn}`。同一账号及请求号、相同提交内容回放原会话和轮次，状态和媒体按读取时更新。默认标题折叠提示词或配音文本中的空白并取前 30 个码点，无文字时使用媒体类型与 UTC 时间。
+成功：202 `{requestId,session,turn}`。同一账号及请求号、相同提交内容回放原会话和轮次，状态和媒体按读取时更新。普通会话默认标题折叠提示词或配音文本中的空白并取前 30 个码点，无文字时使用媒体类型与 UTC 时间。
 
 错误：非法正文返回 400。异参复用请求号，或同号直连图像、视频任务已受理且没有对应会话轮次时，返回 `409 IDEMPOTENCY_CONFLICT`。显式指定不可见的会话或提交查回时会话已删除，返回 `409 SESSION_DELETED`。本人未删除会话已满 100 个时新建返回 `409 SESSION_LIMIT_REACHED`。模型、资产、音色、认证素材和并发限额沿用各生成服务的业务错误。
 
 副作用：图像和视频在资产库同一事务内锁定会话、分配序号、写入任务与轮次，接管直接引用的本人输入资产。配音先在资产库占位，再以原请求号在供应商库受理，最后关联轮次。前置 4xx 拒绝时清除占位及因此产生的空会话。中断后以原请求号查回，不重复派发。三类任务均按工作台来源登记已有生成历史。
+
+### 二次编辑的来源和归属
+
+所有来源都要求本人、资产一致且媒体类型与操作相符。无权、不存在、已回收或卡片不匹配返回 `404 ASSET_NOT_FOUND`。多余字段、错误的会话参数或未列操作返回 `400 BODY_INVALID`。
+
+| source                                            | 顶层 sessionId | 目标                                          |
+| ------------------------------------------------- | -------------- | --------------------------------------------- |
+| `{type:"creation_turn",turnId,cardIndex,assetId}` | 必填           | 本人未删原会话内对应活动历史卡，索引从 0 开始 |
+| `{type:"generation_history",historyId,assetId}`   | 禁止           | 活动历史，归入当天专用会话                    |
+| `{type:"library_item",itemId,assetId}`            | 禁止           | 活动个人文件，归入当天专用会话                |
+
+以数据库首次受理时的 `Asia/Shanghai` 自然日分配专用会话，按账号串行分配轮次。默认标题「二次编辑 · M月D日」可以修改，同名普通会话不参与匹配。总数已达 100 个未删会话时仍可追加，只有需要新建时拒绝。跨日完成或重放沿用原会话。删除后旧请求不再恢复，当天新请求可重新建会话。
+
+| operation                  | parameters                                                                                                                              | 输出媒体和任务种类    |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | --------------------- |
+| `image.upscale`            | `{size}` 取 `2K`、`3K`、`4K`                                                                                                            | image / image         |
+| `image.outpaint`           | `{geometry:{left,right,top,bottom},prompt?}`，非负像素整数，至少一边为正，总面积不超过原图 3 倍。仅扩图可省略或留空文案，内部指令不回显 | image / image         |
+| `image.inpaint`            | `{maskAssetId,prompt}`，非空文案                                                                                                        | image / image         |
+| `image.erase`              | `{maskAssetId}`，服务端生成消除指令。两者均要求本人就绪 PNG 蒙版，校正方向后尺寸一致且有透明度低于 128 的像素                           | image / image         |
+| `image.crop`、`image.flip` | `{resultAssetId}`，本人已确认的独立直传 PNG，与原图不同且仅可认领一次                                                                   | image / local         |
+| `video.frame_extract`      | `{timestamp}`，单个非负秒数，不超过 3600 且小于实际视频时长。JPEG 宽为源显示宽与 1920 的较小值                                          | image / compute.media |
+| `video.trim`               | `{startSeconds,endSeconds}`，从 0 起，结束晚于开始且不超过 3600 秒，区间不超过 600 秒                                                   | video / compute.media |
+| `video.upscale`            | `{resolution}` 取 `1080p` 或 `4k`，复用对应超清场景                                                                                     | video / video         |
+| `video.subtitle_remove`    | `{region?:{x,y,width,height}}`，归一化正面积矩形须在画面内。优先处理框选区域，框外字幕可能一并清除                                      | video / video         |
+| `audio.trim`               | `{startSeconds,endSeconds}`，0.1 秒步长，非负起点且终点更大                                                                             | audio / compute.media |
+| `audio.speed`              | `{speed,preservePitch?:true}`，0.5 至 3，最多两位小数，不能为 1。两项音频编辑均限 600 秒以内源音频，输出 MP3                            | audio / compute.media |
+
+已知时长越界返回 `400 MEDIA_INPUT_INVALID`。缺少时长时由 Worker 探测原件并拒绝越界任务。图片内容校验失败返回 `400 IMAGE_INPUT_INVALID`，直传来源或对象不符返回 `409 UPLOAD_ORIGIN_REQUIRED` 或 `409 ASSET_SOURCE_CHANGED`。动态场景和超清沿用模型能力及原视频限制。
+
+轮次的 `mediaType` 表示输出类型，`taskKind` 决定进度与历史归属。编辑的 `input` 保留操作、来源、参数与可重签的 `references`。每项仅登记一个工作台编辑结果，`displayPrompt` 为空，原件和蒙版由轮次持有。删除会话释放输入持有，保留历史与个人文件。
+
+- `local` 在同一事务内认领上传、写轮次和历史，返回 202、`state="completed"`、`taskId=null`。按轮次 ID 对应历史，不阻塞删除。
+- `compute.media` 的任务与轮次同库原子受理。accepted、queued 原样返回，running 和 cancel_requested 映射为 processing，reconciling 为 unknown，以上均阻止删除。succeeded 为 completed，failed 和 cancelled 原样返回。计算与本地编辑卡片均为 `recoverable:false`，没有额外的落库等待态。

@@ -20,8 +20,8 @@ async function creationFixture() {
   );
   await f.pool.query(
     `INSERT INTO mio_creation_turns
-       (id,session_id,owner_id,sequence,request_id,input_hash,media_type,task_id,expected_count,input_snapshot)
-      VALUES($1,$2,$3,1,gen_random_uuid(),'one','image',$4,1,'{}')`,
+       (id,session_id,owner_id,sequence,request_id,input_hash,media_type,task_kind,task_id,expected_count,input_snapshot)
+      VALUES($1,$2,$3,1,gen_random_uuid(),'one','image','image',$4,1,'{}')`,
     [turnId, sessionId, f.ownerId, taskId],
   );
   return { ...f, sessionId, turnId, taskId, domain: new AccountDomainStore(f.pool) };
@@ -53,8 +53,8 @@ it('fences both tables on closure and drains children in batches of 100 before t
   const f = await creationFixture();
   await f.pool.query(
     `INSERT INTO mio_creation_turns
-       (id,session_id,owner_id,sequence,request_id,input_hash,media_type,expected_count,input_snapshot)
-      SELECT gen_random_uuid(),$1,$2,i,gen_random_uuid(),'audio','audio',1,'{}'
+       (id,session_id,owner_id,sequence,request_id,input_hash,media_type,task_kind,expected_count,input_snapshot)
+      SELECT gen_random_uuid(),$1,$2,i,gen_random_uuid(),'audio','audio','audio',1,'{}'
         FROM generate_series(2,101) i`,
     [f.sessionId, f.ownerId],
   );
@@ -164,4 +164,27 @@ it('returns the held audio reference filename and byte size only for its own tur
     assets: [{ assetId, available: false }],
     materials: [],
   });
+});
+
+it('upgrades pre-edit rows once and verifies daily uniqueness even with an existing plain session', async () => {
+  const f = await creationFixture();
+  await f.pool.query(`
+    ALTER TABLE mio_creation_sessions DROP COLUMN business_date, DROP COLUMN session_type;
+    ALTER TABLE mio_creation_turns DROP COLUMN task_kind;`);
+  await f.pool.query(assetSchemaSQL);
+  const rows = await f.pool.query(
+    `SELECT t.task_kind,s.session_type,s.business_date FROM mio_creation_turns t JOIN mio_creation_sessions s ON s.id=t.session_id`,
+  );
+  expect(rows.rows).toEqual([{ task_kind: 'image', session_type: 'normal', business_date: null }]);
+  const insert = () =>
+    f.pool.query(
+      `INSERT INTO mio_creation_sessions
+    (id,owner_id,title,last_accepted_at,session_type,business_date)
+    VALUES(gen_random_uuid(),$1,'作品',now(),'daily_edit',current_date)`,
+      [f.ownerId],
+    );
+  await insert();
+  await expect(insert()).rejects.toMatchObject({ code: '23505' });
+  await f.pool.query('DROP INDEX mio_creation_sessions_daily');
+  await expect(checkAssetSchema(f.pool)).rejects.toThrow('daily session uniqueness');
 });

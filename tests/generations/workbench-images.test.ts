@@ -975,6 +975,53 @@ it('rejects unencodable scenes without a job and sends geometry after switching 
   expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(f.bytes);
 });
 
+it('checks the workbench edit area before admitting outpaint and keeps the internal prompt out of history', async () => {
+  const f = await fixture();
+  const sceneKey = 'image.outpaint';
+  const route = findFixtureRoute('gpt-image-2', 'image.generate');
+  await bindImageSceneFixture(f.pool, f.provider, sceneKey, [
+    { ...route, rawModelId: 'workbench-edit-extend' },
+  ]);
+  const source = await f.upload();
+  const extend = (left: number) =>
+    f.generation.createImage(
+      f.actor,
+      randomUUID(),
+      { kind: 'scene', sceneKey },
+      {
+        prompt: '向画面左侧自然延伸',
+        imageAssetId: source.assetId,
+        geometry: { left, right: 0, top: 0, bottom: 0 },
+      },
+      { editPrompt: '' },
+    );
+  vi.mocked(f.objects.readImage!).mockRejectedValueOnce(
+    Object.assign(new Error('changed'), { statusCode: 412 }),
+  );
+  await expect(extend(6)).rejects.toMatchObject({ status: 409, code: 'ASSET_SOURCE_CHANGED' });
+  await expect(extend(7)).rejects.toMatchObject({
+    status: 400,
+    code: 'IMAGE_INPUT_INVALID',
+    publicMessage: expect.stringContaining('3 倍'),
+  });
+  expect((await f.pool.query('SELECT id FROM mio_image_jobs')).rows).toEqual([]);
+  expect(f.transport).not.toHaveBeenCalled();
+  const { jobId } = await extend(6);
+  await f.completed(jobId);
+  expect((f.transport.mock.calls[0]![1]?.body as FormData).get('prompt')).toBe(
+    '向画面左侧自然延伸',
+  );
+  const history = await (await f.call(imageHistory)).json();
+  expect(history.items).toMatchObject([
+    {
+      taskId: jobId,
+      displayPrompt: null,
+      sourceSnapshot: { sceneKey, parameters: { prompt: '', imageAssetIds: [source.assetId] } },
+    },
+  ]);
+  expect(JSON.stringify(history)).not.toContain('向画面左侧自然延伸');
+});
+
 it('admits one outpaint source, falls back on a definite rejection, and replays the frozen request', async () => {
   const f = await fixture(undefined, true);
   const sceneKey = 'image.outpaint';

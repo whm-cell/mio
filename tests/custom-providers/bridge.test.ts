@@ -177,6 +177,7 @@ it('chooses active and personal defaults before exact platform matches and resto
     'image.outpaint': { available: false, reason: 'SCENE_NOT_ENABLED' },
     'video.smart_upscale_1080p': { available: false, reason: 'SCENE_NOT_ENABLED' },
     'video.smart_upscale_4k': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'video.subtitle_remove': { available: false, reason: 'SCENE_NOT_ENABLED' },
   });
   const cards = await bridge.providers(actor);
   expect(cards.customProviders.map(({ id, modelCount }) => ({ id, modelCount }))).toEqual([

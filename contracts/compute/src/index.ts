@@ -482,4 +482,5 @@ export function parseVideoProbeResultV1(value: unknown): VideoProbeResultV1 {
 export * from './audio.ts';
 export * from './media-types.ts';
 export * from './media.ts';
+export { parseMediaParameters } from './media-parameters.ts';
 export * from './worker-observability.ts';

@@ -50,11 +50,13 @@ export interface SubtitleRemovalRegion {
   readonly height: number;
 }
 
-export type ShotVideoEditInput = Pick<
-  ShotVideoGenerationInput,
-  'requestId' | 'baseRevision' | 'modelRef' | 'expectedCapabilitiesVersion'
-> & { readonly candidateId: string } & (
-    | { readonly mode: 'subtitle_remove'; readonly region?: SubtitleRemovalRegion }
+export type ShotVideoEditInput = Pick<ShotVideoGenerationInput, 'requestId' | 'baseRevision'> & {
+  readonly candidateId: string;
+} & (
+    | (Pick<ShotVideoGenerationInput, 'modelRef' | 'expectedCapabilitiesVersion'> & {
+        readonly mode: 'subtitle_remove';
+        readonly region?: SubtitleRemovalRegion;
+      })
     | { readonly mode: 'upscale'; readonly resolution: '1080p' | '4k' }
   );
 
@@ -75,6 +77,7 @@ export type DramaVideos = Pick<
   ReturnType<typeof createVideoGenerationService>,
   | 'admissionForBusiness'
   | 'editAdmissionForBusiness'
+  | 'planUpscaleForBusiness'
   | 'preflightForBusiness'
   | 'reserveForBusiness'
   | 'releaseForBusiness'
@@ -134,7 +137,8 @@ export interface ShotVideoPlan {
   readonly setId: string;
   readonly targets: readonly ShotVideoTarget[];
   readonly preflight: VideoBusinessPreflight | null;
-  readonly edit?: ShotVideoEditPlan;
+  // Native upscale jobs own probing and postprocessing. Queued edits retain the old plan.
+  readonly edit?: ShotVideoEditPlan | 'upscale';
 }
 
 export interface ShotVideoTaskRow extends Omit<TaskRow, 'action' | 'input' | 'output'> {

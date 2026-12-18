@@ -19,6 +19,16 @@ import {
 } from '../../src/providers/onelink/video-route.ts';
 import type { VideoRequestParameters } from '../../src/generations/video/contracts.ts';
 import { ProviderError } from '../../src/providers/contracts.ts';
+import {
+  planUpscaleRoute,
+  selectUpscaleDuration,
+  selectUpscaleFormat,
+  upscaleTarget,
+} from '../../src/generations/video/upscale.ts';
+import {
+  findDynamicSceneDefinition,
+  readySceneBindingModels,
+} from '../../src/providers/scene-routing.ts';
 import type { PlatformRouteRecord, VideoRouteConfig } from '../../src/providers/contracts.ts';
 
 const MODELS = [
@@ -774,4 +784,172 @@ it('projects certified video only for Seedance full with a positive video and to
       }),
     ]),
   );
+});
+
+it('only applies upscale admission to the two known video upscale scenes', () => {
+  const hd = 'video.smart_upscale_1080p';
+  expect(upscaleTarget(hd)).toBe('1080p');
+  expect(upscaleTarget('video.smart_upscale_4k')).toBe('4k');
+  const scene = findDynamicSceneDefinition(hd)!;
+  const id = 'happyhorse-1.0-t2v';
+  const routes = [storedRoute(legacyVideoRouteEntries([id])[0]!)];
+  const model = { raw_model_id: id, model_key: id, priority: 0, routes };
+  const binding = { scene_key: hd, enabled: true, revision: 1, models: [model] };
+  expect(readySceneBindingModels(binding, scene, true)).toBe('SCENE_MODEL_CAPABILITY_MISMATCH');
+  for (const sceneKey of ['video.text_to_video', 'video.smart_upscale_8k']) {
+    expect(upscaleTarget(sceneKey)).toBeUndefined();
+    expect(
+      readySceneBindingModels({ ...binding, scene_key: sceneKey }, { ...scene, sceneKey }, true),
+    ).toMatchObject([{ model }]);
+  }
+});
+
+it('requires a selectable format whenever an upscale route declares ratios or durations', () => {
+  const base = route('doubao-seedance-2-0-fast');
+  const plan = (patch: Partial<NonNullable<VideoRouteConfig['paramSpec']['parameters']>>) =>
+    planUpscaleRoute(
+      {
+        ...base,
+        paramSpec: {
+          ...base.paramSpec,
+          parameters: { ...base.paramSpec.parameters!, ...patch },
+        },
+      },
+      '1080p',
+    );
+  expect(plan({ durations: [-1, 0, 2.5] })).toBeUndefined();
+  expect(plan({ durations: [-1, 4, 8], referenceDurations: [-1, 7] })).toBeUndefined();
+  expect(
+    plan({ durations: [-1, 4, 8], referenceDurations: [8], ratios: ['auto', 'adaptive'] }),
+  ).toMatchObject({ needsDuration: true, needsRatio: true });
+  expect(plan({ durations: [], ratios: [] })).toMatchObject({
+    needsDuration: false,
+    needsRatio: false,
+  });
+  for (const ratio of [
+    'auto',
+    '1:2:3',
+    '16:9:',
+    '0:9',
+    '-1:1',
+    '1:-1',
+    '1:0',
+    '1:',
+    'Infinity:1',
+  ]) {
+    expect(plan({ ratios: [ratio] }), ratio).toBeUndefined();
+    expect(() => selectUpscaleFormat([ratio], undefined, 1280, 720, 4)).toThrow(
+      'VIDEO_INPUT_INVALID',
+    );
+  }
+  const ratios = ['-16:-9', '16:9:1', '4:3'];
+  expect(plan({ ratios })).toMatchObject({ needsRatio: true });
+  expect(selectUpscaleFormat(ratios, undefined, 1280, 720, 4)).toEqual({ ratio: '4:3' });
+});
+
+it('plans both upscale targets solely from the declared modes, resolution and input capacity', () => {
+  const edit = route('happyhorse-1.0-video-edit');
+  const reference = route('doubao-seedance-2-0-fast');
+  expect(planUpscaleRoute(edit, '1080p')).toEqual({
+    mode: 'video_edit',
+    resolution: '1080p',
+    preserveAudioNatively: true,
+    needsRatio: false,
+    needsDuration: false,
+  });
+  expect(planUpscaleRoute(edit, '4k')).toBeUndefined();
+  for (const target of ['1080p', '4k'] as const) {
+    const parameters = { ...reference.paramSpec.parameters!, resolutions: [target.toUpperCase()] };
+    const model = { ...reference, paramSpec: { ...reference.paramSpec, parameters } };
+    expect(planUpscaleRoute(model, target)).toEqual({
+      mode: 'video_ref',
+      resolution: target.toUpperCase(),
+      preserveAudioNatively: false,
+      needsRatio: true,
+      needsDuration: true,
+    });
+    for (const patch of [{ resolutions: ['720p'] }, { maxVideos: 0 }, { maxInputs: 0 }])
+      expect(
+        planUpscaleRoute(
+          {
+            ...model,
+            paramSpec: { ...model.paramSpec, parameters: { ...parameters, ...patch } },
+          },
+          target,
+        ),
+      ).toBeUndefined();
+    expect(
+      planUpscaleRoute(
+        {
+          ...model,
+          paramSpec: { supportedModes: ['text_to_video'], parameters },
+        },
+        target,
+      ),
+    ).toBeUndefined();
+    expect(
+      planUpscaleRoute(
+        {
+          ...model,
+          paramSpec: { supportedModes: ['video_edit'] },
+        },
+        target,
+      ),
+    ).toBeUndefined();
+    expect(
+      planUpscaleRoute(
+        {
+          ...edit,
+          paramSpec: {
+            supportedModes: ['video_ref', 'video_edit'],
+            parameters: { ...parameters, ratios: [], generateAudio: false, durations: [16] },
+          },
+        },
+        target,
+      ),
+    ).toEqual({
+      mode: 'video_edit',
+      resolution: target.toUpperCase(),
+      preserveAudioNatively: false,
+      needsRatio: false,
+      needsDuration: true,
+    });
+    expect(
+      planUpscaleRoute(
+        {
+          ...reference,
+          paramSpec: {
+            supportedModes: ['video_ref'],
+            parameters: { ...parameters, durations: [], audioSettings: ['origin'] },
+          },
+        },
+        target,
+      ),
+    ).toEqual({
+      mode: 'video_ref',
+      resolution: target.toUpperCase(),
+      preserveAudioNatively: true,
+      needsRatio: true,
+      needsDuration: false,
+    });
+  }
+});
+
+it('selects optional format fields independently and applies slack only to the last legal slot', () => {
+  expect(selectUpscaleFormat(['16:9', 'adaptive', '9:16'], undefined, 720, 1280, 37)).toEqual({
+    ratio: 'adaptive',
+  });
+  expect(selectUpscaleFormat(['16:9', '9:16', '1:1'], undefined, 740, 1280, 2)).toEqual({
+    ratio: '9:16',
+  });
+  expect(selectUpscaleFormat(undefined, [20, 17], 1280, 720, 16)).toEqual({ durationSeconds: 17 });
+  expect(selectUpscaleFormat(undefined, undefined, 1280, 720, 33)).toEqual({});
+  expect(() => selectUpscaleFormat(['auto'], undefined, 1280, 720, 12)).toThrow(
+    'VIDEO_INPUT_INVALID',
+  );
+  expect(selectUpscaleDuration([-1, 0, 4.5, 20, 16], 4.2)).toBe(16);
+  expect(selectUpscaleDuration([4, 16, 20], 16.004, [4, 16])).toBe(16);
+  expect(selectUpscaleDuration([4, 16, 20], 16.004)).toBe(20);
+  expect(selectUpscaleDuration([4, 16, 20], 16.011, [4, 16])).toBeUndefined();
+  expect(selectUpscaleDuration([4, 16], 1, [5])).toBeUndefined();
 });

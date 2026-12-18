@@ -640,7 +640,7 @@ async function registerFiles(
     )
   ).rows[0]!;
   const business = job.business_context;
-  const published = business?.output ? business : undefined;
+  const published = business?.output && !('publish' in business) ? business : undefined;
   const sourceLabel =
     business === null ? historySources[job.operation] : (published?.sourceLabel ?? null);
   if (sourceLabel !== null) {

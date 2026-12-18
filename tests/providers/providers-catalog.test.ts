@@ -111,6 +111,8 @@ it('retains the original 92-entry snapshot only as a migration/test reference', 
     'image.smart_upscale': { available: false, reason: 'PROVIDER_NOT_CONFIGURED' },
     'image.inpaint': { available: false, reason: 'PROVIDER_NOT_CONFIGURED' },
     'image.outpaint': { available: false, reason: 'PROVIDER_NOT_CONFIGURED' },
+    'video.smart_upscale_1080p': { available: false, reason: 'PROVIDER_NOT_CONFIGURED' },
+    'video.smart_upscale_4k': { available: false, reason: 'PROVIDER_NOT_CONFIGURED' },
   });
 });
 
@@ -714,6 +716,8 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
     'image.smart_upscale': { available: false, reason: 'SCENE_NOT_ENABLED' },
     'image.inpaint': { available: false, reason: 'SCENE_NOT_ENABLED' },
     'image.outpaint': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'video.smart_upscale_1080p': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'video.smart_upscale_4k': { available: false, reason: 'SCENE_NOT_ENABLED' },
   });
   const binding = {
     enabled: true,
@@ -743,6 +747,8 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
     'image.smart_upscale': { available: true, supportedSizes: ['2K', '3K', '4K'] },
     'image.inpaint': { available: true },
     'image.outpaint': { available: true },
+    'video.smart_upscale_1080p': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'video.smart_upscale_4k': { available: false, reason: 'SCENE_NOT_ENABLED' },
   });
   const primary = binding.models[0]!;
   for (const routes of [

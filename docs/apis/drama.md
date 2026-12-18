@@ -1181,13 +1181,24 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 图片智能超清提交 `mode:"model"`、`operation:"smart_upscale"`、`instruction`、必填 `parameters.size` 和可选 `parameters.aspect_ratio`。使用本镜头候选为唯一参考图，字段限制、场景预检与重放沿用主体候选编辑。[主体候选编辑](#post-apiv1drama-subjectssubjectidcandidate-edits)
 
-视频 `subtitle_remove` 与 `upscale` 提供 `modelRef,expectedCapabilitiesVersion`，candidateId 为本镜视频候选，baseRevision 为本镜修订。去字幕输出 1080p，可传 `region:{x,y,width,height}`。各值为 0 至 1，宽高必须为正，框须完整位于画面内，供应商优先处理框内区域。超清传 `resolution:'1080p'|'4k'`。去字幕和 1080p 使用声明该档与 `audio_setting=origin` 的 HappyHorse `video_edit`，沿原片比例及时长。4K 仅允许 OneLink 火山方舟的 Seedance `video_ref` 路由，须明确声明该档。自定义服务商即使使用同名型号也会在受理前返回 409 `SHOT_VIDEO_EDIT_ROUTE_UNSUPPORTED`。4K 参考原片比例并使用能覆盖原片画面时长的最小合法档。可用档均短于原片时在源片探测阶段拒绝。源视频实际画面时长分别须为 3–15 秒和 2–15 秒。
+视频编辑的 `candidateId` 须为本镜视频候选，`baseRevision` 为本镜修订。去字幕 `mode:"subtitle_remove"` 仍须提供 `modelRef` 与 `expectedCapabilitiesVersion`。使用支持 1080p 和 `audio_setting=origin` 的 HappyHorse `video_edit`，原片画面时长须为 3–15 秒。可传 `region:{x,y,width,height}`。各值为 0 至 1，宽高必须为正，框须完整位于画面内，供应商优先处理框内区域。
+
+视频智能超清只接受 `{requestId,baseRevision,candidateId,mode:"upscale",resolution:"1080p"|"4k"}`。传入 `modelRef`、`expectedCapabilitiesVersion`（含 null）、`sceneKey` 或其他未知字段均返回 400 `BODY_INVALID`。服务端按档位解析场景，Task 返回 `modelRef:null` 和对应的 `sceneKey`。首个就绪模型不支持目标清晰度或视频超清能力时返回 409 `SCENE_MODEL_CAPABILITY_MISMATCH` 和具体档位提示，不跳过该模型使用备选。
+
+| 目标  | 场景                        | 已达目标，禁止提交        |
+| ----- | --------------------------- | ------------------------- |
+| 1080P | `video.smart_upscale_1080p` | 短边 ≥ 1080 或长边 ≥ 1920 |
+| 4K    | `video.smart_upscale_4k`    | 短边 ≥ 2160 或长边 ≥ 3840 |
+
+超清与工作台共用[视频任务](compute.md#post-apiv1computevideos)。两档均先探测原片有效画面流、显示尺寸与画面时长。原片无效、声明的时长档位无法覆盖原片或已达目标时，任务分别记录 `VIDEO_UPSCALE_SOURCE_INVALID`、`VIDEO_UPSCALE_DURATION_UNSUPPORTED` 或 `VIDEO_UPSCALE_ALREADY_AT_TARGET`，不向供应商提交。
+
+优先使用路由声明的 `video_edit`，其次为 `video_ref`。仅按声明填画幅与时长，优先自适应画幅和覆盖原片的最小合法整数秒档。仅最长合法档允许 0.01 秒测量尾差。路由支持原生保声时直接采用有效 MP4，否则探测中间片，有声源回封原声，静音源按需裁短。降级后按实际路由重新确定处理方式。成片无效或后处理失败分别记录 `VIDEO_UPSCALE_OUTPUT_INVALID`、`VIDEO_UPSCALE_POSTPROCESS_FAILED`。仅最终成品追加为新候选，保留原候选和定稿。
 
 成功：uploaded 返回 201 候选，model、trim、去字幕与超清返回 202 Task。裁剪 action 为 `shot_video_trim`，成功 output 为 `{assetId,candidateId}`。去字幕与超清 action 为 `shot_video`，同既有分镜视频任务从项目任务 GET 读取，成功的 `output[0].candidateIds` 为本镜新候选。
 
-错误：400 BODY_INVALID、404 CANDIDATE_NOT_FOUND/ASSET_NOT_FOUND、409 REVISION_CONFLICT/SHOT_VIDEO_EDIT_ROUTE_UNSUPPORTED/VIDEO_CAPABILITIES_STALE、503 IMAGE_UNAVAILABLE/COMPUTE_UNAVAILABLE/VIDEO_UNAVAILABLE。源片探测与实际时长错误在已受理任务中返回 `SHOT_VIDEO_EDIT_SOURCE_INVALID` 或 `SHOT_VIDEO_EDIT_DURATION_UNSUPPORTED`，探测通过后才向视频供应商提交。用于回封或裁短的生成结果不完整时记录 `SHOT_VIDEO_EDIT_OUTPUT_INVALID`。回封或截短失败记录 `SHOT_VIDEO_EDIT_MEDIA_FAILED`，回执待确认返回 `unknown` 和 `SHOT_VIDEO_EDIT_MEDIA_UNKNOWN`，并观察原任务。
+错误：400 BODY_INVALID、404 CANDIDATE_NOT_FOUND/ASSET_NOT_FOUND、409 REVISION_CONFLICT、503 IMAGE_UNAVAILABLE/COMPUTE_UNAVAILABLE/VIDEO_UNAVAILABLE。去字幕仍可返回 409 SHOT_VIDEO_EDIT_ROUTE_UNSUPPORTED/VIDEO_CAPABILITIES_STALE。去字幕源片探测与实际时长错误在已受理任务中返回 `SHOT_VIDEO_EDIT_SOURCE_INVALID` 或 `SHOT_VIDEO_EDIT_DURATION_UNSUPPORTED`。
 
-副作用：编辑结果成为新的候选，保留原候选及定稿。4K 编辑核对生成文件的首个画面流时长，短返结果或静音源对应的意外音轨会使任务失败。超出原片时长的画面裁回原长，有声源片通过现有媒体服务回封原声。等长无声文件直接采用。只在镜头上下文登记最终可用文件的编辑历史，displayPrompt 为 null。重复 requestId 复用同一任务，供应商回执未知时查询原请求，继续使用原任务身份。
+副作用：编辑结果成为新候选，保留原候选及定稿。只在镜头上下文登记最终可用文件的编辑历史，displayPrompt 为 null。重复 requestId 复用同一任务，供应商回执未知时查询原请求，继续使用原任务身份。
 
 ## GET /api/v1/drama-shots/{shotId}/generation-history
 

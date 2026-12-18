@@ -16,7 +16,11 @@ import { GenerationError } from '../errors.ts';
 import { AssetLibraryError } from '../../asset-library/contracts.ts';
 import { MaterialError } from '../../materials/contracts.ts';
 import type { CertifiedVideoSlot } from './contracts.ts';
-import { decodeVideoCreateRequest, VIDEO_MAX_HTTP_BODY_BYTES } from './contracts.ts';
+import {
+  decodeVideoCreateRequest,
+  decodeVideoUpscaleRequest,
+  VIDEO_MAX_HTTP_BODY_BYTES,
+} from './contracts.ts';
 import type { createVideoGenerationService } from './service.ts';
 
 type Identity = (headers: Headers) => Promise<AssetPrincipal | null>;
@@ -99,7 +103,10 @@ export function createVideoGenerationHandler(
           return;
         }
         const certifiedSlots: CertifiedVideoSlot[] = [];
-        const input = decodeVideoCreateRequest(body, certifiedSlots);
+        const input =
+          'sceneKey' in body
+            ? decodeVideoUpscaleRequest(body)
+            : decodeVideoCreateRequest(body, certifiedSlots);
         const result = await service.create(actor, input, undefined, {
           source: 'workbench',
           certifiedSlots,

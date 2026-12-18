@@ -625,11 +625,12 @@ function catalogSceneViews(
       continue;
     }
     const ready = readySceneBindingModels(binding!, scene, videoRuntime);
-    scenes[scene.sceneKey] = ready.next().done
-      ? { available: false, reason: 'SCENE_MODEL_UNAVAILABLE' }
-      : scene.sceneKey === 'image.smart_upscale'
-        ? { available: true, supportedSizes: [...SMART_UPSCALE_SIZES] }
-        : { available: true };
+    scenes[scene.sceneKey] =
+      typeof ready === 'string'
+        ? { available: false, reason: ready }
+        : scene.sceneKey === 'image.smart_upscale'
+          ? { available: true, supportedSizes: [...SMART_UPSCALE_SIZES] }
+          : { available: true };
   }
   return scenes;
 }

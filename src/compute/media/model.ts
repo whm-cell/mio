@@ -37,7 +37,14 @@ interface PublishedMediaContext {
 }
 
 export type MediaBusinessContext =
-  PublishedMediaContext | { readonly context?: HistoryContext; readonly output: null };
+  | PublishedMediaContext
+  | { readonly context?: HistoryContext; readonly output: null }
+  // The owning video job publishes its final file with the original request and measurements.
+  | {
+      readonly context?: never;
+      readonly publish: false;
+      readonly output: { readonly role: 'primary' };
+    };
 
 export interface MediaJobRow {
   id: string;

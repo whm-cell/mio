@@ -55,6 +55,7 @@ export type ProviderSceneAccountRow = CredentialEnvelope &
     | 'credential_auth_state'
     | 'credential_version'
     | 'default_image_watermark'
+    | 'default_video_watermark'
     | 'revision'
     | 'catalog_version'
   >;
@@ -91,7 +92,7 @@ function sceneBindingsSQL(targetScene = false) {
 
 /** The same statement reads the account and one ordered binding with its required routes. */
 export const providerSceneStateSQL = `SELECT c.id,c.enabled,c.credential_auth_state,c.credential_version,
-  c.default_image_watermark,c.revision,c.catalog_version,
+  c.default_image_watermark,c.default_video_watermark,c.revision,c.catalog_version,
   c.cipher_format,c.master_key_id,c.nonce,c.ciphertext,c.auth_tag,
   ${sceneBindingsSQL(true)} AS scene_bindings
   ${providerOwnerSQL}`;

@@ -162,6 +162,7 @@ export type SceneUnavailableReason =
   | ProviderReadinessFailure
   | 'SCENE_NOT_ENABLED'
   | 'SCENE_MODEL_UNAVAILABLE'
+  | 'SCENE_MODEL_CAPABILITY_MISMATCH'
   | 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED';
 
 export type SceneResolvedSource =

@@ -1,6 +1,9 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { createLogger, type LogContext } from '@mio/foundation/logging';
 import { epochMs, monotonicMs } from '@mio/foundation/time';
+import { isRetryableSceneFailure } from '../../providers/scene-routing.ts';
+import { finishUpscale, prepareUpscale, type UpscaleMedia } from './upscale.ts';
+import { requireVideoParameters } from './business.ts';
 import { GenerationError } from '../errors.ts';
 import { MaterialError } from '../../materials/contracts.ts';
 import { isProviderDispatchPolicyError } from '../../providers/contracts.ts';
@@ -8,6 +11,7 @@ import type {
   AccountCredentialSnapshot,
   CustomProviderEndpoint,
   ImageTaskCredentialTarget,
+  VideoAdmissionSnapshot,
 } from '../../providers/contracts.ts';
 import {
   createCustomProviderFetch,
@@ -61,21 +65,20 @@ const MATERIALIZATION_ERRORS = new Set([
   'VIDEO_WORKER_INTERRUPTED',
 ]);
 
-export type VideoExecutorProvider = Pick<
-  ProviderService,
-  'recordVerification' | 'snapshotVideo'
-> & {
-  openImageSnapshot(ownerId: string, snapshot: AccountCredentialSnapshot): string;
-  resolveImageTaskCredential(
-    ownerId: string,
-    providerConfigId?: string,
-    providerKind?: 'custom' | 'onelink',
-  ): Promise<string | ImageTaskCredentialTarget>;
-  assertImageDispatch?(endpoint: CustomProviderEndpoint): Promise<void>;
-};
+export type VideoExecutorProvider = Pick<ProviderService, 'recordVerification' | 'snapshotVideo'> &
+  Partial<Pick<ProviderService, 'snapshotSceneVideo'>> & {
+    openImageSnapshot(ownerId: string, snapshot: AccountCredentialSnapshot): string;
+    resolveImageTaskCredential(
+      ownerId: string,
+      providerConfigId?: string,
+      providerKind?: 'custom' | 'onelink',
+    ): Promise<string | ImageTaskCredentialTarget>;
+    assertImageDispatch?(endpoint: CustomProviderEndpoint): Promise<void>;
+  };
 
 export interface VideoTransports {
   protocol: VideoProtocolFactory;
+  media?: UpscaleMedia;
   transport?: typeof fetch;
   cleanup?: (
     row: VideoExecution,
@@ -322,6 +325,19 @@ export function createVideoRunner(
   const materializeResult = async (row: VideoExecution, freshResult = false) => {
     try {
       stop.throwIfAborted();
+      if (row.checkpoint?.staged) {
+        if (!transports.media) {
+          await store.terminal(row, 'failed', 'VIDEO_UPSCALE_POSTPROCESS_FAILED', null);
+          return;
+        }
+        const final = await finishUpscale(transports.media, row, row.checkpoint.staged);
+        if (final === null) await store.release(row);
+        else if (typeof final === 'string') await store.terminal(row, 'failed', final, null);
+        else if (await store.writeOutput(row, final.index, final, stop)) {
+          if (await store.terminal(row, 'completed', null, null, stop)) await verify(row);
+        }
+        return;
+      }
       const videos = row.checkpoint?.videos;
       if (Array.isArray(videos) && videos.length > 0 && videos.length <= 16)
         await materializePass(row, videos, freshResult);
@@ -341,7 +357,12 @@ export function createVideoRunner(
   };
 
   const returned = async (row: VideoExecution, videos: VideoResultSource[]) => {
-    if (!videos.length || videos.length > 16 || !videos.some(hasVideoResultUrl)) {
+    if (
+      !videos.length ||
+      videos.length > 16 ||
+      (row.command.upscale && videos.length !== 1) ||
+      !videos.some(hasVideoResultUrl)
+    ) {
       await store.terminal(row, 'failed', 'VIDEO_RESULT_INVALID', null);
       return;
     }
@@ -367,18 +388,34 @@ export function createVideoRunner(
     const endpoint = row.admitted.endpoint;
     const outbound = outboundFor(endpoint);
     const post = endpoint ? singleUseSubmissionFetch(outbound) : outbound;
+    let status: number | undefined;
+    let candidates: readonly VideoAdmissionSnapshot[] | undefined;
     const protocol = transports.protocol(
       route.route,
       route.modelId,
       async (url, options) => {
         bounded.throwIfAborted();
-        return post(url, options);
+        const response = await post(url, options);
+        status = response.status;
+        return response;
       },
       endpoint,
     );
     let refs: Record<string, string>;
     let key: string;
     try {
+      if (row.command.upscale) {
+        if (!transports.media) throw new Error('VIDEO_INPUT_UNAVAILABLE');
+        if (!(await prepareUpscale(transports.media, row))) {
+          await store.release(row);
+          return;
+        }
+        requireVideoParameters(
+          { ...row.command.request.parameters, prompt: row.command.providerPrompt! },
+          route.route,
+          route.modelId,
+        );
+      }
       await receipts.prepare();
       bounded.throwIfAborted();
       refs = transports.references ? await transports.references(row, bounded) : {};
@@ -386,12 +423,15 @@ export function createVideoRunner(
       if (row.command.inputSnapshot.some((input) => !refs[input.assetId]))
         throw new Error('VIDEO_INPUT_UNAVAILABLE');
       // Signing may wait on COS. Check the owner's current admission after it finishes.
-      const current = await providers.snapshotVideo(
-        { userId: row.owner_id },
-        row.command.request.modelRef,
-      );
+      const { sceneKey, modelRef } = row.command.request;
+      let current: VideoAdmissionSnapshot | undefined;
+      if (sceneKey) {
+        candidates = await providers.snapshotSceneVideo?.({ userId: row.owner_id }, sceneKey);
+        current = candidates?.find((candidate) => candidate.modelRef === modelRef);
+      } else current = await providers.snapshotVideo({ userId: row.owner_id }, modelRef);
       bounded.throwIfAborted();
       if (
+        !current ||
         current.capabilitiesVersion !== row.command.request.expectedCapabilitiesVersion ||
         current.credentialVersion !== row.snapshot.credentialVersion
       )
@@ -404,7 +444,7 @@ export function createVideoRunner(
     } catch (error) {
       if (stop.aborted) await store.release(row);
       else if (error instanceof VideoInputRejected)
-        await store.terminal(row, 'rejected', 'VIDEO_INPUT_INVALID', error.publicMessage ?? null);
+        await store.terminal(row, 'rejected', error.message, error.publicMessage);
       else if (isProviderDispatchPolicyError(error))
         await store.terminal(row, 'rejected', error.code, null);
       else {
@@ -468,7 +508,20 @@ export function createVideoRunner(
         ))
       )
         await store.terminal(row, 'unknown', 'VIDEO_SUBMISSION_UNKNOWN', null);
-    } else if (result.state === 'rejected')
+      return;
+    }
+    if (
+      candidates &&
+      row.command.upscale!.fallbacks.length &&
+      status !== undefined &&
+      !bounded.aborted &&
+      isRetryableSceneFailure({ status })
+    ) {
+      // The protocol conservatively marks 5xx as unknown for ordinary jobs. Here
+      // only an actual HTTP response can advance a scene, never a lost response.
+      if (await store.advanceScene(row, candidates)) return;
+    }
+    if (result.state === 'rejected')
       await store.terminal(row, result.state, result.code, result.publicMessage ?? null);
     else await store.terminal(row, 'unknown', result.code, null);
   };

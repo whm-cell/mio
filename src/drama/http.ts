@@ -1317,23 +1317,18 @@ function shotTrimInput(body: Record<string, unknown>): ShotTrimInput {
 
 function shotVideoEditInput(body: Record<string, unknown>): ShotVideoEditInput {
   const mode = choice(body.mode, ['subtitle_remove', 'upscale']);
-  keys(body, [
-    'requestId',
-    'baseRevision',
-    'mode',
-    'candidateId',
-    'modelRef',
-    'expectedCapabilitiesVersion',
-    mode === 'upscale' ? 'resolution' : 'region',
-  ]);
+  const fields = ['requestId', 'baseRevision', 'mode', 'candidateId'];
+  const candidate = { ...revisionInput(body), candidateId: uuid(body.candidateId) };
+  if (mode === 'upscale') {
+    keys(body, [...fields, 'resolution']);
+    return { ...candidate, mode, resolution: choice(body.resolution, ['1080p', '4k']) };
+  }
+  keys(body, [...fields, 'modelRef', 'expectedCapabilitiesVersion', 'region']);
   const common = {
-    ...revisionInput(body),
-    candidateId: uuid(body.candidateId),
+    ...candidate,
     modelRef: text(body.modelRef, 512, true),
     expectedCapabilitiesVersion: text(body.expectedCapabilitiesVersion, 200, true),
   };
-  if (mode === 'upscale')
-    return { ...common, mode, resolution: choice(body.resolution, ['1080p', '4k']) };
   if (body.region === undefined) return { ...common, mode };
   const region = object(body.region);
   keys(region, ['x', 'y', 'width', 'height']);

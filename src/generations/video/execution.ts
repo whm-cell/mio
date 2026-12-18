@@ -3,6 +3,7 @@ import type {
   AccountCredentialSnapshot,
   CustomProviderEndpoint,
   VideoRouteConfig,
+  VideoAdmissionSnapshot,
 } from '../../providers/contracts.ts';
 import type { CertifiedVideoMaterial, VideoBusinessHistory } from './business.ts';
 import type {
@@ -21,6 +22,13 @@ export interface VideoJobCommand {
   certifiedImages?: readonly CertifiedVideoMaterial[];
   history?: VideoBusinessHistory;
   source?: 'workbench';
+  upscale?: {
+    probeId: string;
+    outputProbeId: string;
+    postprocessId: string;
+    fallbacks: readonly string[];
+    source?: { durationSeconds: number; hasAudio: boolean };
+  };
 }
 
 export const VIDEO_EXECUTOR_MAX_QUERIES = 360;
@@ -69,6 +77,7 @@ export interface VideoRecoveryQuery {
 export interface VideoCheckpoint {
   videos: VideoResultSource[];
   materializationAttempts: number;
+  staged?: VideoMaterializedOutput;
   cleaned?: boolean;
   expired?: Record<number, true>;
   invalidOutputs?: Record<number, true>;
@@ -129,8 +138,8 @@ export type VideoMaterializer = (
 export class VideoInputRejected extends Error {
   readonly publicMessage: string;
 
-  constructor(publicMessage: string) {
-    super('VIDEO_INPUT_INVALID');
+  constructor(publicMessage: string, code = 'VIDEO_INPUT_INVALID') {
+    super(code);
     this.publicMessage = publicMessage;
   }
 }
@@ -186,3 +195,53 @@ export type VideoProtocolFactory = (
   transport?: typeof fetch,
   endpoint?: CustomProviderEndpoint,
 ) => VideoProtocol;
+
+function routeSnapshot(snapshot: VideoAdmissionSnapshot): Record<string, unknown> {
+  const allowed = new Set([
+    'providerConfigId',
+    'providerRevision',
+    'credentialVersion',
+    'catalogVersion',
+    'adaptationVersion',
+    'modelRef',
+    'modelId',
+    'profile',
+    'route',
+    'defaultVideoWatermark',
+    'capabilitiesVersion',
+  ]);
+  return Object.fromEntries(Object.entries(snapshot).filter(([key]) => allowed.has(key)));
+}
+
+export function freezeVideoSnapshot(snapshot: VideoAdmissionSnapshot) {
+  const admitted: Record<string, unknown> = Object.fromEntries(
+    (
+      [
+        'providerConfigId',
+        'providerKind',
+        'endpoint',
+        'providerRevision',
+        'credentialVersion',
+        'catalogVersion',
+        'adaptationVersion',
+        'modelRef',
+        'modelId',
+        'modelKey',
+        'profile',
+        'capabilitiesVersion',
+        'defaultVideoWatermark',
+      ] as const
+    )
+      .filter((key) => snapshot[key] !== undefined)
+      .map((key) => [key, snapshot[key]]),
+  );
+  admitted.driver = admitted.profile;
+  delete admitted.profile;
+  const executionSnapshot = {
+    ...(snapshot.providerKind ? { providerKind: snapshot.providerKind } : {}),
+    providerConfigId: snapshot.providerConfigId,
+    credentialVersion: snapshot.credentialVersion,
+    credential: snapshot.credential,
+  };
+  return { admitted, executionSnapshot, routeSnapshot: routeSnapshot(snapshot) };
+}

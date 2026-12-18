@@ -105,7 +105,17 @@ export type PublicVideoParameters = Omit<VideoRequestParameters, 'references'> &
   references?: (VideoAssetReference | { materialId: string })[];
 };
 
+export type VideoUpscaleSceneKey = 'video.smart_upscale_1080p' | 'video.smart_upscale_4k';
+
+export interface VideoUpscaleRequest {
+  requestId: string;
+  sceneKey: VideoUpscaleSceneKey;
+  parameters: { sourceAssetId: string };
+}
+
 export interface VideoCreateRequest {
+  /** Set only by server-side scene planning. */
+  sceneKey?: VideoUpscaleSceneKey;
   requestId: string;
   modelRef: string;
   expectedCapabilitiesVersion: string;
@@ -469,6 +479,22 @@ function decodeParameters(
   };
 }
 
+export function decodeVideoUpscaleRequest(value: Record<string, unknown>): VideoUpscaleRequest {
+  exactFields(value, new Set(['requestId', 'sceneKey', 'parameters']));
+  const { requestId, sceneKey, parameters } = value;
+  if (
+    typeof requestId !== 'string' ||
+    !isUuidV4(requestId) ||
+    (sceneKey !== 'video.smart_upscale_1080p' && sceneKey !== 'video.smart_upscale_4k') ||
+    !isPlainObject(parameters)
+  )
+    return invalid();
+  exactFields(parameters, new Set(['sourceAssetId']));
+  const { sourceAssetId } = parameters;
+  if (typeof sourceAssetId !== 'string' || !isUuidV4(sourceAssetId)) return invalid();
+  return { requestId, sceneKey, parameters: { sourceAssetId } };
+}
+
 export function decodeVideoCreateRequest(
   value: Record<string, unknown>,
   certified?: CertifiedVideoSlot[],
@@ -505,7 +531,7 @@ export function isVideoModelRef(ref: string) {
 
 /** Keep the serialized bytes used before the first persisted video request. */
 export function videoRequestHash(
-  request: VideoCreateRequest,
+  request: VideoCreateRequest | VideoUpscaleRequest,
   certified: readonly CertifiedVideoSlot[] = [],
 ): string {
   return sha256Utf8(JSON.stringify(certified.length ? [request, certified] : request));

@@ -267,15 +267,15 @@ export class ShotVideoStore {
     ownerId: string,
     projectId: string,
     itemId: string,
-    input: Pick<ShotVideoGenerationInput, 'requestId' | 'modelRef' | 'baseRevision'>,
+    input: ShotVideoGenerationInput | ShotVideoEditInput,
     plan: ShotVideoPlan,
     results: readonly ShotVideoResult[],
   ) {
     const outcome = aggregateMedia(results);
     const { rows } = await client.query<ShotVideoTaskRow>(
-      `INSERT INTO mio_drama_tasks(id,owner_id,project_id,request_id,base_revision,action,item_id,model_ref,
+      `INSERT INTO mio_drama_tasks(id,owner_id,project_id,request_id,base_revision,action,item_id,model_ref,scene_key,
         template_version,snapshot,credential_snapshot,input,state,output,error_code,error_message)
-       VALUES($1,$2,$3,$4,$5,'shot_video',$6,$7,'drama.shot_video@v1','{}','{}',$8,$9,$10,$11,$12) RETURNING ${taskColumns}`,
+       VALUES($1,$2,$3,$4,$5,'shot_video',$6,$7,$8,'drama.shot_video@v1','{}','{}',$9,$10,$11,$12,$13) RETURNING ${taskColumns}`,
       [
         id,
         ownerId,
@@ -283,7 +283,8 @@ export class ShotVideoStore {
         input.requestId,
         input.baseRevision,
         itemId,
-        input.modelRef,
+        'modelRef' in input ? input.modelRef : null,
+        'modelRef' in input ? null : plan.targets[0]!.request!.sceneKey,
         JSON.stringify(plan),
         outcome.status,
         JSON.stringify(results),

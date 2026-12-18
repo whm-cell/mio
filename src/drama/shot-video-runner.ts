@@ -167,11 +167,12 @@ export class ShotVideoRunner {
     videos: DramaVideos,
     onCapacityRefusal?: () => void,
   ): Promise<void> {
-    if (task.input.edit && !task.input.edit.source) {
+    const edit = task.input.edit;
+    if (edit && edit !== 'upscale' && !edit.source) {
       const media = this.media?.();
       if (!media) return;
       try {
-        const prepared = await probeShotVideoEdit(media, task.ownerId, task.input);
+        const prepared = await probeShotVideoEdit(media, task.ownerId, task.input, edit);
         if (!prepared) return;
         await this.store.storyboard.db.writeOnSession(client, task.ownerId, (tx) =>
           tx.query('UPDATE mio_drama_tasks SET input=$2 WHERE id=$1', [
@@ -301,7 +302,7 @@ export class ShotVideoRunner {
       }
       const media = this.media?.();
       const final =
-        edit && request.parameters.mode === 'video_ref'
+        edit && edit !== 'upscale' && request.parameters.mode === 'video_ref'
           ? media && (await finishShotVideoEdit(media, task.ownerId, edit, request, job))
           : job;
       if (!final) {
@@ -317,6 +318,7 @@ export class ShotVideoRunner {
       }
       const publishHistory =
         edit !== undefined &&
+        edit !== 'upscale' &&
         request.history.publish === false &&
         final.outputs[0]?.assetId === registered[0]?.assetId;
       return await this.results.finish(client, task, index, next, videos, final, publishHistory);

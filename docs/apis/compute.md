@@ -283,7 +283,35 @@ OpenAI 档位缺少 `1:1` 又省略比例时，受理前返回 400 `IMAGE_INPUT_
 
 身份：当前登录用户；要求允许的 Origin 和 JSON。
 
-输入：`{requestId,modelRef,expectedCapabilitiesVersion,parameters}`。requestId 为 UUID v4。modelRef 须解析到已上架平台模型或本人策略允许的自定义视频模型，视频路由须启用且就绪，当前用户须有可用 Key 且该用途启用。Key 尚未完成发现时仍可受理，快照 `catalogVersion` 可为 null。parameters 接受封闭模式、本人 ready Asset 引用、受支持的有效认证素材及分型号参数。任意 URL、对象键、上游任务 ID 或请求来源字段均不接收。提示词最多 5000 码点，正文 256 KiB，总媒体引用最多 16。路由可施加更小限制。
+输入：智能超清与普通生成使用互斥的请求结构。`POST /api/v1/generations/videos` 同样支持下列场景请求。
+
+```json
+{
+  "requestId": "bf2895a4-1721-484d-b841-a35956f58d6b",
+  "sceneKey": "video.smart_upscale_1080p",
+  "parameters": { "sourceAssetId": "8d0f66c2-847d-4aaa-bb2d-5b045da4e36a" }
+}
+```
+
+超清仅接受两个 UUID v4 和以下场景键。混传 `modelRef`、`expectedCapabilitiesVersion` 或任何额外字段返回 400 `VIDEO_INPUT_INVALID`。界面从[模型目录](providers.md)读取场景可用性。服务端按本人的账号和场景解析主备模型。首个就绪模型能力不匹配时返回 409 `SCENE_MODEL_CAPABILITY_MISMATCH` 和对应档位的提示，不尝试备选。这包括声明了画幅或时长选项但其中没有合法选项的情况。
+
+| sceneKey                    | 目标  | 已达目标的显示尺寸        |
+| --------------------------- | ----- | ------------------------- |
+| `video.smart_upscale_1080p` | 1080P | 短边 ≥ 1080 或长边 ≥ 1920 |
+| `video.smart_upscale_4k`    | 4K    | 短边 ≥ 2160 或长边 ≥ 3840 |
+
+生成前以本人 ready 原件和 ETag 校验 `media.probe` 的 `sourceRanges.video`、显示尺寸和音轨。原片无有效画面或已达目标时分别报 `VIDEO_UPSCALE_SOURCE_INVALID`、`VIDEO_UPSCALE_ALREADY_AT_TARGET`，不提交生成。两档均按当前路由声明构造请求，使用内置提示词。
+
+- `video_edit` 优先，其次为 `video_ref`。清晰度沿用声明中的写法。仅在支持水印开关时传入账号默认值。
+- 声明了画幅时优先使用 `adaptive`，否则选择与原片宽高比最接近的 `w:h`。没有画幅选项时省略该字段。
+- 原片时长不按清晰度设置上下限。仅在 `durations` 非空时选择能覆盖画面时长的最小正整数秒档。`referenceDurations` 非空时取两者交集。只有最长合法档允许原片长出至多 0.01 秒。有合法档位但无法覆盖原片时返回 `VIDEO_UPSCALE_DURATION_UNSUPPORTED`，不提交生成。具体协议的输入限制仍生效。
+- 仅在明确收到 429、404 或 5xx 时按冻结顺序切换备选。备选须满足超清能力、原件 MIME 和适用的时长条件。切换后复用原片探测，按新路由重新确定模式、参数及音频处理。超时、未知提交和 400 拒单均不重发。查询和恢复沿用本组视频任务接口。
+
+`audioSettings` 含 `origin` 时传 `audioSetting:"origin"`，B 物化有效 MP4 后直接登记。否则省略 `audioSetting`，仅当路由支持生成音频开关时传 `generateAudio:false`，并将中间视频作为私有输入交给 B 探测。无有效画面、画面比原片短超过 0.3 秒或静音源意外带声时报 `VIDEO_UPSCALE_OUTPUT_INVALID`。有声源以两段画面时长较小值回封原声。静音源仅在输出超长超过 0.2 秒时裁短。后处理失败报 `VIDEO_UPSCALE_POSTPROCESS_FAILED`，不发布中间片。
+
+仅最终成品进入工作台视频历史，保留原资产，按实际尺寸登记，不以目标像素复检。`outputKind` 为 `edit`，`displayPrompt` 为 null，`sourceSnapshot` 只含 `sceneKey` 和 `parameters.sourceAssetId`。
+
+普通生成输入为 `{requestId,modelRef,expectedCapabilitiesVersion,parameters}`。requestId 为 UUID v4。modelRef 须解析到已上架平台模型或本人策略允许的自定义视频模型，视频路由须启用且就绪，当前用户须有可用 Key 且该用途启用。Key 尚未完成发现时仍可受理，快照 `catalogVersion` 可为 null。parameters 接受封闭模式、本人 ready Asset 引用、受支持的有效认证素材及分型号参数。任意 URL、对象键、上游任务 ID 或请求来源字段均不接收。提示词最多 5000 码点，正文 256 KiB，总媒体引用最多 16。路由可施加更小限制。
 
 万相 3.0 允许 `text_to_video`、`first_frame`、`start_end`、`full`、`video_ref` 和 `video_edit`。时长按路由取 2 至 30 的整数秒或 `-1` 智能时长。首尾帧不能与参考素材混用。混合参考至少一项，编辑或视频参考至少有一段视频。参考图最多 10 张，参考音频与视频各最多 5 段、每类合计最多 15 秒，仍受平台总量限制。提交前对本人素材按对象身份复用或创建媒体探测，输入视频与固定输出时长合计不得超过 30 秒。使用平台已有图片、视频和音频资产，文件及外部网页引用不开放。
 
@@ -301,9 +329,9 @@ HappyHorse `reference_subjects` 提交时先按 `subjects` 及每个主体的 `i
 
 支持水印的路由在省略 `watermark` 时冻结本人供应商的默认值。发送原生声音默认值的 Kling 型号在省略 `generateAudio` 时冻结启用值，路由声明决定是否允许调用方显式设置。未提供本地声音默认值的驱动保留字段的省略语义。重放按原输入查找已受理任务，沿用该任务的有效参数。
 
-公开入口新受理任务的每条成功输出归入工作台历史，`sourceSnapshot: {modelRef,parameters}` 使用平台 UUID、冻结命令的有效参数、展示提示词与有序本地输入引用。相同 requestId 仍按原提交输入判定幂等。引用结构与公开提交参数一致，认证槽仅含 `materialId`。有路由默认值的布尔参数保留实际生效值。素材标识和公开资产引用均可由工作台按[资产重签契约](assets.md#post-apiv1assetsresolve)回填。
+公开入口新受理的普通生成任务每条成功输出归入工作台历史，`sourceSnapshot: {modelRef,parameters}` 使用平台 UUID、冻结命令的有效参数、展示提示词与有序本地输入引用。相同 requestId 仍按原提交输入判定幂等。引用结构与公开提交参数一致，认证槽仅含 `materialId`。有路由默认值的布尔参数保留实际生效值。素材标识和公开资产引用均可由工作台按[资产重签契约](assets.md#post-apiv1assetsresolve)回填。
 
-成功：202 持久 VideoJobView。同 owner/requestId 和同输入返回 200 原任务；不同输入返回 409。accepted 仅表示受理。执行器在 POST 前持久化 submitting，收到上游任务 ID 后先写入持久 `MIO_GENERATIONS_DATA_DIR` 的私有回执，再更新数据库。数据库写入中断后，执行器凭同一目录内已持久化的原回执，在可用配额和剩余预算内自动恢复同一任务的查询。若回执尚未持久化且任务无法重新取得配额，数据库可用时可保留上游 ID 供对账，任务维持 unknown。无法确认上游身份时进入 unknown，生成 POST 至多一次。
+成功：202 持久 VideoJobView。同 owner/requestId 和同输入返回 200 原任务；不同输入返回 409。accepted 仅表示受理。执行器在 POST 前持久化 submitting，收到上游任务 ID 后先写入持久 `MIO_GENERATIONS_DATA_DIR` 的私有回执，再更新数据库。数据库写入中断后，执行器凭同一目录内已持久化的原回执，在可用配额和剩余预算内自动恢复同一任务的查询。若回执尚未持久化且任务无法重新取得配额，数据库可用时可保留上游 ID 供对账，任务维持 unknown。无法确认上游身份时进入 unknown，每个候选至多发起一次生成 POST。
 
 已知上游身份后，执行器沿原协议、冻结路由和原任务 ID 自动查询，使用同一用户当前可用的 Key 鉴权。查询最多预留 360 次 GET，两次发送至少相隔 5 秒，绝对期限为原提交意图后的 30 分钟。确认 Key 不可用的预检不消耗 GET 次数。执行器持久预留查询次数并记录本次的 5 秒出站窗口。GET 只能在出站窗口和绝对期限内、停止信号触发前发送。错过窗口时，该次预留仍计入查询预算，任务沿用已有查询原因。
 

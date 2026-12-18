@@ -1,5 +1,6 @@
 import { isKlingExpandRoute, SMART_UPSCALE_SIZES } from '../generations/image/contracts.ts';
 import type { ImageRouteConfig } from '../generations/image/contracts.ts';
+import { planUpscaleRoute, upscaleTarget } from '../generations/video/upscale.ts';
 import { hasDefaultRouteAsyncTransport } from '../integrations/onelink/router.ts';
 import type {
   AdaptationCapabilityMetadata,
@@ -61,6 +62,22 @@ export const DYNAMIC_SCENE_REGISTRY: readonly DynamicSceneDefinition[] = [
     requiredOperation: 'image.generate',
     consumerStatus: 'active',
     description: '图片智能扩图专用模型与降级链',
+  },
+  {
+    sceneKey: 'video.smart_upscale_1080p',
+    label: '视频智能超清 1080P',
+    domain: 'video',
+    requiredOperation: 'video.generate',
+    consumerStatus: 'active',
+    description: '视频 1080P 超清模型与降级链',
+  },
+  {
+    sceneKey: 'video.smart_upscale_4k',
+    label: '视频智能超清 4K',
+    domain: 'video',
+    requiredOperation: 'video.generate',
+    consumerStatus: 'active',
+    description: '视频 4K 超清模型与降级链',
   },
 ] as const;
 
@@ -171,21 +188,23 @@ export function imageRouteSupportsScene(
   return true;
 }
 
-/** Check whether a route satisfies a vertical scene's required operation without checking user_visible. */
-export function sceneOperationDeclarationError(
+/** Resolve once for both binding checks and scene admission, independent of user visibility. */
+function sceneDeclaration(
   route: PlatformRouteRecord | undefined,
   scene: DynamicSceneDefinition,
-  videoRuntime = true,
-): string | null {
+  videoRuntime: boolean,
+): ResolvedImageRoute | ResolvedVideoRoute | string | null {
   if (!route) return 'ADAPTER_PENDING';
   if (!route.enabled) return 'MODEL_ROUTE_DISABLED';
   switch (scene.requiredOperation) {
     case 'chat':
       return platformDefaultDeclarationError(route, 'chat');
     case 'image.generate':
-      return resolveImageRoute(route) ? null : 'ADAPTER_PENDING';
-    case 'video.generate':
-      return videoRuntime ? platformDefaultDeclarationError(route, 'video') : 'ADAPTER_PENDING';
+      return resolveImageRoute(route) ?? 'ADAPTER_PENDING';
+    case 'video.generate': {
+      const video = resolveVideoRoute(route);
+      return video && videoReady(video, videoRuntime) ? video : 'ADAPTER_PENDING';
+    }
     case 'audio.tts':
       return platformDefaultDeclarationError(route, 'voice');
     case 'audio.clone':
@@ -193,6 +212,15 @@ export function sceneOperationDeclarationError(
     case 'audio.voices.list':
       return resolveVoiceRoute(route) ? null : 'ADAPTER_PENDING';
   }
+}
+
+export function sceneOperationDeclarationError(
+  route: PlatformRouteRecord | undefined,
+  scene: DynamicSceneDefinition,
+  videoRuntime = true,
+): string | null {
+  const declaration = sceneDeclaration(route, scene, videoRuntime);
+  return typeof declaration === 'string' ? declaration : null;
 }
 
 export interface SceneBindingRecord {
@@ -207,21 +235,30 @@ export interface SceneBindingRecord {
   }[];
 }
 
-export function* readySceneBindingModels(
+export function readySceneBindingModels(
   binding: SceneBindingRecord,
   scene: DynamicSceneDefinition,
   videoRuntime: boolean,
 ) {
-  for (const model of binding.models) {
+  const ready = [];
+  const target = upscaleTarget(scene.sceneKey);
+  for (const model of binding.models.toSorted((a, b) => a.priority - b.priority)) {
     const route = model.routes.find((item) => item.operation === scene.requiredOperation);
     if (!route) continue;
-    if (scene.requiredOperation === 'image.generate') {
-      const image = resolveImageRoute(route);
-      if (image) yield { model, route, image };
-    } else if (sceneOperationDeclarationError(route, scene, videoRuntime) === null) {
-      yield { model, route, image: undefined };
+    const declaration = sceneDeclaration(route, scene, videoRuntime);
+    if (typeof declaration === 'string') continue;
+    if (
+      declaration?.operation === 'video.generate' &&
+      target &&
+      !planUpscaleRoute(declaration.route, target)
+    ) {
+      // A fallback can recover a failed submission, never replace an incompatible selection.
+      if (!ready.length) return 'SCENE_MODEL_CAPABILITY_MISMATCH';
+      continue;
     }
+    ready.push({ model, route, declaration });
   }
+  return ready.length ? ready : 'SCENE_MODEL_UNAVAILABLE';
 }
 
 export interface ResolvedSceneCandidate {

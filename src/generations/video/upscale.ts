@@ -1,0 +1,336 @@
+import type { MediaProbe } from '@mio/compute-contracts';
+import { HttpError } from '@mio/foundation/errors';
+import type { createMediaService } from '../../compute/media/service.ts';
+import type { MediaBusinessRequest } from '../../compute/media/model.ts';
+import type { VideoAdmissionSnapshot, VideoRouteConfig } from '../../providers/contracts.ts';
+import type {
+  VideoCreateRequest,
+  VideoRequestParameters,
+  VideoUpscaleRequest,
+} from './contracts.ts';
+import {
+  VideoInputRejected,
+  type VideoExecution,
+  type VideoMaterializedOutput,
+} from './execution.ts';
+
+export type UpscaleMedia = Pick<
+  ReturnType<typeof createMediaService>,
+  'createForBusiness' | 'sourceProbes' | 'findForBusiness'
+>;
+
+export function upscaleTarget(sceneKey: string): '1080p' | '4k' | undefined {
+  if (sceneKey === 'video.smart_upscale_1080p') return '1080p';
+  if (sceneKey === 'video.smart_upscale_4k') return '4k';
+  return undefined;
+}
+
+function isUpscaleDuration(seconds: number, referenceDurations: readonly number[]) {
+  return (
+    Number.isInteger(seconds) &&
+    seconds > 0 &&
+    (!referenceDurations.length || referenceDurations.includes(seconds))
+  );
+}
+
+function parseUpscaleRatio(value: string) {
+  if (value === 'adaptive') return value;
+  const parts = value.split(':');
+  if (parts.length !== 2) return;
+  const left = Number(parts[0]);
+  const right = Number(parts[1]);
+  if (Number.isFinite(left) && left > 0 && Number.isFinite(right) && right > 0) return left / right;
+}
+
+export function planUpscaleRoute(
+  route: VideoRouteConfig,
+  targetResolution: ReturnType<typeof upscaleTarget>,
+) {
+  const { parameters, supportedModes } = route.paramSpec;
+  if (!targetResolution || !parameters || parameters.maxVideos < 1 || parameters.maxInputs < 1)
+    return;
+  const mode = (['video_edit', 'video_ref'] as const).find((m) => supportedModes.includes(m));
+  if (!mode) return;
+  const resolution = parameters.resolutions.find((r) => r.toLowerCase() === targetResolution);
+  if (!resolution) return;
+  const { ratios, durations, referenceDurations } = parameters;
+  const needsRatio = ratios.length > 0;
+  const needsDuration = durations.length > 0;
+  if (needsRatio && !ratios.some((value) => parseUpscaleRatio(value) !== undefined)) return;
+  if (needsDuration && !durations.some((seconds) => isUpscaleDuration(seconds, referenceDurations)))
+    return;
+  return {
+    mode,
+    resolution,
+    preserveAudioNatively: parameters.audioSettings.includes('origin'),
+    needsRatio,
+    needsDuration,
+  } as const;
+}
+
+export function upscaleRequest(
+  input: VideoUpscaleRequest,
+  snapshot: VideoAdmissionSnapshot,
+): VideoCreateRequest {
+  const spec = snapshot.route.paramSpec.parameters!;
+  const plan = planUpscaleRoute(snapshot.route, upscaleTarget(input.sceneKey))!;
+  return {
+    requestId: input.requestId,
+    sceneKey: input.sceneKey,
+    modelRef: snapshot.modelRef,
+    expectedCapabilitiesVersion: snapshot.capabilitiesVersion,
+    parameters: {
+      mode: plan.mode,
+      prompt: '',
+      resolution: plan.resolution,
+      references: [
+        { assetId: input.parameters.sourceAssetId, mediaType: 'video', role: 'reference_video' },
+      ],
+      ...(plan.preserveAudioNatively
+        ? { audioSetting: 'origin' }
+        : spec.generateAudio
+          ? { generateAudio: false }
+          : {}),
+      ...(spec.watermark ? { watermark: snapshot.defaultVideoWatermark } : {}),
+    },
+  };
+}
+
+export function upscalePrompt(resolution: string) {
+  return `将参考视频超清修复至 ${resolution.toUpperCase()}。保留原画面内容、运镜、构图、主体与节奏，只提升清晰度、纹理与边缘锐度，消除压缩噪点。`;
+}
+
+export function selectUpscaleDuration(
+  durations: readonly number[],
+  durationSeconds: number,
+  referenceDurations: readonly number[] = [],
+) {
+  let maximum = 0;
+  let covering = Infinity;
+  for (const seconds of durations) {
+    if (!isUpscaleDuration(seconds, referenceDurations)) continue;
+    maximum = Math.max(maximum, seconds);
+    if (seconds >= durationSeconds) covering = Math.min(covering, seconds);
+  }
+  // Always cover the full source if possible. Only the last legal slot gets measurement slack.
+  if (Number.isFinite(covering)) return covering;
+  if (maximum > 0 && durationSeconds <= maximum + 0.01) return maximum;
+}
+
+function selectUpscaleRatio(ratios: readonly string[], width: number, height: number) {
+  let ratio: string | undefined;
+  let delta = Infinity;
+  for (const value of ratios) {
+    const parsed = parseUpscaleRatio(value);
+    if (parsed === 'adaptive') return value;
+    if (parsed === undefined) continue;
+    const difference = Math.abs(width / height - parsed);
+    if (difference < delta) {
+      ratio = value;
+      delta = difference;
+    }
+  }
+  return ratio;
+}
+
+export function selectUpscaleFormat(
+  ratios: readonly string[] | undefined,
+  durations: readonly number[] | undefined,
+  width: number,
+  height: number,
+  durationSeconds: number,
+  referenceDurations?: readonly number[],
+) {
+  const format: Pick<VideoRequestParameters, 'ratio' | 'durationSeconds'> = {};
+  if (ratios) {
+    const ratio = selectUpscaleRatio(ratios, width, height);
+    if (!ratio) throw new VideoInputRejected('当前模型没有可用的视频超清画幅');
+    format.ratio = ratio;
+  }
+  if (durations) {
+    const seconds = selectUpscaleDuration(durations, durationSeconds, referenceDurations);
+    if (seconds === undefined) return;
+    format.durationSeconds = seconds;
+  }
+  return format;
+}
+
+function videoSeconds(probe: MediaProbe | undefined) {
+  const range = probe?.sourceRanges?.video;
+  if (probe?.hasVideo && range && range.end > range.start)
+    return Number((range.end - range.start).toFixed(6));
+}
+
+export function isAtUpscaleTarget(width: number, height: number, is4k: boolean) {
+  return (
+    Math.min(width, height) >= (is4k ? 2160 : 1080) ||
+    Math.max(width, height) >= (is4k ? 3840 : 1920)
+  );
+}
+
+export async function prepareUpscale(media: UpscaleMedia, row: VideoExecution) {
+  const { command, owner_id: ownerId } = row;
+  const upscale = command.upscale!;
+  const { assetId } = command.inputSnapshot[0]!;
+  const { key, etag } = command.inputObjects![assetId]!;
+  const requestId = upscale.probeId;
+  const result = (await media.sourceProbes(ownerId, [{ assetId, key, requestId }]))[0]!;
+  if (result.state === null) {
+    try {
+      await media.createForBusiness(
+        { userId: ownerId },
+        {
+          operation: 'media.probe',
+          requestId,
+          inputs: [{ assetId }],
+          parameters: { sourceRanges: true },
+        },
+        { output: null },
+      );
+    } catch (error) {
+      if (error instanceof HttpError && (error.status === 429 || error.status === 503))
+        return false;
+      throw error;
+    }
+    return false;
+  }
+  if (
+    result.state === 'accepted' ||
+    result.state === 'queued' ||
+    result.state === 'running' ||
+    result.state === 'reconciling'
+  )
+    return false;
+  const probe = result.probe;
+  const durationSeconds = videoSeconds(probe ?? undefined);
+  if (!probe || !durationSeconds || result.etag !== etag || !probe.width || !probe.height)
+    throw new VideoInputRejected(
+      '无法读取原视频的有效画面、尺寸或时长',
+      'VIDEO_UPSCALE_SOURCE_INVALID',
+    );
+  const { width, height, hasAudio } = probe;
+  const target = upscaleTarget(command.request.sceneKey!);
+  const { route } = row.route_snapshot;
+  const plan = planUpscaleRoute(route, target);
+  if (!plan)
+    throw new VideoInputRejected(
+      '绑定的模型不支持该清晰度或视频超清能力',
+      'SCENE_MODEL_CAPABILITY_MISMATCH',
+    );
+  if (isAtUpscaleTarget(width, height, target === '4k'))
+    throw new VideoInputRejected('原视频已达到目标清晰度', 'VIDEO_UPSCALE_ALREADY_AT_TARGET');
+  const { ratios, durations, referenceDurations } = route.paramSpec.parameters!;
+  const format = selectUpscaleFormat(
+    plan.needsRatio ? ratios : undefined,
+    plan.needsDuration ? durations : undefined,
+    width,
+    height,
+    durationSeconds,
+    referenceDurations,
+  );
+  if (!format)
+    throw new VideoInputRejected(
+      '没有可覆盖原视频时长的生成档位',
+      'VIDEO_UPSCALE_DURATION_UNSUPPORTED',
+    );
+  Object.assign(command.request.parameters, format);
+  upscale.source = { durationSeconds, hasAudio };
+  return true;
+}
+
+export function finishUpscalePlan(
+  source: { durationSeconds: number; hasAudio: boolean },
+  output: MediaProbe | undefined,
+) {
+  const seconds = videoSeconds(output);
+  if (!seconds || (!source.hasAudio && output!.hasAudio)) return;
+  const delta = Number((seconds - source.durationSeconds).toFixed(6));
+  if (delta < -0.3) return;
+  if (source.hasAudio)
+    return {
+      operation: 'audio.remux',
+      durationSeconds: Math.min(source.durationSeconds, seconds),
+    } as const;
+  if (delta > 0.2)
+    return { operation: 'video.trim', durationSeconds: source.durationSeconds } as const;
+  return { operation: 'direct', durationSeconds: seconds } as const;
+}
+
+async function resultMedia(media: UpscaleMedia, userId: string, request: MediaBusinessRequest) {
+  const actor = { userId };
+  let job = await media.findForBusiness(actor, request.requestId);
+  if (!job) {
+    try {
+      job = (
+        await media.createForBusiness(
+          actor,
+          request,
+          request.operation === 'media.probe'
+            ? { output: null }
+            : { output: { role: 'primary' }, publish: false },
+        )
+      ).job;
+    } catch (error) {
+      if (!(error instanceof HttpError)) throw error;
+      if (error.status === 429 || error.status === 503) return null;
+      return 'failed';
+    }
+  }
+  if (job.status === 'succeeded') return job;
+  // A reconciling attempt may still receive its verified result. Never enqueue a replacement.
+  return job.status === 'failed' || job.status === 'cancelled' ? 'failed' : null;
+}
+
+// A durable private asset and two stable media request IDs survive claim loss.
+// Only the final asset is ever registered in the video job's public output list.
+export async function finishUpscale(
+  media: UpscaleMedia,
+  row: VideoExecution,
+  staged: VideoMaterializedOutput,
+) {
+  const { outputProbeId, postprocessId, source } = row.command.upscale!;
+  const output = { assetId: staged.assetId };
+  const probe = await resultMedia(media, row.owner_id, {
+    operation: 'media.probe',
+    requestId: outputProbeId,
+    inputs: [output],
+    parameters: { sourceRanges: true },
+  });
+  if (probe === null) return null;
+  const plan = probe !== 'failed' && finishUpscalePlan(source!, probe.data.probe);
+  if (!plan) return 'VIDEO_UPSCALE_OUTPUT_INVALID';
+  const { durationSeconds } = plan;
+  const durationMs = Math.round(durationSeconds * 1000);
+  if (plan.operation === 'direct') return { ...staged, durationMs, hasAudio: false };
+  const processed = await resultMedia(
+    media,
+    row.owner_id,
+    plan.operation === 'audio.remux'
+      ? {
+          operation: 'audio.remux',
+          requestId: postprocessId,
+          inputs: [output, { assetId: row.command.inputSnapshot[0]!.assetId }],
+          parameters: { sourceDurationSeconds: durationSeconds },
+        }
+      : {
+          operation: 'video.trim',
+          requestId: postprocessId,
+          inputs: [output],
+          parameters: { startSeconds: 0, endSeconds: durationSeconds },
+        },
+  );
+  if (processed === null) return null;
+  const file = processed !== 'failed' && processed.outputs[0];
+  if (!file) return 'VIDEO_UPSCALE_POSTPROCESS_FAILED';
+  return {
+    index: staged.index,
+    mediaJobId: processed.jobId,
+    assetId: file.assetId,
+    contentType: file.contentType,
+    sizeBytes: file.sizeBytes,
+    width: staged.width,
+    height: staged.height,
+    durationMs,
+    hasAudio: source!.hasAudio,
+  };
+}

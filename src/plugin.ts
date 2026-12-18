@@ -1050,6 +1050,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             ),
             {
               protocol: createVideoProtocol,
+              ...(media ? { media } : {}),
               cleanup: createVideoCleanup(objects, generationConfig.dataDirectory),
               references: async (row, signal) => {
                 if (row.route_snapshot.route.driver === 'wanxiang-videos')

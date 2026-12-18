@@ -39,6 +39,24 @@ async function json<T>(response: Response, code = 200) {
 async function stage(options: Parameters<typeof nativeShotVideoFixture>[1] = {}) {
   const native = await nativeShotVideoFixture(f, { ...options, integrated: true });
   onTestFinished(native.close);
+  const sceneKey =
+    native.rawModelId === 'happyhorse-1.0-video-edit'
+      ? 'video.smart_upscale_1080p'
+      : 'video.smart_upscale_4k';
+  await f.pool.query('INSERT INTO mio_provider_scene_bindings(scene_key,enabled) VALUES($1,true)', [
+    sceneKey,
+  ]);
+  onTestFinished(async () => {
+    await f.pool.query('DELETE FROM mio_provider_scene_bindings WHERE scene_key=$1', [sceneKey]);
+  });
+  await f.pool.query(
+    'INSERT INTO mio_provider_scene_binding_models(scene_key,priority,raw_model_id) VALUES($1,0,$2)',
+    [sceneKey, native.rawModelId],
+  );
+  return shotWithFinal(native);
+}
+
+async function shotWithFinal(native: Awaited<ReturnType<typeof nativeShotVideoFixture>>) {
   const ownerId = native.owner.userId;
   const project = await f.dramaStore.projects.create(ownerId, {
     ...requestId(),
@@ -98,6 +116,10 @@ async function stage(options: Parameters<typeof nativeShotVideoFixture>[1] = {})
     ...requestId(),
     baseRevision: shot.revision,
     candidateId: candidate.id,
+  };
+  const subtitle = {
+    ...edit,
+    mode: 'subtitle_remove',
     modelRef: native.modelRef,
     expectedCapabilitiesVersion: native.capabilitiesVersion,
   };
@@ -120,14 +142,20 @@ async function stage(options: Parameters<typeof nativeShotVideoFixture>[1] = {})
     path,
     submit,
     edit,
+    subtitle,
     current,
     observe,
   };
 }
 
-async function nextMedia(operation: MediaCommand['operation'], assetId?: string) {
+async function nextMedia(
+  s: Awaited<ReturnType<typeof stage>>,
+  operation: MediaCommand['operation'],
+  assetId?: string,
+) {
   return vi.waitFor(
-    () => {
+    async () => {
+      await s.native.advance();
       const item = f.mediaCommands.find(
         (command) =>
           command.operation === operation &&
@@ -136,8 +164,20 @@ async function nextMedia(operation: MediaCommand['operation'], assetId?: string)
       expect(item).toBeDefined();
       return item!;
     },
-    { timeout: 7000 },
+    { timeout: 14_000, interval: 75 },
   );
+}
+
+function mediaResult(command: MediaCommand) {
+  return {
+    version: MEDIA_VERSION,
+    type: 'media.result',
+    messageId: randomUUID(),
+    commandId: command.messageId,
+    jobId: command.jobId,
+    attemptId: command.attemptId,
+    attempt: command.attempt,
+  } as const;
 }
 
 async function publishMedia(command: MediaCommand, probe?: MediaProbe) {
@@ -174,13 +214,7 @@ async function publishMedia(command: MediaCommand, probe?: MediaProbe) {
     ),
   );
   await f.receiveMedia({
-    version: MEDIA_VERSION,
-    type: 'media.result',
-    messageId: randomUUID(),
-    commandId: command.messageId,
-    jobId: command.jobId,
-    attemptId: command.attemptId,
-    attempt: command.attempt,
+    ...mediaResult(command),
     state: 'succeeded',
     manifest,
   });
@@ -191,8 +225,8 @@ const probe = (seconds: number, hasAudio = true): MediaProbe => ({
   format: 'mov,mp4',
   hasVideo: true,
   hasAudio,
-  width: 1080,
-  height: 1920,
+  width: 480,
+  height: 854,
   rotation: 0,
   sampleAspectRatio: '1:1',
   videoCodec: 'h264',
@@ -227,25 +261,46 @@ async function publishRenderedProbe(
   task: EditTask,
   duration: number,
 ) {
-  const assetId = await vi.waitFor(
+  const first = f.mediaCommands.length;
+  const command = await vi.waitFor(
     async () => {
       await s.native.advance();
-      const jobId = (await s.observe(task)).output[0]?.jobId;
-      expect(jobId).toBeTruthy();
-      const native = await s.native.native.get(s.native.actor, jobId!);
-      const rendered = native.outputs.find(({ status }) => status === 'registered');
-      expect(rendered?.assetId).toBeTruthy();
-      return rendered!.assetId!;
+      const pending = f.mediaCommands
+        .slice(first)
+        .find(({ operation }) => operation === 'media.probe');
+      expect(pending).toBeDefined();
+      return pending!;
     },
     { timeout: 14_000, interval: 75 },
   );
-  await publishMedia(await nextMedia('media.probe', assetId), probe(duration, false));
-  return assetId;
+  const jobId = (await s.observe(task)).output[0]!.jobId;
+  const native = await s.native.native.get(s.native.actor, jobId);
+  expect(native.outputs.filter(({ status }) => status === 'registered')).toEqual([]);
+  await publishMedia(command, probe(duration, false));
+  return command.inputs[0]!.assetId;
 }
 
 it('submits native 1080p edits for a held candidate, isolates the region and preserves the final choice', async () => {
   const s = await stage({ modelId: 'happyhorse-1.0-video-edit' });
-  const base = { ...s.edit, mode: 'subtitle_remove' };
+  const base = s.subtitle;
+  for (const conflicting of [
+    { modelRef: null },
+    { modelRef: base.modelRef },
+    { expectedCapabilitiesVersion: null },
+    { expectedCapabilitiesVersion: base.expectedCapabilitiesVersion },
+    { sceneKey: 'video.smart_upscale_1080p' },
+    { region: {} },
+  ]) {
+    expect(
+      await json(
+        await s.submit({ ...s.edit, mode: 'upscale', resolution: '1080p', ...conflicting }),
+        400,
+      ),
+    ).toMatchObject({ error: { code: 'BODY_INVALID' } });
+  }
+  expect(await json(await s.submit({ ...s.edit, mode: 'subtitle_remove' }), 400)).toMatchObject({
+    error: { code: 'BODY_INVALID' },
+  });
   const invalid = await s.submit({ ...base, region: { x: 0.9, y: 0.8, width: 0.2, height: 0.1 } });
   expect(invalid.status).toBe(400);
   expect(await json(await f.api(s.path, base, f.other.cookie), 404)).toMatchObject({
@@ -259,7 +314,7 @@ it('submits native 1080p edits for a held candidate, isolates the region and pre
   ).toMatchObject({ error: { code: 'REVISION_CONFLICT' } });
   const input = { ...base, region: { x: 0.1, y: 0.8, width: 0.7, height: 0.15 } };
   const task = await json<EditTask>(await s.submit(input), 202);
-  const sourceProbe = await nextMedia('media.probe', s.source);
+  const sourceProbe = await nextMedia(s, 'media.probe', s.source);
   expect(s.native.submissions).toHaveLength(0);
   await publishMedia(sourceProbe, probe(4.25));
   const done = await settle(s, task, 'succeeded');
@@ -288,19 +343,21 @@ it('submits native 1080p edits for a held candidate, isolates the region and pre
   });
   expect((await s.current()).finalVideoCandidateId).toBe(s.candidate.id);
   expect(await json(await s.submit(input), 202)).toMatchObject({ id: task.id });
-  const upscale = await json<EditTask>(
-    await s.submit({
-      ...s.edit,
-      ...requestId(),
-      baseRevision: (await s.current()).revision,
-      mode: 'upscale',
-      resolution: '1080p',
-    }),
-    202,
-  );
+  const upscaleInput = {
+    ...s.edit,
+    ...requestId(),
+    baseRevision: (await s.current()).revision,
+    mode: 'upscale',
+    resolution: '1080p',
+  };
+  const upscale = await json<EditTask>(await s.submit(upscaleInput), 202);
+  expect(upscale).toMatchObject({ modelRef: null, sceneKey: 'video.smart_upscale_1080p' });
   expect((await settle(s, upscale, 'succeeded')).output[0]?.candidateIds).toHaveLength(1);
+  expect(await json(await s.submit(upscaleInput), 202)).toMatchObject({ id: upscale.id });
+  expect(s.native.submissions).toHaveLength(2);
   expect(s.native.submissions[1]).toMatchObject({
     input: { prompt: expect.stringContaining('超清修复至 1080P') },
+    parameters: { resolution: '1080P', audio_setting: 'origin' },
   });
   expect(
     f.mediaCommands.filter(
@@ -308,7 +365,30 @@ it('submits native 1080p edits for a held candidate, isolates the region and pre
     ),
   ).toHaveLength(1);
   expect((await s.current()).finalVideoCandidateId).toBe(s.candidate.id);
+  await checkSameLevel1080p(await shotWithFinal(s.native));
 }, 28_000);
+
+async function checkSameLevel1080p(s: Awaited<ReturnType<typeof stage>>) {
+  const submitted = s.native.submissions.length;
+  const task = await json<EditTask>(
+    await s.submit({ ...s.edit, mode: 'upscale', resolution: '1080p' }),
+    202,
+  );
+  await publishMedia(await nextMedia(s, 'media.probe', s.source), {
+    ...probe(4),
+    width: 1080,
+    height: 1440,
+  });
+  expect(await settle(s, task, 'failed')).toMatchObject({
+    errorCode: 'VIDEO_UPSCALE_ALREADY_AT_TARGET',
+    output: [{ candidateIds: [] }],
+  });
+  expect(s.native.submissions).toHaveLength(submitted);
+  const subtitle = await json<EditTask>(await s.submit({ ...s.subtitle, ...requestId() }), 202);
+  expect((await settle(s, subtitle, 'succeeded')).output[0]?.candidateIds).toHaveLength(1);
+  expect(s.native.submissions).toHaveLength(submitted + 1);
+  expect((await s.current()).finalVideoCandidateId).toBe(s.candidate.id);
+}
 
 async function rejectCustomSeedanceEdit(s: Awaited<ReturnType<typeof stage>>) {
   const custom = new CustomProviderStore(f.pool, {
@@ -357,8 +437,8 @@ async function rejectCustomSeedanceEdit(s: Awaited<ReturnType<typeof stage>>) {
     modelRef,
     expectedCapabilitiesVersion: caps.capabilitiesVersion,
   };
-  expect(await json(await s.submit(input), 409)).toMatchObject({
-    error: { code: 'SHOT_VIDEO_EDIT_ROUTE_UNSUPPORTED' },
+  expect(await json(await s.submit(input), 400)).toMatchObject({
+    error: { code: 'BODY_INVALID' },
   });
   const tasks = await f.pool.query(
     'SELECT id FROM mio_drama_tasks WHERE owner_id=$1 AND request_id=$2',
@@ -377,23 +457,13 @@ it('rejects a custom Ark namesake and restores the source aspect and audio for a
     await s.submit({ ...s.edit, mode: 'upscale', resolution: '4k' }),
     202,
   );
-  await publishMedia(await nextMedia('media.probe', s.source), probe(7.75));
-  await publishRenderedProbe(s, task, 8);
-  await vi.waitFor(
-    async () => {
-      await s.native.advance();
-      expect(
-        f.mediaCommands.some(
-          (item) => item.operation === 'audio.remux' && item.inputs[1]?.assetId === s.source,
-        ),
-      ).toBe(true);
-    },
-    { timeout: 14_000, interval: 75 },
-  );
-  const remux = await nextMedia('audio.remux', s.source);
+  expect(task).toMatchObject({ modelRef: null, sceneKey: 'video.smart_upscale_4k' });
+  await publishMedia(await nextMedia(s, 'media.probe', s.source), probe(7.75));
+  await publishRenderedProbe(s, task, 7.7);
+  const remux = await nextMedia(s, 'audio.remux', s.source);
   expect(s.native.submissions[0]).toMatchObject({
     resolution: '4k',
-    ratio: '9:16',
+    ratio: 'adaptive',
     duration: 8,
     generate_audio: false,
     content: [
@@ -401,19 +471,32 @@ it('rejects a custom Ark namesake and restores the source aspect and audio for a
       { type: 'video_url', video_url: { url: expect.stringContaining(s.source) } },
     ],
   });
-  expect(remux.parameters).toEqual({ sourceDurationSeconds: 7.75 });
+  expect(remux.parameters).toEqual({ sourceDurationSeconds: 7.7 });
   expect(await s.observe(task)).toMatchObject({ state: 'running', output: [{ candidateIds: [] }] });
   const historyQuery = () =>
     f.pool.query<{ asset_id: string; producer_kind: string; display_prompt: string | null }>(
       'SELECT asset_id,producer_kind,display_prompt FROM mio_asset_history WHERE project_id=$1',
       [s.project.id],
     );
-  expect((await historyQuery()).rows).toEqual([]);
-  await f.pool.query("UPDATE mio_media_jobs SET state='reconciling' WHERE id=$1", [remux.jobId]);
-  expect(await settle(s, task, 'unknown')).toMatchObject({
-    errorCode: 'SHOT_VIDEO_EDIT_MEDIA_UNKNOWN',
-    output: [{ candidateIds: [] }],
+  await f.receiveMedia({
+    ...mediaResult(remux),
+    state: 'reconciling',
+    errorCode: 'PROCESS_UNKNOWN',
   });
+  const jobId = (await s.observe(task)).output[0]!.jobId;
+  await f.pool.query(
+    "UPDATE mio_video_executions SET next_query_at=now() WHERE job_id=$1 AND phase='materializing'",
+    [jobId],
+  );
+  await s.native.advance();
+  expect(await s.native.native.get(s.native.actor, jobId)).toMatchObject({
+    state: 'materializing',
+  });
+  expect(await s.observe(task)).toMatchObject({
+    state: 'running',
+    output: [{ jobId, status: 'processing', candidateIds: [] }],
+  });
+  expect((await historyQuery()).rows).toEqual([]);
   await publishMedia(remux);
   const done = await settle(s, task, 'succeeded');
   const [id] = done.output[0]!.candidateIds;
@@ -425,8 +508,15 @@ it('rejects a custom Ark namesake and restores the source aspect and audio for a
   );
   expect(output?.asset_id).not.toBe(remux.inputs[0]!.assetId);
   expect((await historyQuery()).rows).toEqual([
-    { asset_id: output!.asset_id, producer_kind: 'compute.media', display_prompt: null },
+    { asset_id: output!.asset_id, producer_kind: 'video', display_prompt: null },
   ]);
+  const history = await json(
+    await f.api(shotPath(s.shot.id) + '/generation-history', undefined, s.native.owner.cookie),
+  );
+  expect(history).toMatchObject({
+    items: [{ assetId: output!.asset_id, displayPrompt: null }],
+  });
+  expect(JSON.stringify(history)).not.toContain('超清修复至');
   expect(s.native.submissions).toHaveLength(1);
   expect(
     f.mediaCommands.filter(
@@ -434,35 +524,55 @@ it('rejects a custom Ark namesake and restores the source aspect and audio for a
     ),
   ).toHaveLength(1);
   expect((await s.current()).finalVideoCandidateId).toBe(s.candidate.id);
+  await checkFailedRemux(await shotWithFinal(s.native));
 }, 26_000);
+
+async function checkFailedRemux(s: Awaited<ReturnType<typeof stage>>) {
+  const submitted = s.native.submissions.length;
+  const input = { ...s.edit, mode: 'upscale', resolution: '4k' };
+  const task = await json<EditTask>(await s.submit(input), 202);
+  await publishMedia(await nextMedia(s, 'media.probe', s.source), probe(7.75));
+  await publishRenderedProbe(s, task, 8);
+  const remux = await nextMedia(s, 'audio.remux', s.source);
+  await f.receiveMedia({
+    ...mediaResult(remux),
+    state: 'failed',
+    errorCode: 'INPUT_INVALID',
+  });
+  expect(await settle(s, task, 'failed')).toMatchObject({
+    errorCode: 'VIDEO_UPSCALE_POSTPROCESS_FAILED',
+    output: [{ candidateIds: [] }],
+  });
+  expect(await json(await s.submit(input), 202)).toMatchObject({ id: task.id });
+  expect(s.native.submissions).toHaveLength(submitted + 1);
+  const history = await f.pool.query('SELECT id FROM mio_asset_history WHERE project_id=$1', [
+    s.project.id,
+  ]);
+  expect(history.rowCount).toBe(0);
+  expect((await s.current()).finalVideoCandidateId).toBe(s.candidate.id);
+}
 
 it('preserves the source length with silent and exact-slot video and rejects unsupported durations before submit', async () => {
   const s = await stage({ owner: f.owner, durationOptions: [7, 8] });
   const input = { ...s.edit, mode: 'upscale', resolution: '4k' };
   const task = await json<EditTask>(await s.submit(input), 202);
-  await publishMedia(await nextMedia('media.probe', s.source), probe(7.75, false));
+  await publishMedia(await nextMedia(s, 'media.probe', s.source), probe(7.75, false));
   await publishRenderedProbe(s, task, 8);
-  await vi.waitFor(
-    async () => {
-      await s.native.advance();
-      expect(f.mediaCommands.some(({ operation }) => operation === 'video.trim')).toBe(true);
-    },
-    { timeout: 14_000, interval: 75 },
-  );
-  const trim = await nextMedia('video.trim');
+  const trim = await nextMedia(s, 'video.trim');
   expect(trim.parameters).toEqual({ startSeconds: 0, endSeconds: 7.75 });
   expect(s.native.submissions[0]).toMatchObject({ duration: 8, generate_audio: false });
   expect(await s.observe(task)).toMatchObject({ state: 'running', output: [{ candidateIds: [] }] });
   await publishMedia(trim);
   expect((await settle(s, task, 'succeeded')).output[0]?.candidateIds).toHaveLength(1);
 
-  for (const [seconds, state] of [
-    [7, 'succeeded'],
-    [8.25, 'failed'],
-    [1.85, 'failed'],
+  for (const [source, errorCode] of [
+    [probe(7, false), null],
+    [probe(8.25, false), 'VIDEO_UPSCALE_DURATION_UNSUPPORTED'],
+    [probe(1.85, false), null],
+    [{ ...probe(7, false), height: 3840 }, 'VIDEO_UPSCALE_ALREADY_AT_TARGET'],
   ] as const) {
     const assetId = await f.uploadOriginal(
-      `无声源片-${seconds}.mp4`,
+      `无声源片-${source.durationSeconds}-${source.height}.mp4`,
       'video/mp4',
       mp4,
       s.native.owner,
@@ -483,12 +593,13 @@ it('preserves the source length with silent and exact-slot video and rejects uns
       }),
       202,
     );
-    await publishMedia(await nextMedia('media.probe', assetId), probe(seconds, false));
-    const rendered = state === 'succeeded' ? await publishRenderedProbe(s, edit, 7) : null;
-    const result = await settle(s, edit, state);
-    if (state === 'failed') {
+    await publishMedia(await nextMedia(s, 'media.probe', assetId), source);
+    const rendered =
+      errorCode === null ? await publishRenderedProbe(s, edit, source.durationSeconds) : null;
+    const result = await settle(s, edit, errorCode === null ? 'succeeded' : 'failed');
+    if (errorCode !== null) {
       expect(result).toMatchObject({
-        errorCode: 'SHOT_VIDEO_EDIT_DURATION_UNSUPPORTED',
+        errorCode,
         output: [{ candidateIds: [] }],
       });
     } else {
@@ -500,7 +611,7 @@ it('preserves the source length with silent and exact-slot video and rejects uns
       expect(rows).toEqual([{ asset_id: rendered, producer_kind: 'video' }]);
     }
   }
-  expect(s.native.submissions.map(({ duration }) => duration)).toEqual([8, 7]);
+  expect(s.native.submissions.map(({ duration }) => duration)).toEqual([8, 7, 7]);
   expect(f.mediaCommands.filter(({ operation }) => operation === 'video.trim')).toHaveLength(1);
   expect((await s.current()).finalVideoCandidateId).toBe(s.candidate.id);
 }, 40_000);
@@ -512,14 +623,14 @@ it('rejects unavailable 4K and short originals before provider traffic and keeps
       await unavailable.submit({ ...unavailable.edit, mode: 'upscale', resolution: '4k' }),
       409,
     ),
-  ).toMatchObject({ error: { code: 'SHOT_VIDEO_EDIT_ROUTE_UNSUPPORTED' } });
+  ).toMatchObject({ error: { code: 'SCENE_MODEL_CAPABILITY_MISMATCH' } });
   expect(unavailable.native.submissions).toHaveLength(0);
   await unavailable.native.close();
 
   const s = await stage({ modelId: 'happyhorse-1.0-video-edit' });
-  const input = { ...s.edit, mode: 'subtitle_remove' };
+  const input = s.subtitle;
   const task = await json<EditTask>(await s.submit(input), 202);
-  await publishMedia(await nextMedia('media.probe', s.source), probe(2.85));
+  await publishMedia(await nextMedia(s, 'media.probe', s.source), probe(2.85));
   expect(await settle(s, task, 'failed')).toMatchObject({
     errorCode: 'SHOT_VIDEO_EDIT_DURATION_UNSUPPORTED',
     output: [{ candidateIds: [] }],
@@ -541,7 +652,7 @@ it('rejects unavailable 4K and short originals before provider traffic and keeps
     baseRevision: candidate.revision,
   };
   const unknown = await json<EditTask>(await s.submit(same), 202);
-  await publishMedia(await nextMedia('media.probe', longSource), probe(4));
+  await publishMedia(await nextMedia(s, 'media.probe', longSource), probe(4));
   expect(await settle(s, unknown, 'unknown')).toMatchObject({ output: [{ candidateIds: [] }] });
   expect(await json(await s.submit(same), 202)).toMatchObject({ id: unknown.id });
   await s.native.advance();

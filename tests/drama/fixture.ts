@@ -293,8 +293,10 @@ export async function dramaFixture(
     let dramaStore: Parameters<typeof Drama.createDramaService>[0];
     const createDrama = Drama.createDramaService;
     let fixtureVideo: DramaVideos | undefined;
+    let media: NonNullable<Parameters<typeof Drama.createDramaService>[1]>['media'];
     vi.spyOn(Drama, 'createDramaService').mockImplementation((store, ports) => {
       dramaStore = store;
+      media = ports?.media;
       drama = createDrama(store, { ...ports, videos: () => fixtureVideo ?? ports?.videos?.() });
       return drama;
     });
@@ -557,6 +559,9 @@ export async function dramaFixture(
       },
       get dramaStore() {
         return dramaStore;
+      },
+      get dramaMedia() {
+        return media?.();
       },
       installDramaVideoPort(native: DramaVideos) {
         fixtureVideo = native;

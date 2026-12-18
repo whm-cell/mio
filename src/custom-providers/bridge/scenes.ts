@@ -36,6 +36,7 @@ function resolveCustomScene(
 ):
   | { provider: CustomProviderView; resolution: CustomSceneRouteResolution }
   | { resolution: { ok: false; code: SceneUnavailableReason } } {
+  if (scene.domain !== 'image') return { resolution: { ok: false, code: oneLinkReason } };
   const hasEnabledCustomProvider = groups.some(({ provider }) => provider.enabled);
   if (binding?.enabled !== true)
     return {
@@ -114,6 +115,10 @@ export function projectSceneSources(
   for (const scene of DYNAMIC_SCENE_REGISTRY) {
     const key = scene.sceneKey;
     const platform = platformViews[key]!;
+    if (scene.domain !== 'image') {
+      scenes[key] = platform;
+      continue;
+    }
     if (platform.available) {
       scenes[key] = {
         ...platform,
@@ -161,7 +166,7 @@ export function createSceneRoutes(
     requiredOperation?: ProviderOperation,
   ) => {
     const platform = await onelink.readScene(actor, sceneKey, requiredOperation);
-    if (!('scene' in platform)) return platform;
+    if (!('scene' in platform) || platform.scene.domain !== 'image') return platform;
     const policy = await custom.policy();
     if (!policy.enabled) return platform;
     const [{ groups, activeDefaults }, state] = await Promise.all([
@@ -184,6 +189,7 @@ export function createSceneRoutes(
     );
   };
   return {
+    snapshotSceneVideo: onelink.snapshotSceneVideo,
     async resolveSceneRouteCandidates(
       actor: Pick<ProviderPrincipal, 'userId'>,
       sceneKey: string,

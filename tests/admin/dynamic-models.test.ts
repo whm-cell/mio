@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import type { Server } from 'node:http';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { legacyVideoRouteEntries } from '../../scripts/service/legacy-video-routes.ts';
 import { readAdminConfig } from '../../src/admin/config.ts';
 import type { AdminDynamicSceneView } from '../../src/admin/contracts.ts';
 import { createAdminHandler } from '../../src/admin/http.ts';
@@ -15,6 +16,7 @@ import { hashAdminPassword } from '../../src/auth/admin-password.ts';
 import { AUTH_BASE_PATH, readAuthConfig } from '../../src/auth/config.ts';
 import { createAuthHandler } from '../../src/auth/http.ts';
 import { createAuthentication } from '../../src/auth/service.ts';
+import { catalogView } from '../../src/providers/catalog.ts';
 import { readProviderConfig } from '../../src/providers/config.ts';
 import { createProviderHandler } from '../../src/providers/http.ts';
 import { validateModelRouteEntry } from '../../src/providers/onelink/router.ts';
@@ -117,7 +119,7 @@ beforeAll(async () => {
       status: 200,
       headers: { 'content-type': 'application/json' },
     });
-  providerService = createProviderService(providerStore, providerConfig, transport);
+  providerService = createProviderService(providerStore, providerConfig, transport, true);
 
   const adminConfig = readAdminConfig(env, authConfig.origins)!;
   adminStore = await createAdminStore(adminConfig);
@@ -970,5 +972,190 @@ it('binds any image driver for outpaint without changing ordinary image model el
   expect((await providerService.snapshotSceneImage(actor, sceneKey)).candidates[0]).toMatchObject({
     modelId: primary.rawModelId,
     route: { submitPath: standard.submitPath },
+  });
+});
+
+it('saves ready video routes and checks the first ready selection on projection and admission', async () => {
+  const hd = 'video.smart_upscale_1080p';
+  const uhd = 'video.smart_upscale_4k';
+  const edit = 'happyhorse-1.0-video-edit';
+  const reference = 'doubao-seedance-2.0';
+  const text = 'happyhorse-1.0-t2v';
+  const routes = legacyVideoRouteEntries([edit, reference, text]);
+  const fallback = {
+    ...routes.find((row) => row.rawModelId === edit)!,
+    rawModelId: 'edit-secondary',
+  };
+  const publish = await api('/api/v1/admin/routes', 'POST', { routes: [...routes, fallback] });
+  expect(publish.status).toBe(200);
+  const hide = await api('/api/v1/admin/models', 'PATCH', { rawModelId: edit, userVisible: false });
+  expect(hide.status).toBe(200);
+  const bind = (key: string, primaryModelId: string, fallbackModelIds: string[] = []) =>
+    api('/api/v1/admin/dynamic-models/' + key, 'PUT', {
+      expectedRevision: 0,
+      enabled: true,
+      primaryModelId,
+      fallbackModelIds,
+    });
+  const saveHD = await bind(hd, edit, [text, fallback.rawModelId]);
+  const saveUHD = await bind(uhd, reference, [edit]);
+  expect(saveHD.status).toBe(200);
+  expect(saveUHD.status).toBe(200);
+  expect((await saveHD.json()).item).toMatchObject({
+    label: '视频智能超清 1080P',
+    description: '视频 1080P 超清模型与降级链',
+    domain: 'video',
+    requiredOperation: 'video.generate',
+    consumerStatus: 'active',
+    revision: 1,
+    modelStates: [
+      { rawModelId: edit, status: 'ready', userVisible: false },
+      { rawModelId: text, status: 'ready' },
+      { rawModelId: fallback.rawModelId, status: 'ready' },
+    ],
+  });
+  expect((await saveUHD.json()).item).toMatchObject({
+    label: '视频智能超清 4K',
+    description: '视频 4K 超清模型与降级链',
+    domain: 'video',
+    requiredOperation: 'video.generate',
+    consumerStatus: 'active',
+    revision: 1,
+    modelStates: [
+      { rawModelId: reference, status: 'ready' },
+      { rawModelId: edit, status: 'ready' },
+    ],
+  });
+
+  const actor = { userId, sessionId: 'sess-1' };
+  const account = await providerService.settings(
+    actor,
+    (await providerService.get(actor))!.revision,
+    {
+      defaultVideoWatermark: true,
+    },
+  );
+  const response = await api(
+    '/api/v1/providers/onelink/models?category=video',
+    'GET',
+    undefined,
+    userCookie,
+  );
+  expect(response.status).toBe(200);
+  const catalog = (await response.json()) as Awaited<ReturnType<typeof providerService.catalog>>;
+  expect(catalog.items.map(({ modelId }) => modelId)).not.toContain(edit);
+  const offline = catalogView(await providerStore.catalogState(userId), 'video', false, false);
+  for (const key of [hd, uhd]) {
+    expect(catalog.scenes[key]).toEqual({ available: true });
+    expect(offline.scenes[key]).toEqual({ available: false, reason: 'SCENE_MODEL_UNAVAILABLE' });
+  }
+
+  const snapshots = await providerService.snapshotSceneVideo(actor, hd);
+  expect(snapshots.map(({ modelId }) => modelId)).toEqual([edit, fallback.rawModelId]);
+  for (const snapshot of snapshots) {
+    expect(snapshot).toMatchObject({
+      providerKind: 'onelink',
+      providerConfigId: account.id,
+      providerRevision: account.revision,
+      defaultVideoWatermark: true,
+      profile: 'happyhorse-videos',
+    });
+    expect(snapshot.credential).toEqual(snapshots[0]!.credential);
+    expect(snapshot.capabilitiesVersion).toBeTruthy();
+  }
+  expect(await providerService.snapshotSceneVideo(actor, uhd)).toMatchObject([
+    { modelId: reference, profile: 'volcengine-ark-videos', defaultVideoWatermark: true },
+  ]);
+  await expect(
+    providerService.snapshotSceneVideo(actor, 'image.smart_upscale'),
+  ).rejects.toMatchObject({
+    status: 404,
+    code: 'SCENE_NOT_FOUND',
+  });
+  await expect(providerService.snapshotSceneImage(actor, hd)).rejects.toMatchObject({
+    status: 404,
+    code: 'SCENE_NOT_FOUND',
+  });
+
+  for (const [key, primaryModelId, secondary, label] of [
+    [hd, text, fallback.rawModelId, '1080P'],
+    [uhd, edit, reference, '4K'],
+  ] as const) {
+    const saved = await api('/api/v1/admin/dynamic-models/' + key, 'PUT', {
+      expectedRevision: 1,
+      enabled: true,
+      primaryModelId,
+      fallbackModelIds: [secondary],
+    });
+    expect(saved.status).toBe(200);
+    expect((await saved.json()).item.modelStates).toMatchObject([
+      { rawModelId: primaryModelId, status: 'ready' },
+      { rawModelId: secondary, status: 'ready' },
+    ]);
+    const reason = 'SCENE_MODEL_CAPABILITY_MISMATCH';
+    const catalogResponse = await api(
+      '/api/v1/providers/onelink/models?category=video',
+      'GET',
+      undefined,
+      userCookie,
+    );
+    expect(catalogResponse.status).toBe(200);
+    expect((await catalogResponse.json()).scenes[key]).toEqual({ available: false, reason });
+    expect(await providerService.resolveSceneRouteCandidates(actor, key)).toEqual({
+      ok: false,
+      code: reason,
+    });
+    await expect(providerService.snapshotSceneVideo(actor, key)).rejects.toMatchObject({
+      status: 409,
+      code: reason,
+      publicMessage: expect.stringContaining(label),
+    });
+  }
+
+  // A disabled route is skipped before checking the first ready model.
+  await pool.query(
+    "UPDATE mio_provider_model_routes SET enabled=false WHERE raw_model_id=$1 AND operation='video.generate'",
+    [text],
+  );
+  expect((await providerService.catalog(actor)).scenes[hd]).toEqual({ available: true });
+  expect(await providerService.resolveSceneRouteCandidates(actor, hd)).toMatchObject({
+    ok: true,
+    candidates: [{ rawModelId: fallback.rawModelId, priority: 1, isFallback: true }],
+  });
+  const promoted = await providerService.snapshotSceneVideo(actor, hd);
+  // Saving a new scene revision changes the version even for the same backup route.
+  expect(promoted[0]!.capabilitiesVersion).not.toBe(snapshots[1]!.capabilitiesVersion);
+  expect(promoted).toEqual([{ ...snapshots[1], capabilitiesVersion: expect.any(String) }]);
+  await pool.query(
+    "UPDATE mio_provider_model_routes SET enabled=false WHERE raw_model_id=$1 AND operation='video.generate'",
+    [fallback.rawModelId],
+  );
+  expect((await providerService.catalog(actor)).scenes[hd]).toEqual({
+    available: false,
+    reason: 'SCENE_MODEL_UNAVAILABLE',
+  });
+  await expect(providerService.snapshotSceneVideo(actor, hd)).rejects.toMatchObject({
+    status: 409,
+    code: 'SCENE_MODEL_UNAVAILABLE',
+  });
+
+  // Disabled or missing routes must not prevent switching the scene off.
+  await pool.query(
+    "DELETE FROM mio_provider_model_routes WHERE raw_model_id=$1 AND operation='video.generate'",
+    [edit],
+  );
+  const disabled = await api('/api/v1/admin/dynamic-models/' + hd, 'PUT', {
+    expectedRevision: 2,
+    enabled: false,
+    primaryModelId: edit,
+    fallbackModelIds: [fallback.rawModelId],
+  });
+  expect(disabled.status).toBe(200);
+  expect((await disabled.json()).item).toMatchObject({
+    enabled: false,
+    modelStates: [
+      { rawModelId: edit, status: 'unavailable', reason: 'ADAPTER_PENDING' },
+      { rawModelId: fallback.rawModelId, status: 'unavailable', reason: 'MODEL_ROUTE_DISABLED' },
+    ],
   });
 });

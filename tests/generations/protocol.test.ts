@@ -2579,6 +2579,23 @@ describe('owner-scoped image object identities', () => {
   const attemptId = '22222222-2222-4222-8222-222222222222';
   const assetId = '33333333-3333-4333-8333-333333333333';
   const rawId = '44444444-4444-4444-8444-444444444444';
+  it('accepts all 256 canonical JPEG frame keys, including a tail frame, but no other indices', () => {
+    const prefix = `mio/media/${jobId}/${attemptId}/frame-`;
+    for (let index = 0; index < 256; index++) {
+      const key = `${prefix}${index}.jpg`;
+      expect(isValidImageAssetObjectKey(assetId, key, 'image/jpeg'), key).toBe(true);
+    }
+    for (const suffix of ['-1.jpg', '00.jpg', '01.jpg', '256.jpg', '300.jpg', '1.png', '1.jpg/x']) {
+      expect(isValidImageAssetObjectKey(assetId, prefix + suffix, 'image/jpeg'), suffix).toBe(
+        false,
+      );
+    }
+    expect(isValidImageAssetObjectKey(assetId, prefix + '1.jpg', 'image/png')).toBe(false);
+    expect(
+      isValidImageAssetObjectKey(assetId, `mio/media/${jobId}/bad/frame-1.jpg`, 'image/jpeg'),
+    ).toBe(false);
+  });
+
   it('accepts owner raw and image derived object keys and rejects video derived or mismatched keys', () => {
     const fileId = '77777777-7777-4777-8777-777777777777';
     expect(isValidImageAssetObjectKey(assetId, `mio/raw/${assetId}/${rawId}`, 'image/png')).toBe(

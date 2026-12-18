@@ -204,7 +204,10 @@ export interface ImageRouteConfig {
 const routePathPattern = /^\/[A-Za-z0-9._/{}-]+$/;
 const uuidText = '[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}';
 const uuidPattern = new RegExp(`^${uuidText}$`);
-const singleFrameKeyPattern = new RegExp(`^mio/media/${uuidText}/${uuidText}/frame-0\\.jpg$`);
+// frames.extract writes zero-based JPEGs for at most 256 frames.
+const extractedFrameKeyPattern = new RegExp(
+  `^mio/media/${uuidText}/${uuidText}/frame-(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.jpg$`,
+);
 const derivedImageKeyPattern = new RegExp(
   `^mio/derived/${uuidText}/images/(?:[0-9]|1[0-5])-${uuidText}\\.(png|jpeg|webp)$`,
 );
@@ -691,7 +694,7 @@ export function isValidImageAssetObjectKey(
   if (key.startsWith(rawPrefix)) {
     return uuidPattern.test(key.slice(rawPrefix.length));
   }
-  if (contentType === 'image/jpeg' && singleFrameKeyPattern.test(key)) return true;
+  if (contentType === 'image/jpeg' && extractedFrameKeyPattern.test(key)) return true;
   const derivedMatch = derivedImageKeyPattern.exec(key);
   return derivedMatch !== null && contentType === `image/${derivedMatch[1]}`;
 }

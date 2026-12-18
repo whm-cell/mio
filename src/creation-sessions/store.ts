@@ -205,7 +205,7 @@ async function authorizeSource(pool: Pool, owner: string, request: EditRequest) 
   const result =
     source.type === 'creation_turn'
       ? await pool.query(
-          `SELECT h.duration_seconds ${visibleTurns} JOIN mio_asset_history h ON ${turnHistorySQL}
+          `SELECT s.deleted_at IS NOT NULL AS deleted, h.duration_seconds ${joinedTurns} JOIN mio_asset_history h ON ${turnHistorySQL}
         WHERE t.owner_id=$1 AND h.asset_id=$2 AND h.media_type=$3 AND h.state='active'
           AND t.session_id=$4 AND t.id=$5 AND h.output_index=$6`,
           [...keys, request.sessionId, source.turnId, source.cardIndex],
@@ -216,6 +216,8 @@ async function authorizeSource(pool: Pool, owner: string, request: EditRequest) 
           [...keys, source.type === 'library_item' ? source.itemId : source.historyId],
         );
   if (!result.rowCount) throw new HttpError(404, 'ASSET_NOT_FOUND');
+  if (source.type === 'creation_turn' && result.rows[0].deleted)
+    throw new HttpError(409, 'SESSION_DELETED');
   const duration: number | null = result.rows[0].duration_seconds;
   if (duration !== null) {
     const { operation, parameters } = request.input;

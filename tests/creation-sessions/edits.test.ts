@@ -102,6 +102,25 @@ it('allocates one Shanghai edit session across concurrent history and personal f
   expect(f.submitAudio).not.toHaveBeenCalled();
 });
 
+it('rejects a new edit from a stale tab as deleted only for the owner and matching card', async () => {
+  const f = await creationFixture();
+  const assetId = await f.reference();
+  const crop = edit(await historySource(f), 'image.crop', { resultAssetId: assetId });
+  const { session, turn } = await accepted(await f.call('/turns', crop));
+  const card = { type: 'creation_turn', turnId: turn.id, cardIndex: 0, assetId };
+  const result = { resultAssetId: await f.reference() };
+  const next = edit(card, 'image.flip', result, session.id);
+  expect((await f.call('/sessions/' + session.id, {}, 'DELETE')).status).toBe(200);
+  await rejected(await f.call('/turns', next, 'POST', 'other'), 404, 'ASSET_NOT_FOUND');
+  await rejected(
+    await f.call('/turns', edit({ ...card, cardIndex: 1 }, 'image.flip', result, session.id)),
+    404,
+    'ASSET_NOT_FOUND',
+  );
+  await rejected(await f.call('/turns', next), 409, 'SESSION_DELETED');
+  await rejected(await f.call('/turns/by-request/' + next.requestId), 404, 'TURN_NOT_FOUND');
+});
+
 it('chains crop and flip with one-time upload claims, authenticates actual cards and re-signs recycled results after restore', async () => {
   const f = await creationFixture();
   const source = await historySource(f);

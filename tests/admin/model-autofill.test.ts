@@ -385,6 +385,64 @@ it('skips documents for channel or model vetoes and relays all four chat warning
   });
 });
 
+it('derives Seedance resolutions from the same detail as the input declarations, independently of the official limits', async () => {
+  const { transport, autofill } = await fixture();
+  const current = 'doubao-seedance-2-5-260628';
+  const previous = 'doubao-seedance-2.0';
+  const quality = (...values: string[]) => ({ conditions: [{ key: 'quality', values }] });
+  const full = {
+    status: 1,
+    priceSetting: { rules: [quality('1080P', '720p'), quality('480p', '720P')] },
+  };
+  const fourK = { status: 1, priceSetting: { rules: [quality('4K', '1080p', '480p', '720p')] } };
+  transport.mockImplementation(async (url) => {
+    if (url === videoPage)
+      return new Response(
+        [
+          'Seedance-2.5：参考图片 0–30 张、参考视频 0–10 个、参考音频 0–10 段。支持 4k。',
+          '传入单张图片要求 格式：png',
+        ].join('\n'),
+      );
+    const id = url.slice(detail.length);
+    const resources =
+      id === current
+        ? [
+            full,
+            { status: 1, priceSetting: { rules: [quality('720p', '1080p')] } },
+            { ...fourK, status: 0 },
+            full,
+            { status: 1 },
+          ]
+        : [fourK];
+    return model(id, resources, { inputMethods: ['image', 'video', 'audio'] });
+  });
+  const [newer, older] = await autofill(
+    [current, previous].map((rawModelId) => ({
+      rawModelId,
+      operation: 'video.generate',
+      draft: { ...videoDraft, videoMediaKinds: ['image'] },
+    })),
+  );
+  expect(transport.mock.calls.map(([url]) => url)).toEqual([
+    detail + current,
+    detail + previous,
+    videoPage,
+    videoPage,
+  ]);
+  expect(newer).toMatchObject({
+    status: 'ok',
+    onelink: { status: 'ok' },
+    officialDocs: { status: 'ok' },
+    fields: { resolutions: ['480p', '720p', '1080p'], inputFormats: { image: ['image/png'] } },
+    videoReferences: { maxImages: 30, maxVideos: 10, maxAudios: 10 },
+    commonResolutions: ['720p', '1080p'],
+    warnings: ['CHANNEL_RESOLUTIONS_DIVERGED'],
+  });
+  expect(older?.fields.resolutions).toEqual(['480p', '720p', '1080p', '4k']);
+  expect(older).not.toHaveProperty('commonResolutions');
+  expect(older?.warnings).toEqual([]);
+});
+
 it('returns both Seedance limit tiers, opening inputs from zero and zeroing rejected media without chat data', async () => {
   const { transport, autofill } = await fixture();
   transport.mockImplementation(async (url) => {

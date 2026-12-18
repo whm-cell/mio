@@ -45,9 +45,13 @@
 
 [批量规格查询](../apis/admin.md#post-apiv1adminonelinkmodel-specs)继续返回原有的九个成功字段。仅[一键回填](../apis/admin.md#post-apiv1adminmodelsautofill)读取详情里的模型级 `inputMethods` 和 `featureReasoning`。这两项的内容或格式异常不影响批量查询。回填要求前者为字符串数组，忽略未知方法，后者为布尔值。缺失、`null`、空数组或过滤后为空均视作未声明。仅显式 `featureReasoning:true` 建议开启推理，不推断档位。
 
+`fetchOneLinkAutofillSpecs` 还从同一份详情的 `data.resources` 读取视频清晰度。只检查 `status === 1` 的线路，在 `priceSetting.rules[].conditions[]` 中仅接受 `key` 等于 `quality` 或 `resolution` 且 `values` 为数组的条件。只保留匹配 `/^(?:\d{3,4}p|\d+k)$/i` 的字符串，转为小写，在线路内跨规则去重。缺失或异常的定价数据直接忽略。无需额外请求，不解压 `pgTemplateJson`，不从官网补清晰度。
+
+只有声明至少一档的线路参与聚合。`video.generate` 的 `fields.resolutions` 取并集，按 `Np` 计 N、`Nk` 计 N × 1000 升序排列，同值按字典序。各线路集合不一致时附 `CHANNEL_RESOLUTIONS_DIVERGED` 和同序的顶层 `commonResolutions`，无公共档位时为 `[]`。没有有效声明时省略清晰度建议，保留草稿原值。批量规格和批量格式接口均不读取定价规则。
+
 回填先按精确型号去重查询 OneLink，再按有效模态选择官网。请求可带 `draft` 协议，只有未传草稿的目标使用已保存路由。只有对话请求需要补查窗口列表。补查失败会报告 `onelink.status='failed'`，详情里已经确认的能力仍生效。仅对话条目透传上述四类额度告警与非空的 `contextRange`、`maxOutputRange`。详情判断视觉时，优先使用活跃线路结论，其次看非空的已知 `inputMethods` 是否包含 `image`。关闭时跳过官网，返回 `officialDocs.status='skipped'`，原因和告警均为 `VISION_DISABLED_BY_ONELINK`。开启时直接查询图片格式，即使旧路由是纯文本也可一次补齐。
 
-中转站未确认时不自动开启媒体输入，仅对已开启的模态补官网格式和适用的参考图张数，视频上限仅提示。返回未确认的官网建议时附 `ONELINK_UNCONFIRMED`。被明确排除的视频参考模态对应空格式列表和零上限。火山 Seedance 仅在输入能力已确认且收窄后三项上限均不超过 16 时可写入现有视频草稿参数，任一超过 16 时只提示人工换算。官方页、版本匹配与草稿规则见[模型字段自动回填](model-autofill.md)。两种批量接口和单模型回填均不自动发布。
+中转站未确认时不自动开启媒体输入，仅对已开启的模态补官网格式和适用的参考图张数，视频上限仅提示。返回未确认的官网建议时附 `ONELINK_UNCONFIRMED`。被明确排除的视频参考模态对应空格式列表和零上限。火山 Seedance 仅在输入能力已确认且收窄后三项上限均不超过 16 时可写入现有视频草稿参数，任一超过 16 时只提示人工换算。官方页、版本匹配与草稿规则见[模型字段自动回填](model-autofill.md)。单模型回填先展示预写入预览，管理员整批确认后才写入本地草稿。两种批量接口和单模型回填均不自动发布。
 
 ## 使用经验与适用条件
 

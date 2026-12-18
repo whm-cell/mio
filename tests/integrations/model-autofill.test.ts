@@ -232,6 +232,109 @@ it('reports a failed target when neither source declares anything', async () => 
   });
 });
 
+it.each([
+  ['happyhorse-1.0-t2v', 'happyhorse'],
+  ['wan3.0-video', 'wanxiang'],
+])(
+  'keeps %s resolutions without a document mapping or a separate request',
+  async (rawModelId, vendor) => {
+    const values = ['1080P', '720p'];
+    const resources = [values, [...values].reverse()].map((tokens) => ({
+      status: 1,
+      priceSetting: { rules: [{ conditions: [{ key: 'resolution', values: tokens }] }] },
+    }));
+    const transport = transportFor({}, { [rawModelId]: { resources } });
+    const draft = {
+      vendor,
+      driver: vendor + '-videos',
+      submitPath: '/' + vendor + '/v1/services/aigc/video-generation/video-synthesis',
+    };
+    const { items } = await fetchModelAutofill(
+      [{ rawModelId, operation: 'video.generate', draft }],
+      [],
+      new AbortController().signal,
+      transport,
+    );
+    expect(items).toEqual([
+      {
+        rawModelId,
+        operation: 'video.generate',
+        status: 'ok',
+        fields: { resolutions: ['720p', '1080p'] },
+        onelink: { status: 'ok' },
+        officialDocs: { status: 'unsupported_vendor', reason: 'DOCUMENT_NOT_SUPPORTED' },
+        warnings: [],
+      },
+    ]);
+    expect(vi.mocked(transport).mock.calls.map(([url]) => url)).toEqual([
+      ONELINK_DETAIL + rawModelId,
+    ]);
+  },
+);
+
+it('returns Vega quality without reading input docs and omits pricing for a failed detail', async () => {
+  const rawModelId = 'vega-1.5-pro';
+  const conditions = [{ key: 'quality', values: ['1080P', '480p', '720p'] }];
+  const resources = [{ status: 1, priceSetting: { rules: [{ conditions }] } }];
+  const transport = transportFor(
+    {},
+    {
+      [rawModelId]: { resources },
+      invalid: { resources, inputMethods: 'invalid' },
+    },
+  );
+  const draft = { ...arkDraft, videoMediaKinds: [] };
+  const { items } = await fetchModelAutofill(
+    [rawModelId, 'invalid'].map((id) => ({ rawModelId: id, operation: 'video.generate', draft })),
+    [],
+    new AbortController().signal,
+    transport,
+  );
+  expect(items[0]).toMatchObject({
+    status: 'ok',
+    fields: { resolutions: ['480p', '720p', '1080p'] },
+    officialDocs: { status: 'unsupported_vendor', reason: 'NO_MEDIA_INPUT' },
+    warnings: [],
+  });
+  expect(items[1]?.onelink.status).toBe('failed');
+  expect(items[1]?.fields).toEqual({});
+  expect(transport).toHaveBeenCalledTimes(2);
+});
+
+it('keeps disjoint resolutions and their empty intersection exclusive to the video operation', async () => {
+  const rawModelId = 'shared';
+  const resources = [
+    ['4K', '2k', '480p', '1080P'],
+    ['720p', '540P', '2000p'],
+  ].map((values) => ({
+    status: 1,
+    priceSetting: { rules: [{ conditions: [{ key: 'quality', values }] }] },
+  }));
+  const transport = transportFor(
+    {},
+    { [rawModelId]: { contextWindow: 128, contextWindowUnit: 'k', resources } },
+  );
+  const operations = ['video.generate', 'chat', 'image.generate', 'audio.clone'] as const;
+  const { items } = await fetchModelAutofill(
+    operations.map((operation) => ({ rawModelId, operation })),
+    [],
+    new AbortController().signal,
+    transport,
+  );
+  expect(transport).toHaveBeenCalledTimes(1);
+  expect(items[0]).toMatchObject({
+    status: 'ok',
+    fields: { resolutions: ['480p', '540p', '720p', '1080p', '2000p', '2k', '4k'] },
+    commonResolutions: [],
+    warnings: ['CHANNEL_RESOLUTIONS_DIVERGED'],
+  });
+  for (const item of items.slice(1)) {
+    expect(item.fields).not.toHaveProperty('resolutions');
+    expect(item).not.toHaveProperty('commonResolutions');
+    expect(item.warnings).not.toContain('CHANNEL_RESOLUTIONS_DIVERGED');
+  }
+});
+
 it('drops formats and zeros reference limits for media kinds excluded by OneLink', async () => {
   const transport = transportFor(
     { [ARK_VIDEO_DOC]: ARK_VIDEO_PAGE },

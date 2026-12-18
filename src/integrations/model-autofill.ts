@@ -30,6 +30,7 @@ interface AutofillFields {
   maxOutputTokens?: number;
   inputModalities?: ['text'] | ['text', 'image'];
   reasoningSupported?: true;
+  resolutions?: string[];
   inputFormats?: InputMediaFormats;
   maxReferenceImages?: number;
 }
@@ -48,6 +49,7 @@ export interface AutofillItem extends FormatTarget {
         readonly reason: string;
       };
   readonly videoReferences?: OfficialLimits['videoReferences'];
+  commonResolutions?: string[];
   contextRange?: [number, number];
   maxOutputRange?: [number, number];
   readonly ignoredFormats?: readonly string[];
@@ -123,6 +125,13 @@ async function autofillItem(
       };
     }
     if (vision) fields.inputModalities = ['text', 'image'];
+  }
+  if (operation === 'video.generate' && spec.status === 'ok' && spec.resolutions?.length) {
+    fields.resolutions = spec.resolutions;
+    if (spec.commonResolutions) {
+      base.commonResolutions = spec.commonResolutions;
+      warnings.push('CHANNEL_RESOLUTIONS_DIVERGED');
+    }
   }
 
   const enableVision = fields.inputModalities?.length === 2;

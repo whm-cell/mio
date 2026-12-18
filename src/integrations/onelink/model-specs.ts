@@ -42,6 +42,8 @@ type DeclaredInputMethod = 'text' | 'image' | 'video' | 'audio' | 'file';
 export type OneLinkAutofillSpec = OneLinkModelSpecItem & {
   inputMethods?: readonly DeclaredInputMethod[];
   reasoningSupported?: true;
+  resolutions?: string[];
+  commonResolutions?: string[];
   windowFailure?: SpecFailure;
 };
 
@@ -218,6 +220,45 @@ function declaredInputMethods(
   return known.filter((method) => inputMethods.includes(method));
 }
 
+function channelResolutions(priceSetting: unknown) {
+  const values = new Set<string>();
+  if (!isObject(priceSetting) || !Array.isArray(priceSetting.rules)) return values;
+  for (const rule of priceSetting.rules) {
+    if (!isObject(rule) || !Array.isArray(rule.conditions)) continue;
+    for (const condition of rule.conditions) {
+      if (!isObject(condition)) continue;
+      if (condition.key !== 'quality' && condition.key !== 'resolution') continue;
+      if (!Array.isArray(condition.values)) continue;
+      for (const token of condition.values) {
+        if (typeof token === 'string' && /^(?:\d{3,4}p|\d+k)$/i.test(token))
+          values.add(token.toLowerCase());
+      }
+    }
+  }
+  return values;
+}
+
+function declaredResolutions(resources: readonly JsonObject[]) {
+  const counts = new Map<string, number>();
+  let channels = 0;
+  for (const resource of resources) {
+    if (resource.status !== 1) continue;
+    const values = channelResolutions(resource.priceSetting);
+    if (!values.size) continue;
+    channels++;
+    for (const value of values) counts.set(value, (counts.get(value) ?? 0) + 1);
+  }
+  if (!channels) return {};
+  const pixels = (value: string) => Number.parseInt(value, 10) * (value.endsWith('k') ? 1000 : 1);
+  const resolutions = [...counts.keys()].sort(
+    (a, b) => pixels(a) - pixels(b) || a.localeCompare(b),
+  );
+  const commonResolutions = resolutions.filter((value) => counts.get(value) === channels);
+  return commonResolutions.length === resolutions.length
+    ? { resolutions }
+    : { resolutions, commonResolutions };
+}
+
 function normalizeDetail(
   rawModelId: string,
   model: JsonObject,
@@ -325,6 +366,7 @@ async function fetchDetail(
     return { rawModelId, ...INVALID_RESPONSE };
   return {
     ...spec,
+    ...declaredResolutions(data.resources),
     ...(inputMethods === null ? {} : { inputMethods }),
     ...(featureReasoning === true ? { reasoningSupported: true } : {}),
   };

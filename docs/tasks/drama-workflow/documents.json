@@ -37,6 +37,11 @@
       "path": "docs/tasks/drama-workflow/changes/drama-storyboard-director-parity/change.md"
     },
     {
+      "identity": "docs/tasks/drama-workflow/changes/subject-extract-scale/change.md",
+      "kind": "change",
+      "path": "docs/tasks/drama-workflow/changes/subject-extract-scale/change.md"
+    },
+    {
       "identity": "docs/tasks/drama-workflow/changes/v25-overview-media/change.md",
       "kind": "change",
       "path": "docs/tasks/drama-workflow/changes/v25-overview-media/change.md"

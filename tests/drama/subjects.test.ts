@@ -15,6 +15,7 @@ import {
   combineSubjectContributions,
   prepareSubjectDiscovery,
   subjectMentionIndex,
+  subjectTaskOutput,
 } from '../../src/drama/subject-extraction.ts';
 import { compileSubjectPrompt } from '../../src/drama/subject-compiler.ts';
 import { imagePromptWithinBudget } from '../../src/generations/image/contracts.ts';
@@ -467,24 +468,107 @@ it.each([false, true])(
   },
 );
 
-it('settles the unique-subject cap before sending any cards request', async () => {
-  const p = await project();
-  const names = Array.from({ length: 55 }, (_, index) => '角色' + (index + 1));
-  const ep = await episode(p.id, 1, names.map((name) => name + '登船。').join(''));
-  const { modelRef } = await f.chat();
-  const before = f.modelRequests.length;
-  f.respond(JSON.stringify({ added: names.map((name) => addedSubject(name)) }));
-  const settled = await extractEpisodes(p.id, [ep.id], modelRef);
-  expect(settled).toMatchObject({
-    state: 'failed',
-    errorCode: 'SUBJECT_OUTPUT_TOO_LARGE',
-    output: null,
-    observations: [expect.anything()],
-  });
-  expect(f.modelRequests.length - before).toBe(1);
-  expect(await json(await call('/api/v1/drama-projects/' + p.id + '/subjects'))).toEqual({
-    items: [],
-  });
+it.each([
+  [60, 2],
+  [100, 24],
+])(
+  'merges %i subjects over %i episodes and budgets only the receipt',
+  async (count, episodeCount) => {
+    const p = await project();
+    const names = Array.from(
+      { length: count },
+      (_, index) => '角色' + String(index).padStart(3, '0'),
+    );
+    const known = await subject(p.id, { name: names[0], displayPrompt: '保留旧卡' });
+    const episodes: string[] = [];
+    const expected = new Map<string, string>();
+    for (let i = 1; i <= episodeCount; i++) {
+      const lines = Array.from(
+        { length: count / 10 },
+        (_, group) =>
+          names.slice(group * 10, group * 10 + 10).join('、') +
+          '在第' +
+          i +
+          '集登船，' +
+          '甲'.repeat(60) +
+          '。',
+      );
+      const ep = await episode(p.id, i, lines.join('\n'));
+      episodes.push(ep.id);
+      names.forEach((name, index) => expected.set(ep.id + name, lines[Math.floor(index / 10)]!));
+    }
+    const { modelRef } = await f.chat();
+    const before = f.modelRequests.length;
+    for (let i = 0; i < episodeCount; i++)
+      f.respond(JSON.stringify({ added: names.slice(1).map((name) => addedSubject(name)) }));
+    const batches: string[][] = [];
+    const batchCount = Math.ceil((count - 1) / 8);
+    for (let i = 0; i < batchCount; i++) {
+      f.modelResponses.push(async (request) => {
+        const rows = cardRows(promptMessages(await request.json()).at(-1)!);
+        batches.push(rows.map(({ name }) => name));
+        return protocolResponse(
+          request,
+          JSON.stringify({ items: rows.map(({ ref }) => card(ref)) }),
+        );
+      });
+    }
+    const settled = await extractEpisodes(p.id, episodes, modelRef);
+    expect(settled.state).toBe('succeeded');
+    expect(f.modelRequests.length - before).toBe(episodeCount + batchCount);
+    expect(batches.every((batch) => batch.length <= 8)).toBe(true);
+    expect(batches.flat().sort()).toEqual(names.slice(1));
+    const output = settled.output as { name: string; episodeIds: string[]; evidence?: unknown }[];
+    expect(output.map((row) => row.name).sort()).toEqual(names);
+    expect(output.every((row) => row.episodeIds.join() === episodes.join())).toBe(true);
+    expect(output.find((row) => row.name === known.name)).toMatchObject({
+      displayPrompt: '保留旧卡',
+    });
+    expect(Buffer.byteLength(JSON.stringify(output))).toBeLessThan(512 * 1024);
+    const stored = await f.pool.query('SELECT output FROM mio_drama_tasks WHERE id=$1', [
+      settled.id,
+    ]);
+    expect(Buffer.byteLength(JSON.stringify(stored.rows[0].output))).toBeLessThan(512 * 1024);
+    if (episodeCount === 24) {
+      expect(Buffer.byteLength(JSON.stringify([...expected.values()]))).toBeGreaterThan(512 * 1024);
+      expect(output.some((row) => !row.evidence)).toBe(true);
+    }
+    const links = await f.pool.query<{
+      name: string;
+      id: string;
+      episode_id: string;
+      quotes: string[];
+    }>(
+      `SELECT s.name,s.id,e.episode_id,e.extraction->'facts'->0->'evidence' AS quotes
+       FROM mio_drama_subjects s JOIN mio_drama_episode_subjects e ON s.id=e.subject_id
+       WHERE s.project_id=$1`,
+      [p.id],
+    );
+    expect(new Set(links.rows.map((row) => row.id)).size).toBe(count);
+    expect(links.rows.find((row) => row.name === known.name)?.id).toBe(known.id);
+    expect(links.rows).toHaveLength(count * episodeCount);
+    for (const { name, episode_id, quotes } of links.rows) {
+      const key = episode_id + name;
+      expect(quotes).toEqual([expected.get(key)]);
+      expected.delete(key);
+    }
+    expect(expected.size).toBe(0);
+  },
+);
+
+it('keeps complete receipt rows when even the mandatory fields exceed the snapshot budget', () => {
+  const rows = Array.from({ length: 100 }, (_, index) => ({
+    ...extracted('角色' + index),
+    kind: 'character' as const,
+    episodeIds: [randomUUID()],
+    description: '甲'.repeat(3000),
+  }));
+  const snapshot = subjectTaskOutput(rows);
+  expect(snapshot.length).toBeGreaterThan(0);
+  expect(snapshot.length).toBeLessThan(rows.length);
+  expect(Buffer.byteLength(JSON.stringify(snapshot))).toBeLessThan(512 * 1024);
+  expect(snapshot.at(-1)?.description).toBe(rows[0]!.description);
+  expect(rows).toHaveLength(100);
 });
 
 it('executes a pending historical v2 snapshot with the same two stages', async () => {

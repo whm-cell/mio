@@ -16,11 +16,9 @@ import {
   prepareSubjectDiscovery,
   subjectAppearance,
   subjectIdentityKey,
-  subjectTaskOutput,
 } from './subject-extraction.ts';
 import {
   completeSubjectCard,
-  MAX_SUBJECTS,
   subjectCardsSpec,
   subjectDiscoverSpec,
   subjectFieldsSpec,
@@ -386,7 +384,6 @@ async function executeSubjectExtraction(
     result.output.map(({ contributions }) => contributions.map(({ subject }) => subject)),
     roster,
   );
-  if (subjects.length > MAX_SUBJECTS) return { state: 'failed', error: 'SUBJECT_OUTPUT_TOO_LARGE' };
   return fillSubjectCards(task, subjects, result.output, run);
 }
 
@@ -417,13 +414,7 @@ export async function executeSubjectTask(
   task: ClaimedSubjectTask,
   run: Run,
 ): Promise<Outcome<readonly ExtractedSubject[]>> {
-  const result = await (task.action === 'subject_extract'
+  return task.action === 'subject_extract'
     ? executeSubjectExtraction(task, run)
-    : executeSubjectFields(task, run));
-  if (
-    result.state === 'succeeded' &&
-    Buffer.byteLength(JSON.stringify(subjectTaskOutput(result.output))) > 512 * 1024
-  )
-    return { state: 'failed', error: 'SUBJECT_OUTPUT_TOO_LARGE' };
-  return result;
+    : executeSubjectFields(task, run);
 }

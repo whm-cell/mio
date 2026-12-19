@@ -97,3 +97,18 @@ it('times out a partial asset request and never creates an asset', async () => {
   expect(JSON.parse(result.body).error.code).toBe('BODY_TIMEOUT');
   expect(create).not.toHaveBeenCalled();
 }, 15000);
+
+it('only accepts a UUID v4 canvas target on the upload ticket', async () => {
+  const { url, create } = await listen(async () => actor);
+  const upload = (canvasId: unknown) =>
+    fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ filename: 'x', contentType: 'image/png', size: 422, canvasId }),
+    });
+  for (const id of [null, {}, 123, '', 'abc', '12345678-1234-1321-8123-123456789abc'])
+    expect((await upload(id)).status).toBe(400);
+  const id = '12345678-1234-4321-8123-123456789abc';
+  expect((await upload(id)).status).toBe(201);
+  expect(create).toHaveBeenCalledExactlyOnceWith(actor, 'x', 'image/png', 422, id);
+});

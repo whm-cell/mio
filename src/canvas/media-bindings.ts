@@ -67,7 +67,8 @@ export async function authorizeCanvasMedia(
             AND NOT EXISTS(SELECT 1 FROM mio_personal_uploads u WHERE u.owner_id=a.owner_id AND u.asset_id=a.id)
             AS direct_upload,
           EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=a.owner_id AND h.asset_id=a.id
-            AND h.holder_type='asset' AND h.holder_id=a.id::text) AS bootstrap
+            AND ((h.holder_type='asset' AND h.holder_id=a.id::text)
+              OR (h.holder_type='canvas_upload' AND h.holder_id=$4 AND a.expires_at>statement_timestamp()))) AS bootstrap
         FROM mio_assets a WHERE a.owner_id=$1 AND a.id=ANY($2::uuid[])
           AND a.state='ready' AND a.raw_key IS NOT NULL AND lower(a.content_type)~'^(image|video|audio)/'
       )
@@ -81,7 +82,7 @@ export async function authorizeCanvasMedia(
           WHERE p.owner_id=a.owner_id AND p.asset_id=a.id AND p.state='active'))
         AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
           AND gc.state IN ('pending','deleting','deleted'))`,
-            [owner, assetIds, businessHolderType({ type: 'canvas', id: canvasId })],
+            [owner, assetIds, businessHolderType({ type: 'canvas', id: canvasId }), canvasId],
           )
         ).rows;
   const materials =

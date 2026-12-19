@@ -1,7 +1,7 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
-import { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 import { AccountDomainStore } from '../account-deletion/domain-store.ts';
 import { createMediaAssetGc, rememberAssetObjects, startMediaAssetGc } from './gc.ts';
 import type { AssetObjectStore } from './contracts.ts';
@@ -70,6 +70,20 @@ interface DerivativeProfile {
   outputs: { assetId: string; name: string; role: string }[];
 }
 // Never select or delete a ready/GC-owned direct-to-raw object whose staging_key equals raw_key.
+async function checkUploadCanvas(client: PoolClient, owner: string, canvasId: string) {
+  const {
+    rows: [canvas],
+  } = await client.query<{ project_archived: boolean; archived: boolean }>(
+    `SELECT p.archived_at IS NOT NULL AS project_archived,c.archived_at IS NOT NULL AS archived
+      FROM mio_canvases c JOIN mio_canvas_projects p ON p.owner_id=c.owner_id AND p.id=c.project_id
+      WHERE c.owner_id=$1 AND c.id=$2 FOR UPDATE OF p,c`,
+    [owner, canvasId],
+  );
+  if (!canvas) throw new AssetError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+  if (canvas.project_archived || canvas.archived)
+    throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_INPUT_INVALID');
+}
+
 const cleanableStaging = `((state<>'ready' AND raw_key IS NULL) OR (raw_key IS NOT NULL AND staging_key<>raw_key AND staging_key LIKE 'mio/staging/%'))`;
 // Both the immutable request and its payload must belong to this intent.
 const intentJob = `j.owner_id=i.owner_id AND j.request_id=i.request_id AND j.operation='video.derivatives'
@@ -118,14 +132,34 @@ export class AssetStore {
     }
   }
 
-  async create(id: string, owner: string, filename: string, contentType: string, size: number) {
-    return (
-      await this.pool.query<AssetRow>(
-        `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,state,expires_at)
+  async create(
+    id: string,
+    owner: string,
+    filename: string,
+    contentType: string,
+    size: number,
+    canvasId?: string,
+  ) {
+    const insert = async (db: Pool | PoolClient) =>
+      (
+        await db.query<AssetRow>(
+          `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,state,expires_at)
          VALUES($1,$2,$3,$4,$5,$6,'pending',now()+interval '24 hours') RETURNING *`,
-        [id, owner, filename, contentType, size, `mio/raw/${id}/${createId()}`],
-      )
-    ).rows[0]!;
+          [id, owner, filename, contentType, size, `mio/raw/${id}/${createId()}`],
+        )
+      ).rows[0]!;
+    if (!canvasId) return insert(this.pool);
+    return transaction(this.pool, async (client) => {
+      await lockAssetOwner(client, owner);
+      await checkUploadCanvas(client, owner, canvasId);
+      const row = await insert(client);
+      await client.query(
+        `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+        VALUES($1,$2,'canvas_upload',$3)`,
+        [owner, id, canvasId.toLowerCase()],
+      );
+      return row;
+    });
   }
 
   async owned(id: string, owner: string): Promise<AssetRow> {
@@ -360,16 +394,26 @@ export class AssetStore {
     onVideoReady?: () => void,
   ): Promise<AssetRow | null> {
     const { ready, intentCreated } = await transaction(this.pool, async (client) => {
+      await lockAssetOwner(client, owner);
+      const {
+        rows: [upload],
+      } = await client.query<{ holder_id: string }>(
+        "SELECT holder_id FROM mio_asset_holders WHERE owner_id=$1 AND asset_id=$2 AND holder_type='canvas_upload'",
+        [owner, id],
+      );
+      if (upload) await checkUploadCanvas(client, owner, upload.holder_id);
       const ready = (
         await client.query<AssetRow>(
           `UPDATE mio_assets SET state='ready', raw_key=$4,
+             expires_at=CASE WHEN $5 THEN statement_timestamp()+interval '24 hours' ELSE expires_at END,
              staging_deleted_at=CASE WHEN staging_key=$4 THEN now() ELSE staging_deleted_at END,
              lease_id=NULL, lease_until=NULL
            WHERE id=$1 AND owner_id=$2 AND state='finalizing' AND lease_id=$3
-             AND lease_until>now() AND expires_at>now() RETURNING *`,
-          [id, owner, lease, rawKey],
+             AND lease_until>statement_timestamp() AND expires_at>statement_timestamp() RETURNING *`,
+          [id, owner, lease, rawKey, Boolean(upload)],
         )
       ).rows[0];
+      if (ready && upload) await handoffAssetBootstrap(client, owner, [id], { ownerLocked: true });
       const intentCreated =
         ready?.content_type.toLowerCase().startsWith('video/') &&
         (ready.staging_key === 'mio/staging/' + id || ready.staging_key === rawKey) &&

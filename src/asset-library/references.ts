@@ -242,9 +242,11 @@ export async function handoffAssetBootstrap(
   if (!options?.ownerLocked) await lockAssetOwner(client, ownerId);
   await client.query(
     `DELETE FROM mio_asset_holders h WHERE h.owner_id=$1 AND h.asset_id=ANY($2::uuid[])
-      AND h.holder_type='asset' AND h.holder_id=h.asset_id::text
+      AND h.holder_type IN ('asset','canvas_upload')
       AND EXISTS(SELECT 1 FROM mio_asset_holders other WHERE other.owner_id=h.owner_id
-        AND other.asset_id=h.asset_id AND other.holder_type<>'asset')`,
+        AND other.asset_id=h.asset_id AND (
+          (h.holder_type='asset' AND h.holder_id=h.asset_id::text AND other.holder_type<>'asset')
+          OR (h.holder_type='canvas_upload' AND other.holder_type='canvas:'||h.holder_id)))`,
     [ownerId, assetIds],
   );
 }

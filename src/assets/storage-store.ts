@@ -190,6 +190,12 @@ export class StorageAccounting {
           [owner],
         );
       }
+      await client.query(
+        `DELETE FROM mio_asset_holders h USING mio_assets a
+         WHERE h.owner_id=$1 AND h.holder_type='canvas_upload'
+           AND a.owner_id=h.owner_id AND a.id=h.asset_id AND a.expires_at<=statement_timestamp()`,
+        [owner],
+      );
       // One set-based owner scan repairs missing objects and totals, even after legacy writers drifted.
       await client.query(
         `WITH desired AS MATERIALIZED (

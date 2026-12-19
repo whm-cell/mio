@@ -479,6 +479,7 @@ const liveGeneration = "'accepted','submitted','processing','materializing'";
 function liveHolderConditions(tables: ReadonlySet<string>, audioSource: boolean): string {
   const conditions = [
     "h.holder_type IN ('avatar','conversation','provider_voice','audio_record','audio_job')",
+    "h.holder_type='canvas_upload' AND a.expires_at>statement_timestamp()",
     "h.holder_type LIKE 'canvas:%' OR h.holder_type LIKE 'drama_project:%'",
     `h.holder_type='creation_turn_input' AND EXISTS(
       SELECT 1 FROM mio_creation_turns t

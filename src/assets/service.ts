@@ -285,7 +285,13 @@ export function createAssetService(
         ownerWork.run(actor.userId, () => avatars.normalizeAvatar(actor, sourceId)),
       );
     },
-    create(actor: AssetPrincipal, filename: string, contentType: string, size: number) {
+    create(
+      actor: AssetPrincipal,
+      filename: string,
+      contentType: string,
+      size: number,
+      canvasId?: string,
+    ) {
       return admit(async () => {
         if (
           !filename.trim() ||
@@ -299,7 +305,7 @@ export function createAssetService(
         )
           throw new AssetError(HTTP_STATUS.BAD_REQUEST, 'ASSET_INPUT_INVALID');
         const id = createId();
-        const row = await store.create(id, actor.userId, filename, contentType, size);
+        const row = await store.create(id, actor.userId, filename, contentType, size, canvasId);
         if (!isUploadRawKey(id, row.staging_key))
           throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
         if (stop.signal.aborted)
@@ -468,6 +474,8 @@ export function createAssetService(
           }
           row = await store.owned(id, actor.userId);
           if (row.state === 'ready') return present(row);
+          if (row.state === 'expired' || row.upload_expired)
+            throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_EXPIRED');
           throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_FINALIZE_SUPERSEDED');
         }),
       );

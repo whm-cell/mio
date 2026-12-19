@@ -221,6 +221,17 @@ export async function purgeCanvasScope(
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT', undefined, {
       publicMessage: '画布仍有未结束或可恢复的任务，请处理后再删除',
     });
+  // Invalidate late confirmations but keep the original cleanup deadline beyond any signed PUT.
+  await client.query(
+    `UPDATE mio_assets a SET state='expired',lease_id=NULL,lease_until=NULL
+      FROM mio_asset_holders h WHERE h.owner_id=$1 AND h.holder_type='canvas_upload' AND h.holder_id=ANY($2::text[])
+        AND a.owner_id=h.owner_id AND a.id=h.asset_id AND a.state IN ('pending','finalizing')`,
+    [owner, ids],
+  );
+  await client.query(
+    "DELETE FROM mio_asset_holders WHERE owner_id=$1 AND holder_type='canvas_upload' AND holder_id=ANY($2::text[])",
+    [owner, ids],
+  );
   await markHistorySourcesDeleted(client, owner, { projectId, contextType: 'canvas' }, ids);
   for (const canvasId of ids) await purgeCanvasPositions(client, owner, canvasId);
   await client.query('DELETE FROM mio_canvases WHERE owner_id=$1 AND id=ANY($2::uuid[])', [

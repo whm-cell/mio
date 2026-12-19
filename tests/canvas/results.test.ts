@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
-import { handoffAssetBootstrap } from '../../src/asset-library/references.ts';
+import { handoffAssetBootstrap, lockAssetOwner } from '../../src/asset-library/references.ts';
+import { AssetStore } from '../../src/assets/store.ts';
+import { StorageAccounting } from '../../src/assets/storage-store.ts';
+import { defaultStoragePolicy } from '../../src/assets/storage.ts';
 import { PersonalLibraryStore } from '../../src/personal-library/store.ts';
 import { canvasFixture, document, node } from './fixture.ts';
 
@@ -502,4 +505,117 @@ it('counts one key across real personal, history, canvas and copy holders and re
     200,
   );
   expect(await usage()).toEqual({ used_bytes: '0', object_count: '0' });
+});
+
+it('charges scoped uploads once, adopts only inside the target and rejects expired siblings even before reconciliation', async () => {
+  const f = await canvasFixture();
+  const { firstCanvasId: id } = await f.project();
+  const other = await f.project();
+  const store = new AssetStore(f.pool);
+  const storage = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+  await storage.reconcileOwner(f.ownerId);
+  const upload = async (canvasId?: string) => {
+    const asset = randomUUID(),
+      lease = randomUUID();
+    const ticket = await store.create(asset, f.ownerId, 'twin.png', 'image/png', 422, canvasId);
+    await f.pool.query(
+      "UPDATE mio_assets SET created_at=now()-interval '22 hours',expires_at=now()+interval '2 hours' WHERE id=$1",
+      [asset],
+    );
+    await store.claim(asset, f.ownerId, 'etag', lease);
+    const ready = await store.commit(asset, f.ownerId, lease, ticket.staging_key!);
+    expect(ready).not.toBeNull();
+    if (canvasId) {
+      expect(
+        (
+          await f.pool.query(
+            "SELECT expires_at>now()+interval '23 hours' AS renewed FROM mio_assets WHERE id=$1",
+            [asset],
+          )
+        ).rows[0].renewed,
+      ).toBe(true);
+      expect(await store.commit(asset, f.ownerId, lease, ticket.staging_key!)).toBeNull();
+      expect((await store.owned(asset, f.ownerId)).expires_at).toEqual(ready!.expires_at);
+    }
+    return asset;
+  };
+  const ordinary = await upload(),
+    adopted = await upload(id),
+    expired = await upload(id);
+  const usage = () => storage.usage(f.ownerId);
+  expect(await usage()).toMatchObject({ usedBytes: 1266, objectCount: 3 });
+  const patch = (target: string, ids: string[], baseRevision = 0) =>
+    f.request('canvases/' + target, 'PATCH', {
+      requestId: randomUUID(),
+      baseRevision,
+      document: document(ids.map((assetId, i) => node('n' + i, 'image', { assetId }))),
+    });
+  expect((await patch(other.firstCanvasId, [adopted])).status).toBe(404);
+  await storage.reconcileOwner(f.ownerId);
+  expect(await usage()).toMatchObject({ usedBytes: 1266 });
+  await f.pool.query('UPDATE mio_assets SET expires_at=now() WHERE id=ANY($1::uuid[])', [
+    [expired, ordinary],
+  ]);
+  expect((await patch(id, [expired])).status).toBe(404);
+  // Stage expiry while owning the very lock both adoption and reconciliation require.
+  const racing = await upload(id);
+  let attempts!: Promise<[Response, void]>;
+  await f.transaction(async (client) => {
+    await lockAssetOwner(client, f.ownerId);
+    await client.query('UPDATE mio_assets SET expires_at=statement_timestamp() WHERE id=$1', [
+      racing,
+    ]);
+    attempts = Promise.all([patch(id, [racing]), storage.reconcileOwner(f.ownerId)]);
+  });
+  expect((await attempts)[0].status).toBe(404);
+  expect(await usage()).toMatchObject({ usedBytes: 844, objectCount: 2 });
+  const [save] = await Promise.all([patch(id, [adopted]), storage.reconcileOwner(f.ownerId)]);
+  expect(save.status).toBe(200);
+  expect(
+    (
+      await f.pool.query('SELECT holder_type FROM mio_asset_holders WHERE owner_id=$1 ORDER BY 1', [
+        f.ownerId,
+      ])
+    ).rows,
+  ).toEqual([{ holder_type: 'asset' }, { holder_type: 'canvas:' + id }]);
+  expect(await usage()).toMatchObject({ usedBytes: 844, objectCount: 2 });
+  expect((await patch(id, [adopted, expired], 1)).status).toBe(404);
+  expect((await patch(id, [], 1)).status).toBe(200);
+  await storage.reconcileOwner(f.ownerId);
+  expect(await usage()).toMatchObject({ usedBytes: 422, objectCount: 1 });
+});
+
+it('serializes scoped upload confirmation with archive and invalidates all outstanding leases at purge', async () => {
+  const f = await canvasFixture(),
+    store = new AssetStore(f.pool);
+  const { projectId, firstCanvasId: id } = await f.project();
+  const ticket = (owner = f.ownerId) =>
+    store.create(randomUUID(), owner, 'blue.png', 'image/png', 422, id);
+  await expect(ticket(f.otherId)).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+  const ready = await ticket(),
+    pending = await ticket(),
+    claimed = await ticket();
+  const lease = randomUUID();
+  const commit = (a: typeof ready) => store.commit(a.id, f.ownerId, lease, a.staging_key!);
+  const bytes = async () =>
+    (await f.pool.query('SELECT used_bytes FROM mio_storage_usage WHERE owner_id=$1', [f.ownerId]))
+      .rows[0].used_bytes;
+  expect(await bytes()).toBe('0');
+  await store.claim(ready.id, f.ownerId, 'etag', lease);
+  expect(await commit(ready)).not.toBeNull();
+  const path = 'canvas-projects/' + projectId;
+  expect((await f.request(path, 'DELETE', { requestId: randomUUID() })).status).toBe(200);
+  await expect(ticket()).rejects.toMatchObject({ code: 'ASSET_INPUT_INVALID' });
+  await store.claim(claimed.id, f.ownerId, 'etag', lease);
+  await expect(commit(claimed)).rejects.toMatchObject({ code: 'ASSET_INPUT_INVALID' });
+  expect(await bytes()).toBe('422');
+  expect((await f.request(path + '/purge', 'POST', { requestId: randomUUID() })).status).toBe(200);
+  expect(await store.claim(pending.id, f.ownerId, 'etag', lease)).toBeNull();
+  expect(await store.owned(pending.id, f.ownerId)).toMatchObject({
+    state: 'expired',
+    expires_at: pending.expires_at,
+  });
+  expect(await store.expiredStaging()).toHaveLength(0);
+  expect(await commit(claimed)).toBeNull();
+  expect(await bytes()).toBe('0');
 });

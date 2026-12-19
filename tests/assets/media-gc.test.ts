@@ -755,3 +755,24 @@ test.each([
     expect(f.cloud).toEqual(new Set([unrelated]));
   },
 );
+
+test('GC protects a new canvas upload exactly until adoption or expiry, independent uploads remain live', async () => {
+  const f = await gcFixture();
+  const store = new AssetStore(f.pool);
+  const canvas = await f.canvas();
+  for (const target of [canvas.id, undefined]) {
+    const id = randomUUID(),
+      lease = randomUUID();
+    const ticket = await store.create(id, f.ownerId, 'native.png', 'image/png', 422, target);
+    await store.claim(id, f.ownerId, 'etag', lease);
+    await store.commit(id, f.ownerId, lease, ticket.staging_key!);
+    expect(await f.gc.inspect(f.ownerId, id)).toBeNull();
+    await f.pool.query(
+      "UPDATE mio_assets SET created_at=now()-interval '25 hours',expires_at=now() WHERE id=$1",
+      [id],
+    );
+    const candidate = await f.gc.inspect(f.ownerId, id);
+    if (target) expect(candidate).toMatchObject({ exactObjectKeys: [ticket.staging_key] });
+    else expect(candidate).toBeNull();
+  }
+});

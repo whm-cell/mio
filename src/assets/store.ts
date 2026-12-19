@@ -14,6 +14,7 @@ import {
   thumbnailForReadyAsset,
 } from './media-ready.ts';
 import { transaction } from '../generations/transaction.ts';
+import { intentJob, releaseDerivativeInput } from '../compute/media/store.ts';
 import { mediaHlsPath } from '../compute/media/hls.ts';
 import type { AudioAssetEvent } from '../asset-library/contracts.ts';
 import { registerAssetHistory } from '../asset-library/history.ts';
@@ -69,7 +70,6 @@ interface DerivativeProfile {
   errorCode: string | null;
   outputs: { assetId: string; name: string; role: string }[];
 }
-// Never select or delete a ready/GC-owned direct-to-raw object whose staging_key equals raw_key.
 async function checkUploadCanvas(client: PoolClient, owner: string, canvasId: string) {
   const {
     rows: [canvas],
@@ -84,10 +84,8 @@ async function checkUploadCanvas(client: PoolClient, owner: string, canvasId: st
     throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_INPUT_INVALID');
 }
 
+// Never select or delete a ready/GC-owned direct-to-raw object whose staging_key equals raw_key.
 const cleanableStaging = `((state<>'ready' AND raw_key IS NULL) OR (raw_key IS NOT NULL AND staging_key<>raw_key AND staging_key LIKE 'mio/staging/%'))`;
-// Both the immutable request and its payload must belong to this intent.
-const intentJob = `j.owner_id=i.owner_id AND j.request_id=i.request_id AND j.operation='video.derivatives'
-  AND j.parameters->>'profile'=i.profile AND j.inputs->0->>'assetId'=i.asset_id::text`;
 
 export class AssetStore {
   private readonly pool: Pool;
@@ -459,12 +457,16 @@ export class AssetStore {
   }
 
   async linkDerivative(intent: DerivativeIntent, jobId: string): Promise<void> {
-    await this.pool.query(
-      `UPDATE mio_asset_derivative_intents i SET job_id=j.id, error_code=NULL
-       FROM mio_media_jobs j WHERE i.asset_id=$1 AND i.profile=$2 AND j.id=$3 AND ${intentJob}
-       AND i.job_id IS NULL`,
-      [intent.asset_id, intent.profile, jobId],
-    );
+    await transaction(this.pool, async (client) => {
+      await lockAssetOwner(client, intent.owner_id);
+      const linked = await client.query(
+        `UPDATE mio_asset_derivative_intents i SET job_id=j.id, error_code=NULL
+         FROM mio_media_jobs j WHERE i.asset_id=$1 AND i.profile=$2 AND j.id=$3 AND ${intentJob}
+         AND i.owner_id=$4 AND i.request_id=$5 AND i.job_id IS NULL`,
+        [intent.asset_id, intent.profile, jobId, intent.owner_id, intent.request_id],
+      );
+      if (linked.rowCount) await releaseDerivativeInput(client, intent.owner_id, jobId);
+    });
   }
 
   async rejectDerivative(intent: DerivativeIntent, errorCode: string): Promise<void> {

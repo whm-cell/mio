@@ -23,7 +23,13 @@ import { lockComputeCapacity } from '../../src/compute/capacity.ts';
 import { MediaStore } from '../../src/compute/media/store.ts';
 import type { MediaJobRow } from '../../src/compute/media/model.ts';
 import { createMediaService } from '../../src/compute/media/service.ts';
-import { lockAssetOwner } from '../../src/asset-library/references.ts';
+import { PersonalLibraryStore } from '../../src/personal-library/store.ts';
+import { enqueueVideoDerivativeIntents } from '../../src/assets/media-ready.ts';
+import {
+  handoffAssetBootstrap,
+  lockAssetOwner,
+  replaceAssetHolders,
+} from '../../src/asset-library/references.ts';
 import { libraryFixture } from './fixture.ts';
 
 const config = {
@@ -128,6 +134,7 @@ async function producers(derivatives = false) {
   function success(
     job: MediaJobRow,
     files: readonly Pick<MediaFile, 'name' | 'role' | 'contentType'>[],
+    data: MediaManifest['data'] = {},
   ) {
     const prefix = mediaObjectPrefix(job.id, job.attempt_id);
     const manifest: MediaManifest = {
@@ -137,7 +144,7 @@ async function producers(derivatives = false) {
       profile: 'standard-media',
       operation: job.operation,
       files: files.map((file) => ({ ...file, ...put(prefix + file.name, file.name) })),
-      data: {},
+      data,
     };
     const result: Extract<MediaResult, { state: 'succeeded' }> = {
       version: 1,
@@ -184,6 +191,7 @@ async function producers(derivatives = false) {
   };
 }
 
+const poster = { name: 'poster.jpg', role: 'poster', contentType: 'image/jpeg' } as const;
 const primary = { name: 'result.mp4', role: 'primary', contentType: 'video/mp4' } as const;
 
 it.each(['pending', 'deleting', 'deleted'] as const)(
@@ -611,7 +619,6 @@ it.each([
             },
           },
     );
-    const poster = { name: 'poster.jpg', role: 'poster', contentType: 'image/jpeg' } as const;
     const output = f.success(job, [
       { ...primary, name: operation === 'video.mix' ? 'mix.mp4' : 'composition.mp4' },
       ...(companion ? [poster] : []),
@@ -936,4 +943,200 @@ it.each([
     spy.mockRestore();
   }
   expect(await observed).toMatchObject({ ok: true });
+});
+
+it.each([true, false])(
+  'settles only automatic poster and preview inputs (personal purge first: %s)',
+  async (purgeFirst) => {
+    const f = await producers(true);
+    const owner = f.ownerId;
+    const assets = new AssetStore(f.pool, true);
+    const personal = new PersonalLibraryStore(f.pool);
+    const history = await f.history({
+      producerKind: 'video',
+      mediaType: 'video',
+      assetId: f.assetId,
+    });
+    const item = (
+      await personal.save(owner, {
+        requestId: randomUUID(),
+        targetFolderId: null,
+        sources: [{ kind: 'generation_history', historyId: history.historyId }],
+      })
+    ).items[0]!;
+    await f.transaction(async (client) => {
+      await handoffAssetBootstrap(client, owner, [f.assetId]);
+      await enqueueVideoDerivativeIntents(client, owner, [f.assetId], true);
+    });
+    const usage = async () =>
+      (
+        await f.pool.query(
+          'SELECT used_bytes,object_count FROM mio_storage_usage WHERE owner_id=$1',
+          [owner],
+        )
+      ).rows[0];
+    const one = { used_bytes: '42', object_count: '1' };
+    const purge = async () => {
+      const removed = await personal.operate(owner, 'deletions', {
+        requestId: randomUUID(),
+        targetFolderId: null,
+        items: [{ kind: 'item', libraryItemId: item.libraryItemId, baseRevision: item.revision }],
+      });
+      const deleted = await f.service.deleteHistory(f.actor, {
+        requestId: randomUUID(),
+        historyIds: [history.historyId],
+      });
+      const response = await f.call('/api/v1/recycle-bin/purges', {
+        requestId: randomUUID(),
+        batchIds: [...removed.recycleBatchIds, deleted.items[0]!.recycleBatchId],
+      });
+      expect(await response.json()).toEqual({ purgedBatchCount: 2 });
+    };
+    const jobs = [];
+    for (const profile of ['poster', 'ordinary'] as const) {
+      const intent = (await assets.claimDerivative())!;
+      expect(intent.profile).toBe(profile);
+      const job = await f.createMedia({
+        requestId: intent.request_id,
+        operation: 'video.derivatives',
+        inputs: [{ assetId: f.assetId }],
+        parameters: { profile },
+      });
+      if (profile === 'poster') await assets.linkDerivative(intent, job.id);
+      jobs.push({ intent, job });
+    }
+    if (purgeFirst) await purge();
+    for (const { intent, job } of jobs) {
+      const outputs =
+        intent.profile === 'poster'
+          ? [poster]
+          : ([
+              poster,
+              { name: 'preview.mp4', role: 'preview', contentType: 'video/mp4' },
+              { name: 'master.m3u8', role: 'hls', contentType: 'application/vnd.apple.mpegurl' },
+              {
+                name: 'sub-ordinary.m3u8',
+                role: 'hls',
+                contentType: 'application/vnd.apple.mpegurl',
+              },
+              { name: 'sub-ordinary0.ts', role: 'segment', contentType: 'video/mp2t' },
+            ] as const);
+      const output = f.success(job, outputs, {
+        probe: {
+          durationSeconds: 6,
+          format: 'mov',
+          width: 160,
+          height: 90,
+          hasVideo: true,
+          hasAudio: true,
+          rotation: 0,
+          sampleAspectRatio: '1:1',
+          videoCodec: 'h264',
+          audioCodec: 'aac',
+          sampleRate: 48000,
+          channels: 1,
+          fps: 25,
+        },
+      });
+      expect(await usage()).toEqual(one);
+      if (intent.profile === 'ordinary') {
+        const file = output.manifest.files[0]!;
+        f.metadata.get(file.key)!.size++;
+        await f.receiveMedia(output.result);
+        expect((await f.media.ownerView(job.id, owner))!.state).toBe('reconciling');
+        expect(await usage()).toEqual(one);
+        f.metadata.get(file.key)!.size = file.sizeBytes;
+      }
+      await f.receiveMedia(output.result);
+      expect((await f.media.ownerView(job.id, owner))!.state).toBe('succeeded');
+      const holders = async () =>
+        (
+          await f.pool.query(
+            'SELECT holder_type FROM mio_asset_holders WHERE owner_id=$1 AND holder_id=$2',
+            [owner, job.id],
+          )
+        ).rows;
+      expect(await holders()).toEqual(outputs.map(() => ({ holder_type: 'media:result' })));
+      if (intent.profile === 'ordinary') {
+        // Replay the persisted pre-upgrade state: settlement committed, admission link outstanding.
+        await f.transaction((client) =>
+          replaceAssetHolders(client, owner, [
+            { type: 'media:input', id: job.id, assetIds: [f.assetId] },
+          ]),
+        );
+        expect(await usage()).toEqual(one);
+      }
+      // Outbox and inbox processing lock this job before the owner fence. A linker must
+      // be able to settle the input without waiting on that job while it owns the fence.
+      await f.transaction(async (client) => {
+        await client.query('SELECT id FROM mio_media_jobs WHERE id=$1 FOR UPDATE', [job.id]);
+        await assets.linkDerivative(intent, job.id);
+      });
+      await f.receiveMedia(output.result);
+      expect((await f.media.ownerView(job.id, owner))!.outputs).toMatchObject(outputs);
+      expect(await holders()).toEqual(outputs.map(() => ({ holder_type: 'media:result' })));
+    }
+    if (!purgeFirst) {
+      expect(await usage()).toEqual(one);
+      await purge();
+    }
+    expect(await usage()).toEqual({ used_bytes: '0', object_count: '0' });
+    expect((await assets.derivativeView(f.assetId, owner)).profiles).toHaveLength(2);
+  },
+);
+
+it('does not recharge a purged video if automatic admission is still inspecting its object', async () => {
+  const f = await producers(true);
+  const owner = f.ownerId;
+  const history = await f.history({
+    producerKind: 'video',
+    mediaType: 'video',
+    assetId: f.assetId,
+  });
+  await f.transaction(async (client) => {
+    await handoffAssetBootstrap(client, owner, [f.assetId]);
+    await enqueueVideoDerivativeIntents(client, owner, [f.assetId], true);
+  });
+  const intent = (await new AssetStore(f.pool, true).claimDerivative())!;
+  const started = Promise.withResolvers<void>(),
+    resume = Promise.withResolvers<void>();
+  const head = f.head.getMockImplementation()!;
+  f.head.mockImplementationOnce(async (key) => {
+    started.resolve();
+    await resume.promise;
+    return head(key);
+  });
+  const admitting = f.createMedia({
+    requestId: intent.request_id,
+    operation: 'video.derivatives',
+    inputs: [{ assetId: f.assetId }],
+    parameters: { profile: intent.profile },
+  });
+  try {
+    await started.promise;
+    const removed = await f.service.deleteHistory(f.actor, {
+      requestId: randomUUID(),
+      historyIds: [history.historyId],
+    });
+    expect(
+      await (
+        await f.call('/api/v1/recycle-bin/purges', {
+          requestId: randomUUID(),
+          batchIds: [removed.items[0]!.recycleBatchId],
+        })
+      ).json(),
+    ).toEqual({ purgedBatchCount: 1 });
+  } finally {
+    resume.resolve();
+  }
+  await expect(admitting).rejects.toMatchObject({ status: 404, code: 'ASSET_NOT_FOUND' });
+  expect(
+    (
+      await f.pool.query(
+        'SELECT used_bytes,object_count FROM mio_storage_usage WHERE owner_id=$1',
+        [owner],
+      )
+    ).rows[0],
+  ).toEqual({ used_bytes: '0', object_count: '0' });
+  expect((await f.pool.query('SELECT 1 FROM mio_media_jobs')).rowCount).toBe(0);
 });

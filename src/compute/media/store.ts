@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   AccountResultClosed,
   closedComputeJob,
@@ -51,6 +52,89 @@ import type {
 } from './model.ts';
 
 const log = createLogger('app', 'media-store');
+
+export const intentJob = `j.owner_id=i.owner_id AND j.request_id=i.request_id AND j.operation='video.derivatives'
+  AND j.parameters->>'profile'=i.profile AND j.inputs->0->>'assetId'=i.asset_id::text
+  AND jsonb_array_length(j.inputs)=1 AND j.business_context IS NULL`;
+
+async function canvasIntentsInstalled(client: PoolClient) {
+  return (
+    await client.query<{ present: boolean }>(
+      "SELECT to_regclass('mio_canvas_derivatives') IS NOT NULL AS present",
+    )
+  ).rows[0]!.present;
+}
+
+// Retain the scheduler's request across the same public admission path and asynchronous HEAD.
+// Only the locked database intent authorizes admission. A replaced one must not fall back to public.
+export const canvasDerivativeAdmission = new AsyncLocalStorage<string>();
+
+// Canvas playback also links to public jobs and adopts their request IDs. Only a pending,
+// server-issued request may supply the job ID at admission. Reused or ambiguous older jobs
+// have independent IDs and retain their input.
+async function admittedDerivativeJobId(
+  client: PoolClient,
+  owner: string,
+  request: Extract<MediaRequest, { operation: 'video.derivatives' }>,
+) {
+  const canvas = request.parameters.profile === 'canvas';
+  if (canvas && !(await canvasIntentsInstalled(client))) return;
+  const intent = await client.query<{ held: boolean }>(
+    `SELECT EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=$1 AND h.asset_id=$3
+      ${canvas ? "AND h.holder_type LIKE 'canvas:%'" : ''}) AS held
+      FROM ${canvas ? 'mio_canvas_derivatives' : 'mio_asset_derivative_intents'}
+      WHERE owner_id=$1 AND request_id=$2 AND asset_id=$3 AND job_id IS NULL AND error_code IS NULL
+      ${canvas ? '' : 'AND profile=$4'}`,
+    [
+      owner,
+      request.requestId,
+      request.inputs[0]!.assetId,
+      ...(canvas ? [] : [request.parameters.profile]),
+    ],
+  );
+  if (canvas && !intent.rowCount && canvasDerivativeAdmission.getStore() === request.requestId)
+    throw new MediaError(HTTP_STATUS.CONFLICT, 'CANVAS_DERIVATIVE_SUPERSEDED');
+  // An upload can lose its last position while admission verifies the source in object storage.
+  if (intent.rows[0]?.held === false) {
+    if (canvas) throw new MediaError(HTTP_STATUS.CONFLICT, 'CANVAS_POSITION_REMOVED');
+    throw new MediaError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+  }
+  if (canvas && intent.rowCount) return request.requestId;
+}
+
+/** Match the frozen source and request even if the admission response has not yet been linked. */
+export async function finishedDerivativeInputs(
+  client: PoolClient,
+  owner: string,
+  jobIds: readonly string[],
+) {
+  if (!jobIds.length) return [];
+  const canvas = (await canvasIntentsInstalled(client))
+    ? `OR (j.id=j.request_id AND j.parameters->>'profile'='canvas'
+    AND EXISTS(SELECT 1 FROM mio_canvas_derivatives d WHERE d.owner_id=j.owner_id AND d.asset_id=a.id
+      AND d.request_id=j.request_id AND (d.job_id IS NULL OR d.job_id=j.id) AND d.error_code IS NULL))`
+    : '';
+  return (
+    await client.query<{ id: string; asset_id: string }>(
+      `SELECT j.id,a.id AS asset_id FROM mio_media_jobs j
+     JOIN mio_assets a ON a.owner_id=j.owner_id AND a.raw_key=j.inputs->0->>'key'
+       AND a.id::text=j.inputs->0->>'assetId' AND a.state='ready'
+     WHERE j.owner_id=$1 AND j.id=ANY($2::uuid[]) AND j.state IN ('succeeded','failed','cancelled')
+       AND j.operation='video.derivatives' AND jsonb_array_length(j.inputs)=1 AND j.business_context IS NULL
+       AND (EXISTS(SELECT 1 FROM mio_asset_derivative_intents i WHERE i.asset_id=a.id
+         AND ${intentJob} AND (i.job_id IS NULL OR i.job_id=j.id) AND i.error_code IS NULL) ${canvas})`,
+      [owner, jobIds],
+    )
+  ).rows;
+}
+
+export async function releaseDerivativeInput(client: PoolClient, owner: string, jobId: string) {
+  // Linkers lock the owner before the intent. Retry rebinds under that same owner lock.
+  // Do not take the job lock after the owner fence (inbox and outbox use the opposite order).
+  if ((await finishedDerivativeInputs(client, owner, [jobId])).length)
+    await replaceAssetHolders(client, owner, [{ type: 'media:input', id: jobId, assetIds: [] }]);
+}
+
 const historySources: Readonly<Record<MediaOperation, string | null>> = {
   'video.trim': '剪辑',
   'frames.extract': '抽帧',
@@ -304,6 +388,12 @@ export class MediaStore {
           ? Boolean(await recoveryMediaResult(client, job))
           : false;
       const updated = await controlMedia(client, job, action, settledResult);
+      if (
+        updated !== job &&
+        updated.state === 'cancelled' &&
+        updated.operation === 'video.derivatives'
+      )
+        await releaseDerivativeInput(client, owner, id);
       return { updated, cancelled: action === 'cancel' && updated !== job };
     });
     if (cancelled) void this.wakeCanvas?.(id).catch(() => {});
@@ -468,9 +558,13 @@ async function insertMedia(
   persist: MediaPersistence | undefined,
 ) {
   // Capacity → creation owner → asset owner. Roll back the turn if any job write fails.
-  const jobId = createId();
-  if (persist) await persist(client, jobId);
+  const id = createId();
+  if (persist) await persist(client, id);
   await lockAssetOwner(client, owner);
+  const jobId =
+    request.operation === 'video.derivatives' && !business && !persist
+      ? ((await admittedDerivativeJobId(client, owner, request)) ?? id)
+      : id;
   // Lock assets in stable order without changing the order of the input snapshot.
   const ids = inputs.map((input) => input.assetId).sort();
   const assets = (
@@ -779,7 +873,10 @@ async function acceptMedia(
       manifest.profile !== job.profile
     )
       throw new MediaError(HTTP_STATUS.CONFLICT, 'MEDIA_MANIFEST_MISMATCH');
-    return registerFiles(client, job, manifest, derivativesEnabled);
+    const published = await registerFiles(client, job, manifest, derivativesEnabled);
+    if (job.operation === 'video.derivatives')
+      await releaseDerivativeInput(client, job.owner_id, job.id);
+    return published;
   } else if (result.state === 'failed') {
     if (job.attempt < 3 && retryable.has(result.errorCode)) {
       await nextMediaAttempt(client, job);
@@ -806,5 +903,7 @@ async function acceptMedia(
       [job.id, result.stage, result.progress],
     );
   }
+  if (job.operation === 'video.derivatives' && result.state !== 'running')
+    await releaseDerivativeInput(client, job.owner_id, job.id);
   return result.state !== 'running';
 }

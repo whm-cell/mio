@@ -14,7 +14,8 @@ import {
   thumbnailForReadyAsset,
 } from './media-ready.ts';
 import { transaction } from '../generations/transaction.ts';
-import { intentJob, releaseDerivativeInput } from '../compute/media/store.ts';
+import { intentJob } from './storage-store.ts';
+import { releaseDerivativeInput } from '../compute/media/store.ts';
 import { mediaHlsPath } from '../compute/media/hls.ts';
 import type { AudioAssetEvent } from '../asset-library/contracts.ts';
 import { registerAssetHistory } from '../asset-library/history.ts';

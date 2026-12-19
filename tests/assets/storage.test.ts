@@ -1,6 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import { canvasFixture, document, node } from '../canvas/fixture.ts';
+import { topLevelInputPositionId } from '../../src/canvas/document.ts';
+import { dramaSchemaSQL } from '../../src/drama/schema.ts';
+import { DramaDatabase } from '../../src/drama/database.ts';
+import { ProjectStore } from '../../src/drama/projects.ts';
+import { handoffAssetBootstrap } from '../../src/asset-library/references.ts';
+import { enqueueVideoDerivativeIntents } from '../../src/assets/media-ready.ts';
+import { MediaStore } from '../../src/compute/media/store.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { StorageAccounting } from '../../src/assets/storage-store.ts';
 import { defaultStoragePolicy } from '../../src/assets/storage.ts';
@@ -255,6 +263,397 @@ it('reconciles drift and holder changes, advances the epoch on a reconciled full
   );
   await storage.reconcileOwner(owner, [source]);
   expect(await storage.usage(owner)).toMatchObject({ usedBytes: 1000, objectCount: 2 });
+});
+
+it('previews historical object drift read-only, recounts one owner and repeats without another write', async () => {
+  await asset(42);
+  const removed = await asset(123);
+  await asset(99, { owner: 'other' });
+  // The old object's accounting row vanished before the last holder did.
+  await pool.query('DELETE FROM mio_storage_objects WHERE owner_id=$1 AND object_key=$2', [
+    owner,
+    'mio/raw/' + removed + '/test',
+  ]);
+  await release(removed);
+  const fresh = await storage.previewStorageRepair('fresh');
+  expect(fresh).toMatchObject({ positions: [], objects: [], usedBytes: 0, needsRecount: false });
+  expect(
+    (await pool.query("SELECT 1 FROM mio_storage_usage WHERE owner_id='fresh'")).rowCount,
+  ).toBe(0);
+  const before = await storage.previewStorageRepair(owner);
+  expect(before).toMatchObject({
+    usedBytes: 165,
+    objectCount: 2,
+    exclusiveBytes: 0,
+    expectedUsedBytes: 42,
+    expectedObjectCount: 1,
+    needsRecount: true,
+  });
+  expect(await storage.usage(owner)).toMatchObject({ usedBytes: 165, objectCount: 2 });
+  const other = await storage.usage('other');
+  const fixed = await storage.applyStorageRepair(before, []);
+  expect(fixed.before).toEqual(before);
+  expect(fixed.after).toMatchObject({
+    usedBytes: 42,
+    objectCount: 1,
+    needsRecount: false,
+    positions: before.positions,
+  });
+  const consistent = await storage.usage(owner);
+  expect((await storage.applyStorageRepair(fixed.after, [])).after).toEqual(fixed.after);
+  expect(await storage.usage(owner)).toEqual(consistent);
+  await storage.reconcileOwner(owner);
+  expect(await storage.previewStorageRepair(owner)).toEqual(fixed.after);
+  expect(await storage.usage('other')).toEqual(other);
+});
+
+it('reviews exact purged positions, preserves archives, grants, task holds, GIFs and unproven sources', async () => {
+  const f = await canvasFixture();
+  const user = f.ownerId;
+  const accounting = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+  const source = await f.asset(),
+    archived = await f.asset(),
+    independent = await f.asset(),
+    gif = await f.asset(user, 'image/gif');
+  const gone = await f.project();
+  const kept = await f.project('存档');
+  for (const [project, assetId] of [
+    [gone, source],
+    [kept, archived],
+  ] as const) {
+    expect(
+      (
+        await f.request('canvases/' + project.firstCanvasId, 'PATCH', {
+          baseRevision: 0,
+          requestId: randomUUID(),
+          document: document([node('img', 'image', { assetId })]),
+        })
+      ).status,
+    ).toBe(200);
+  }
+  expect(
+    (await f.request('canvas-projects/' + kept.projectId, 'DELETE', { requestId: randomUUID() }))
+      .ok,
+  ).toBe(true);
+  expect(
+    (
+      await f.request('canvas-projects/' + gone.projectId + '/purge', 'POST', {
+        requestId: randomUUID(),
+      })
+    ).status,
+  ).toBe(200);
+  await f.pool.query(dramaSchemaSQL);
+  const projects = new ProjectStore(
+    new DramaDatabase(f.pool, async () => {
+      throw new Error('voice not requested');
+    }),
+  );
+  const drama = await projects.create(user, {
+    requestId: randomUUID(),
+    name: '项目',
+    description: '',
+    coverAssetId: independent,
+    narratorVoiceRef: null,
+    aspectRatio: '16:9',
+    creationMode: 'dialogue',
+    visualStyle: '水墨',
+    language: 'zh-CN',
+    notes: '',
+  });
+  await projects.purge(user, drama.id, { requestId: randomUUID(), baseRevision: drama.revision });
+  const type = 'canvas:' + gone.firstCanvasId;
+  const id = topLevelInputPositionId('img');
+  const dramaType = 'drama_project:' + drama.id;
+  // Reconstruct residue with the original position IDs and real receipts, after deletion.
+  for (const holder of [
+    { type, id, assetIds: [source] },
+    { type, id: 'result:' + randomUUID(), assetIds: [source, independent] },
+    { type, id: 'result:' + randomUUID(), assetIds: [gif] },
+    { type: dramaType, id: 'cover', assetIds: [independent] },
+    { type: dramaType, id: 'task/' + randomUUID(), assetIds: [independent] },
+    { type: 'canvas:' + randomUUID(), id, assetIds: [independent] },
+    { type: 'canvas-shared:' + randomUUID(), id: independent, assetIds: [independent] },
+  ])
+    await accounting.replaceHolder(user, holder);
+  await accounting.reconcileOwner(user);
+  const plan = await accounting.previewStorageRepair(user);
+  expect(plan).toMatchObject({
+    usedBytes: 168,
+    objectCount: 4,
+    exclusiveBytes: 42,
+    expectedUsedBytes: 126,
+    expectedObjectCount: 3,
+  });
+  expect(plan.positions.filter((p) => p.release)).toHaveLength(4);
+  expect(plan.positions).toContainEqual(
+    expect.objectContaining({
+      type,
+      id,
+      assetId: source,
+      evidence: 'POST projectPurge:' + gone.projectId,
+      release: true,
+    }),
+  );
+  expect(plan.positions).toContainEqual(
+    expect.objectContaining({ type: dramaType, id: 'cover', assetId: independent, release: true }),
+  );
+  expect(plan.positions).toContainEqual(
+    expect.objectContaining({
+      type: 'canvas:' + kept.firstCanvasId,
+      id,
+      assetId: archived,
+      release: false,
+    }),
+  );
+  expect(plan.positions).toContainEqual(
+    expect.objectContaining({ type, assetId: gif, evidence: 'legacy-gif', release: false }),
+  );
+  expect(await accounting.usage(user)).toMatchObject({ usedBytes: 168, objectCount: 4 });
+  await expect(
+    accounting.applyStorageRepair(plan, [
+      {
+        type: 'avatar',
+        read: async () => (await pool.query('SELECT * FROM missing_avatar_source')).rows,
+      },
+    ]),
+  ).rejects.toMatchObject({ code: '42P01' });
+  await expect(
+    accounting.applyStorageRepair(plan, [
+      {
+        type: 'conversation',
+        read: async (account, purpose) => {
+          expect([account, purpose]).toEqual([user, 'gc']);
+          return [{ type: 'conversation', id: 'in-flight', assetIds: null }];
+        },
+      },
+    ]),
+  ).rejects.toMatchObject({ code: 'STORAGE_SOURCE_UNAVAILABLE' });
+  expect(await accounting.previewStorageRepair(user)).toEqual(plan);
+  const { before, after } = await accounting.applyStorageRepair(plan, []);
+  expect(before).toEqual(plan);
+  expect(after.positions).toEqual(before.positions.filter((p) => !p.release));
+  expect(after).toMatchObject({
+    usedBytes: 126,
+    objectCount: 3,
+    exclusiveBytes: 0,
+    needsRecount: false,
+  });
+  expect((await accounting.applyStorageRepair(after, [])).after).toEqual(after);
+  await accounting.reconcileOwner(user);
+  expect(await accounting.previewStorageRepair(user)).toEqual(after);
+});
+
+it('rolls back an object recount when the subsequent release fails in the storage trigger', async () => {
+  const f = await canvasFixture();
+  const user = f.ownerId;
+  const accounting = new StorageAccounting(f.pool, () => ({
+    quotaBytes: 40,
+    warningAvailableBytes: 10,
+    revision: 1,
+  }));
+  const { projectId, firstCanvasId } = await f.project();
+  const assetId = await f.asset();
+  expect(
+    (
+      await f.request('canvases/' + firstCanvasId, 'PATCH', {
+        requestId: randomUUID(),
+        baseRevision: 0,
+        document: document([node('img', 'image', { assetId })]),
+      })
+    ).status,
+  ).toBe(200);
+  expect(
+    (
+      await f.request('canvas-projects/' + projectId + '/purge', 'POST', {
+        requestId: randomUUID(),
+      })
+    ).status,
+  ).toBe(200);
+  await accounting.replaceHolder(user, {
+    type: 'canvas:' + firstCanvasId,
+    id: topLevelInputPositionId('img'),
+    assetIds: [assetId],
+  });
+  // Recount restores this row with no change to usage. Only the later 42 -> 0 fall increments the epoch.
+  await f.pool.query('DELETE FROM mio_storage_objects WHERE owner_id=$1', [user]);
+  await f.pool.query(
+    'UPDATE mio_storage_usage SET waterline_epoch=9223372036854775807 WHERE owner_id=$1',
+    [user],
+  );
+  const plan = await accounting.previewStorageRepair(user);
+  expect(plan).toMatchObject({
+    needsRecount: true,
+    exclusiveBytes: 42,
+    usedBytes: 42,
+    objects: [{ recordedBytes: 0, sizeBytes: 42 }],
+  });
+  const usage = await accounting.usage(user);
+  expect(usage.status).toBe('full');
+  await expect(accounting.applyStorageRepair(plan, [])).rejects.toMatchObject({ code: '22003' });
+  expect(await accounting.previewStorageRepair(user)).toEqual(plan);
+  expect(await accounting.usage(user)).toEqual(usage);
+  expect(
+    (await f.pool.query('SELECT 1 FROM mio_storage_objects WHERE owner_id=$1', [user])).rowCount,
+  ).toBe(0);
+});
+
+it('uses import and settled copy receipts and refuses missing live material holds before they rebound', async () => {
+  const f = await canvasFixture();
+  const user = f.ownerId;
+  const accounting = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+  const history = await f.history();
+  const assetId = history.input.assetId;
+  const response = await f.request('canvas-project-imports', 'POST', {
+    requestId: randomUUID(),
+    projectName: '导入项目',
+    items: [{ type: 'history', historyId: history.historyId }],
+  });
+  expect(response.status).toBe(201);
+  const imported = await response.json();
+  const copy = await f.request('canvas-projects/' + imported.projectId + '/copies', 'POST', {
+    requestId: randomUUID(),
+  });
+  expect(copy.status).toBe(202);
+  const { operationId } = await copy.json();
+  const get = async () => (await f.request('canvas-operations/' + operationId)).json();
+  await expect.poll(async () => (await get()).status).toBe('succeeded');
+  const copied = (await get()).result;
+  for (const { projectId, canvasId } of [imported, copied]) {
+    const type = 'canvas:' + canvasId;
+    const { rows } = await f.pool.query<{ id: string }>(
+      'SELECT holder_id AS id FROM mio_asset_holders WHERE owner_id=$1 AND holder_type=$2 AND asset_id=$3',
+      [user, type, assetId],
+    );
+    expect(rows).toHaveLength(1);
+    expect(
+      (
+        await f.request('canvas-projects/' + projectId + '/purge', 'POST', {
+          requestId: randomUUID(),
+        })
+      ).status,
+    ).toBe(200);
+    await accounting.replaceHolder(user, { type, id: rows[0]!.id, assetIds: [assetId] });
+  }
+  const removed = await f.service.deleteHistory(f.actor, {
+    requestId: randomUUID(),
+    historyIds: [history.historyId],
+  });
+  expect(
+    (
+      await f.call('/api/v1/recycle-bin/purges', {
+        requestId: randomUUID(),
+        batchIds: [removed.items[0]!.recycleBatchId],
+      })
+    ).status,
+  ).toBe(200);
+  await accounting.replaceHolder(user, { type: 'asset', id: assetId, assetIds: [] });
+  const plan = await accounting.previewStorageRepair(user);
+  expect(plan.positions.filter((p) => p.release)).toHaveLength(2);
+  expect(plan.exclusiveBytes).toBe(42);
+  const group = randomUUID(),
+    material = randomUUID();
+  await f.pool.query(
+    `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,group_type,name,auth_status,state)
+    VALUES($1,$2,'onelink',$3,'onelink-volc-ark','aigc','group','not_applicable','ready')`,
+    [group, user, randomUUID()],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,source_asset_id,asset_type,name,state,registration_credential_version)
+    VALUES($1,$2,'onelink',$3,$4,'image','m','active',1)`,
+    [material, user, group, assetId],
+  );
+  await accounting.replaceHolder(user, { type: 'material', id: material, assetIds: [] });
+  const missing = await accounting.previewStorageRepair(user);
+  expect(missing).toMatchObject({
+    exclusiveBytes: 0,
+    missingMaterials: [{ id: material, assetId }],
+  });
+  await expect(accounting.applyStorageRepair(missing, [])).rejects.toMatchObject({
+    code: 'STORAGE_SOURCE_CHANGED',
+  });
+  expect(await accounting.previewStorageRepair(user)).toEqual(missing);
+  await accounting.reconcileOwner(user);
+  const verified = await accounting.previewStorageRepair(user);
+  expect(verified.missingMaterials).toEqual([]);
+  expect(verified.positions.filter((p) => p.release)).toHaveLength(2);
+  const { after } = await accounting.applyStorageRepair(verified, []);
+  expect(after.positions).toMatchObject([{ type: 'material', assetId, id: material }]);
+  expect(after.usedBytes).toBe(42);
+  await accounting.reconcileOwner(user);
+  expect(await accounting.previewStorageRepair(user)).toEqual(after);
+});
+
+it('rejects stale repair snapshots and releases only proven automatic media inputs after final settlement', async () => {
+  const f = await canvasFixture(true);
+  const user = f.ownerId;
+  const accounting = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+  const media = new MediaStore(f.pool);
+  const assetId = await f.asset(user, 'video/mp4');
+  const key = (await f.pool.query('SELECT raw_key FROM mio_assets WHERE id=$1', [assetId])).rows[0]
+    .raw_key;
+  await f.transaction((client) => enqueueVideoDerivativeIntents(client, user, [assetId], true));
+  const assets = new AssetStore(f.pool, true);
+  const intent = (await assets.claimDerivative())!;
+  const create = async (requestId: string, profile: 'canvas' | 'poster' | 'ordinary') =>
+    (
+      await media.create(
+        user,
+        {
+          operation: 'video.derivatives',
+          requestId,
+          inputs: [{ assetId }],
+          parameters: { profile },
+        },
+        [{ assetId, key, sizeBytes: 42, etag: 'source' }],
+      )
+    ).job;
+  const job = await create(intent.request_id, intent.profile);
+  await assets.linkDerivative(intent, job.id);
+  await f.transaction((client) => handoffAssetBootstrap(client, user, [assetId]));
+  const pending = await accounting.previewStorageRepair(user);
+  expect(pending.positions).toMatchObject([{ id: job.id, type: 'media:input', release: false }]);
+  await media.accept({
+    type: 'media.result',
+    version: 1,
+    messageId: randomUUID(),
+    commandId: job.command_id,
+    jobId: job.id,
+    attemptId: job.attempt_id,
+    attempt: job.attempt,
+    state: 'failed',
+    errorCode: 'INPUT_INVALID',
+  });
+  expect(await accounting.usage(user)).toMatchObject({ usedBytes: 0 });
+  await accounting.replaceHolder(user, { type: 'media:input', id: job.id, assetIds: [assetId] });
+  const stale = await accounting.previewStorageRepair(user);
+  expect(stale.exclusiveBytes).toBe(42);
+  await expect(accounting.applyStorageRepair(pending, [])).rejects.toMatchObject({
+    code: 'STORAGE_REVIEW_CHANGED',
+  });
+  const manual = await create(randomUUID(), 'canvas');
+  await expect(accounting.applyStorageRepair(stale, [])).rejects.toMatchObject({
+    code: 'STORAGE_REVIEW_CHANGED',
+  });
+  const current = await accounting.previewStorageRepair(user);
+  expect(current.exclusiveBytes).toBe(0);
+  expect(current.positions).toContainEqual(
+    expect.objectContaining({
+      id: job.id,
+      assetId,
+      release: true,
+      evidence: 'automatic-derivative',
+    }),
+  );
+  const { after } = await accounting.applyStorageRepair(current, []);
+  expect(after.positions).toMatchObject([
+    { type: 'media:input', id: manual.id, assetId, release: false },
+  ]);
+  expect(after).toMatchObject({
+    usedBytes: 42,
+    objectCount: 1,
+    exclusiveBytes: 0,
+    needsRecount: false,
+  });
 });
 
 it('GET runs in a read-only transaction, takes no row lock, avoids asset/holder scans and does not create a new account row', async () => {

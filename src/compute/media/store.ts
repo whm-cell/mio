@@ -25,6 +25,7 @@ import type {
 import { checkComputeCapacity, lockComputeCapacity } from '../capacity.ts';
 import { computeTransaction } from '../database.ts';
 import { enqueueVideoDerivativeIntents } from '../../assets/media-ready.ts';
+import { canvasIntentsInstalled, finishedDerivativeInputs } from '../../assets/storage-store.ts';
 import { isAssetGcUnavailable } from '../../assets/gc.ts';
 import { AssetLibraryError } from '../../asset-library/contracts.ts';
 import { registerAssetHistory } from '../../asset-library/history.ts';
@@ -52,18 +53,6 @@ import type {
 } from './model.ts';
 
 const log = createLogger('app', 'media-store');
-
-export const intentJob = `j.owner_id=i.owner_id AND j.request_id=i.request_id AND j.operation='video.derivatives'
-  AND j.parameters->>'profile'=i.profile AND j.inputs->0->>'assetId'=i.asset_id::text
-  AND jsonb_array_length(j.inputs)=1 AND j.business_context IS NULL`;
-
-async function canvasIntentsInstalled(client: PoolClient) {
-  return (
-    await client.query<{ present: boolean }>(
-      "SELECT to_regclass('mio_canvas_derivatives') IS NOT NULL AS present",
-    )
-  ).rows[0]!.present;
-}
 
 // Retain the scheduler's request across the same public admission path and asynchronous HEAD.
 // Only the locked database intent authorizes admission. A replaced one must not fall back to public.
@@ -100,32 +89,6 @@ async function admittedDerivativeJobId(
     throw new MediaError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
   }
   if (canvas && intent.rowCount) return request.requestId;
-}
-
-/** Match the frozen source and request even if the admission response has not yet been linked. */
-export async function finishedDerivativeInputs(
-  client: PoolClient,
-  owner: string,
-  jobIds: readonly string[],
-) {
-  if (!jobIds.length) return [];
-  const canvas = (await canvasIntentsInstalled(client))
-    ? `OR (j.id=j.request_id AND j.parameters->>'profile'='canvas'
-    AND EXISTS(SELECT 1 FROM mio_canvas_derivatives d WHERE d.owner_id=j.owner_id AND d.asset_id=a.id
-      AND d.request_id=j.request_id AND (d.job_id IS NULL OR d.job_id=j.id) AND d.error_code IS NULL))`
-    : '';
-  return (
-    await client.query<{ id: string; asset_id: string }>(
-      `SELECT j.id,a.id AS asset_id FROM mio_media_jobs j
-     JOIN mio_assets a ON a.owner_id=j.owner_id AND a.raw_key=j.inputs->0->>'key'
-       AND a.id::text=j.inputs->0->>'assetId' AND a.state='ready'
-     WHERE j.owner_id=$1 AND j.id=ANY($2::uuid[]) AND j.state IN ('succeeded','failed','cancelled')
-       AND j.operation='video.derivatives' AND jsonb_array_length(j.inputs)=1 AND j.business_context IS NULL
-       AND (EXISTS(SELECT 1 FROM mio_asset_derivative_intents i WHERE i.asset_id=a.id
-         AND ${intentJob} AND (i.job_id IS NULL OR i.job_id=j.id) AND i.error_code IS NULL) ${canvas})`,
-      [owner, jobIds],
-    )
-  ).rows;
 }
 
 export async function releaseDerivativeInput(client: PoolClient, owner: string, jobId: string) {

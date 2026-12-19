@@ -1,3 +1,4 @@
+import { previewStorageRepair, applyStorageRepair } from '../../scripts/service/storage-repair.ts';
 import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
@@ -275,12 +276,12 @@ it('previews historical object drift read-only, recounts one owner and repeats w
     'mio/raw/' + removed + '/test',
   ]);
   await release(removed);
-  const fresh = await storage.previewStorageRepair('fresh');
+  const fresh = await previewStorageRepair(pool, 'fresh');
   expect(fresh).toMatchObject({ positions: [], objects: [], usedBytes: 0, needsRecount: false });
   expect(
     (await pool.query("SELECT 1 FROM mio_storage_usage WHERE owner_id='fresh'")).rowCount,
   ).toBe(0);
-  const before = await storage.previewStorageRepair(owner);
+  const before = await previewStorageRepair(pool, owner);
   expect(before).toMatchObject({
     usedBytes: 165,
     objectCount: 2,
@@ -291,7 +292,7 @@ it('previews historical object drift read-only, recounts one owner and repeats w
   });
   expect(await storage.usage(owner)).toMatchObject({ usedBytes: 165, objectCount: 2 });
   const other = await storage.usage('other');
-  const fixed = await storage.applyStorageRepair(before, []);
+  const fixed = await applyStorageRepair(pool, before, []);
   expect(fixed.before).toEqual(before);
   expect(fixed.after).toMatchObject({
     usedBytes: 42,
@@ -300,14 +301,14 @@ it('previews historical object drift read-only, recounts one owner and repeats w
     positions: before.positions,
   });
   const consistent = await storage.usage(owner);
-  expect((await storage.applyStorageRepair(fixed.after, [])).after).toEqual(fixed.after);
+  expect((await applyStorageRepair(pool, fixed.after, [])).after).toEqual(fixed.after);
   expect(await storage.usage(owner)).toEqual(consistent);
   await storage.reconcileOwner(owner);
-  expect(await storage.previewStorageRepair(owner)).toEqual(fixed.after);
+  expect(await previewStorageRepair(pool, owner)).toEqual(fixed.after);
   expect(await storage.usage('other')).toEqual(other);
 });
 
-it('reviews exact purged positions, preserves archives, grants, task holds, GIFs and unproven sources', async () => {
+it('never infers removal from purge receipts, archives, grants, task holds, GIFs or bare assets', async () => {
   const f = await canvasFixture();
   const user = f.ownerId;
   const accounting = new StorageAccounting(f.pool, () => defaultStoragePolicy);
@@ -376,26 +377,31 @@ it('reviews exact purged positions, preserves archives, grants, task holds, GIFs
   ])
     await accounting.replaceHolder(user, holder);
   await accounting.reconcileOwner(user);
-  const plan = await accounting.previewStorageRepair(user);
+  const plan = await previewStorageRepair(f.pool, user);
   expect(plan).toMatchObject({
     usedBytes: 168,
     objectCount: 4,
-    exclusiveBytes: 42,
-    expectedUsedBytes: 126,
-    expectedObjectCount: 3,
+    exclusiveBytes: 0,
+    expectedUsedBytes: 168,
+    expectedObjectCount: 4,
   });
-  expect(plan.positions.filter((p) => p.release)).toHaveLength(4);
-  expect(plan.positions).toContainEqual(
-    expect.objectContaining({
-      type,
-      id,
-      assetId: source,
-      evidence: 'POST projectPurge:' + gone.projectId,
-      release: true,
-    }),
-  );
-  expect(plan.positions).toContainEqual(
-    expect.objectContaining({ type: dramaType, id: 'cover', assetId: independent, release: true }),
+  expect(plan.positions.filter((p) => p.release)).toHaveLength(0);
+  expect(plan.positions).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ type, id, assetId: source, release: false }),
+      expect.objectContaining({
+        type: dramaType,
+        id: 'cover',
+        assetId: independent,
+        release: false,
+      }),
+      expect.objectContaining({ type: 'asset', assetId: gif, release: false }),
+      expect.objectContaining({
+        type: expect.stringMatching(/^canvas-shared:/),
+        assetId: independent,
+        release: false,
+      }),
+    ]),
   );
   expect(plan.positions).toContainEqual(
     expect.objectContaining({
@@ -410,7 +416,7 @@ it('reviews exact purged positions, preserves archives, grants, task holds, GIFs
   );
   expect(await accounting.usage(user)).toMatchObject({ usedBytes: 168, objectCount: 4 });
   await expect(
-    accounting.applyStorageRepair(plan, [
+    applyStorageRepair(f.pool, plan, [
       {
         type: 'avatar',
         read: async () => (await pool.query('SELECT * FROM missing_avatar_source')).rows,
@@ -418,7 +424,7 @@ it('reviews exact purged positions, preserves archives, grants, task holds, GIFs
     ]),
   ).rejects.toMatchObject({ code: '42P01' });
   await expect(
-    accounting.applyStorageRepair(plan, [
+    applyStorageRepair(f.pool, plan, [
       {
         type: 'conversation',
         read: async (account, purpose) => {
@@ -428,59 +434,78 @@ it('reviews exact purged positions, preserves archives, grants, task holds, GIFs
       },
     ]),
   ).rejects.toMatchObject({ code: 'STORAGE_SOURCE_UNAVAILABLE' });
-  expect(await accounting.previewStorageRepair(user)).toEqual(plan);
-  const { before, after } = await accounting.applyStorageRepair(plan, []);
+  expect(await previewStorageRepair(f.pool, user)).toEqual(plan);
+  const { before, after } = await applyStorageRepair(f.pool, plan, []);
   expect(before).toEqual(plan);
   expect(after.positions).toEqual(before.positions.filter((p) => !p.release));
   expect(after).toMatchObject({
-    usedBytes: 126,
-    objectCount: 3,
+    usedBytes: 168,
+    objectCount: 4,
     exclusiveBytes: 0,
     needsRecount: false,
   });
-  expect((await accounting.applyStorageRepair(after, [])).after).toEqual(after);
+  expect((await applyStorageRepair(f.pool, after, [])).after).toEqual(after);
   await accounting.reconcileOwner(user);
-  expect(await accounting.previewStorageRepair(user)).toEqual(after);
+  expect(await previewStorageRepair(f.pool, user)).toEqual(after);
 });
 
-it('rolls back an object recount when the subsequent release fails in the storage trigger', async () => {
-  const f = await canvasFixture();
+async function automaticInput() {
+  const f = await canvasFixture(true);
   const user = f.ownerId;
+
+  const media = new MediaStore(f.pool);
+  const assetId = await f.asset(user, 'video/mp4');
+  const key = (await f.pool.query('SELECT raw_key FROM mio_assets WHERE id=$1', [assetId])).rows[0]
+    .raw_key;
+  await f.transaction((client) => enqueueVideoDerivativeIntents(client, user, [assetId], true));
+  const assets = new AssetStore(f.pool, true);
+  const intent = (await assets.claimDerivative())!;
+  const create = async (requestId: string, profile: 'canvas' | 'poster' | 'ordinary') =>
+    (
+      await media.create(
+        user,
+        {
+          operation: 'video.derivatives',
+          requestId,
+          inputs: [{ assetId }],
+          parameters: { profile },
+        },
+        [{ assetId, key, sizeBytes: 42, etag: 'source' }],
+      )
+    ).job;
+  const job = await create(intent.request_id, intent.profile);
+  await assets.linkDerivative(intent, job.id);
+  await f.transaction((client) => handoffAssetBootstrap(client, user, [assetId]));
+  return { f, user, media, job, assetId, create };
+}
+
+it('rolls back an object recount when the subsequent release fails in the storage trigger', async () => {
+  const { f, user, media, job, assetId } = await automaticInput();
   const accounting = new StorageAccounting(f.pool, () => ({
     quotaBytes: 40,
     warningAvailableBytes: 10,
     revision: 1,
   }));
-  const { projectId, firstCanvasId } = await f.project();
-  const assetId = await f.asset();
-  expect(
-    (
-      await f.request('canvases/' + firstCanvasId, 'PATCH', {
-        requestId: randomUUID(),
-        baseRevision: 0,
-        document: document([node('img', 'image', { assetId })]),
-      })
-    ).status,
-  ).toBe(200);
-  expect(
-    (
-      await f.request('canvas-projects/' + projectId + '/purge', 'POST', {
-        requestId: randomUUID(),
-      })
-    ).status,
-  ).toBe(200);
-  await accounting.replaceHolder(user, {
-    type: 'canvas:' + firstCanvasId,
-    id: topLevelInputPositionId('img'),
-    assetIds: [assetId],
+  await accounting.updatePolicy();
+  await media.accept({
+    type: 'media.result',
+    version: 1,
+    messageId: randomUUID(),
+    commandId: job.command_id,
+    jobId: job.id,
+    attemptId: job.attempt_id,
+    attempt: job.attempt,
+    state: 'failed',
+    errorCode: 'INPUT_INVALID',
   });
+  await accounting.replaceHolder(user, { type: 'media:input', id: job.id, assetIds: [assetId] });
   // Recount restores this row with no change to usage. Only the later 42 -> 0 fall increments the epoch.
   await f.pool.query('DELETE FROM mio_storage_objects WHERE owner_id=$1', [user]);
   await f.pool.query(
     'UPDATE mio_storage_usage SET waterline_epoch=9223372036854775807 WHERE owner_id=$1',
     [user],
   );
-  const plan = await accounting.previewStorageRepair(user);
+  const plan = await previewStorageRepair(f.pool, user);
   expect(plan).toMatchObject({
     needsRecount: true,
     exclusiveBytes: 42,
@@ -489,15 +514,22 @@ it('rolls back an object recount when the subsequent release fails in the storag
   });
   const usage = await accounting.usage(user);
   expect(usage.status).toBe('full');
-  await expect(accounting.applyStorageRepair(plan, [])).rejects.toMatchObject({ code: '22003' });
-  expect(await accounting.previewStorageRepair(user)).toEqual(plan);
+  await expect(applyStorageRepair(f.pool, plan, [])).rejects.toMatchObject({ code: '22003' });
+  expect(await previewStorageRepair(f.pool, user)).toEqual(plan);
   expect(await accounting.usage(user)).toEqual(usage);
   expect(
     (await f.pool.query('SELECT 1 FROM mio_storage_objects WHERE owner_id=$1', [user])).rowCount,
   ).toBe(0);
+  await f.pool.query('UPDATE mio_storage_usage SET waterline_epoch=0 WHERE owner_id=$1', [user]);
+  const { after } = await applyStorageRepair(f.pool, plan, []);
+  expect(after).toMatchObject({ usedBytes: 0, objectCount: 0, positions: [], needsRecount: false });
+  expect(await accounting.usage(user)).toMatchObject({ usedBytes: 0, objectCount: 0 });
+  expect((await applyStorageRepair(f.pool, after, [])).after).toEqual(after);
+  await accounting.reconcileOwner(user);
+  expect(await previewStorageRepair(f.pool, user)).toEqual(after);
 });
 
-it('uses import and settled copy receipts and refuses missing live material holds before they rebound', async () => {
+it('keeps import and copied positions even after purge and refuses missing live material holds', async () => {
   const f = await canvasFixture();
   const user = f.ownerId;
   const accounting = new StorageAccounting(f.pool, () => defaultStoragePolicy);
@@ -547,9 +579,10 @@ it('uses import and settled copy receipts and refuses missing live material hold
     ).status,
   ).toBe(200);
   await accounting.replaceHolder(user, { type: 'asset', id: assetId, assetIds: [] });
-  const plan = await accounting.previewStorageRepair(user);
-  expect(plan.positions.filter((p) => p.release)).toHaveLength(2);
-  expect(plan.exclusiveBytes).toBe(42);
+  const plan = await previewStorageRepair(f.pool, user);
+  expect(plan.positions.filter((p) => p.type.startsWith('canvas:'))).toHaveLength(2);
+  expect(plan.positions.some((p) => p.release)).toBe(false);
+  expect(plan.exclusiveBytes).toBe(0);
   const group = randomUUID(),
     material = randomUUID();
   await f.pool.query(
@@ -563,54 +596,33 @@ it('uses import and settled copy receipts and refuses missing live material hold
     [material, user, group, assetId],
   );
   await accounting.replaceHolder(user, { type: 'material', id: material, assetIds: [] });
-  const missing = await accounting.previewStorageRepair(user);
+  const missing = await previewStorageRepair(f.pool, user);
   expect(missing).toMatchObject({
     exclusiveBytes: 0,
     missingMaterials: [{ id: material, assetId }],
   });
-  await expect(accounting.applyStorageRepair(missing, [])).rejects.toMatchObject({
+  await expect(applyStorageRepair(f.pool, missing, [])).rejects.toMatchObject({
     code: 'STORAGE_SOURCE_CHANGED',
   });
-  expect(await accounting.previewStorageRepair(user)).toEqual(missing);
+  expect(await previewStorageRepair(f.pool, user)).toEqual(missing);
   await accounting.reconcileOwner(user);
-  const verified = await accounting.previewStorageRepair(user);
+  const verified = await previewStorageRepair(f.pool, user);
   expect(verified.missingMaterials).toEqual([]);
-  expect(verified.positions.filter((p) => p.release)).toHaveLength(2);
-  const { after } = await accounting.applyStorageRepair(verified, []);
-  expect(after.positions).toMatchObject([{ type: 'material', assetId, id: material }]);
+  expect(verified.positions.filter((p) => p.release)).toHaveLength(0);
+  const { after } = await applyStorageRepair(f.pool, verified, []);
+  expect(after.positions).toContainEqual(
+    expect.objectContaining({ type: 'material', assetId, id: material }),
+  );
+  expect(after.positions).toEqual(verified.positions);
   expect(after.usedBytes).toBe(42);
   await accounting.reconcileOwner(user);
-  expect(await accounting.previewStorageRepair(user)).toEqual(after);
+  expect(await previewStorageRepair(f.pool, user)).toEqual(after);
 });
 
 it('rejects stale repair snapshots and releases only proven automatic media inputs after final settlement', async () => {
-  const f = await canvasFixture(true);
-  const user = f.ownerId;
+  const { f, user, media, job, assetId, create } = await automaticInput();
   const accounting = new StorageAccounting(f.pool, () => defaultStoragePolicy);
-  const media = new MediaStore(f.pool);
-  const assetId = await f.asset(user, 'video/mp4');
-  const key = (await f.pool.query('SELECT raw_key FROM mio_assets WHERE id=$1', [assetId])).rows[0]
-    .raw_key;
-  await f.transaction((client) => enqueueVideoDerivativeIntents(client, user, [assetId], true));
-  const assets = new AssetStore(f.pool, true);
-  const intent = (await assets.claimDerivative())!;
-  const create = async (requestId: string, profile: 'canvas' | 'poster' | 'ordinary') =>
-    (
-      await media.create(
-        user,
-        {
-          operation: 'video.derivatives',
-          requestId,
-          inputs: [{ assetId }],
-          parameters: { profile },
-        },
-        [{ assetId, key, sizeBytes: 42, etag: 'source' }],
-      )
-    ).job;
-  const job = await create(intent.request_id, intent.profile);
-  await assets.linkDerivative(intent, job.id);
-  await f.transaction((client) => handoffAssetBootstrap(client, user, [assetId]));
-  const pending = await accounting.previewStorageRepair(user);
+  const pending = await previewStorageRepair(f.pool, user);
   expect(pending.positions).toMatchObject([{ id: job.id, type: 'media:input', release: false }]);
   await media.accept({
     type: 'media.result',
@@ -625,16 +637,16 @@ it('rejects stale repair snapshots and releases only proven automatic media inpu
   });
   expect(await accounting.usage(user)).toMatchObject({ usedBytes: 0 });
   await accounting.replaceHolder(user, { type: 'media:input', id: job.id, assetIds: [assetId] });
-  const stale = await accounting.previewStorageRepair(user);
+  const stale = await previewStorageRepair(f.pool, user);
   expect(stale.exclusiveBytes).toBe(42);
-  await expect(accounting.applyStorageRepair(pending, [])).rejects.toMatchObject({
+  await expect(applyStorageRepair(f.pool, pending, [])).rejects.toMatchObject({
     code: 'STORAGE_REVIEW_CHANGED',
   });
   const manual = await create(randomUUID(), 'canvas');
-  await expect(accounting.applyStorageRepair(stale, [])).rejects.toMatchObject({
+  await expect(applyStorageRepair(f.pool, stale, [])).rejects.toMatchObject({
     code: 'STORAGE_REVIEW_CHANGED',
   });
-  const current = await accounting.previewStorageRepair(user);
+  const current = await previewStorageRepair(f.pool, user);
   expect(current.exclusiveBytes).toBe(0);
   expect(current.positions).toContainEqual(
     expect.objectContaining({
@@ -644,7 +656,7 @@ it('rejects stale repair snapshots and releases only proven automatic media inpu
       evidence: 'automatic-derivative',
     }),
   );
-  const { after } = await accounting.applyStorageRepair(current, []);
+  const { after } = await applyStorageRepair(f.pool, current, []);
   expect(after.positions).toMatchObject([
     { type: 'media:input', id: manual.id, assetId, release: false },
   ]);

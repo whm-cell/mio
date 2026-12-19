@@ -785,3 +785,188 @@ it('revokes former owner holds on authoritative reassignment without bypassing p
     code: 'ASSET_NOT_FOUND',
   });
 });
+
+it('leases ordinary uploads from ready, hands off a real project cover and only expires unadopted leases', async () => {
+  const f = await canvasFixture();
+  const user = f.ownerId;
+  await f.pool.query(dramaSchemaSQL);
+  const store = new AssetStore(f.pool);
+  const accounting = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+  const projects = new ProjectStore(
+    new DramaDatabase(f.pool, async () => {
+      throw new Error('no voice');
+    }),
+  );
+  const create = (coverAssetId: string) =>
+    projects.create(user, {
+      requestId: randomUUID(),
+      name: '项目',
+      description: '',
+      coverAssetId,
+      narratorVoiceRef: null,
+      aspectRatio: '16:9',
+      creationMode: 'dialogue',
+      visualStyle: '水墨',
+      language: 'zh-CN',
+      notes: '',
+    });
+  const upload = async (leased: string | undefined = 'upload') => {
+    const id = randomUUID(),
+      ticket = await store.create(id, user, 'source.png', 'image/png', 422, leased || undefined),
+      claim = randomUUID();
+    await f.pool.query(
+      "UPDATE mio_assets SET created_at=now()-interval '22 hours',expires_at=now()+interval '2 hours' WHERE id=$1",
+      [id],
+    );
+    await store.claim(id, user, 'etag', claim);
+    const ready = await store.commit(id, user, claim, ticket.staging_key!);
+    expect(ready?.state).toBe('ready');
+    expect(await store.commit(id, user, claim, ticket.staging_key!)).toBeNull();
+    if (leased)
+      expect(
+        (
+          await f.pool.query(
+            "SELECT expires_at>now()+interval '23 hours' AS protected FROM mio_assets WHERE id=$1",
+            [id],
+          )
+        ).rows[0].protected,
+      ).toBe(true);
+    return id;
+  };
+  const holds = async (id: string) =>
+    (
+      await f.pool.query(
+        'SELECT holder_type FROM mio_asset_holders WHERE owner_id=$1 AND asset_id=$2 ORDER BY holder_type',
+        [user, id],
+      )
+    ).rows.map((r) => r.holder_type);
+  const cover = await upload(),
+    unused = await upload(),
+    legacy = await upload('');
+  const canvas = await f.project();
+  const scoped = await upload(canvas.firstCanvasId);
+  await expect(create(scoped)).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+  expect(
+    (
+      await f.request('canvas-projects/' + canvas.projectId + '/purge', 'POST', {
+        requestId: randomUUID(),
+      })
+    ).status,
+  ).toBe(200);
+  await expect(create(scoped)).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+  expect(await holds(scoped)).toEqual([]);
+  expect(
+    (
+      await f.pool.query(
+        'SELECT state,expires_at<=statement_timestamp() AS expired FROM mio_assets WHERE id=$1',
+        [scoped],
+      )
+    ).rows,
+  ).toEqual([{ state: 'ready', expired: true }]);
+  expect(await holds(cover)).toEqual(['upload_lease']);
+  expect(await holds(legacy)).toEqual(['asset']);
+  const project = await create(cover);
+  expect(await holds(cover)).toEqual(['drama_project:' + project.id]);
+  expect(await accounting.usage(user)).toMatchObject({ usedBytes: 1266, objectCount: 3 });
+  await f.pool.query('UPDATE mio_assets SET expires_at=statement_timestamp() WHERE owner_id=$1', [
+    user,
+  ]);
+  await expect(create(unused)).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+  await accounting.reconcileOwner(user);
+  expect(await holds(unused)).toEqual([]);
+  await expect(create(unused)).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+  expect(await holds(legacy)).toEqual(['asset']);
+  expect(await accounting.usage(user)).toMatchObject({ usedBytes: 844, objectCount: 2 });
+  await projects.purge(user, project.id, {
+    requestId: randomUUID(),
+    baseRevision: project.revision,
+  });
+  expect(await accounting.usage(user)).toMatchObject({ usedBytes: 422, objectCount: 1 });
+  expect(await holds(legacy)).toEqual(['asset']);
+});
+
+it('keeps a lease through prospective protection, consumes at committed source and never touches an unrelated bare hold', async () => {
+  const store = new AssetStore(pool);
+  const id = randomUUID(),
+    claim = randomUUID(),
+    ticket = await store.create(id, owner, 'image.png', 'image/png', 422, 'upload');
+  await store.claim(id, owner, 'etag', claim);
+  await store.commit(id, owner, claim, ticket.staging_key!);
+  const protectedAvatar = { type: 'avatar' as const, id: owner, assetIds: [id] };
+  await storage.protectHolder(owner, protectedAvatar);
+  const holds = async () =>
+    (
+      await pool.query(
+        'SELECT holder_type FROM mio_asset_holders WHERE owner_id=$1 AND asset_id=$2 ORDER BY holder_type',
+        [owner, id],
+      )
+    ).rows.map((h) => h.holder_type);
+  expect(await holds()).toEqual(['avatar', 'upload_lease']);
+  await storage.replaceHolder(owner, protectedAvatar);
+  expect(await holds()).toEqual(['avatar']);
+  await storage.replaceHolder(owner, { ...protectedAvatar, assetIds: [] });
+  expect(await storage.usage(owner)).toMatchObject({ usedBytes: 0, objectCount: 0 });
+});
+
+it('an automatic media input protects expired leased bytes without conferring adoption rights', async () => {
+  const f = await canvasFixture(true);
+  const owner = f.ownerId;
+  const storage = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+  const store = new AssetStore(f.pool, true);
+  const id = randomUUID(),
+    lease = randomUUID();
+  const row = await store.create(id, owner, 'clip.mp4', 'video/mp4', 422, 'upload');
+  await store.claim(id, owner, 'etag', lease);
+  const ready = await store.commit(id, owner, lease, row.staging_key!);
+  const intent = (await store.claimDerivative())!;
+  const media = new MediaStore(f.pool);
+  const { job } = await media.create(
+    owner,
+    {
+      requestId: intent.request_id,
+      operation: 'video.derivatives',
+      parameters: { profile: intent.profile },
+      inputs: [{ assetId: id }],
+    },
+    [{ assetId: id, key: ready!.raw_key!, sizeBytes: 422, etag: 'etag' }],
+  );
+  await store.linkDerivative(intent, job.id);
+  await f.pool.query('UPDATE mio_assets SET expires_at=statement_timestamp() WHERE id=$1', [id]);
+  const adopt = () =>
+    storage.replaceHolder(owner, {
+      type: 'drama_project:' + randomUUID(),
+      id: 'composition/clip',
+      assetIds: [id],
+    });
+  await expect(adopt()).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+  await storage.reconcileOwner(owner);
+  await expect(adopt()).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+  expect(await storage.usage(owner)).toMatchObject({ usedBytes: 422, objectCount: 1 });
+  await media.accept({
+    type: 'media.result',
+    version: 1,
+    messageId: randomUUID(),
+    commandId: job.command_id,
+    jobId: job.id,
+    attemptId: job.attempt_id,
+    attempt: job.attempt,
+    state: 'failed',
+    errorCode: 'INPUT_INVALID',
+  });
+  expect(await storage.usage(owner)).toMatchObject({ usedBytes: 0, objectCount: 0 });
+  await expect(
+    media.create(
+      owner,
+      {
+        requestId: randomUUID(),
+        operation: 'video.derivatives',
+        parameters: { profile: 'canvas' },
+        inputs: [{ assetId: id }],
+      },
+      [{ assetId: id, key: ready!.raw_key!, sizeBytes: 422, etag: 'etag' }],
+    ),
+  ).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+  const retried = await media.retry(owner, job.id, randomUUID());
+  expect(retried.attempt).toBe(2);
+  expect(await storage.usage(owner)).toMatchObject({ usedBytes: 422, objectCount: 1 });
+});

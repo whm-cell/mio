@@ -290,7 +290,7 @@ export function createAssetService(
       filename: string,
       contentType: string,
       size: number,
-      canvasId?: string,
+      uploadLease?: string,
     ) {
       return admit(async () => {
         if (
@@ -305,7 +305,7 @@ export function createAssetService(
         )
           throw new AssetError(HTTP_STATUS.BAD_REQUEST, 'ASSET_INPUT_INVALID');
         const id = createId();
-        const row = await store.create(id, actor.userId, filename, contentType, size, canvasId);
+        const row = await store.create(id, actor.userId, filename, contentType, size, uploadLease);
         if (!isUploadRawKey(id, row.staging_key))
           throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
         if (stop.signal.aborted)

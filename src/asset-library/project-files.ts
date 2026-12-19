@@ -7,7 +7,7 @@ import { enqueueAssetGc } from '../assets/gc.ts';
 import { PERSONAL_SUBTREE_LIMIT } from '../personal-library/contracts.ts';
 import type { BusinessDownloadSource } from './download-contracts.ts';
 import { AssetLibraryError } from './contracts.ts';
-import { businessHolderType } from './references.ts';
+import { businessHolderType, ordinaryUploadSQL } from './references.ts';
 
 const textTypes = ['text/plain', 'text/markdown', 'text/x-markdown'];
 const pdfType = 'application/pdf';
@@ -91,7 +91,7 @@ export async function loadDramaImportFile(
         AND (EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=a.owner_id AND h.asset_id=a.id
           AND h.holder_type=$3 AND h.holder_id ~ $4)
           OR (EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=a.owner_id AND h.asset_id=a.id
-            AND h.holder_type='asset' AND h.holder_id=a.id::text)
+            AND ${ordinaryUploadSQL})
             AND NOT EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=a.owner_id AND h.asset_id=a.id
               AND h.holder_type LIKE 'drama_project:%' AND h.holder_type<>$3)))`,
       [

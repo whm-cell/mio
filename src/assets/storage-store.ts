@@ -187,7 +187,7 @@ export class StorageAccounting {
       }
       await client.query(
         `DELETE FROM mio_asset_holders h USING mio_assets a
-         WHERE h.owner_id=$1 AND h.holder_type='canvas_upload'
+         WHERE h.owner_id=$1 AND h.holder_type='upload_lease'
            AND a.owner_id=h.owner_id AND a.id=h.asset_id AND a.expires_at<=statement_timestamp()`,
         [owner],
       );

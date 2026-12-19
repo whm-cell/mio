@@ -312,9 +312,13 @@ export async function createExecution(
   }
   const usedInputs = sources.map(usedInput);
   if ('inputAssetIds' in prepared && prepared.inputAssetIds.length > 0)
-    await replaceAssetHolders(client, owner, [
-      { type: 'canvas_execution', id, assetIds: prepared.inputAssetIds },
-    ]);
+    await replaceAssetHolders(
+      client,
+      owner,
+      [{ type: 'canvas_execution', id, assetIds: prepared.inputAssetIds }],
+      undefined,
+      { source: `canvas:${canvasId}` },
+    );
   const row = (
     await client.query<ExecutionRow>(
       `INSERT INTO mio_canvas_executions(id,owner_id,canvas_id,node_id,node_generation,

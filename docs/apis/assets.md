@@ -58,9 +58,9 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 身份：当前登录用户。
 
-输入：`{filename,contentType,size,canvasId?}`；文件名非空且 UTF-8 不超过 255 字节，contentType 是不带参数的 MIME，size 是 1 至 1073741824 的整数。MIME 类型按大小写不敏感语义分类及映射历史默认扩展名，保留既有存储和响应中的原始拼写，不改写资产元数据。
+输入：`{filename,contentType,size,uploadLease?,canvasId?}`；文件名非空且 UTF-8 不超过 255 字节，contentType 是不带参数的 MIME，size 是 1 至 1073741824 的整数。MIME 类型按大小写不敏感语义分类及映射历史默认扩展名，保留既有存储和响应中的原始拼写，不改写资产元数据。
 
-可选 `canvasId` 为本人活动画布的 UUID v4。申请与首次登记都复核画布和所属项目，越权或不存在返回 404 ASSET_NOT_FOUND，归档返回 409 ASSET_INPUT_INVALID。省略时维持独立上传，个人库仍走专用入口。
+可选 `uploadLease` 仅接受 `true`。Web 的通用直传统一申请临时租约。可选 `canvasId` 为本人活动画布的 UUID v4，指定时租约仅适用于该画布。申请与首次登记都复核画布和所属项目，越权或不存在返回 404 ASSET_NOT_FOUND，归档返回 409 ASSET_INPUT_INVALID。同时省略两个字段时维持旧客户端的独立上传。个人库仍走专用入口。
 
 成功：201 `{assetId,uploadUrl,expiresIn:300,uploadHeaders}`。调用方以 PUT 直传对应长度的文件至服务端签发的不可覆盖对象键 `mio/raw/<assetId>/<attemptId>` 并原样发送 `uploadHeaders`（固定为 `{"x-cos-acl":"private","x-cos-forbid-overwrite":"true"}`）。签名绑定 `content-length`、`host`、`x-cos-acl` 与 `x-cos-forbid-overwrite`；丢弃或改变任一请求头会导致签名验证失败。浏览器直传的 COS CORS 须允许调用方精确 Origin、PUT 和签发的请求头。地址到期后新建上传。
 
@@ -76,7 +76,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 成功：200 AssetView；已登记时重复调用返回同一原件，下载和播放 URL 可重新签发。
 
-画布专用上传待确认时不计量，首次 ready 由 `canvas_upload` 接替引导持有并从数据库当前时间保护 24 小时，重复确认不续期。仅目标画布可凭未过期的临时持有采用，正式位置落库后撤销该持有。过期未采用由下次成功对账释放。彻删立即撤销并使未完成上传失效。其他独立引用按原授权判断。
+租约上传待确认时不计量，首次 ready 由 `upload_lease` 接替引导持有并从数据库当前时间保护 24 小时，重复确认不续期。普通租约由本人在正式位置采用，限定画布的租约仅由目标画布采用。先安装正式持有再撤销租约。自动派生输入及跨库预保护不提前接管。过期未采用由下次成功对账释放。草稿解除最后一处引用后，仍在有效期且未被 GC 认领的本人原件可重新绑定。画布彻删立即终止未采用原件的限定租约并使未完成上传失效。旧版独立原件不按租约到期处理。其他独立引用按原授权判断。
 
 错误：404 ASSET_NOT_FOUND；409 ASSET_UPLOAD_NOT_FOUND/ASSET_SIZE_MISMATCH/ASSET_SOURCE_CHANGED/ASSET_BUSY/ASSET_EXPIRED/ASSET_FINALIZE_SUPERSEDED；个人库尚未完成的绑定返回 409 ASSET_INPUT_INVALID，必须使用个人库 complete；其余见共同约定。冲突可在明确原因后重试，源内容改变后应新建资产。
 

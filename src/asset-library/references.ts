@@ -33,17 +33,55 @@ export type ExpectedReferenceMedia = Readonly<
   { assetId: string } & ({ mediaType: MediaType } | { mediaTypes: readonly MediaType[] })
 >;
 
+// First use of an ordinary direct upload, independent of any project or canvas scope.
+export const ordinaryUploadSQL = `((h.holder_type='asset' AND h.holder_id=a.id::text)
+  OR (h.holder_type='upload_lease' AND h.holder_id='upload' AND a.expires_at>statement_timestamp()))`;
+
+type BindingOptions = {
+  ownerLocked?: boolean;
+  // Set only by the domain transferring a frozen reference, never by the upload request.
+  source?:
+    | 'frozen-media'
+    | 'recycle_batch'
+    | 'provider_voice'
+    | `canvas:${string}`
+    | `canvas_execution:${string}`
+    | undefined;
+};
+
+// Direct uploads need a live lease or a separate business grant, even after reconciliation
+// removed the expired row. A frozen retry still runs the owner, ready and GC checks.
 function lockReadyAssets(
   client: PoolClient,
   ownerId: string,
   ids: readonly string[],
   media: MediaType | null,
+  target: string | undefined,
 ) {
   return client.query<{ id: string; raw_key: string; content_type: string }>(
     `SELECT id,raw_key,content_type FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[])
       AND state='ready' AND raw_key IS NOT NULL
+      AND (staging_key IS DISTINCT FROM raw_key OR expires_at<=created_at OR source_etag IS NULL
+        OR raw_key NOT LIKE 'mio/raw/'||mio_assets.id::text||'/%'
+        -- In-flight task inputs must not block reattaching a fresh original after draft removal.
+        OR (mio_assets.expires_at>statement_timestamp() AND NOT EXISTS(
+          SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=$1 AND h.asset_id=mio_assets.id
+            AND h.holder_type NOT IN ('media:input','compute:input','image_input','video_input')))
+        OR EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=$1 AND h.asset_id=mio_assets.id AND (
+          (h.holder_type='asset' AND h.holder_id=h.asset_id::text)
+          OR h.holder_type IN ('material','history','history_input','personal_item','creation_turn_input')
+          OR h.holder_type LIKE 'canvas:%' OR h.holder_type LIKE 'drama_project:%'
+          OR (h.holder_type='upload_lease' AND mio_assets.expires_at>statement_timestamp()
+            AND (h.holder_id='upload' OR $4::text='canvas:'||h.holder_id))
+          OR (h.holder_type IN ('avatar','conversation') AND h.holder_type=$4)
+          OR ($4='recycle_batch' AND h.holder_type='recycle_batch')
+          OR ($4='provider_voice' AND h.holder_type='audio_job')
+          OR ($4 IN ('provider_voice','audio_job') AND h.holder_type='provider_voice')
+          OR (h.holder_type='canvas_execution' AND $4='canvas_execution:'||h.holder_id)
+          OR ($4='history_input' AND h.holder_type IN ('image_input','video_input'))))
+        OR $4='frozen-media')
       AND ($3::text IS NULL OR content_type LIKE $3||'/%') ORDER BY id FOR UPDATE`,
-    [ownerId, ids, media],
+    [ownerId, ids, media, target ?? null],
   );
 }
 
@@ -66,7 +104,7 @@ export async function lockAssetBinding(
   ownerId: string,
   ids: readonly string[],
   media?: MediaType | readonly ExpectedReferenceMedia[],
-  options?: { ownerLocked?: boolean },
+  options?: { ownerLocked?: boolean; target?: string },
 ) {
   // A caller may reuse only its own transaction lock for this owner.
   if (!options?.ownerLocked) await lockAssetOwner(client, ownerId);
@@ -76,6 +114,7 @@ export async function lockAssetBinding(
     ownerId,
     ids,
     typeof media === 'string' ? media : null,
+    options?.target,
   );
   if (ready.rowCount !== ids.length)
     throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
@@ -104,9 +143,16 @@ function insertAssetHolders(
   holders: readonly StorageHolder[],
 ) {
   return client.query(
-    `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+    `WITH installed AS (
+      INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
       SELECT $1,a.id,h.type,h.id FROM ${holderRecords}
-      CROSS JOIN LATERAL unnest(h."assetIds") AS a(id) ON CONFLICT DO NOTHING`,
+      CROSS JOIN LATERAL unnest(h."assetIds") AS a(id) ON CONFLICT DO NOTHING
+      RETURNING asset_id,holder_type
+    )
+    DELETE FROM mio_asset_holders l USING installed i
+      WHERE l.owner_id=$1 AND l.asset_id=i.asset_id AND l.holder_type='upload_lease' AND l.holder_id='upload'
+        AND (i.holder_type IN ('personal_item','creation_turn_input','history_input','provider_voice')
+          OR i.holder_type LIKE 'drama_project:%' OR i.holder_type LIKE 'canvas:%')`,
     [ownerId, JSON.stringify(holders)],
   );
 }
@@ -117,10 +163,12 @@ export async function addAssetHolders(
   ownerId: string,
   holders: readonly StorageHolder[],
   media?: MediaType | readonly ExpectedReferenceMedia[],
-  options?: { ownerLocked?: boolean },
+  options?: BindingOptions,
 ): Promise<void> {
   const ids = [...new Set(holders.flatMap((holder) => holder.assetIds))];
-  await lockAssetBinding(client, ownerId, ids, media, options);
+  const type = holders[0]?.type;
+  const target = options?.source ?? (holders.every((h) => h.type === type) ? type : undefined);
+  await lockAssetBinding(client, ownerId, ids, media, target ? { ...options, target } : options);
   if (ids.length === 0) return;
   await insertAssetHolders(client, ownerId, holders);
 }
@@ -132,7 +180,7 @@ export async function addAvailableConversationAssetHolds(
   id: string,
   requested: readonly string[],
 ): Promise<string[]> {
-  const { rows } = await lockReadyAssets(client, ownerId, requested, null);
+  const { rows } = await lockReadyAssets(client, ownerId, requested, null, 'conversation');
   if (rows.length === 0) return [];
   const claimed = new Set(await claimedAssetKeys(client, rows, null));
   const available = new Set(
@@ -150,7 +198,7 @@ export async function replaceAssetHolders(
   ownerId: string,
   holders: readonly StorageHolder[],
   media?: MediaType | readonly ExpectedReferenceMedia[],
-  options?: { ownerLocked?: boolean },
+  options?: BindingOptions,
 ): Promise<void> {
   await addAssetHolders(client, ownerId, holders, media, options);
   if (holders.length === 0) return;
@@ -242,11 +290,12 @@ export async function handoffAssetBootstrap(
   if (!options?.ownerLocked) await lockAssetOwner(client, ownerId);
   await client.query(
     `DELETE FROM mio_asset_holders h WHERE h.owner_id=$1 AND h.asset_id=ANY($2::uuid[])
-      AND h.holder_type IN ('asset','canvas_upload')
+      AND h.holder_type IN ('asset','upload_lease')
       AND EXISTS(SELECT 1 FROM mio_asset_holders other WHERE other.owner_id=h.owner_id
         AND other.asset_id=h.asset_id AND (
           (h.holder_type='asset' AND h.holder_id=h.asset_id::text AND other.holder_type<>'asset')
-          OR (h.holder_type='canvas_upload' AND other.holder_type='canvas:'||h.holder_id)))`,
+          OR (h.holder_type='upload_lease' AND (other.holder_type='canvas:'||h.holder_id
+            OR (h.holder_id='upload' AND (other.holder_type IN ('avatar','conversation','material','history') OR other.holder_type LIKE 'canvas:%'))))))`,
     [ownerId, assetIds],
   );
 }

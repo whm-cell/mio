@@ -585,6 +585,31 @@ it('charges scoped uploads once, adopts only inside the target and rejects expir
   expect(await usage()).toMatchObject({ usedBytes: 422, objectCount: 1 });
 });
 
+it('hands a general upload lease to a canvas position and releases the last position immediately', async () => {
+  const f = await canvasFixture();
+  const { firstCanvasId: id } = await f.project();
+  const store = new AssetStore(f.pool);
+  const storage = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+  const asset = randomUUID(),
+    lease = randomUUID();
+  const ticket = await store.create(asset, f.ownerId, 'file.png', 'image/png', 422, 'upload');
+  await store.claim(asset, f.ownerId, 'etag', lease);
+  await store.commit(asset, f.ownerId, lease, ticket.staging_key!);
+  const patch = (baseRevision: number) =>
+    f.request('canvases/' + id, 'PATCH', {
+      requestId: randomUUID(),
+      baseRevision,
+      document: document(baseRevision ? [] : [node('img', 'image', { assetId: asset })]),
+    });
+  expect((await patch(0)).status).toBe(200);
+  expect(
+    (await f.pool.query('SELECT holder_type FROM mio_asset_holders WHERE asset_id=$1', [asset]))
+      .rows,
+  ).toEqual([{ holder_type: 'canvas:' + id }]);
+  expect((await patch(1)).status).toBe(200);
+  expect(await storage.usage(f.ownerId)).toMatchObject({ usedBytes: 0, objectCount: 0 });
+});
+
 it('serializes scoped upload confirmation with archive and invalidates all outstanding leases at purge', async () => {
   const f = await canvasFixture(),
     store = new AssetStore(f.pool);

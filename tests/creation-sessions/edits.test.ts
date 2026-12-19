@@ -124,12 +124,20 @@ it('rejects a new edit from a stale tab as deleted only for the owner and matchi
 it('chains crop and flip with one-time upload claims, authenticates actual cards and re-signs recycled results after restore', async () => {
   const f = await creationFixture();
   const source = await historySource(f);
-  const resultAssetId = await f.reference();
+  const resultAssetId = await f.uploadResult();
   const body = edit(source, 'image.crop', { resultAssetId });
   const [a, b] = await Promise.all(
     [body, body].map((value) => f.call('/turns', value).then(accepted)),
   );
   expect(a).toEqual(b);
+  expect(
+    (
+      await f.pool.query(
+        "SELECT 1 FROM mio_asset_holders WHERE asset_id=$1 AND holder_type='upload_lease'",
+        [resultAssetId],
+      )
+    ).rowCount,
+  ).toBe(0);
   expect(a.turn).toMatchObject({
     taskKind: 'local',
     taskId: null,

@@ -241,9 +241,15 @@ export class VideoGenerationStore {
       const inputIds = command.inputSnapshot.map((input) => input.assetId);
       if (inputIds.length) {
         signal?.throwIfAborted();
-        await replaceAssetHolders(client, ownerId, [
-          { type: 'video_input', id: jobId, assetIds: inputIds },
-        ]);
+        await replaceAssetHolders(
+          client,
+          ownerId,
+          [{ type: 'video_input', id: jobId, assetIds: inputIds }],
+          undefined,
+          command.history?.context.contextType === 'canvas'
+            ? { source: `canvas_execution:${request.requestId}` }
+            : undefined,
+        );
       }
       return { jobId, created: true };
     }, signal);

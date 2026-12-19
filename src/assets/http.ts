@@ -61,7 +61,7 @@ export function createAssetHandler(
       const actor = await identity(headers);
       if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
       const value = method === 'POST' ? await readJsonBody(request) : {};
-      const expected = upload ? ['filename', 'contentType', 'size', 'canvasId'] : [];
+      const expected = upload ? ['filename', 'contentType', 'size', 'uploadLease', 'canvasId'] : [];
       if (Object.keys(value).some((key) => !expected.includes(key)))
         return fail(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
       let result: unknown;
@@ -70,6 +70,7 @@ export function createAssetHandler(
           typeof value.filename !== 'string' ||
           typeof value.contentType !== 'string' ||
           typeof value.size !== 'number' ||
+          (value.uploadLease !== undefined && value.uploadLease !== true) ||
           (value.canvasId !== undefined &&
             (typeof value.canvasId !== 'string' || !isUuidV4(value.canvasId)))
         )
@@ -79,7 +80,11 @@ export function createAssetHandler(
           value.filename,
           value.contentType,
           value.size,
-          ...(value.canvasId === undefined ? [] : [value.canvasId]),
+          ...(value.canvasId !== undefined
+            ? [value.canvasId]
+            : value.uploadLease
+              ? ['upload']
+              : []),
         );
       } else if (complete) result = await service.complete(actor, id!);
       else result = await service.get(actor, id!);

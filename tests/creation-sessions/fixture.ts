@@ -298,6 +298,28 @@ export async function creationFixture(
     audio,
     videos,
     reference,
+    async uploadResult() {
+      const id = randomUUID(),
+        claim = randomUUID();
+      const ticket = await assets.create(
+        id,
+        f.ownerId,
+        'crop.png',
+        'image/png',
+        png.length,
+        'upload',
+      );
+      const key = ticket.staging_key!;
+      const { etag } = await put(
+        key,
+        png,
+        'image/png',
+        createHash('sha256').update(png).digest('hex'),
+      );
+      await assets.claim(id, f.ownerId, etag, claim);
+      await assets.commit(id, f.ownerId, claim, key);
+      return id;
+    },
     transport,
     result,
     submitAudio,

@@ -9,6 +9,7 @@ import type { MediaJobRow } from '../compute/media/model.ts';
 import type { MediaType, HistoryState } from '../asset-library/contracts.ts';
 import {
   addAssetHolders,
+  ordinaryUploadSQL,
   handoffAssetBootstrap,
   lockAssetOwner,
 } from '../asset-library/references.ts';
@@ -641,7 +642,7 @@ export function creationStore(pool: Pool, hasMedia: boolean) {
             AND a.raw_key LIKE 'mio/raw/'||a.id||'/%'
             AND NOT EXISTS(SELECT 1 FROM mio_personal_uploads u WHERE u.owner_id=a.owner_id AND u.asset_id=a.id)
             AND EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=a.owner_id
-              AND h.asset_id=a.id AND h.holder_type='asset' AND h.holder_id=a.id::text)
+              AND h.asset_id=a.id AND ${ordinaryUploadSQL})
           ) AS direct FROM mio_assets a
           WHERE a.owner_id=$1 AND a.id=$2 AND a.state='ready' AND a.raw_key=$3
             AND a.size_bytes=$4 AND a.content_type='image/png' FOR UPDATE`,

@@ -88,7 +88,7 @@ async function admittedDerivativeJobId(
     if (canvas) throw new MediaError(HTTP_STATUS.CONFLICT, 'CANVAS_POSITION_REMOVED');
     throw new MediaError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
   }
-  if (canvas && intent.rowCount) return request.requestId;
+  if (intent.rowCount) return { jobId: canvas ? request.requestId : undefined };
 }
 
 export async function releaseDerivativeInput(client: PoolClient, owner: string, jobId: string) {
@@ -387,9 +387,13 @@ export class MediaStore {
         throw new MediaError(HTTP_STATUS.CONFLICT, 'MEDIA_RETRY_NOT_ALLOWED');
       await checkComputeCapacity(client, owner);
       // A new manual attempt must reacquire the original inputs before publishing its command.
-      await replaceAssetHolders(client, owner, [
-        { type: 'media:input', id, assetIds: job.inputs.map(({ assetId }) => assetId) },
-      ]);
+      await replaceAssetHolders(
+        client,
+        owner,
+        [{ type: 'media:input', id, assetIds: job.inputs.map(({ assetId }) => assetId) }],
+        undefined,
+        { source: 'frozen-media' },
+      );
       const next = await nextMediaAttempt(client, job);
       await client.query(
         'INSERT INTO mio_media_retries(owner_id,request_id,job_id,attempt_id) VALUES($1,$2,$3,$4)',
@@ -524,10 +528,11 @@ async function insertMedia(
   const id = createId();
   if (persist) await persist(client, id);
   await lockAssetOwner(client, owner);
-  const jobId =
+  const automatic =
     request.operation === 'video.derivatives' && !business && !persist
-      ? ((await admittedDerivativeJobId(client, owner, request)) ?? id)
-      : id;
+      ? await admittedDerivativeJobId(client, owner, request)
+      : undefined;
+  const jobId = automatic?.jobId ?? id;
   // Lock assets in stable order without changing the order of the input snapshot.
   const ids = inputs.map((input) => input.assetId).sort();
   const assets = (
@@ -564,7 +569,20 @@ async function insertMedia(
       ],
     )
   ).rows[0]!;
-  await replaceAssetHolders(client, owner, [{ type: 'media:input', id: job.id, assetIds: ids }]);
+  await replaceAssetHolders(
+    client,
+    owner,
+    [{ type: 'media:input', id: job.id, assetIds: ids }],
+    undefined,
+    {
+      ownerLocked: true,
+      source: automatic
+        ? 'frozen-media'
+        : business?.context?.contextType === 'canvas'
+          ? `canvas_execution:${request.requestId}`
+          : undefined,
+    },
+  );
   await enqueueMedia(client, job);
   return job;
 }

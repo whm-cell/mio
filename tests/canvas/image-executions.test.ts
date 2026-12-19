@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto';
+import { AssetStore } from '../../src/assets/store.ts';
+import { createHash, randomUUID } from 'node:crypto';
 import sharp from 'sharp';
 import { expect, it, vi } from 'vitest';
 import { startCanvasExecutions } from '../../src/canvas/execution-worker.ts';
@@ -823,7 +824,7 @@ async function canvasMask() {
     .toBuffer();
 }
 
-it('repaints only the selected pixels of a single canvas image', async () => {
+it.each([false, true])('repaints selected pixels (leased mask %s)', async (leased) => {
   const f = await generationFixture();
   let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
   try {
@@ -846,11 +847,36 @@ it('repaints only the selected pixels of a single canvas image', async () => {
     const { firstCanvasId } = await api.project();
     const path = 'canvases/' + firstCanvasId;
     const source = await f.addImageSource();
-    const mask = await f.addImageSource(await canvasMask());
     const displayed = await f.addImageSource();
     await f.pool.query("UPDATE mio_assets SET staging_key='mio/staging/'||id WHERE owner_id=$1", [
       f.actor.userId,
     ]);
+    const bytes = await canvasMask();
+    const mask = leased ? { assetId: randomUUID() } : await f.addImageSource(bytes);
+    if (leased) {
+      const store = new AssetStore(f.pool);
+      const ticket = await store.create(
+        mask.assetId,
+        f.actor.userId,
+        'mask.png',
+        'image/png',
+        bytes.length,
+        firstCanvasId,
+      );
+      const key = ticket.staging_key!;
+      f.stored.set(key, {
+        bytes,
+        etag: 'mask',
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+      });
+      const claim = randomUUID();
+      await store.claim(mask.assetId, f.actor.userId, 'mask', claim);
+      expect((await store.commit(mask.assetId, f.actor.userId, claim, key))?.state).toBe('ready');
+    } else {
+      await f.pool.query("UPDATE mio_assets SET staging_key='mio/staging/'||id WHERE id=$1", [
+        mask.assetId,
+      ]);
+    }
     const updated = await api.request(path, 'PATCH', {
       requestId: randomUUID(),
       baseRevision: 0,
@@ -860,7 +886,9 @@ it('repaints only the selected pixels of a single canvas image', async () => {
       ]),
     });
     expect(updated.status, await updated.clone().text()).toBe(200);
-    const red = await sharp({ create: { width: 3, height: 2, channels: 4, background: '#ff0000' } })
+    const red = await sharp({
+      create: { width: 3, height: 2, channels: 4, background: '#ff0000' },
+    })
       .png()
       .toBuffer();
     f.transport.mockResolvedValueOnce(
@@ -912,7 +940,11 @@ it('repaints only the selected pixels of a single canvas image', async () => {
       operation: 'image.edit',
       inputAssetIds: [source.assetId, mask.assetId],
       selectedSlots: [],
-      parameters: { operation: 'edit', imageAssetIds: [source.assetId], maskAssetId: mask.assetId },
+      parameters: {
+        operation: 'edit',
+        imageAssetIds: [source.assetId],
+        maskAssetId: mask.assetId,
+      },
     });
     await expect
       .poll(async () => (await api!.request(path + '/executions/' + editId)).json(), {

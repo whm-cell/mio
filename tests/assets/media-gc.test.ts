@@ -760,7 +760,7 @@ test('GC protects a new canvas upload exactly until adoption or expiry, independ
   const f = await gcFixture();
   const store = new AssetStore(f.pool);
   const canvas = await f.canvas();
-  for (const target of [canvas.id, undefined]) {
+  for (const target of [canvas.id, 'upload', undefined]) {
     const id = randomUUID(),
       lease = randomUUID();
     const ticket = await store.create(id, f.ownerId, 'native.png', 'image/png', 422, target);

@@ -341,8 +341,8 @@ export async function dramaFixture(
       other = await register();
     // The fixture has no Worker. Settle both automatic jobs through the actual result consumer
     // so they don't occupy the owner's quota throughout unrelated waveform/export tests.
-    async function settleAutoDerivatives(assetId: string) {
-      const commands = await vi.waitFor(
+    function automaticCommands(assetId: string) {
+      return vi.waitFor(
         () => {
           const matches = mediaCommands.filter(
             (command) =>
@@ -360,7 +360,9 @@ export async function dramaFixture(
         },
         { timeout: 5000 },
       );
-      for (const command of commands)
+    }
+    async function settleAutoDerivatives(assetId: string) {
+      for (const command of await automaticCommands(assetId))
         await receiveMedia!({
           version: command.version,
           type: 'media.result',
@@ -379,10 +381,11 @@ export async function dramaFixture(
       bytes: Buffer,
       actor = owner,
       complete = true,
+      uploadLease = false,
     ) {
       const signed = await api(
         '/api/v1/assets/uploads',
-        { filename, contentType, size: bytes.length },
+        { filename, contentType, size: bytes.length, ...(uploadLease && { uploadLease }) },
         actor.cookie,
       );
       expect(signed.status, await signed.clone().text()).toBe(201);
@@ -474,6 +477,7 @@ export async function dramaFixture(
       archiveTransport,
       stored,
       mediaCommands,
+      automaticCommands,
       settleAutoDerivatives,
       async receiveMedia(event: MediaResult) {
         if (!receiveMedia) throw new Error('media result consumer not connected');

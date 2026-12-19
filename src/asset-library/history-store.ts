@@ -488,6 +488,8 @@ async function restoreBatches(
             },
           ],
     ),
+    undefined,
+    { source: 'recycle_batch' },
   );
   const folderBatches = new Map(
     rows.filter((row) => row.member_kind === 'folder').map((row) => [row.member_id, row.batch_id]),

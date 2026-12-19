@@ -1,10 +1,25 @@
+import { AssetError } from '../assets/contracts.ts';
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { MediaType } from '../asset-library/contracts.ts';
-import { businessHolderType } from '../asset-library/references.ts';
+import { businessHolderType, ordinaryUploadSQL } from '../asset-library/references.ts';
 import { readGrantedAssets } from './granted-assets.ts';
 import { CanvasError, invalidBody, requireProcessableCanvasMedia } from './contracts.ts';
 import type { MediaSelection } from './contracts.ts';
+
+export async function checkUploadCanvas(client: PoolClient, owner: string, canvasId: string) {
+  const {
+    rows: [canvas],
+  } = await client.query<{ project_archived: boolean; archived: boolean }>(
+    `SELECT p.archived_at IS NOT NULL AS project_archived,c.archived_at IS NOT NULL AS archived
+      FROM mio_canvases c JOIN mio_canvas_projects p ON p.owner_id=c.owner_id AND p.id=c.project_id
+      WHERE c.owner_id=$1 AND c.id=$2 FOR UPDATE OF p,c`,
+    [owner, canvasId],
+  );
+  if (!canvas) throw new AssetError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+  if (canvas.project_archived || canvas.archived)
+    throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_INPUT_INVALID');
+}
 
 interface SelectableAsset {
   readonly id: string;
@@ -67,8 +82,8 @@ export async function authorizeCanvasMedia(
             AND NOT EXISTS(SELECT 1 FROM mio_personal_uploads u WHERE u.owner_id=a.owner_id AND u.asset_id=a.id)
             AS direct_upload,
           EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=a.owner_id AND h.asset_id=a.id
-            AND ((h.holder_type='asset' AND h.holder_id=a.id::text)
-              OR (h.holder_type='canvas_upload' AND h.holder_id=$4 AND a.expires_at>statement_timestamp()))) AS bootstrap
+            AND (${ordinaryUploadSQL}
+              OR (h.holder_type='upload_lease' AND h.holder_id=$4 AND a.expires_at>statement_timestamp()))) AS bootstrap
         FROM mio_assets a WHERE a.owner_id=$1 AND a.id=ANY($2::uuid[])
           AND a.state='ready' AND a.raw_key IS NOT NULL AND lower(a.content_type)~'^(image|video|audio)/'
       )

@@ -112,3 +112,17 @@ it('only accepts a UUID v4 canvas target on the upload ticket', async () => {
   expect((await upload(id)).status).toBe(201);
   expect(create).toHaveBeenCalledExactlyOnceWith(actor, 'x', 'image/png', 422, id);
 });
+
+it('accepts explicit leased uploads without any canvas and never accepts client TTL or type', async () => {
+  const { url, create } = await listen(async () => actor);
+  const request = (uploadLease: unknown) =>
+    fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ filename: 'x', contentType: 'image/png', size: 422, uploadLease }),
+    });
+  for (const invalid of [null, false, 'upload', 123, { expiresAt: 42 }])
+    expect((await request(invalid)).status).toBe(400);
+  expect((await request(true)).status).toBe(201);
+  expect(create).toHaveBeenCalledExactlyOnceWith(actor, 'x', 'image/png', 422, 'upload');
+});

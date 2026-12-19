@@ -438,6 +438,38 @@ it('accepts native results after draft deletion, and keeps only history after ep
   ).toEqual([]);
 });
 
+it('rebinds an unexpired upload to the draft while only automatic video inputs remain', async () => {
+  const { project, episode } = await scene();
+  const clip = 'leased composition clip';
+  const { assetId, uploadUrl } = await json<{ assetId: string; uploadUrl: string }>(
+    await call('/assets/uploads', {
+      filename: 'clip.mp4',
+      contentType: 'video/mp4',
+      size: Buffer.byteLength(clip),
+      uploadLease: true,
+    }),
+    201,
+  );
+  object(new URL(uploadUrl).pathname.slice(1), clip);
+  await json(await call('/assets/' + assetId + '/complete', {}));
+  const holders = async () =>
+    (
+      await f.pool.query<{ holder_type: string }>(
+        'SELECT holder_type FROM mio_asset_holders WHERE owner_id=$1 AND asset_id=$2 ORDER BY holder_type',
+        [f.owner.userId, assetId],
+      )
+    ).rows.map((row) => row.holder_type);
+  await f.automaticCommands(assetId);
+  expect(await holders()).toEqual(['media:input', 'media:input', 'upload_lease']);
+  const library = { libraryAssetIds: [assetId] };
+  const draft = await save(await newComposition(episode), library);
+  const cleared = await save(draft, { libraryAssetIds: [] });
+  expect(await holders()).toEqual(['media:input', 'media:input']);
+  expect((await save(cleared, library)).libraryAssetIds).toEqual([assetId]);
+  await f.settleAutoDerivatives(assetId);
+  expect(await holders()).toEqual(['drama_project:' + project.id]);
+});
+
 it('returns waveform peaks and duration from the same private data-only job for currently held media', async () => {
   const { project, episode } = await scene();
   const video = await f.uploadOriginal(

@@ -1,3 +1,4 @@
+import { checkUploadCanvas } from '../canvas/media-bindings.ts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
@@ -71,20 +72,6 @@ interface DerivativeProfile {
   errorCode: string | null;
   outputs: { assetId: string; name: string; role: string }[];
 }
-async function checkUploadCanvas(client: PoolClient, owner: string, canvasId: string) {
-  const {
-    rows: [canvas],
-  } = await client.query<{ project_archived: boolean; archived: boolean }>(
-    `SELECT p.archived_at IS NOT NULL AS project_archived,c.archived_at IS NOT NULL AS archived
-      FROM mio_canvases c JOIN mio_canvas_projects p ON p.owner_id=c.owner_id AND p.id=c.project_id
-      WHERE c.owner_id=$1 AND c.id=$2 FOR UPDATE OF p,c`,
-    [owner, canvasId],
-  );
-  if (!canvas) throw new AssetError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
-  if (canvas.project_archived || canvas.archived)
-    throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_INPUT_INVALID');
-}
-
 // Never select or delete a ready/GC-owned direct-to-raw object whose staging_key equals raw_key.
 const cleanableStaging = `((state<>'ready' AND raw_key IS NULL) OR (raw_key IS NOT NULL AND staging_key<>raw_key AND staging_key LIKE 'mio/staging/%'))`;
 
@@ -137,7 +124,7 @@ export class AssetStore {
     filename: string,
     contentType: string,
     size: number,
-    canvasId?: string,
+    uploadLease?: string,
   ) {
     const insert = async (db: Pool | PoolClient) =>
       (
@@ -147,15 +134,15 @@ export class AssetStore {
           [id, owner, filename, contentType, size, `mio/raw/${id}/${createId()}`],
         )
       ).rows[0]!;
-    if (!canvasId) return insert(this.pool);
+    if (!uploadLease) return insert(this.pool);
     return transaction(this.pool, async (client) => {
       await lockAssetOwner(client, owner);
-      await checkUploadCanvas(client, owner, canvasId);
+      if (uploadLease !== 'upload') await checkUploadCanvas(client, owner, uploadLease);
       const row = await insert(client);
       await client.query(
         `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
-        VALUES($1,$2,'canvas_upload',$3)`,
-        [owner, id, canvasId.toLowerCase()],
+        VALUES($1,$2,'upload_lease',$3)`,
+        [owner, id, uploadLease.toLowerCase()],
       );
       return row;
     });
@@ -301,7 +288,9 @@ export class AssetStore {
             ...(event.bootstrapAssetIds ?? []).map((id) => ({ type: 'asset', id, assetIds: [] })),
           ],
           undefined,
-          ownerLock,
+          event.holders.some((h) => h.holderType === 'provider_voice')
+            ? { ...ownerLock, source: 'provider_voice' }
+            : ownerLock,
         );
         if (event.history) {
           await registerAssetHistory(client, event.history, ownerLock);
@@ -397,10 +386,11 @@ export class AssetStore {
       const {
         rows: [upload],
       } = await client.query<{ holder_id: string }>(
-        "SELECT holder_id FROM mio_asset_holders WHERE owner_id=$1 AND asset_id=$2 AND holder_type='canvas_upload'",
+        "SELECT holder_id FROM mio_asset_holders WHERE owner_id=$1 AND asset_id=$2 AND holder_type='upload_lease'",
         [owner, id],
       );
-      if (upload) await checkUploadCanvas(client, owner, upload.holder_id);
+      if (upload && upload.holder_id !== 'upload')
+        await checkUploadCanvas(client, owner, upload.holder_id);
       const ready = (
         await client.query<AssetRow>(
           `UPDATE mio_assets SET state='ready', raw_key=$4,

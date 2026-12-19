@@ -308,9 +308,15 @@ export class GenerationStore {
         ...(command.input.mask ? [command.input.mask] : []),
       ].map((input) => input.assetId);
       if (inputIds.length) {
-        await replaceAssetHolders(client, owner, [
-          { type: 'image_input', id: command.jobId, assetIds: inputIds },
-        ]);
+        await replaceAssetHolders(
+          client,
+          owner,
+          [{ type: 'image_input', id: command.jobId, assetIds: inputIds }],
+          undefined,
+          command.history?.context.contextType === 'canvas'
+            ? { source: `canvas_execution:${requestId}` }
+            : undefined,
+        );
       }
       return { id: command.jobId, created: true };
     });

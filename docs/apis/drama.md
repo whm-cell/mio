@@ -87,6 +87,18 @@
 
 副作用：固定封存、不物理删除，不释放任何有效持有；停止新的项目/分集写入与复制执行。归档封面和导入原件仍经既有 [`POST /api/v1/assets/resolve`](assets.md#post-apiv1assetsresolve) 传 `dramaProjectId` 重签/单文件下载，不新增 U4 接口。
 
+## POST /api/v1/drama-projects/{id}/purge
+
+身份：项目所有者，合法 Origin，另行明确确认。支持活动及已归档项目。
+
+输入：仅 `{requestId,baseRevision}`，使用本人所见版本。
+
+成功：200 `{id,purged:true}`。同一账号、项目、动作和请求号先重放原成功回执。
+
+错误：非本人或项目不存在返回 404 PROJECT_NOT_FOUND。异参重放 409 REQUEST_CONFLICT，版本过期 409 REVISION_CONFLICT，在途、可恢复任务或复制未结算 409 PROJECT_BUSY。
+
+副作用：不可恢复，不入回收站。事务先解除项目内所有版本和位置的持有，再移除业务数据。已生成历史及来源快照保留并标记来源已删，已回收历史仍可在期限内恢复。其他项目、副本及独立成片不受影响。最后一处持有解除后才退额。
+
 ## POST /api/v1/drama-projects/{id}/copies
 
 身份：active 项目所有者。

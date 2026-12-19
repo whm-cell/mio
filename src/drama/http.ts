@@ -1577,6 +1577,7 @@ type Kind =
   | 'jianying-export'
   | 'projects'
   | 'project'
+  | 'project-purge'
   | 'copies'
   | 'overview'
   | 'overview-media'
@@ -1841,11 +1842,12 @@ function route(path: string): Route | undefined {
     return { kind: 'projects', id: '', methods: ['GET', 'POST'] };
   if (path === '/api/v1/visual-styles') return { kind: 'styles', id: '', methods: ['GET', 'POST'] };
   const match = path.match(
-    /^\/api\/v1\/(drama-projects|drama-episodes|drama-operations|visual-styles)\/([^/]+)(?:\/(copies|overview|episodes|script))?$/,
+    /^\/api\/v1\/(drama-projects|drama-episodes|drama-operations|visual-styles)\/([^/]+)(?:\/(copies|overview|episodes|script|purge))?$/,
   );
   if (!match?.[2] || !isUuidV4(match[2])) return;
   const id = match[2];
   if (match[1] === 'drama-projects') {
+    if (match[3] === 'purge') return { kind: 'project-purge', id, methods: ['POST'] };
     if (match[3] === 'copies') return { kind: 'copies', id, methods: ['POST'] };
     if (match[3] === 'overview') return { kind: 'overview', id, methods: ['GET'] };
     if (match[3] === 'episodes') return { kind: 'episodes', id, methods: ['GET', 'POST'] };
@@ -2125,6 +2127,11 @@ async function dispatch(
       if (method === 'PATCH')
         return service.run((store) => store.projects.patch(ownerId, id, patchProject(body)));
       return service.run((store) => store.projects.archive(ownerId, id, deleteInput(body)));
+    case 'project-purge': {
+      keys(body, ['requestId', 'baseRevision']);
+      const input = revisionInput(body);
+      return service.run((store) => store.projects.purge(ownerId, id, input));
+    }
     case 'copies':
       return service.createCopy(ownerId, id, copyInput(body));
     case 'overview-media':
@@ -2244,7 +2251,9 @@ export function createDramaHandler(
             ? ['succeeded', 'failed', 'cancelled'].includes((result as { state: string }).state)
               ? HTTP_STATUS.OK
               : HTTP_STATUS.ACCEPTED
-            : selected.kind === 'start-edit' || selected.kind === 'shot-candidates-batch'
+            : selected.kind === 'project-purge' ||
+                selected.kind === 'start-edit' ||
+                selected.kind === 'shot-candidates-batch'
               ? HTTP_STATUS.OK
               : method === 'POST'
                 ? HTTP_STATUS.CREATED

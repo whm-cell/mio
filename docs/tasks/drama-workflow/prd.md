@@ -79,7 +79,7 @@ erDiagram
    - **全量显式引用集合（共 9 处，缺一不可）**：① 项目封面 `coverAssetId`；② 剧本与分镜导入源文件 `SCRIPT_SOURCE.assetId`；③ 主体候选与参考图 `assetId`；④ 全部可恢复 `STORYBOARD_SET` 版本下的镜头候选 `assetId`；⑤ **镜头 `creationForm` 草稿槽保存的首尾帧/参考媒体 `assetId`**；⑥ 镜头配音片段 `SHOT_AUDIO_CLIP.assetId`；⑦ 剪辑草稿 `timeline` **及工程素材箱 `libraryAssetIds`**；⑧ 历次成功渲染成片 `COMPOSITION_RENDER.assetId`；⑨ 剪映导出包 `DRAMA_EXPORT.assetId`。业务写事务提交时同步增释对应业务引用；项目 `DELETE` 固定只做封存归档，继续持有全部有效引用。
    - **项目直传与选材隔离**：选用「生成历史」/「我的资产」或项目内直传均不新增生成历史；项目直传默认只留本项目（不自动入我的资产、删除不入资产回收站、沿用通用资产上限）。
    - **生成与二次编辑入历史**：主体/镜头生图、分镜生视频、镜头配音合成、抽帧、图片二次编辑保存、视频裁剪保存及成片渲染成功落盘后，单点调用 U1 历史登记接口：AI 生成传入用户可见 `displayPrompt`（配音附 `transcript`），抽帧与二次编辑固定传 `displayPrompt = null`；服务端拼装的私有入模词 `providerPrompt`、剧本/结构化纯文本及剪映 `.zip` 绝不进入生成历史。
-   - **四类删除隔离与读取重签**。删除生成历史走 U1 回收站，继续保护漫剧定稿、候选与草稿所持有的资产。移除选用媒体只解绑业务引用，删除项目直传解绑且不入回收站，删除主体或镜头对象同时将相应历史标为 `sourceDeleted = true`。重开作品、预览和已保存媒体、导入原件、剪映 ZIP 的单文件下载统一通过 `POST /api/v1/assets/resolve` 传入 `{dramaProjectId,assetIds:[assetId]}`，下载使用返回的短期 `downloadUrl`。归档项目可为继续持有的资产重签。[资产解析](../../apis/assets.md#post-apiv1assetsresolve)
+   - **四类删除隔离与读取重签**。删除生成历史走 U1 回收站，继续保护漫剧定稿、候选与草稿所持有的资产。移除选用媒体只解绑业务引用，删除项目直传解绑且不入回收站，删除主体或镜头对象同时将相应历史标为 `sourceDeleted = true`。重开作品、预览和已保存媒体、导入原件、剪映 ZIP 的单文件下载统一通过 `POST /api/v1/assets/resolve` 传入 `{dramaProjectId,assetIds:[assetId]}`，下载使用返回的短期 `downloadUrl`。归档项目可为继续持有的资产重签。本人可单独确认永久删除活动或归档项目，不可恢复，不进入回收站。解除项目全部版本、快照与导出引用，保留独立历史（含回收中的历史）、副本及其读取权。[资产解析](../../apis/assets.md#post-apiv1assetsresolve)
 
 ## 结构化任务与剧本对话
 
@@ -107,6 +107,7 @@ erDiagram
 | 接口                                                                                      | 输入、返回与副作用                                                                                                                                 |
 | ----------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 新增 `POST /drama-projects`、`GET /drama-projects`                                        | 创建传 `requestId` 与项目属性（含可选 `coverAssetId`、`narratorVoiceRef`、风格与模式），同事务建项目与空剧本工作区；列表按本人、搜索词与游标返回   |
+| 新增 `POST /drama-projects/{id}/purge`                                                    | `{requestId,baseRevision}` 确认永久删除，成功可重放。版本冲突、仍可能回写的任务或复制未结算返回 409。                                              |
 | 新增 `GET/PATCH/DELETE /drama-projects/{id}`                                              | `PATCH` 带 `baseRevision`（修改 `narratorVoiceRef` 仅更新字段，不触发后台配音任务）；`DELETE` 固定封存归档（停止新执行，继续持有全部有效媒体引用） |
 | 新增 `POST /drama-projects/{id}/copies`、`GET /drama-operations/{operationId}`            | 异步复制项目结构与当前定稿/选用结果，媒体按 `assetId` 建立新项目独立业务引用，排除在途任务                                                         |
 | 新增 `GET /drama-projects/{id}/overview`                                                  | 只读返回分集/剧本进度、主体定稿统计，以及主体定稿、当前分镜图/视频定稿（未选为空）、当前配音及位置、按完成时间倒序的成功渲染版本引用               |

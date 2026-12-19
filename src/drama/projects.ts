@@ -11,7 +11,17 @@ import type { DramaDatabase } from './database.ts';
 import { checkRevision, projectColumns } from './database.ts';
 import type { EpisodeRow } from './contracts.ts';
 import type { ShotAudioClipRow, ShotCandidate } from './storyboard-contracts.ts';
-import { positionId, syncDramaReferences } from './references.ts';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { DramaError } from './contracts.ts';
+import type { RevisionInput } from './script-contracts.ts';
+import { SCRIPT_EPISODES_INCOMPLETE } from './script-contracts.ts';
+import { scriptProgressView } from './script-progress.ts';
+import type { ScriptEpisodeProgress } from './script-contracts.ts';
+import { markDramaProjectDeleted } from '../asset-library/history.ts';
+import { hasImageObservation } from './image-observation.ts';
+import { canRecoverResult } from '../generations/video/store.ts';
+import { imageRecoverableSQL } from '../generations/image/store.ts';
+import { positionId, releaseDramaReferences, syncDramaReferences } from './references.ts';
 import type { SubjectKind } from './subject-contracts.ts';
 
 // PostgreSQL's default btrim only removes spaces; overview uses JavaScript trim semantics.
@@ -24,6 +34,77 @@ const currentProject = `v.owner_id=$1 AND e.project_id=$2 AND v.project_id=$2 AN
 const successfulFilms = `FROM mio_drama_composition_renders r JOIN mio_drama_episodes e
   ON e.id=r.episode_id AND e.owner_id=r.owner_id AND e.project_id=r.project_id
   WHERE r.owner_id=$1 AND r.project_id=$2 AND r.state='succeeded'`;
+
+async function projectBusy(client: PoolClient, ownerId: string, projectId: string) {
+  const args = [ownerId, projectId];
+  const busy = await client.query(
+    `SELECT 1 FROM mio_drama_operations WHERE owner_id=$1 AND source_project_id=$2 AND state='pending'
+     UNION ALL SELECT 1 FROM mio_drama_composition_renders WHERE owner_id=$1 AND project_id=$2 AND state IN ('pending','running','unknown')
+     UNION ALL SELECT 1 FROM mio_drama_exports WHERE owner_id=$1 AND project_id=$2 AND state IN ('pending','running','unknown')
+     UNION ALL SELECT 1 FROM mio_drama_tasks WHERE owner_id=$1 AND project_id=$2 AND (
+       state IN ('pending','running') OR
+       (state='unknown' AND action IN ('shot_frame','shot_video_trim')))
+     LIMIT 1`,
+    args,
+  );
+  if (busy.rowCount) return true;
+  const scripts = await client.query<{ progress: ScriptEpisodeProgress }>(
+    `SELECT jsonb_build_object('states',script_progress->'states','recoveryUsed',script_progress->'recoveryUsed') AS progress
+     FROM mio_drama_tasks WHERE owner_id=$1 AND project_id=$2 AND state='failed' AND error_code=$3
+       AND action IN ('script_confirm','script_resplit') AND script_progress IS NOT NULL
+       AND EXISTS (SELECT 1 FROM mio_drama_script_workspaces w JOIN mio_drama_projects p ON p.id=w.project_id
+           WHERE w.owner_id=$1 AND w.project_id=$2 AND w.revision=mio_drama_tasks.base_revision
+             AND w.stage<>'published' AND p.status='active')`,
+    [...args, SCRIPT_EPISODES_INCOMPLETE],
+  );
+  if (
+    scripts.rows.some(
+      ({ progress }) =>
+        scriptProgressView({ state: 'failed', errorCode: SCRIPT_EPISODES_INCOMPLETE }, progress)
+          .canRecover,
+    )
+  )
+    return true;
+  const installed = await client.query<{ images: boolean }>(
+    "SELECT to_regclass('mio_image_jobs') IS NOT NULL AS images",
+  );
+  if (!installed.rows[0]!.images) return false;
+  const images = await client.query(
+    `SELECT 1 FROM mio_drama_tasks t WHERE t.owner_id=$1 AND t.project_id=$2
+      AND t.action IN ('subject_image','subject_edit','shot_image','shot_image_edit')
+      AND t.state IN ('unknown','failed','conflicted') AND jsonb_typeof(t.output)='array'
+      AND (${hasImageObservation('t')} OR EXISTS(
+        SELECT 1 FROM jsonb_array_elements(t.output) item JOIN mio_image_jobs j ON j.owner_id=t.owner_id AND j.id=(item->>'jobId')::uuid
+        LEFT JOIN mio_image_executions e ON e.job_id=j.id
+        WHERE ${imageRecoverableSQL} OR j.state IN ('accepted','submitted','processing','materializing')))
+      LIMIT 1`,
+    args,
+  );
+  if (images.rowCount) return true;
+  // Match the runner by frozen target ordinal. A terminal unknown native receipt may have no recovery left.
+  const videos = await client.query<
+    Parameters<typeof canRecoverResult>[0] & { registered: number[]; waiting: boolean }
+  >(
+    `SELECT j.state,e.phase,e.checkpoint,
+       ARRAY(SELECT output_index FROM mio_video_outputs o WHERE o.job_id=j.id AND o.phase='registered') registered,
+       (j.state IN ('accepted','submitted','processing','materializing')
+         OR item->>'errorCode'='SHOT_VIDEO_EDIT_MEDIA_UNKNOWN' OR item->>'jobId' IS NULL
+         OR (item->>'status'='unknown' AND j.state NOT IN ('unknown','materialization_failed'))
+         OR (j.state='unknown' AND j.error_code='VIDEO_SUBMISSION_UNKNOWN' AND e.checkpoint IS NULL
+             AND e.phase='done' AND e.query_attempt<e.async_max_queries AND e.async_deadline>statement_timestamp())
+         OR (item ? 'recovery' AND (j.state<>item#>>'{recovery,nativeState}' OR EXISTS(
+           SELECT 1 FROM mio_video_outputs o WHERE o.job_id=j.id AND o.phase='registered'
+           AND NOT (item#>'{recovery,observedIndexes}' @> jsonb_build_array(o.output_index)))))) waiting
+      FROM mio_drama_tasks t CROSS JOIN LATERAL jsonb_array_elements(t.input->'targets') WITH ORDINALITY v(target,pos)
+      JOIN mio_video_jobs j ON j.owner_id=t.owner_id AND j.request_id=(target#>>'{request,requestId}')::uuid
+      JOIN mio_video_executions e ON e.job_id=j.id
+      CROSS JOIN LATERAL (SELECT t.output->(pos::integer-1) item) r
+      WHERE t.owner_id=$1 AND t.project_id=$2 AND t.action='shot_video' AND t.state IN ('unknown','failed','conflicted')
+        AND (item->>'status'='unknown' OR item ? 'recovery')`,
+    args,
+  );
+  return videos.rows.some((row) => row.waiting || canRecoverResult(row, row.registered));
+}
 
 export class ProjectStore {
   private readonly db: DramaDatabase;
@@ -157,6 +238,29 @@ export class ProjectStore {
         )
       ).rows[0]!;
     });
+  }
+
+  purge(ownerId: string, id: string, input: RevisionInput) {
+    return this.db.write(ownerId, (client) =>
+      this.db.replay(client, ownerId, 'project-purge:' + id, input.requestId, input, async () => {
+        const project = await this.db.project(client, ownerId, id);
+        checkRevision(project.revision, input.baseRevision);
+        if (await projectBusy(client, ownerId, id))
+          throw new DramaError(HTTP_STATUS.CONFLICT, 'PROJECT_BUSY');
+        await releaseDramaReferences(client, ownerId, id);
+        await markDramaProjectDeleted(client, ownerId, id);
+        // Storyboard sets reference source files without a cascade. The other children cascade from the project.
+        await client.query(
+          'DELETE FROM mio_drama_storyboard_sets WHERE owner_id=$1 AND project_id=$2',
+          [ownerId, id],
+        );
+        await client.query('DELETE FROM mio_drama_projects WHERE owner_id=$1 AND id=$2', [
+          ownerId,
+          id,
+        ]);
+        return { id, purged: true };
+      }),
+    );
   }
 
   overviewMedia(ownerId: string, projectId: string, input: OverviewMediaQuery) {

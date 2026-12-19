@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { dramaFixture } from './fixture.ts';
+import { generationSchemaSQL } from '../../src/generations/schema.ts';
+import { registerAssetHistory } from '../../src/asset-library/history.ts';
 import { syncDramaReferences } from '../../src/drama/references.ts';
 import { transaction } from '../../src/generations/transaction.ts';
 import { checkDramaSchema } from '../../src/drama/schema.ts';
@@ -954,4 +956,272 @@ it('orders successful films by exact completion time and render ID and reads the
     items: [{ id: second }],
     nextCursor: null,
   });
+});
+
+it('purges the locked revision, retains an independent project copy, replays and rejects late edits', async () => {
+  const asset = await f.asset();
+  const p = await project({ coverAssetId: asset });
+  const root = '/api/v1/drama-projects/' + p.id;
+  const op = await json<OperationRow>(
+    await call(root + '/copies', { requestId: randomUUID(), baseRevision: 1 }),
+    202,
+  );
+  await expect
+    .poll(
+      async () => (await json<OperationRow>(await call('/api/v1/drama-operations/' + op.id))).state,
+    )
+    .toBe('succeeded');
+  const archive = await json<ProjectRow>(await call(root, { baseRevision: 1 }, 'DELETE'));
+  const request = { requestId: randomUUID(), baseRevision: archive.revision };
+  const usage = async () =>
+    Number(
+      (
+        await f.pool.query('SELECT used_bytes FROM mio_storage_usage WHERE owner_id=$1', [
+          f.owner.userId,
+        ])
+      ).rows[0].used_bytes,
+    );
+  const held = await usage();
+  await error(
+    await call(root + '/purge', request, 'POST', f.other.cookie),
+    404,
+    'PROJECT_NOT_FOUND',
+  );
+  await error(
+    await call(root + '/purge', { ...request, baseRevision: 1 }),
+    409,
+    'REVISION_CONFLICT',
+  );
+  await error(await call(root + '/purge', { ...request, confirmed: true }), 400, 'BODY_INVALID');
+  const receipt = { id: p.id, purged: true };
+  for (const response of await Promise.all([1, 2].map(() => call(root + '/purge', request))))
+    expect(await json(response)).toEqual(receipt);
+  await error(
+    await call(root + '/purge', { ...request, baseRevision: 1 }),
+    409,
+    'REQUEST_CONFLICT',
+  );
+  await error(
+    await call(root + '/purge', { ...request, requestId: randomUUID() }),
+    404,
+    'PROJECT_NOT_FOUND',
+  );
+  await error(
+    await call(root, { name: 'late', baseRevision: 2 }, 'PATCH'),
+    404,
+    'PROJECT_NOT_FOUND',
+  );
+  expect(await usage()).toBe(held);
+  const resolve = async (dramaProjectId: string) =>
+    json(await call('/api/v1/assets/resolve', { dramaProjectId, assetIds: [asset] }));
+  expect(await resolve(p.id)).toMatchObject({ assets: [{ available: false }] });
+  expect(await resolve(op.projectId)).toMatchObject({ assets: [{ available: true }] });
+  expect(
+    await json(
+      await call('/api/v1/drama-projects/' + op.projectId + '/purge', {
+        requestId: randomUUID(),
+        baseRevision: 1,
+      }),
+    ),
+  ).toEqual({ id: op.projectId, purged: true });
+  expect(await usage()).toBe(held - 42);
+  expect(await json(await call(root + '/purge', request))).toEqual(receipt);
+  expect(await usage()).toBe(held - 42);
+});
+
+it('guards recoverable episode drafts, releases all project positions and restores only matching source snapshots', async () => {
+  const assetId = await f.asset();
+  const p = await project({ coverAssetId: assetId });
+  const e = await episode(p.id);
+  const root = '/api/v1/drama-projects/' + p.id;
+  const key = { requestId: randomUUID(), baseRevision: p.revision };
+  const kinds = [
+    'source',
+    'subject',
+    'shot-candidate',
+    'creation-form',
+    'shot-audio',
+    'composition',
+    'render',
+    'export',
+  ] as const;
+  await transaction(f.pool, (client) =>
+    syncDramaReferences(
+      client,
+      f.owner.userId,
+      p.id,
+      kinds.map((kind) => ({
+        position: { kind, id: randomUUID(), episodeId: e.id },
+        assetIds: [assetId],
+      })),
+    ),
+  );
+  const register = (contextType: string) =>
+    transaction(f.pool, (client) =>
+      registerAssetHistory(client, {
+        ownerId: f.owner.userId,
+        producerKind: 'image',
+        businessTaskId: randomUUID(),
+        outputIndex: 0,
+        assetId,
+        mediaType: 'image',
+        completedAt: new Date().toISOString(),
+        outputKind: 'generation',
+        displayPrompt: '图',
+        transcript: null,
+        sourceLabel: '图',
+        sourceSnapshot: { name: '快照' },
+        width: 100,
+        height: 200,
+        durationSeconds: null,
+        context: { projectId: p.id, contextType, contextId: randomUUID() },
+      }),
+    );
+  const source = await register('drama_shot'),
+    other = await register('canvas'),
+    active = await register('drama_subject');
+  const deleted = await json<{ items: { recycleBatchId: string }[] }>(
+    await call('/api/v1/asset-history/deletions', {
+      requestId: randomUUID(),
+      historyIds: [source.historyId],
+    }),
+  );
+  await f.pool.query(
+    `INSERT INTO mio_drama_tasks(owner_id,project_id,request_id,base_revision,action,state,model_ref,
+    template_version,snapshot,credential_snapshot,input,error_code,script_progress)
+    VALUES($1,$2,$3,1,'script_confirm','failed','test','1','{}','{}','{}','SCRIPT_DAG_EPISODES_INCOMPLETE',
+      '{"states":{"1":"failed"},"recoveryUsed":false}')`,
+    [f.owner.userId, p.id, randomUUID()],
+  );
+  const positions = async () =>
+    (
+      await f.pool.query(
+        'SELECT holder_id FROM mio_asset_holders WHERE owner_id=$1 AND holder_type=$2',
+        [f.owner.userId, 'drama_project:' + p.id],
+      )
+    ).rowCount;
+  await error(await call(root + '/purge', key), 409, 'PROJECT_BUSY');
+  expect(await positions()).toBe(9);
+  await f.pool.query(
+    `UPDATE mio_drama_tasks SET script_progress=jsonb_set(script_progress,'{recoveryUsed}','true') WHERE project_id=$1`,
+    [p.id],
+  );
+  expect(await json(await call(root + '/purge', key))).toEqual({ id: p.id, purged: true });
+  expect(await positions()).toBe(0);
+  await json(
+    await call('/api/v1/recycle-bin/restores', {
+      requestId: randomUUID(),
+      batchIds: [deleted.items[0]!.recycleBatchId],
+    }),
+  );
+  const read = async (id: string) =>
+    (
+      await f.pool.query(
+        'SELECT state,source_deleted,source_snapshot FROM mio_asset_history WHERE id=$1',
+        [id],
+      )
+    ).rows[0];
+  expect(await read(source.historyId)).toMatchObject({
+    state: 'active',
+    source_deleted: true,
+    source_snapshot: { name: '快照' },
+  });
+  expect((await read(active.historyId)).source_deleted).toBe(true);
+  expect((await read(other.historyId)).source_deleted).toBe(false);
+});
+
+it('protects an unknown image while recovery is available and allows purge once the last query is exhausted', async () => {
+  await f.pool.query(generationSchemaSQL);
+  const p = await project();
+  const job = randomUUID();
+  await f.pool.query(
+    `INSERT INTO mio_image_jobs(id,owner_id,request_id,input_hash,command,state,upstream_task_id,query_attempt,async_max_queries,async_deadline)
+    VALUES($1,$2,$3,'test',jsonb_build_object('expiresAt',extract(epoch from now()+interval '1 hour')*1000),'unknown','upstream',1,2,now()+interval '1 hour')`,
+    [job, f.owner.userId, randomUUID()],
+  );
+  await f.pool.query("INSERT INTO mio_image_executions(job_id,phase) VALUES($1,'done')", [job]);
+  await f.pool.query(
+    `INSERT INTO mio_drama_tasks(owner_id,project_id,request_id,base_revision,action,state,model_ref,
+    template_version,snapshot,credential_snapshot,input,output)
+    VALUES($1,$2,$3,1,'subject_image','unknown','test','1','{}','{}','{}',$4)`,
+    [
+      f.owner.userId,
+      p.id,
+      randomUUID(),
+      JSON.stringify([{ status: 'unknown', jobId: job, candidateIds: [] }]),
+    ],
+  );
+  const purge = () =>
+    call('/api/v1/drama-projects/' + p.id + '/purge', { requestId: randomUUID(), baseRevision: 1 });
+  await error(await purge(), 409, 'PROJECT_BUSY');
+  await f.pool.query('UPDATE mio_image_jobs SET query_attempt=async_max_queries WHERE id=$1', [
+    job,
+  ]);
+  expect(await json(await purge())).toEqual({ id: p.id, purged: true });
+});
+
+it('fences the late video submission receipt window but not exhausted unknown queries', async () => {
+  await f.pool.query(generationSchemaSQL);
+  const p = await project();
+  const job = randomUUID(),
+    requestId = randomUUID();
+  await f.pool.query(
+    `INSERT INTO mio_video_jobs(id,owner_id,request_id,input_hash,command,state,error_code)
+    VALUES($1,$2,$3,'test','{}','unknown','VIDEO_SUBMISSION_UNKNOWN')`,
+    [job, f.owner.userId, requestId],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_video_executions(job_id,phase,snapshot,async_max_queries,async_deadline)
+    VALUES($1,'done','{}',2,now()+interval '1 hour')`,
+    [job],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_drama_tasks(owner_id,project_id,request_id,base_revision,action,state,model_ref,
+    template_version,snapshot,credential_snapshot,input,output)
+    VALUES($1,$2,$3,1,'shot_video','unknown','test','1','{}','{}',$4,$5)`,
+    [
+      f.owner.userId,
+      p.id,
+      randomUUID(),
+      JSON.stringify({ targets: [{ request: { requestId } }] }),
+      JSON.stringify([{ status: 'unknown', jobId: job }]),
+    ],
+  );
+  const purge = () =>
+    call('/api/v1/drama-projects/' + p.id + '/purge', { requestId: randomUUID(), baseRevision: 1 });
+  await error(await purge(), 409, 'PROJECT_BUSY');
+  await f.pool.query(
+    "UPDATE mio_video_jobs SET state='materializing',error_code=NULL WHERE id=$1",
+    [job],
+  );
+  await f.pool.query("UPDATE mio_video_executions SET phase='materializing' WHERE job_id=$1", [
+    job,
+  ]);
+  await f.pool.query(
+    "UPDATE mio_drama_tasks SET state='conflicted',output=$2 WHERE project_id=$1",
+    [
+      p.id,
+      JSON.stringify([
+        {
+          status: 'conflicted',
+          jobId: job,
+          recovery: { nativeState: 'materializing', observedIndexes: [] },
+        },
+      ]),
+    ],
+  );
+  await error(await purge(), 409, 'PROJECT_BUSY');
+  await f.pool.query(
+    "UPDATE mio_video_jobs SET state='unknown',error_code='VIDEO_SUBMISSION_UNKNOWN' WHERE id=$1",
+    [job],
+  );
+  await f.pool.query("UPDATE mio_drama_tasks SET state='unknown',output=$2 WHERE project_id=$1", [
+    p.id,
+    JSON.stringify([{ status: 'unknown', jobId: job }]),
+  ]);
+  await f.pool.query(
+    "UPDATE mio_video_executions SET phase='done',async_deadline=now() WHERE job_id=$1",
+    [job],
+  );
+  expect(await json(await purge())).toEqual({ id: p.id, purged: true });
 });

@@ -203,6 +203,19 @@ export async function markHistorySourcesDeleted(
   );
 }
 
+export async function markDramaProjectDeleted(
+  client: PoolClient,
+  ownerId: string,
+  projectId: string,
+) {
+  await client.query(
+    `UPDATE mio_asset_history SET source_deleted=true WHERE owner_id=$1 AND project_id=$2
+      AND context_type IN ('drama_subject','drama_shot','drama_composition','drama_waveform')
+      AND state<>'purged' AND NOT source_deleted`,
+    [ownerId, projectId],
+  );
+}
+
 export interface HistoryRow {
   readonly id: string;
   readonly asset_id: string;

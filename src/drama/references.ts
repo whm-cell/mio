@@ -51,22 +51,31 @@ export function syncDramaReferences(
   );
 }
 
-/** The caller holds the project lock. Releasing an episode never touches another episode or cover. */
-export async function releaseEpisodeReferences(
+/** Omit the episode only when the entire project is being purged, before its row is removed. */
+export async function releaseDramaReferences(
   client: PoolClient,
   ownerId: string,
   projectId: string,
-  episodeId: string,
+  episodeId?: string,
 ): Promise<void> {
   const type = businessHolderType({ type: 'drama_project', id: projectId });
   const positions = await client.query<{ id: string }>(
     `SELECT DISTINCT holder_id AS id FROM mio_asset_holders
-    WHERE owner_id=$1 AND holder_type=$2 AND holder_id LIKE $3`,
-    [ownerId, type, `episode/${episodeId}/%`],
+    WHERE owner_id=$1 AND holder_type=$2 AND ($3::text IS NULL OR holder_id LIKE $3)`,
+    [ownerId, type, episodeId === undefined ? null : `episode/${episodeId}/%`],
   );
   await replaceAssetHolders(
     client,
     ownerId,
     positions.rows.map(({ id }) => ({ type, id, assetIds: [] })),
   );
+}
+
+export function releaseEpisodeReferences(
+  client: PoolClient,
+  ownerId: string,
+  projectId: string,
+  episodeId: string,
+) {
+  return releaseDramaReferences(client, ownerId, projectId, episodeId);
 }

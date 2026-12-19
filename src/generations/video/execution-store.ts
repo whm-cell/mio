@@ -1,3 +1,4 @@
+import { releaseGenerationInputs } from '../../assets/storage-store.ts';
 import { recordGenerationCreationLog } from '../creation-log.ts';
 import type { Pool, PoolClient } from 'pg';
 import { createId } from '@mio/foundation/identifiers';
@@ -406,6 +407,7 @@ export class VideoExecutionStore {
             waiting ? null : 'VIDEO_SUBMISSION_UNKNOWN',
           ],
         );
+      if (!waiting) await releaseGenerationInputs(client, receipt.ownerId, 'video', receipt.jobId);
       becameUnknown = !waiting && submitting;
       return 'confirmed';
     });
@@ -555,6 +557,7 @@ export class VideoExecutionStore {
     const saved = await transaction(this.pool, async (client) => {
       const changed = await client.query<{ owner_id: string; has_materials: boolean }>(settlement);
       const job = changed.rows[0];
+      if (job) await releaseGenerationInputs(client, job.owner_id, 'video', row.id);
       if (job?.has_materials && state === 'rejected')
         await releaseAttachedVideoMaterials(client, job.owner_id, row.id);
       if (changed.rowCount)
@@ -594,6 +597,7 @@ export class VideoExecutionStore {
             { type: 'video_output', id: row.id, assetIds: [] },
           ]);
         }
+        await releaseGenerationInputs(client, job.owner_id, 'video', row.id);
         if (job.has_materials && state !== 'unknown' && code !== 'VIDEO_QUERY_LIMIT')
           await releaseAttachedVideoMaterials(client, job.owner_id, row.id);
         await recordGenerationCreationLog(client.query.bind(client), 'video', row.id, state, code);

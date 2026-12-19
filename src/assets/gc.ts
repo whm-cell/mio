@@ -1,3 +1,5 @@
+import { imageRecoverableSQL } from '../generations/image/recovery.ts';
+import { videoRecoverableSQL } from '../generations/video/recovery.ts';
 import { createId, isUuidV4 } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
 import { monotonicMs, utcISOString } from '@mio/foundation/time';
@@ -539,28 +541,14 @@ function liveHolderConditions(tables: ReadonlySet<string>, audioSource: boolean)
   job(
     'mio_image_jobs',
     "'image_input','image_output'",
-    `j.state IN (${liveGeneration}) OR
-    (j.state IN ('failed','unknown') AND j.upstream_task_id IS NOT NULL
-      AND j.query_attempt<j.async_max_queries AND j.async_deadline>statement_timestamp()
-      AND to_timestamp((j.command->>'expiresAt')::double precision/1000)>statement_timestamp()) OR
-    (j.state='materialization_failed' AND j.active_recovery_seq<2147483647 AND EXISTS(SELECT 1 FROM mio_image_executions e WHERE e.job_id=j.id
-      AND e.phase='done' AND e.checkpoint IS NOT NULL AND e.checkpoint->>'cleaned' IS DISTINCT FROM 'true'))`,
+    `j.state IN (${liveGeneration}) OR EXISTS(SELECT 1 FROM mio_image_executions e
+      WHERE e.job_id=j.id AND ${imageRecoverableSQL})`,
   );
   job(
     'mio_video_jobs',
     "'video_input','video_output'",
     `j.state IN (${liveGeneration}) OR EXISTS(SELECT 1 FROM mio_video_executions e
-      WHERE e.job_id=j.id AND e.phase='done' AND (
-        (j.state='unknown' AND j.error_code='VIDEO_SUBMISSION_UNKNOWN' AND e.checkpoint IS NULL
-          AND e.query_attempt<e.async_max_queries AND e.async_deadline>statement_timestamp())
-        OR (j.state IN ('partial','materialization_failed') AND e.checkpoint->>'cleaned' IS DISTINCT FROM 'true'
-          AND CASE WHEN jsonb_typeof(e.checkpoint->'videos')='array' THEN
-            jsonb_array_length(e.checkpoint->'videos')<=16 AND EXISTS(
-              SELECT 1 FROM jsonb_array_elements(e.checkpoint->'videos') WITH ORDINALITY v(value,idx)
-              WHERE jsonb_typeof(v.value->'url')='string' AND NOT EXISTS(
-                SELECT 1 FROM mio_video_outputs o WHERE o.job_id=j.id AND o.output_index=v.idx-1
-                  AND o.phase='registered')) ELSE false END)
-      ))`,
+      WHERE e.job_id=j.id AND ${videoRecoverableSQL})`,
   );
   return conditions.map((condition) => `(${condition})`).join(' OR ');
 }

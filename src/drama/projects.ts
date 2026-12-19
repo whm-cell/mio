@@ -19,8 +19,8 @@ import { scriptProgressView } from './script-progress.ts';
 import type { ScriptEpisodeProgress } from './script-contracts.ts';
 import { markDramaProjectDeleted } from '../asset-library/history.ts';
 import { hasImageObservation } from './image-observation.ts';
-import { canRecoverResult } from '../generations/video/store.ts';
-import { imageRecoverableSQL } from '../generations/image/store.ts';
+import { videoRecoverableSQL } from '../generations/video/recovery.ts';
+import { imageRecoverableSQL } from '../generations/image/recovery.ts';
 import { positionId, releaseDramaReferences, syncDramaReferences } from './references.ts';
 import type { SubjectKind } from './subject-contracts.ts';
 
@@ -82,28 +82,25 @@ async function projectBusy(client: PoolClient, ownerId: string, projectId: strin
   );
   if (images.rowCount) return true;
   // Match the runner by frozen target ordinal. A terminal unknown native receipt may have no recovery left.
-  const videos = await client.query<
-    Parameters<typeof canRecoverResult>[0] & { registered: number[]; waiting: boolean }
-  >(
-    `SELECT j.state,e.phase,e.checkpoint,
-       ARRAY(SELECT output_index FROM mio_video_outputs o WHERE o.job_id=j.id AND o.phase='registered') registered,
-       (j.state IN ('accepted','submitted','processing','materializing')
-         OR item->>'errorCode'='SHOT_VIDEO_EDIT_MEDIA_UNKNOWN' OR item->>'jobId' IS NULL
-         OR (item->>'status'='unknown' AND j.state NOT IN ('unknown','materialization_failed'))
-         OR (j.state='unknown' AND j.error_code='VIDEO_SUBMISSION_UNKNOWN' AND e.checkpoint IS NULL
-             AND e.phase='done' AND e.query_attempt<e.async_max_queries AND e.async_deadline>statement_timestamp())
-         OR (item ? 'recovery' AND (j.state<>item#>>'{recovery,nativeState}' OR EXISTS(
-           SELECT 1 FROM mio_video_outputs o WHERE o.job_id=j.id AND o.phase='registered'
-           AND NOT (item#>'{recovery,observedIndexes}' @> jsonb_build_array(o.output_index)))))) waiting
+  const videos = await client.query(
+    `SELECT 1
       FROM mio_drama_tasks t CROSS JOIN LATERAL jsonb_array_elements(t.input->'targets') WITH ORDINALITY v(target,pos)
       JOIN mio_video_jobs j ON j.owner_id=t.owner_id AND j.request_id=(target#>>'{request,requestId}')::uuid
       JOIN mio_video_executions e ON e.job_id=j.id
       CROSS JOIN LATERAL (SELECT t.output->(pos::integer-1) item) r
       WHERE t.owner_id=$1 AND t.project_id=$2 AND t.action='shot_video' AND t.state IN ('unknown','failed','conflicted')
-        AND (item->>'status'='unknown' OR item ? 'recovery')`,
+        AND (item->>'status'='unknown' OR item ? 'recovery')
+        AND (j.state IN ('accepted','submitted','processing','materializing')
+         OR item->>'errorCode'='SHOT_VIDEO_EDIT_MEDIA_UNKNOWN' OR item->>'jobId' IS NULL
+         OR (item->>'status'='unknown' AND j.state NOT IN ('unknown','materialization_failed'))
+         OR ${videoRecoverableSQL}
+         OR (item ? 'recovery' AND (j.state<>item#>>'{recovery,nativeState}' OR EXISTS(
+           SELECT 1 FROM mio_video_outputs o WHERE o.job_id=j.id AND o.phase='registered'
+           AND NOT (item#>'{recovery,observedIndexes}' @> jsonb_build_array(o.output_index))))))
+      LIMIT 1`,
     args,
   );
-  return videos.rows.some((row) => row.waiting || canRecoverResult(row, row.registered));
+  return Boolean(videos.rowCount);
 }
 
 export class ProjectStore {

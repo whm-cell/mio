@@ -105,6 +105,10 @@ it('migrates persisted outbox lanes and pre-ordinal files without changing old c
   await pool.query(mediaSchemaSQL);
   await pool.query(mediaSchemaSQL);
   await checkMediaSchema(pool);
+  expect(
+    (await pool.query('SELECT automatic_derivative FROM mio_media_jobs WHERE id=$1', [job.id]))
+      .rows,
+  ).toEqual([{ automatic_derivative: null }]);
   const current = (await pool.query('SELECT * FROM mio_media_outbox ORDER BY id')).rows;
   expect(
     current.map(({ lane: _lane, ...row }) => {

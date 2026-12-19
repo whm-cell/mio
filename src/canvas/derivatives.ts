@@ -3,7 +3,7 @@ import { createLogger } from '@mio/foundation/logging';
 import type { AssetPrincipal } from '../assets/contracts.ts';
 import { lockAssetOwner } from '../asset-library/references.ts';
 import { transaction } from '../generations/transaction.ts';
-import { canvasDerivativeAdmission, releaseDerivativeInput } from '../compute/media/store.ts';
+import { releaseDerivativeInput } from '../compute/media/store.ts';
 import { MediaError } from '../compute/media/model.ts';
 import type { CanvasStore } from './store.ts';
 
@@ -25,6 +25,7 @@ interface Admission {
       readonly inputs: readonly [{ readonly assetId: string }];
       readonly parameters: { readonly profile: 'canvas' };
     },
+    origin: 'canvas',
   ): Promise<{ readonly job: { readonly jobId: string } }>;
 }
 
@@ -63,16 +64,15 @@ export function startCanvasDerivatives(store: CanvasStore, media: Admission) {
           const jobId =
             intent.job_id ??
             (
-              await canvasDerivativeAdmission.run(intent.request_id, () =>
-                media.create(
-                  { userId: intent.owner_id, sessionId: 'canvas-derivatives' },
-                  {
-                    requestId: intent.request_id,
-                    operation: 'video.derivatives',
-                    inputs: [{ assetId: intent.asset_id }],
-                    parameters: { profile: 'canvas' },
-                  },
-                ),
+              await media.create(
+                { userId: intent.owner_id, sessionId: 'canvas-derivatives' },
+                {
+                  requestId: intent.request_id,
+                  operation: 'video.derivatives',
+                  inputs: [{ assetId: intent.asset_id }],
+                  parameters: { profile: 'canvas' },
+                },
+                'canvas',
               )
             ).job.jobId;
           await transaction(store.pool, async (client) => {
@@ -93,8 +93,7 @@ export function startCanvasDerivatives(store: CanvasStore, media: Admission) {
                 intent.known_request_id ?? intent.request_id,
               ],
             );
-            if (linked.rowCount && jobId === intent.request_id)
-              await releaseDerivativeInput(client, intent.owner_id, jobId);
+            if (linked.rowCount) await releaseDerivativeInput(client, intent.owner_id, jobId);
           });
         } catch (error) {
           // A later canvas can use the same source again. The due query requires a live position.

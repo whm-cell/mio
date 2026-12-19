@@ -637,6 +637,8 @@ it('rejects stale repair snapshots and releases only proven automatic media inpu
   });
   expect(await accounting.usage(user)).toMatchObject({ usedBytes: 0 });
   await accounting.replaceHolder(user, { type: 'media:input', id: job.id, assetIds: [assetId] });
+  // A pre-migration ordinary/poster intent still proves its own exact, settled input.
+  await f.pool.query('UPDATE mio_media_jobs SET automatic_derivative=NULL WHERE id=$1', [job.id]);
   const stale = await previewStorageRepair(f.pool, user);
   expect(stale.exclusiveBytes).toBe(42);
   await expect(applyStorageRepair(f.pool, pending, [])).rejects.toMatchObject({
@@ -932,6 +934,19 @@ it('an automatic media input protects expired leased bytes without conferring ad
   );
   await store.linkDerivative(intent, job.id);
   await f.pool.query('UPDATE mio_assets SET expires_at=statement_timestamp() WHERE id=$1', [id]);
+  const delayed = (await store.claimDerivative())!;
+  const admitDelayed = () =>
+    media.create(
+      owner,
+      {
+        requestId: delayed.request_id,
+        operation: 'video.derivatives',
+        parameters: { profile: delayed.profile },
+        inputs: [{ assetId: id }],
+      },
+      [{ assetId: id, key: ready!.raw_key!, sizeBytes: 422, etag: 'etag' }],
+    );
+  await expect(admitDelayed()).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
   const adopt = () =>
     storage.replaceHolder(owner, {
       type: 'drama_project:' + randomUUID(),
@@ -940,6 +955,7 @@ it('an automatic media input protects expired leased bytes without conferring ad
     });
   await expect(adopt()).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
   await storage.reconcileOwner(owner);
+  await expect(admitDelayed()).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
   await expect(adopt()).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
   expect(await storage.usage(owner)).toMatchObject({ usedBytes: 422, objectCount: 1 });
   await media.accept({
@@ -969,4 +985,33 @@ it('an automatic media input protects expired leased bytes without conferring ad
   const retried = await media.retry(owner, job.id, randomUUID());
   expect(retried.attempt).toBe(2);
   expect(await storage.usage(owner)).toMatchObject({ usedBytes: 422, objectCount: 1 });
+});
+
+it('refuses a late automatic admission once an unadopted lease expires, before reconciliation', async () => {
+  const f = await canvasFixture(true);
+  const owner = f.ownerId;
+  const store = new AssetStore(f.pool, true);
+  const id = randomUUID(),
+    claim = randomUUID();
+  const ticket = await store.create(id, owner, 'late.mp4', 'video/mp4', 422, 'upload');
+  await store.claim(id, owner, 'etag', claim);
+  const ready = await store.commit(id, owner, claim, ticket.staging_key!);
+  const intent = (await store.claimDerivative())!;
+  await f.pool.query('UPDATE mio_assets SET expires_at=statement_timestamp() WHERE id=$1', [id]);
+  await expect(
+    new MediaStore(f.pool).create(
+      owner,
+      {
+        requestId: intent.request_id,
+        operation: 'video.derivatives',
+        parameters: { profile: intent.profile },
+        inputs: [{ assetId: id }],
+      },
+      [{ assetId: id, key: ready!.raw_key!, sizeBytes: 422, etag: 'etag' }],
+    ),
+  ).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+  expect((await f.pool.query('SELECT id FROM mio_media_outbox')).rows).toEqual([]);
+  const accounting = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+  await accounting.reconcileOwner(owner);
+  expect(await accounting.usage(owner)).toMatchObject({ usedBytes: 0, objectCount: 0 });
 });

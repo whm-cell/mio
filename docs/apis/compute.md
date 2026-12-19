@@ -8,6 +8,8 @@ JobView 为 `{jobId,requestId,inputAssetId,status,attempt,resultAssetId,errorCod
 
 注销清理图片恢复目录前，先将确切尝试键交共享 GC，再在原执行记录持久保存交接键。目录已删但任务元数据尚未删除时，重试沿该记录续接；没有交接记录且原检查点定位丢失时仍保持待处理，不把缺失当作清理成功。
 
+通用媒体受理时在 `mio_media_jobs.automatic_derivative` 写入经服务端意图核实的自动派生标记。历史行保留 NULL，任务 ID 独立生成。请求号、重放身份和 HTTP 响应保持原契约。升级前用 `pnpm compute:migrate` 查看增量，在目标环境显式运行 `pnpm compute:migrate --apply`。四类任务输入的保留与释放见[资产计量](assets.md)。
+
 ## POST /api/v1/compute/jobs
 
 身份：当前登录用户。

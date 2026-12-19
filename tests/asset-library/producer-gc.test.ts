@@ -18,6 +18,8 @@ import { AssetStore } from '../../src/assets/store.ts';
 import { handoffAssetBootstrap } from '../../src/asset-library/references.ts';
 import { mediaHls } from '../../src/compute/media/hls.ts';
 import type { MediaJobRow } from '../../src/compute/media/model.ts';
+import { createMediaService } from '../../src/compute/media/service.ts';
+import { ComputeBroker } from '../../src/integrations/rabbitmq.ts';
 import { MediaStore } from '../../src/compute/media/store.ts';
 import { imageOutputKey } from '../../src/generations/image/contracts.ts';
 import { cleanCompletedGeneration } from '../../src/generations/image/materialize.ts';
@@ -848,13 +850,32 @@ it.each([
     }
     const claimed = Promise.withResolvers<void>(),
       resume = Promise.withResolvers<void>();
-    const scheduler = startCanvasDerivatives(f.store, {
-      async create(_actor, input) {
-        claimed.resolve();
-        await resume.promise;
-        return { job: { jobId: (await submit(input.requestId)).id } };
+    const broker = vi.spyOn(ComputeBroker, 'connect').mockResolvedValue({
+      onClose: () => {},
+      consumeMedia: async () => {},
+      publishMedia: async () => {},
+      close: async () => {},
+    } as unknown as ComputeBroker);
+    const service = createMediaService(
+      new MediaStore(new Pool({ connectionString: f.database.url })),
+      {
+        ...f.objects,
+        async head() {
+          claimed.resolve();
+          await resume.promise;
+          return { size: 42, etag: 'canvas' };
+        },
+        async readMedia() {
+          throw new Error('unexpected worker read');
+        },
       },
+      { brokerURL: 'amqp://127.0.0.1/unused', brokerUser: 'fixture', expectedResultUser: 'worker' },
+    );
+    onTestFinished(async () => {
+      await service.close();
+      broker.mockRestore();
     });
+    const scheduler = startCanvasDerivatives(f.store, service);
     if (phase === 'public-during-admission') {
       let reused;
       try {
@@ -865,11 +886,7 @@ it.each([
           'UPDATE mio_canvas_derivatives SET next_attempt_at=now() WHERE asset_id=$1',
           [assetId],
         );
-        const other = startCanvasDerivatives(f.store, {
-          async create(_actor, input) {
-            return { job: { jobId: (await submit(input.requestId)).id } };
-          },
-        });
+        const other = startCanvasDerivatives(f.store, service);
         try {
           await expect
             .poll(
@@ -895,6 +912,21 @@ it.each([
       expect((await f.pool.query('SELECT job_id FROM mio_media_outbox')).rows).toEqual([
         { job_id: reused.id },
       ]);
+      expect(
+        (
+          await f.pool.query('SELECT automatic_derivative FROM mio_media_jobs WHERE id=$1', [
+            reused.id,
+          ])
+        ).rows,
+      ).toEqual([{ automatic_derivative: false }]);
+      expect(
+        (
+          await f.pool.query(
+            "SELECT holder_id FROM mio_asset_holders WHERE asset_id=$1 AND holder_type='media:input'",
+            [assetId],
+          )
+        ).rows,
+      ).toEqual([{ holder_id: reused.id }]);
       await media.accept({
         ...resultIdentity(reused),
         state: 'failed',
@@ -908,7 +940,7 @@ it.each([
             [assetId],
           )
         ).rows,
-      ).toEqual([{ holder_id: reused.id }]);
+      ).toEqual([]);
       return;
     }
     try {
@@ -942,27 +974,33 @@ it.each([
       'UPDATE mio_canvas_derivatives SET next_attempt_at=now() WHERE asset_id=$1',
       [assetId],
     );
-    const admitted = Promise.withResolvers<string>();
-    const restarted = startCanvasDerivatives(f.store, {
-      async create(_actor, input) {
-        const created = await submit(input.requestId);
-        admitted.resolve(created.id);
-        return { job: { jobId: created.id } };
-      },
-    });
+    const restarted = startCanvasDerivatives(f.store, service);
     try {
-      expect(await admitted.promise).toBe(intent.request_id);
+      await expect
+        .poll(
+          async () =>
+            (
+              await f.pool.query(
+                `SELECT j.automatic_derivative,j.id<>j.request_id AS independent
+           FROM mio_canvas_derivatives d JOIN mio_media_jobs j ON j.id=d.job_id
+          WHERE d.asset_id=$1 AND j.request_id=$2`,
+                [assetId, intent.request_id],
+              )
+            ).rows,
+        )
+        .toEqual([{ automatic_derivative: true, independent: true }]);
     } finally {
       await restarted.close();
     }
-    expect(
-      (await f.pool.query('SELECT job_id FROM mio_canvas_derivatives WHERE asset_id=$1', [assetId]))
-        .rows,
-    ).toEqual([{ job_id: intent.request_id }]);
     return;
   }
   const job = publicJob ?? (await submit(intent.request_id));
   expect(intent.job_id).toBe(publicJob?.id ?? null);
+  expect(job.id).not.toBe(job.request_id);
+  expect(
+    (await f.pool.query('SELECT automatic_derivative FROM mio_media_jobs WHERE id=$1', [job.id]))
+      .rows,
+  ).toEqual([{ automatic_derivative: !publicJob }]);
   const usage = async () =>
     Number(
       (
@@ -999,7 +1037,7 @@ it.each([
     expect(await usage()).toBe(42);
     expect((await patch(1)).status).toBe(200);
   }
-  expect(await usage()).toBe(publicJob ? 42 : 0);
+  expect(await usage()).toBe(0);
   expect(
     (
       await f.pool.query(
@@ -1007,5 +1045,5 @@ it.each([
         [job.id],
       )
     ).rowCount,
-  ).toBe(publicJob ? 1 : 0);
+  ).toBe(0);
 });

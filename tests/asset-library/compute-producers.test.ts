@@ -270,6 +270,14 @@ it('registers verified single transcode output atomically and retains business h
   const f = await producers();
   const job = await f.transcode();
   const result = f.transcodeSuccess(job);
+  expect(
+    (
+      await f.pool.query(
+        "SELECT asset_id FROM mio_asset_holders WHERE holder_id=$1 AND holder_type='compute:input'",
+        [job.id],
+      )
+    ).rows,
+  ).toEqual([{ asset_id: f.assetId }]);
   expect(await f.histories(job.id)).toEqual([]);
   const started = Date.now();
   await f.receiveTranscode(result);
@@ -314,10 +322,7 @@ it('registers verified single transcode output atomically and retains business h
       [job.id],
     )
   ).rows;
-  expect(holds).toEqual([
-    { asset_id: f.assetId, holder_type: 'compute:input' },
-    { asset_id: history.asset_id, holder_type: 'compute:result' },
-  ]);
+  expect(holds).toEqual([{ asset_id: history.asset_id, holder_type: 'compute:result' }]);
   await f.transaction(async (client) => {
     await lockAssetOwner(client, f.ownerId);
     await client.query("UPDATE mio_asset_history SET state='purged',asset_id=NULL WHERE id=$1", [
@@ -370,6 +375,14 @@ it('does not publish transcode history on mismatched COS metadata or failed resu
   void _output;
   await f.receiveTranscode({ ...envelope, state: 'failed', errorCode: 'INPUT_INVALID' });
   expect(await f.histories(failed.id)).toEqual([]);
+  expect(
+    (
+      await f.pool.query(
+        "SELECT 1 FROM mio_asset_holders WHERE holder_type='compute:input' AND holder_id=$1",
+        [failed.id],
+      )
+    ).rowCount,
+  ).toBe(0);
 });
 
 it('registers trim and multi-frame independent outputs in manifest order, excluding previews without renumbering', async () => {
@@ -441,11 +454,19 @@ it('registers trim and multi-frame independent outputs in manifest order, exclud
 it('keeps rejected media in reconciliation with no history and commits only a verified recovery', async () => {
   const f = await producers();
   const job = await f.trim();
+  const inputs = async (id: string) =>
+    (
+      await f.pool.query(
+        "SELECT asset_id FROM mio_asset_holders WHERE holder_type='media:input' AND holder_id=$1",
+        [id],
+      )
+    ).rows;
   const output = f.success(job, [primary]);
   const file = output.manifest.files[0]!;
   f.metadata.get(file.key)!.size++;
   await f.receiveMedia(output.result);
   expect((await f.media.ownerView(job.id, f.ownerId))!.state).toBe('reconciling');
+  expect(await inputs(job.id)).toEqual([{ asset_id: f.assetId }]);
   expect(await f.histories(job.id)).toEqual([]);
   expect(
     (await f.pool.query('SELECT asset_id FROM mio_media_files WHERE job_id=$1', [job.id])).rows,
@@ -454,10 +475,12 @@ it('keeps rejected media in reconciliation with no history and commits only a ve
   await f.receiveMedia(output.result);
   expect(await f.histories(job.id)).toHaveLength(1);
   expect((await f.media.ownerView(job.id, f.ownerId))!.state).toBe('succeeded');
+  expect(await inputs(job.id)).toEqual([]);
   const cancelled = await f.trim();
   await f.mediaService.cancel(f.actor, cancelled.id);
   await f.receiveMedia(f.success(cancelled, [primary]).result);
   expect(await f.histories(cancelled.id)).toEqual([]);
+  expect(await inputs(cancelled.id)).toEqual([]);
 });
 
 it('rolls back all media output publication if history registration fails and never revives purged outputs', async () => {

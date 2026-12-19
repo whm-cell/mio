@@ -34,13 +34,15 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 媒体库中的 `mio_asset_holders(owner_id,asset_id,holder_type,holder_id)` 按实际持有位置保存可扩展引用，使用库内 `(owner_id,asset_id)` 外键约束归属。`mio_storage_objects` 按 `(owner_id,object_key)` 物化去重，用户汇总保存字节数、底层对象数、`waterline_epoch`、确认版本和计算时间。ready 上传及成品登记先建立 `asset` 引导持有；已接入生产者在历史和独立任务输入／结果持有安装后交接成品引导持有，上传输入沿各域的持有语义留存。工作台成功登记历史后，由 `history_input` 接管所用直传输入的引导持有。头像、未归档对话的持久视觉／媒体工具输入输出与冻结复刻样本、本地非 deleted 素材的 `source_asset_id` 各有独立持有；对话 offload 或压缩不释放仍可重开的持久历史引用。内部 preview、poster、HLS 清单／分片、staging、未完成上传和仅供应商托管的对象不计；`video.split` 独立 MP4 片段不当作内部 HLS 分片。目录副本、作品和回收站可作为独立持有方复用对象，只计一次，最后一处有效持有释放才扣减。完整目录库与正式媒体物理 GC 不在本单元内实施。
 
-自动视频派生仅在任务的属主、原件及对象键、请求、档位和任务关联与服务端意图一致时释放该任务的 `media:input`。普通预览和封面沿用独立意图，画布自动任务受理时使用尚未关联的服务端请求 UUID 作为任务 ID，区别于复用的公开任务。登记结果、最终失败、确认取消时同事务解除输入，晚到关联按同一身份复核。自动重试、取消待确认和对账中继续持有。手动重试须重新绑定，物理 GC 已认领时返回 404。独立结果及 `media:result` 不受影响。
+任务级输入持有包括 `media:input`、`compute:input`、`image_input` 和 `video_input`。成功时先登记结果并交接适用的历史和业务位置。进入不可恢复终态后，同事务只解除本任务的输入。自动重试、取消待确认、对账中、可继续查询或可恢复落库时仍保留。结算时仍可查询的输入以 `mio_asset_holders.awaiting_recovery` 标记，由按账号对账复核到期。升级前未标记的任务持有不自动追溯。手动重试先重新绑定，物理 GC 已认领时返回 404。历史独立原件、跨账号分享、业务输入和结果持有各自独立。
+
+调度器提交的自动派生由服务端在受理时核实属主、原件、请求、档位、有效位置及未关联意图，记录派生身份。画布复用公开任务不改变其身份。关联晚于结算时按冻结输入和任务状态复核。存量核对入口为 `node scripts/service/storage-repair.ts <owner>`，只读预览。运维执行 `applyStorageRepair` 时在账号锁内复核原预览和权威来源，仅处理确证终态的自动派生残留和计量偏差。旧作品位置及裸 `asset` 不按时间或删除回执推断释放。
 
 资产及本地素材变更在媒体库同事务维护计量。跨认证／对话库通过装配层读取回调同步持有，不建立跨库外键或事务。头像提交后的同步失败不阻断读取、仅改昵称或清空头像；后台恢复已提交事实。对话持有读取完整持久事件中的图片附件、经既有解析器识别的图片／视频／音频任务卡与成功工具输入，以及对话库冻结的样本字段，不从用户文本或任意 JSON 猜测引用；归档主动释放，分叉在 ready 前安装目标引用。周期对账按账号主键分页，每批至多 10 个账号；尚未物化原生日志的 creating 分叉预约仅保留该位置已有持有并暂缓重建，不阻断正常对话及头像对账；ready 会话缺失日志或其他读取错误仍使该账号本轮对账失败并保留原持有。策略投影每秒独立刷新，不被某个账号的慢对账阻塞，关闭时等待两类在途工作。后台修复与扫描不进入 GET 路径。
 
 资产持有变更或后台对账导致任一下降（`full → warning`、`full → safe`、`warning → safe`）时推进持久化 `waterline_epoch`。`reminderVersion=storage:v1:{status}:{configRevision}:{waterlineEpoch}`，由三者确定性生成。仅 warning/full 且当前版本未确认时 `thresholdReminderPending=true`，满额提醒优先。相同区域内刷新、清理或保存同值配置不重复提醒；实际配置变化或降级后再次升入提醒／满额时产生新版本。
 
-存量环境先用 `pnpm storage:migrate` 预览，再显式执行 `pnpm storage:migrate --apply`；常驻环境可用 `pnpm migrate:dev storage --apply`。增量迁移保留资产和任务，分类既有内部媒体并回填 ready original/derived 及已存在的本地素材持有；重跑不恢复已释放的 `asset` 持有。新环境 `assets:migrate --apply` 同时建立计量底座，`materials:migrate --apply` 安装素材引用触发器。头像／当前对话持有由后台按权威源补齐。服务启动只核对结构，缺少迁移或计量触发器时拒绝装载，不自动迁移。
+本版为任务持有增加可空恢复标记。存量环境先用 `pnpm storage:migrate` 预览，再显式执行 `pnpm storage:migrate --apply`；常驻环境可用 `pnpm migrate:dev storage --apply`。增量迁移保留资产和任务，分类既有内部媒体并回填 ready original/derived 及已存在的本地素材持有；重跑不恢复已释放的 `asset` 持有。新环境 `assets:migrate --apply` 同时建立计量底座，`materials:migrate --apply` 安装素材引用触发器。头像／当前对话持有由后台按权威源补齐。服务启动只核对结构，缺少迁移或计量触发器时拒绝装载，不自动迁移。
 
 ## POST /api/v1/me/storage-usage/reminders/ack
 

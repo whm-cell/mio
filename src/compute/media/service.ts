@@ -156,6 +156,7 @@ export function createMediaService(
     signal: AbortSignal,
     business?: MediaBusinessContext,
     persist?: MediaPersistence,
+    origin?: 'canvas',
   ) {
     if (!MEDIA_AVAILABLE_OPERATIONS.includes(request.operation))
       throw new MediaError(HTTP_STATUS.BAD_REQUEST, 'MEDIA_OPERATION_UNAVAILABLE');
@@ -213,7 +214,7 @@ export function createMediaService(
       });
     }
     signal.throwIfAborted();
-    const created = await store.create(actor.userId, request, inputs, business, persist);
+    const created = await store.create(actor.userId, request, inputs, business, persist, origin);
     dispatch.wake();
     return {
       created: created.created,
@@ -224,7 +225,7 @@ export function createMediaService(
     };
   }
   return {
-    create(actor: AssetPrincipal, value: unknown) {
+    create(actor: AssetPrincipal, value: unknown, origin?: 'canvas') {
       return admit(async (signal) => {
         let request: MediaRequest;
         try {
@@ -239,7 +240,7 @@ export function createMediaService(
         } catch {
           throw new MediaError(HTTP_STATUS.BAD_REQUEST, 'MEDIA_INPUT_INVALID');
         }
-        return start(actor, request, signal);
+        return start(actor, request, signal, undefined, undefined, origin);
       });
     },
     createForBusiness(

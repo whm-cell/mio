@@ -291,6 +291,9 @@ export class ComputeStore {
           durationSeconds: null,
         });
         await handoffAssetBootstrap(client, job.owner_id, [asset]);
+        await replaceAssetHolders(client, job.owner_id, [
+          { type: 'compute:input', id: job.id, assetIds: [] },
+        ]);
         return enqueueVideoDerivativeIntents(
           client,
           job.owner_id,
@@ -314,6 +317,9 @@ export class ComputeStore {
           "UPDATE mio_compute_jobs SET state='failed',error_code=$2,updated_at=now() WHERE id=$1",
           [job.id, result.errorCode],
         );
+        await replaceAssetHolders(client, job.owner_id, [
+          { type: 'compute:input', id: job.id, assetIds: [] },
+        ]);
       } else {
         await client.query(
           "UPDATE mio_compute_jobs SET state='running',error_code=$2,updated_at=now() WHERE id=$1",

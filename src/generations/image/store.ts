@@ -1,3 +1,5 @@
+import { imageRecoverableSQL, queryWindow, queryDeadline } from './recovery.ts';
+import { releaseGenerationInputs } from '../../assets/storage-store.ts';
 import type { AdmissionTransaction } from '../transaction.ts';
 import { recordGenerationCreationLog } from '../creation-log.ts';
 import { Pool } from 'pg';
@@ -100,14 +102,6 @@ async function capacity(client: PoolClient, owner: string): Promise<void> {
     throw new GenerationError(HTTP_STATUS.TOO_MANY_REQUESTS, 'COMPUTE_QUOTA_EXCEEDED');
 }
 
-const commandExpires = "to_timestamp((j.command->>'expiresAt')::double precision/1000)";
-const queryDeadline = `LEAST(j.async_deadline,${commandExpires})`;
-const queryWindow = `j.async_deadline>statement_timestamp() AND ${commandExpires}>statement_timestamp()`;
-export const imageRecoverableSQL = `(e.job_id IS NOT NULL AND (
-            j.state='materialization_failed' AND j.active_recovery_seq<2147483647
-            OR j.state IN ('failed','unknown') AND j.upstream_task_id IS NOT NULL
-              AND j.query_attempt<j.async_max_queries AND ${queryWindow}
-          )) IS TRUE`;
 const selection = `SELECT j.id,j.owner_id,j.state,j.error_code,j.command,j.admitted,j.active_recovery_seq,
   j.upstream_task_id,j.query_attempt,j.async_max_queries,j.async_deadline,
   e.phase,e.claim_id,e.snapshot,e.checkpoint
@@ -499,6 +493,7 @@ export class GenerationStore {
           'UPDATE mio_image_jobs SET state=$2,error_code=$3,error_message=$4,next_query_at=NULL WHERE id=$1',
           [row.id, state, code, errorMessage],
         );
+        await releaseGenerationInputs(client, row.owner_id, 'image', row.id);
         await recordGenerationCreationLog(client.query.bind(client), 'image', row.id, state, code);
       }
       return changed.rowCount;
@@ -681,6 +676,9 @@ export class GenerationStore {
         'UPDATE mio_image_executions SET phase=$3,claim_id=NULL,checkpoint=$4,snapshot=NULL WHERE job_id=$1 AND claim_id=$2',
         [row.id, row.claim_id, phase, ref === null ? null : JSON.stringify(ref)],
       );
+      // A newly installed batch has already taken the owner lock for all its outputs.
+      if (phase === 'done')
+        await releaseGenerationInputs(client, row.owner_id, 'image', row.id, addedOutputs);
       return { state, phase, addedOutputs };
     });
     if (settled && (settled.phase === 'done' || settled.addedOutputs))

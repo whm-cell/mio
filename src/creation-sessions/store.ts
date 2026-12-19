@@ -17,7 +17,7 @@ import { transaction } from '../generations/transaction.ts';
 import type { AdmissionTransaction } from '../generations/transaction.ts';
 import type { GenerationRequest } from '../generations/image/execution.ts';
 import { projectWorkbenchImageParameters } from '../generations/image/contracts.ts';
-import { imageRecoverableSQL } from '../generations/image/store.ts';
+import { imageRecoverableSQL } from '../generations/image/recovery.ts';
 import type { ImageAdmissionResult } from '../generations/image/store.ts';
 import type { VideoJobCommand, VideoCheckpoint } from '../generations/video/execution.ts';
 import { publicVideoParameters } from '../generations/video/business.ts';

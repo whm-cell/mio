@@ -1,3 +1,5 @@
+import { imageRecoverableSQL } from '../generations/image/recovery.ts';
+import { videoRecoverableSQL } from '../generations/video/recovery.ts';
 import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
 import { createLogger } from '@mio/foundation/logging';
@@ -168,10 +170,19 @@ export class StorageAccounting {
           [owner, source.type, holders.map((holder) => holder.id)],
         );
       }
-      const materials = await client.query<{ present: boolean }>(
-        "SELECT to_regclass('mio_materials') IS NOT NULL AS present",
+      const {
+        rows: [tables],
+      } = await client.query<{ materials: boolean; image: boolean; video: boolean }>(
+        `SELECT to_regclass('mio_materials') IS NOT NULL AS materials,
+          to_regclass('mio_image_executions') IS NOT NULL AND EXISTS(
+            SELECT 1 FROM mio_asset_holders WHERE owner_id=$1 AND holder_type='image_input' AND awaiting_recovery) AS image,
+          to_regclass('mio_video_executions') IS NOT NULL AND EXISTS(
+            SELECT 1 FROM mio_asset_holders WHERE owner_id=$1 AND holder_type='video_input' AND awaiting_recovery) AS video`,
+        [owner],
       );
-      if (materials.rows[0]?.present) {
+      if (tables?.image) await releaseGenerationInputs(client, owner, 'image');
+      if (tables?.video) await releaseGenerationInputs(client, owner, 'video');
+      if (tables?.materials) {
         await client.query(
           `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
           SELECT m.owner_id,a.id,'material',m.id::text FROM mio_materials m JOIN mio_assets a ON a.id=m.source_asset_id AND a.owner_id=m.owner_id
@@ -230,17 +241,51 @@ export async function recountStorage(client: PoolClient, owner: string) {
   );
 }
 
+// Settlement owns the job row. The owner reconciliation already owns the usage row
+// and only revisits timed recoveries, without taking a job lock in reverse order.
+export async function releaseGenerationInputs(
+  client: PoolClient,
+  owner: string,
+  kind: 'image' | 'video',
+  jobId?: string,
+  ownerLocked = jobId === undefined,
+) {
+  const recovery = kind === 'image' ? imageRecoverableSQL : videoRecoverableSQL;
+  const timed =
+    kind === 'image'
+      ? "j.state IN ('failed','unknown') AND j.upstream_task_id IS NOT NULL"
+      : "j.state='unknown' AND j.error_code='VIDEO_SUBMISSION_UNKNOWN'";
+  const type = kind + '_input';
+  const { rows } = await client.query<{ id: string; recoverable: boolean; timed: boolean }>(
+    `SELECT j.id, ${recovery} AS recoverable, (${timed}) AS timed
+       FROM mio_${kind}_jobs j JOIN mio_${kind}_executions e ON e.job_id=j.id
+       WHERE j.owner_id=$1 AND e.phase='done'
+         AND ${jobId ? "j.id=$3 AND j.state IN ('completed','partial','materialization_failed','unknown','failed','rejected','cancelled')" : timed}
+         AND EXISTS (SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=j.owner_id
+           AND h.holder_type=$2 AND h.holder_id=j.id::text ${jobId ? '' : 'AND h.awaiting_recovery'})`,
+    jobId ? [owner, type, jobId] : [owner, type],
+  );
+  // Only a real settlement can opt a pin into the timed recheck. Old pins stay unmarked.
+  if (jobId && rows[0]?.recoverable && rows[0].timed) {
+    if (!ownerLocked) await lockAssetOwner(client, owner);
+    await client.query(
+      'UPDATE mio_asset_holders SET awaiting_recovery=true WHERE owner_id=$1 AND holder_type=$2 AND holder_id=$3',
+      [owner, type, jobId],
+    );
+    return;
+  }
+  const release = rows
+    .filter((row) => !row.recoverable)
+    .map(({ id }) => ({ type, id, assetIds: [] }));
+  if (release.length)
+    await replaceAssetHolders(client, owner, release, undefined, {
+      ownerLocked,
+    });
+}
+
 export const intentJob = `j.owner_id=i.owner_id AND j.request_id=i.request_id AND j.operation='video.derivatives'
   AND j.parameters->>'profile'=i.profile AND j.inputs->0->>'assetId'=i.asset_id::text
   AND jsonb_array_length(j.inputs)=1 AND j.business_context IS NULL`;
-
-export async function canvasIntentsInstalled(client: PoolClient) {
-  return (
-    await client.query<{ present: boolean }>(
-      "SELECT to_regclass('mio_canvas_derivatives') IS NOT NULL AS present",
-    )
-  ).rows[0]!.present;
-}
 
 /** Match the frozen source and request even if the admission response has not yet been linked. */
 export async function finishedDerivativeInputs(
@@ -249,11 +294,6 @@ export async function finishedDerivativeInputs(
   jobIds: readonly string[],
 ) {
   if (!jobIds.length) return [];
-  const canvas = (await canvasIntentsInstalled(client))
-    ? `OR (j.id=j.request_id AND j.parameters->>'profile'='canvas'
-    AND EXISTS(SELECT 1 FROM mio_canvas_derivatives d WHERE d.owner_id=j.owner_id AND d.asset_id=a.id
-      AND d.request_id=j.request_id AND (d.job_id IS NULL OR d.job_id=j.id) AND d.error_code IS NULL))`
-    : '';
   return (
     await client.query<{ id: string; asset_id: string }>(
       `SELECT j.id,a.id AS asset_id FROM mio_media_jobs j
@@ -261,8 +301,9 @@ export async function finishedDerivativeInputs(
        AND a.id::text=j.inputs->0->>'assetId' AND a.state='ready'
      WHERE j.owner_id=$1 AND j.id=ANY($2::uuid[]) AND j.state IN ('succeeded','failed','cancelled')
        AND j.operation='video.derivatives' AND jsonb_array_length(j.inputs)=1 AND j.business_context IS NULL
-       AND (EXISTS(SELECT 1 FROM mio_asset_derivative_intents i WHERE i.asset_id=a.id
-         AND ${intentJob} AND (i.job_id IS NULL OR i.job_id=j.id) AND i.error_code IS NULL) ${canvas})`,
+       AND (j.automatic_derivative OR (j.automatic_derivative IS NULL AND EXISTS(
+         SELECT 1 FROM mio_asset_derivative_intents i WHERE i.asset_id=a.id
+         AND ${intentJob} AND (i.job_id IS NULL OR i.job_id=j.id) AND i.error_code IS NULL)))`,
       [owner, jobIds],
     )
   ).rows;

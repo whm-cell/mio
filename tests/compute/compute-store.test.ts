@@ -168,6 +168,13 @@ it('rolls back the job if writing the command outbox fails', async () => {
 
 it('deduplicates events, retries at most three attempts, and ignores old and terminal updates', async () => {
   const first = (await create()).job;
+  const input = async () =>
+    (
+      await pool.query(
+        "SELECT asset_id FROM mio_asset_holders WHERE holder_type='compute:input' AND holder_id=$1",
+        [first.id],
+      )
+    ).rows;
   const running = event(first, 'running');
   await store.accept(running);
   await store.accept(running);
@@ -184,9 +191,11 @@ it('deduplicates events, retries at most three attempts, and ignores old and ter
   await store.accept(event(second, 'failed'));
   const third = (await store.owned(first.id, owner))!;
   expect(third.attempt).toBe(3);
+  expect(await input()).toEqual([{ asset_id: assetId }]);
   await store.accept(event(third, 'failed'));
   await store.accept(event(third, 'running'));
   expect((await store.owned(first.id, owner))?.state).toBe('failed');
+  expect(await input()).toEqual([]);
   const rows = await pool.query<{ count: string }>(
     'SELECT count(*) FROM mio_compute_outbox WHERE job_id=$1',
     [first.id],

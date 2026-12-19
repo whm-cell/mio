@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { handoffAssetBootstrap } from '../../src/asset-library/references.ts';
+import { PersonalLibraryStore } from '../../src/personal-library/store.ts';
 import { canvasFixture, document, node } from './fixture.ts';
 
 it('retains precise result and slot references across source deletion, archives, and node replacement', async () => {
@@ -338,4 +339,167 @@ it('authorizes direct-to-raw uploads while rejecting unadopted published audio r
   });
   expect(rejected.status).toBe(404);
   expect(await rejected.json()).toMatchObject({ error: { code: 'ASSET_NOT_FOUND' } });
+});
+
+it('purges active and archived positions together but keeps a real share import until its last position goes', async () => {
+  const f = await canvasFixture();
+  const { projectId, firstCanvasId } = await f.project();
+  const key = () => ({ requestId: randomUUID() });
+  const root = 'canvases/' + firstCanvasId;
+  const assetId = await f.asset();
+  const privateId = await f.asset();
+  const usage = async () =>
+    (
+      await f.pool.query(
+        'SELECT used_bytes,object_count FROM mio_storage_usage WHERE owner_id=$1',
+        [f.ownerId],
+      )
+    ).rows[0];
+  expect(
+    (
+      await f.request(root, 'PATCH', {
+        ...key(),
+        baseRevision: 0,
+        document: document([node('a', 'image', { assetId }), node('b', 'image')]),
+      })
+    ).status,
+  ).toBe(200);
+  for (const expectedOutputVersion of [0, 1]) {
+    expect(
+      (
+        await f.request(root + '/nodes/b/results', 'POST', {
+          ...key(),
+          assetId,
+          expectedOutputVersion,
+        })
+      ).status,
+    ).toBe(201);
+  }
+  const { token } = await (
+    await f.request(root + '/share', 'PUT', { ...key(), enabled: true })
+  ).json();
+  const share = 'canvas-shares/' + token;
+  const { operationId } = await (await f.request(share + '/imports', 'POST', key(), 'bob')).json();
+  const operation = async () =>
+    (await f.request('canvas-operations/' + operationId, 'GET', undefined, 'bob')).json();
+  await expect.poll(async () => (await operation()).status).toBe('succeeded');
+  const receiver = (await operation()).result;
+  const { canvasId } = await (
+    await f.request('canvases', 'POST', { ...key(), projectId, title: 'old' })
+  ).json();
+  const old = 'canvases/' + canvasId;
+  expect(
+    (
+      await f.request(old, 'PATCH', {
+        ...key(),
+        baseRevision: 0,
+        document: document([node('c', 'image', { assetId: privateId })]),
+      })
+    ).status,
+  ).toBe(200);
+  expect((await f.request(old, 'DELETE', key())).status).toBe(200);
+  expect(await usage()).toEqual({ used_bytes: '84', object_count: '2' });
+  const request = key();
+  const purge = 'canvas-projects/' + projectId + '/purge';
+  for (const attempt of [request, request]) {
+    expect(await (await f.request(purge, 'POST', attempt)).json()).toEqual({
+      id: projectId,
+      purged: true,
+    });
+    expect(await usage()).toEqual({ used_bytes: '42', object_count: '1' });
+  }
+  expect((await f.request(old)).status).toBe(404);
+  expect((await f.request(share)).status).toBe(404);
+  const result = await f.request(
+    'assets/resolve',
+    'POST',
+    { canvasId: receiver.canvasId, assetIds: [assetId] },
+    'bob',
+  );
+  expect((await result.json()).assets[0].available).toBe(true);
+  expect(
+    (await f.request('canvas-projects/' + receiver.projectId + '/purge', 'POST', key(), 'bob'))
+      .status,
+  ).toBe(200);
+  expect(await usage()).toEqual({ used_bytes: '0', object_count: '0' });
+});
+
+it('counts one key across real personal, history, canvas and copy holders and releases it on the last purge', async () => {
+  const f = await canvasFixture();
+  const personal = new PersonalLibraryStore(f.pool);
+  const key = () => ({ requestId: randomUUID() });
+  const { projectId, firstCanvasId } = await f.project();
+  const history = await f.history({
+    context: { projectId, contextType: 'canvas', contextId: firstCanvasId },
+  });
+  const { assetId } = history.input;
+  const item = (
+    await personal.save(f.ownerId, {
+      ...key(),
+      targetFolderId: null,
+      sources: [{ kind: 'generation_history', historyId: history.historyId }],
+    })
+  ).items[0]!;
+  const second = await (
+    await f.request('canvases', 'POST', { ...key(), projectId, title: 'second' })
+  ).json();
+  for (const id of [firstCanvasId, second.canvasId]) {
+    expect(
+      (
+        await f.request('canvases/' + id, 'PATCH', {
+          ...key(),
+          baseRevision: 0,
+          document: document([node('a', 'image', { assetId })]),
+        })
+      ).status,
+    ).toBe(200);
+  }
+  const source = 'canvases/' + firstCanvasId;
+  const { operationId } = await (await f.request(source + '/copies', 'POST', key())).json();
+  const operation = async () => (await f.request('canvas-operations/' + operationId)).json();
+  await expect.poll(async () => (await operation()).status).toBe('succeeded');
+  const copy = (await operation()).result;
+  const usage = async () =>
+    (
+      await f.pool.query(
+        'SELECT used_bytes,object_count FROM mio_storage_usage WHERE owner_id=$1',
+        [f.ownerId],
+      )
+    ).rows[0];
+  const one = { used_bytes: '42', object_count: '1' };
+  expect(await usage()).toEqual(one);
+  const removed = await personal.operate(f.ownerId, 'deletions', {
+    ...key(),
+    targetFolderId: null,
+    items: [{ kind: 'item', libraryItemId: item.libraryItemId, baseRevision: item.revision }],
+  });
+  const deleted = await f.service.deleteHistory(f.actor, {
+    ...key(),
+    historyIds: [history.historyId],
+  });
+  const purge = await f.call('/api/v1/recycle-bin/purges', {
+    ...key(),
+    batchIds: [...removed.recycleBatchIds, deleted.items[0]!.recycleBatchId],
+  });
+  expect(await purge.json()).toEqual({ purgedBatchCount: 2 });
+  expect(await usage()).toEqual(one);
+  expect((await f.request(source + '/purge', 'POST', key())).status).toBe(200);
+  expect(
+    (
+      await f.request(source + '/nodes/a/results', 'POST', {
+        ...key(),
+        expectedOutputVersion: 0,
+        assetId,
+      })
+    ).status,
+  ).toBe(404);
+  const resolve = async (canvasId: string) =>
+    (await f.request('assets/resolve', 'POST', { canvasId, assetIds: [assetId] })).json();
+  expect((await resolve(firstCanvasId)).assets[0].available).toBe(false);
+  expect((await resolve(copy.canvasId)).assets[0].available).toBe(true);
+  expect(await usage()).toEqual(one);
+  expect((await f.request('canvas-projects/' + projectId + '/purge', 'POST', key())).status).toBe(
+    200,
+  );
+  expect(await usage()).toEqual({ used_bytes: '0', object_count: '0' });
 });

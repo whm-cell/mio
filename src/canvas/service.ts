@@ -15,7 +15,7 @@ import type { ProjectImport } from './import-project.ts';
 import { queueOperation, readOperation } from './operations.ts';
 import { ownedProject, requireActiveProject, writeCanvasOrder } from './project-store.ts';
 import type { AppendResult, CanvasPatch, PageInput, SelectResult } from './contracts.ts';
-import { saveCanvasPositions } from './document-store.ts';
+import { purgeCanvasScope, saveCanvasPositions } from './document-store.ts';
 import { mediaOperations } from './execution-contracts.ts';
 import type { CanvasOperation, ExecutionInput, MediaOperation } from './execution-contracts.ts';
 import {
@@ -70,8 +70,8 @@ export function createCanvasService(
         store.createProject(client, owner, name),
       );
     },
-    projects: (owner: string, query: PageInput, search: string | null) =>
-      store.projects(owner, query, search),
+    projects: (owner: string, query: PageInput, search: string | null, archived = false) =>
+      store.projects(owner, query, search, archived),
     project: (owner: string, projectId: string) => store.project(owner, projectId),
     renameProject(owner: string, projectId: string, requestId: string, name: string) {
       return store.write(
@@ -87,6 +87,18 @@ export function createCanvasService(
         store.archiveProject(client, owner, projectId),
       );
     },
+    purge(owner: string, kind: 'projectPurge' | 'canvasPurge', id: string, requestId: string) {
+      const project = kind === 'projectPurge';
+      return store.write(
+        owner,
+        'POST ' + kind + ':' + id,
+        requestId,
+        '',
+        (client) => purgeCanvasScope(client, owner, id, project),
+        project ? undefined : id,
+        project ? id : undefined,
+      );
+    },
     createCanvas(owner: string, requestId: string, projectId: string, title: string) {
       return store.write(
         owner,
@@ -96,8 +108,8 @@ export function createCanvasService(
         (client) => store.createCanvas(client, owner, projectId, title),
       );
     },
-    canvases: (owner: string, projectId: string, query: PageInput) =>
-      store.canvases(owner, projectId, query),
+    canvases: (owner: string, projectId: string, query: PageInput, archived = false) =>
+      store.canvases(owner, projectId, query, archived),
     canvas: (owner: string, canvasId: string) => store.canvas(owner, canvasId),
     async generationHistory(
       actor: AssetPrincipal,

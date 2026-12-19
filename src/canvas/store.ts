@@ -21,8 +21,9 @@ import { canvasSummary, projectSummary, resultJsonSQL } from './rows.ts';
 import type { CanvasDetailRow, CanvasRow, NodeRow, ProjectRow } from './rows.ts';
 
 const log = createLogger('app', 'canvas');
-const canvasColumns =
-  'c.id,c.project_id,c.title,c.revision,COALESCE(c.sort_order,c.list_order) AS list_order,c.created_at,c.updated_at,c.archived_at';
+const canvasOrder = 'COALESCE(c.sort_order,c.list_order)';
+const canvasColumns = (order = canvasOrder) =>
+  `c.id,c.project_id,c.title,c.revision,${order} AS list_order,c.created_at,c.updated_at,c.archived_at`;
 type Query = Pick<Pool, 'query'>;
 type PageRow = { readonly list_order: string };
 
@@ -58,7 +59,7 @@ export async function ownedCanvas(
 ): Promise<CanvasRow> {
   const row = (
     await database.query<CanvasRow>(
-      `SELECT ${canvasColumns},p.archived_at AS project_archived_at
+      `SELECT ${canvasColumns()},p.archived_at AS project_archived_at
         FROM mio_canvases c JOIN mio_canvas_projects p ON p.owner_id=c.owner_id AND p.id=c.project_id
         WHERE c.owner_id=$1 AND c.id=$2`,
       [owner, canvasId],
@@ -121,15 +122,22 @@ export class CanvasStore {
     fingerprint: string,
     action: (client: PoolClient) => Promise<T>,
     grantCanvasId?: string,
+    grantProjectId?: string,
   ): Promise<T> {
     return transaction(this.pool, async (client) => {
-      if (grantCanvasId === undefined) await lockAssetOwner(client, owner);
-      else
-        await lockCanvasOwners(
-          client,
-          owner,
-          await grantedSourceOwners(client, owner, grantCanvasId),
-        );
+      if (grantCanvasId === undefined && grantProjectId === undefined)
+        await lockAssetOwner(client, owner);
+      else {
+        const sources = await grantedSourceOwners(client, owner, grantCanvasId, grantProjectId);
+        await lockCanvasOwners(client, owner, sources);
+        // A concurrent copy may have added a canvas to the project while we waited.
+        if (grantProjectId) {
+          const locked = new Set(sources);
+          const current = await grantedSourceOwners(client, owner, undefined, grantProjectId);
+          if (current.some((source) => !locked.has(source)))
+            throw new CanvasError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+        }
+      }
       const previous = await this.replay<T>(client, owner, scope, requestId, fingerprint);
       if (previous !== undefined) return previous;
       const result = await action(client);
@@ -142,12 +150,12 @@ export class CanvasStore {
     });
   }
 
-  projects(owner: string, query: PageInput, search: string | null) {
+  projects(owner: string, query: PageInput, search: string | null, archived = false) {
     return this.pool
       .query<ProjectRow & { last_activity_at: Date }>(
         `WITH candidates AS (
           SELECT id,name,list_order,created_at,updated_at,archived_at FROM mio_canvas_projects
-          WHERE owner_id=$1 AND archived_at IS NULL AND ($2::bigint IS NULL OR list_order < $2)
+          WHERE owner_id=$1 AND (archived_at IS NOT NULL)=$5 AND ($2::bigint IS NULL OR list_order < $2)
             AND ($3::text IS NULL OR position(lower($3) IN lower(name))>0)
           ORDER BY list_order DESC LIMIT ($4::int + 1)
         ), page AS (
@@ -166,7 +174,7 @@ export class CanvasStore {
         LEFT JOIN canvases c ON c.project_id=p.id
         LEFT JOIN history h ON h.project_id=p.id
         ORDER BY p.list_order DESC`,
-        [owner, query.after, search, query.limit],
+        [owner, query.after, search, query.limit, archived],
       )
       .then(({ rows }) =>
         page(rows, query, (row) => ({
@@ -234,19 +242,21 @@ export class CanvasStore {
     return canvas;
   }
 
-  async canvases(owner: string, projectId: string, query: PageInput) {
+  async canvases(owner: string, projectId: string, query: PageInput, archived = false) {
+    const order = archived ? 'c.list_order' : canvasOrder;
     const { rows } = await this.pool.query<
       (CanvasRow | { readonly id: null }) & { readonly canvas_order_version: number }
     >(
       `SELECT c.*,p.archived_at AS project_archived_at,p.canvas_order_version
       FROM mio_canvas_projects p LEFT JOIN LATERAL (
-        SELECT ${canvasColumns} FROM mio_canvases c
-        WHERE c.owner_id=p.owner_id AND c.project_id=p.id AND c.archived_at IS NULL
-          AND ($3::bigint IS NULL OR COALESCE(c.sort_order,c.list_order)>$3)
-        ORDER BY COALESCE(c.sort_order,c.list_order) LIMIT $4
-      ) c ON p.archived_at IS NULL
+        SELECT ${canvasColumns(order)} FROM mio_canvases c
+        WHERE c.owner_id=p.owner_id AND c.project_id=p.id
+          AND (c.archived_at IS NOT NULL OR p.archived_at IS NOT NULL)=$5
+          AND ($3::bigint IS NULL OR ${order}>$3)
+        ORDER BY ${order} LIMIT $4
+      ) c ON true
       WHERE p.owner_id=$1 AND p.id=$2 ORDER BY c.list_order`,
-      [owner, projectId, query.after, query.limit + 1],
+      [owner, projectId, query.after, query.limit + 1, archived],
     );
     const project = rows[0];
     if (!project) throw new CanvasError(HTTP_STATUS.NOT_FOUND, 'PROJECT_NOT_FOUND');
@@ -264,7 +274,7 @@ export class CanvasStore {
   async canvas(owner: string, canvasId: string) {
     const row = (
       await this.pool.query<CanvasDetailRow>(
-        `SELECT ${canvasColumns},c.document,p.archived_at AS project_archived_at,COALESCE((
+        `SELECT ${canvasColumns()},c.document,p.archived_at AS project_archived_at,COALESCE((
           SELECT jsonb_agg(jsonb_build_object(
             'nodeId',n.node_id,'outputVersion',n.output_version,'currentResultId',n.current_result_id,
             'currentResult',CASE WHEN r.id IS NULL THEN NULL ELSE ${resultJsonSQL} END,

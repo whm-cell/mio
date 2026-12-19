@@ -52,9 +52,9 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 身份：本人登录 Cookie。
 
-输入：可选 `q`、`limit`、`cursor`。搜索按去除首尾空白后的名称子串匹配，忽略大小写。
+输入：可选 `q`、`limit`、`cursor`、`status=active|archived`，默认 active，游标按状态隔离。搜索按去除首尾空白后的名称子串匹配，忽略大小写。
 
-成功：200 `{items,nextCursor}`。每项为 `{id,name,createdAt,updatedAt,archivedAt,lastActivityAt}`，按创建次序倒序返回本人活动项目。
+成功：200 `{items,nextCursor}`。每项为 `{id,name,createdAt,updatedAt,archivedAt,lastActivityAt}`，按创建次序倒序返回本人对应状态的项目。
 
 仅列表返回 `lastActivityAt`（ISO 8601 UTC 字符串）。读取时取本人该项目的 `updatedAt`、未归档画布的最近更新时间和活跃资产历史（`state=active`）的最近完成时间三者中的最大值。`updatedAt` 仍表示项目自身的更新时间。活动时间不参与排序或游标计算。
 
@@ -114,9 +114,9 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 身份：本人登录 Cookie。
 
-输入：必填 `projectId`，可选 `limit` 和 `cursor`。
+输入：必填 `projectId`，可选 `limit`、`cursor`、`status=active|archived`。默认 active，游标按状态隔离。
 
-成功：200 `{items,nextCursor}`，活动画布按保存的顺序排列，初始为创建次序。游标使用读取时的项目排序版本。摘要为 `{id,projectId,title,revision,createdAt,updatedAt,archivedAt}`。归档项目返回空列表。
+成功：200 `{items,nextCursor}`，活动画布按保存的顺序排列，初始为创建次序。游标使用读取时的项目排序版本。摘要为 `{id,projectId,title,revision,createdAt,updatedAt,archivedAt}`。归档项目的活动列表为空。归档列表按创建顺序返回单独归档或随项目归档的画布。
 
 错误：404 `PROJECT_NOT_FOUND`。游标中的顺序版本失效时返回 409 `CANVAS_ORDER_VERSION_CONFLICT`，请重新读取第一页。
 
@@ -157,6 +157,30 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 错误：404 `CANVAS_NOT_FOUND`，活动项目内最后一张活动画布返回 409 `LAST_ACTIVE_CANVAS`。
 
 副作用：只归档所选画布。默认入口随剩余活动画布更新。文档、节点结果和媒体持有继续保留。
+
+## POST /api/v1/canvas-projects/{id}/purge
+
+身份：项目所有者，合法 Origin，单独确认永久删除。
+
+输入：仅 `{requestId}`，活动与已归档项目均可操作。
+
+成功：200 `{id,purged:true}`。同账号、动作、目标及请求号重放原回执。
+
+错误：非本人或不存在返回 404。项目内在途、可恢复执行或待结算复制返回 409 `REQUEST_CONFLICT`。锁定期间新增未锁定的授权属主返回 409 `ASSET_SOURCE_CHANGED`。
+
+副作用：不可恢复，不进回收站。覆盖全部子画布（含已归档），每张画布按下节处理。原 DELETE 归档仍占用空间。
+
+## POST /api/v1/canvases/{id}/purge
+
+身份：画布所有者，合法 Origin，单独确认永久删除。
+
+输入：仅 `{requestId}`，活动与已归档画布均可操作。
+
+成功：200 `{id,purged:true}`。同账号、动作、目标及请求号重放原回执。
+
+错误：非本人或不存在返回 404。活动项目最后一张活动画布返回 409 `LAST_ACTIVE_CANVAS`。在途、可恢复执行或待结算复制返回 409 `REQUEST_CONFLICT`。
+
+副作用：不可恢复，不进回收站。更新剩余默认入口与排序版本。事务清除正文、独立输入、全部节点批次和对应持有，撤销公开分享。历史保留来源快照并标记来源已删除。独立副本、个人库、已导入的接收方授权及已发短签原期限不变。最后一处有效引用解除才退额。
 
 ## GET /api/v1/canvases/{id}/generation-history
 
@@ -294,7 +318,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 跨账号授权图片在接收画布中解析时，原件和同一归属的有效 WebP 缩略图使用内联签名，返回 `expiresIn:600`。缩略图缺失或已进入回收流程时，`thumbnailUrl` 为 null，原件仍可读取。
 
-分享者永久注销后，接收者及其本人复制的画布继续按已保存的授权位置重签对应原件。归档画布保留媒体。删除节点、清空媒体位置或接收者永久注销后，最后一个活动授权释放的原件由共享 GC 按精确键回收。[永久注销与清理](../auth.md#永久注销与清理) · [共享精确键 GC](../integrations/cos.md#账号注销与共享精确键-gc)
+分享者永久注销后，接收者及其本人复制的画布继续按已保存的授权位置重签对应原件。归档画布保留媒体。删除节点、清空媒体位置、永久删除接收画布或接收者永久注销后，最后一个活动授权释放的原件由共享 GC 按精确键回收。[永久注销与清理](../auth.md#永久注销与清理) · [共享精确键 GC](../integrations/cos.md#账号注销与共享精确键-gc)
 
 ## GET /api/v1/canvases/{id}/nodes/{nodeId}/results
 

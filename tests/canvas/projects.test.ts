@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
+import { startCanvasOperations } from '../../src/canvas/operations.ts';
 import { canvasFixture, document, node } from './fixture.ts';
 
 it('replays project creation, pages privately, and serializes competing saves and archives', async () => {
@@ -252,4 +253,119 @@ it('enforces route-specific JSON byte limits and rejects old canvas write fields
   const tooLarge = await f.request('canvases', 'POST', create);
   expect(tooLarge.status).toBe(413);
   expect((await tooLarge.json()).error.code).toBe('BODY_TOO_LARGE');
+});
+
+it('isolates archive cursors and purges an owned scope once, refusing unsettled work and the last active canvas', async () => {
+  const f = await canvasFixture();
+  const { projectId, firstCanvasId } = await f.project();
+  const root = 'canvas-projects/' + projectId;
+  const path = 'canvases/' + firstCanvasId;
+  const key = () => ({ requestId: randomUUID() });
+  const purge = path + '/purge';
+  expect((await f.request(purge, 'POST', key(), 'bob')).status).toBe(404);
+  expect((await f.request(purge, 'POST', key(), 'alice', 'https://bad.invalid')).status).toBe(403);
+  expect((await f.request(purge, 'POST', { ...key(), confirm: true })).status).toBe(400);
+  expect((await (await f.request(purge, 'POST', key())).json()).error.code).toBe(
+    'LAST_ACTIVE_CANVAS',
+  );
+  const other = await (
+    await f.request('canvases', 'POST', { ...key(), projectId, title: 'second' })
+  ).json();
+  const list = 'canvases?projectId=' + projectId + '&limit=1';
+  const page = await (await f.request(list)).json();
+  expect((await f.request(list + '&status=archived&cursor=' + page.nextCursor)).status).toBe(400);
+  expect((await f.request('canvas-projects?status=all')).status).toBe(400);
+  const taskId = randomUUID();
+  await f.pool.query(
+    `INSERT INTO mio_canvas_executions(id,owner_id,canvas_id,node_id,node_generation,
+    expected_output_version,prepared,used_inputs,status,can_recover)
+    VALUES($1,$2,$3,'n',1,0,'{}','[]','running',false)`,
+    [taskId, f.ownerId, firstCanvasId],
+  );
+  expect((await f.request(root + '/purge', 'POST', key())).status).toBe(409);
+  await f.pool.query(
+    "UPDATE mio_canvas_executions SET status='partial',can_recover=true WHERE id=$1",
+    [taskId],
+  );
+  expect((await f.request(purge, 'POST', key())).status).toBe(409);
+  await f.pool.query('UPDATE mio_canvas_executions SET recovery_until=now() WHERE id=$1', [taskId]);
+  expect((await f.request(path, 'DELETE', key())).status).toBe(200);
+  expect((await (await f.request(list + '&status=archived')).json()).items[0].id).toBe(
+    firstCanvasId,
+  );
+  const request = key();
+  const receipts = await Promise.all([1, 2].map(() => f.request(purge, 'POST', request)));
+  for (const receipt of receipts) {
+    expect(receipt.status).toBe(200);
+    expect(await receipt.json()).toEqual({ id: firstCanvasId, purged: true });
+  }
+  expect((await f.request(purge, 'POST', key())).status).toBe(404);
+  expect(
+    (await f.request(path, 'PATCH', { ...key(), title: 'late', baseRevision: 0 })).status,
+  ).toBe(404);
+  expect(await (await f.request(root)).json()).toMatchObject({
+    defaultCanvasId: other.canvasId,
+    canvasOrderVersion: 3,
+  });
+  expect((await f.request(root, 'DELETE', key())).status).toBe(200);
+  expect((await (await f.request('canvas-projects?status=archived')).json()).items[0].id).toBe(
+    projectId,
+  );
+  expect((await (await f.request(list + '&status=archived')).json()).items[0].id).toBe(
+    other.canvasId,
+  );
+  expect((await f.request(root + '/purge', 'POST', key())).status).toBe(200);
+  expect((await f.request(root)).status).toBe(404);
+});
+
+it('preserves restorable snapshots, scopes deletion by canvas and fences pending copies', async () => {
+  const f = await canvasFixture();
+  const { projectId, firstCanvasId } = await f.project();
+  const { canvasId } = await (
+    await f.request('canvases', 'POST', { requestId: randomUUID(), projectId, title: 'other' })
+  ).json();
+  const first = await f.history({
+    context: { projectId, contextType: 'canvas', contextId: firstCanvasId },
+  });
+  const second = await f.history({
+    context: { projectId, contextType: 'canvas', contextId: canvasId },
+  });
+  const bin = await f.service.deleteHistory(f.actor, {
+    requestId: randomUUID(),
+    historyIds: [first.historyId],
+  });
+  const path = 'canvases/' + firstCanvasId;
+  const purge = () => f.request(path + '/purge', 'POST', { requestId: randomUUID() });
+  await f.store.operations.close();
+  const pending = await f.request(path + '/copies', 'POST', { requestId: randomUUID() });
+  expect(pending.status).toBe(202);
+  expect((await purge()).status).toBe(409);
+  const { operationId } = await pending.json();
+  const worker = startCanvasOperations(f.pool, f.store.materialsInstalled);
+  try {
+    await expect
+      .poll(async () => (await (await f.request('canvas-operations/' + operationId)).json()).status)
+      .toBe('succeeded');
+  } finally {
+    await worker.close();
+  }
+  expect((await purge()).status).toBe(200);
+  const restored = await f.call('/api/v1/recycle-bin/restores', {
+    requestId: randomUUID(),
+    batchIds: [bin.items[0]!.recycleBatchId],
+  });
+  expect(restored.status).toBe(200);
+  const read = async (id: string) =>
+    (
+      await f.pool.query(
+        'SELECT source_deleted,source_snapshot,state FROM mio_asset_history WHERE id=$1',
+        [id],
+      )
+    ).rows[0];
+  expect(await read(first.historyId)).toMatchObject({
+    source_deleted: true,
+    source_snapshot: first.input.sourceSnapshot,
+    state: 'active',
+  });
+  expect((await read(second.historyId)).source_deleted).toBe(false);
 });

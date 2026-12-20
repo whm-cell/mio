@@ -247,6 +247,18 @@ it('freezes portrait geometry and detached original audio, then retains independ
   const input = { ...request(), baseRevision: composition.revision };
   const first = await json<Render>(await call(renders(composition.id), input), 202);
   expect(first).toMatchObject({ version: 1, state: 'pending', assetId: null });
+  const renderInputs = async () =>
+    (
+      await f.pool.query(
+        'SELECT asset_id FROM mio_asset_holders WHERE owner_id=$1 AND holder_type=$2 AND holder_id=$3',
+        [
+          f.owner.userId,
+          'drama_project:' + project.id,
+          `episode/${episode.id}/render/${first.id}/task/inputs`,
+        ],
+      )
+    ).rows;
+  expect(await renderInputs()).toEqual([{ asset_id: source }]);
   expect(await json(await call(renders(composition.id), input), 202)).toEqual(first);
   expect(
     await json(
@@ -281,6 +293,7 @@ it('freezes portrait geometry and detached original audio, then retains independ
   await f.receiveMedia(firstReceipt);
   await advance();
   const savedOne = await json<Render>(await call(`${renders(composition.id)}/${first.id}`));
+  expect(await renderInputs()).toEqual([]);
   expect(savedOne).toMatchObject({ version: 1, state: 'succeeded', assetId: expect.any(String) });
 
   const second = await json<Render>(
@@ -451,7 +464,23 @@ it('rebinds an unexpired upload to the draft while only automatic video inputs r
     201,
   );
   object(new URL(uploadUrl).pathname.slice(1), clip);
-  await json(await call('/assets/' + assetId + '/complete', {}));
+  const before = (await f.pool.query('SELECT statement_timestamp()::text AS at')).rows[0].at;
+  const complete = () =>
+    call('/assets/' + assetId + '/complete', {}).then((response) => json(response));
+  const expiry = async () =>
+    (
+      await f.pool.query(
+        `SELECT expires_at::text AS deadline,
+      expires_at - interval '24 hours' BETWEEN $2::timestamptz AND statement_timestamp() AS timely
+    FROM mio_assets WHERE id=$1`,
+        [assetId, before],
+      )
+    ).rows[0];
+  await complete();
+  const original = await expiry();
+  expect(original.timely).toBe(true);
+  await complete();
+  expect(await expiry()).toEqual(original);
   const holders = async () =>
     (
       await f.pool.query<{ holder_type: string }>(

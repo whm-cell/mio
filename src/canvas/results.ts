@@ -228,7 +228,8 @@ export async function appendExecutionBatch(
     )
   ).rows;
   if (added.length === 0) return [];
-  const holderType = businessHolderType({ type: 'canvas', id: canvasId });
+  const work = { type: 'canvas', id: canvasId } as const;
+  const holderType = businessHolderType(work);
   const holds = added.flatMap((row) =>
     row.asset_id === null
       ? []
@@ -240,7 +241,7 @@ export async function appendExecutionBatch(
           },
         ],
   );
-  if (holds.length > 0) await replaceAssetHolders(client, owner, holds);
+  if (holds.length > 0) await replaceAssetHolders(client, owner, holds, undefined, { work });
   const results = added
     .sort((left, right) => left.output_index - right.output_index)
     .map((row) => ({ ...row, used_inputs: execution.used_inputs }));

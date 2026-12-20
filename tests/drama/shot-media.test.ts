@@ -5,6 +5,8 @@ import { afterAll, beforeAll, expect, it, onTestFinished, vi } from 'vitest';
 import { MEDIA_PROFILE, MEDIA_VERSION, mediaObjectPrefix } from '@mio/compute-contracts';
 import type { AudioInspectionInput, MediaManifest } from '@mio/compute-contracts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
+import { StorageAccounting } from '../../src/assets/storage-store.ts';
+import { defaultStoragePolicy } from '../../src/assets/storage.ts';
 import * as AudioOutbox from '../../src/audio/jobs/asset-outbox.ts';
 import * as AudioJobs from '../../src/audio/jobs/service.ts';
 import { VoiceError } from '../../src/audio/voices/contracts.ts';
@@ -1117,8 +1119,26 @@ it('outpaints and repaints the selected shot candidate through the respective pl
   })
     .png()
     .toBuffer();
-  const assetId = await f.uploadOriginal('original.png', 'image/png', original, session);
-  const maskAssetId = await f.uploadOriginal('mask.png', 'image/png', mask, session);
+  const assetId = await f.uploadOriginal(
+    'original.png',
+    'image/png',
+    original,
+    session,
+    true,
+    true,
+  );
+  const maskAssetId = await f.uploadOriginal('mask.png', 'image/png', mask, session, true, true);
+  const leases = async () =>
+    (
+      await f.pool.query(
+        `SELECT h.asset_id,a.expires_at FROM mio_asset_holders h JOIN mio_assets a ON a.id=h.asset_id
+    WHERE h.owner_id=$1 AND h.holder_type='upload_lease' AND h.holder_id='upload' ORDER BY h.asset_id`,
+        [owner],
+      )
+    ).rows;
+  const initial = await leases();
+  expect(initial.map((row) => row.asset_id)).toEqual([assetId, maskAssetId].sort());
+  const maskLease = initial.filter((row) => row.asset_id === maskAssetId);
   const candidate = await s.editor.addCandidate(owner, shot!.id, {
     requestId: randomUUID(),
     baseRevision: shot!.revision,
@@ -1126,6 +1146,7 @@ it('outpaints and repaints the selected shot candidate through the respective pl
     mediaType: 'image',
     source: 'library_selected',
   });
+  expect(await leases()).toEqual(maskLease);
   const rawModel = 'gpt-image-2';
   const { service, actor } = await providers(owner, [rawModel]);
   const declaration = findFixtureRoute(rawModel, 'image.generate');
@@ -1183,10 +1204,13 @@ it('outpaints and repaints the selected shot candidate through the respective pl
   expect(await wrongShot.json()).toMatchObject({ error: { code: 'CANDIDATE_NOT_FOUND' } });
 
   const runner = new ShotMediaRunner(s.media, () => f.images);
-  const complete = async (payload: unknown) => {
+  const submit = async (payload: unknown) => {
     const response = await call(payload);
     expect(response.status, await response.clone().text()).toBe(202);
     const { id } = (await response.json()) as { id: string };
+    return id;
+  };
+  const complete = async (id: string) => {
     return vi.waitFor(
       async () => {
         await round.call(runner);
@@ -1231,7 +1255,7 @@ it('outpaints and repaints the selected shot candidate through the respective pl
       }),
     );
   try {
-    const finished = await complete(input);
+    const finished = await complete(await submit(input));
     expect(finished).toMatchObject({ sceneKey, modelRef: null });
     const [url, options] = f.imageTransport.mock.calls[calls]!;
     expect(new URL(String(url)).pathname).toBe(route.submitPath);
@@ -1295,7 +1319,52 @@ it('outpaints and repaints the selected shot candidate through the respective pl
       "INSERT INTO mio_provider_scene_binding_models(scene_key,priority,raw_model_id) VALUES ('image.inpaint',0,$1)",
       [hidden],
     );
-    const sceneResult = await complete(maskedEdit);
+    const taskId = await submit(maskedEdit);
+    const taskPosition = `episode/${s.episode.id}/shot-candidate/${shot!.id}/task/${taskId}`;
+    const held = async (type: string, id: string) =>
+      (
+        await f.pool.query(
+          'SELECT asset_id FROM mio_asset_holders WHERE owner_id=$1 AND holder_type=$2 AND holder_id=$3 ORDER BY asset_id',
+          [owner, type, id],
+        )
+      ).rows.map((row) => row.asset_id);
+    const temporary = () => held('drama_project:' + p.id, taskPosition);
+    expect(await temporary()).toEqual([assetId, maskAssetId].sort());
+    expect(await leases()).toEqual(maskLease);
+    expect(await submit(maskedEdit)).toBe(taskId);
+    expect(
+      (
+        await f.pool.query(
+          "SELECT 1 FROM mio_asset_holders WHERE holder_type='image_input' AND asset_id=$1",
+          [maskAssetId],
+        )
+      ).rows,
+    ).toEqual([]);
+    const release = Promise.withResolvers<void>();
+    const respond = f.imageTransport.getMockImplementation()!;
+    f.imageTransport.mockImplementationOnce(async (...args) => {
+      await release.promise;
+      return respond(...args);
+    });
+    let jobId: string;
+    try {
+      await round.call(runner);
+      await expect.poll(() => f.imageTransport.mock.calls.length).toBe(calls + 3);
+      const jobs = await f.pool.query(
+        "SELECT holder_id FROM mio_asset_holders WHERE holder_type='image_input' AND asset_id=$1",
+        [maskAssetId],
+      );
+      expect(jobs.rowCount).toBe(1);
+      jobId = jobs.rows[0].holder_id;
+      expect(await held('image_input', jobId)).toEqual([assetId, maskAssetId].sort());
+      expect(await leases()).toEqual(maskLease);
+    } finally {
+      release.resolve();
+    }
+    const sceneResult = await complete(taskId);
+    expect(await temporary()).toEqual([]);
+    expect(await held('image_input', jobId)).toEqual([]);
+    expect(await leases()).toEqual(maskLease);
     expect(sceneResult).toMatchObject({
       sceneKey: 'image.inpaint',
       modelRef: null,
@@ -1326,6 +1395,45 @@ it('outpaints and repaints the selected shot candidate through the respective pl
       if (x < 6) expect(output.readUInt32BE(i * 4)).toBe(0x7799bbff);
     }
     expect(f.imageTransport).toHaveBeenCalledTimes(calls + 3);
+
+    const failed = await submit({
+      ...maskedEdit,
+      requestId: randomUUID(),
+      baseRevision: (await s.store.findShot(f.pool, owner, shot!.id)).revision,
+    });
+    const pending = () =>
+      held(
+        'drama_project:' + p.id,
+        `episode/${s.episode.id}/shot-candidate/${shot!.id}/task/${failed}`,
+      );
+    expect(await leases()).toEqual(maskLease);
+    await f.pool.query(
+      "UPDATE mio_assets SET created_at=now()-interval '25 hours',expires_at=statement_timestamp() WHERE id=$1",
+      [maskAssetId],
+    );
+    await new StorageAccounting(f.pool, () => defaultStoragePolicy).reconcileOwner(owner);
+    expect(await leases()).toEqual([]);
+    expect(await pending()).toEqual([assetId, maskAssetId].sort());
+    f.imageTransport.mockResolvedValueOnce(
+      Response.json({ error: { message: 'invalid' } }, { status: 400 }),
+    );
+    await vi.waitFor(
+      async () => {
+        await round.call(runner);
+        const res = await f.api(
+          `/api/v1/drama-projects/${p.id}/tasks/${failed}`,
+          undefined,
+          session.cookie,
+        );
+        expect(await res.json()).toMatchObject({ state: 'failed' });
+      },
+      { timeout: 7000 },
+    );
+    expect(await pending()).toEqual([]);
+    expect(
+      (await f.pool.query('SELECT 1 FROM mio_asset_holders WHERE asset_id=$1', [maskAssetId])).rows,
+    ).toEqual([]);
+    expect(f.imageTransport).toHaveBeenCalledTimes(calls + 4);
   } finally {
     await f.pool.query("DELETE FROM mio_provider_scene_bindings WHERE scene_key='image.inpaint'");
   }

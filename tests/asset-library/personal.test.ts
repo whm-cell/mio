@@ -429,7 +429,7 @@ it('requires exact SaveSource history or context+position identity, rejects dupl
     400,
     'BODY_INVALID',
   );
-  const context: ResolveContext = { type: 'canvas', id: randomUUID() };
+  const context: ResolveContext = await f.canvas();
   const sources: SaveSource[] = Array.from({ length: 200 }, (_, index) => ({
     kind: 'business_reference',
     assetId: h.input.assetId,
@@ -477,8 +477,8 @@ it('F01: saves each explicit request as an independent copy and replays the same
 
 it('F02–F03: saves project-upload positions and videos over 20 MiB, never trusting asset ownership alone', async () => {
   const f = await personalFixture();
-  const projectAsset = await f.asset();
-  const context: ResolveContext = { type: 'drama_project', id: randomUUID() };
+  const projectAsset = await f.upload();
+  const context: ResolveContext = await f.drama();
   const source: SaveSource = {
     kind: 'project_upload',
     assetId: projectAsset,
@@ -1003,7 +1003,7 @@ it('L07: deleting one personal copy preserves history, other copies and exact sa
   const h = await f.history();
   const one = (await save(f, [historySource(h.historyId)])).items[0]!;
   const two = (await save(f, [historySource(h.historyId)])).items[0]!;
-  const context: ResolveContext = { type: 'canvas', id: randomUUID() };
+  const context: ResolveContext = await f.canvas();
   await f.transaction((client) =>
     replaceBusinessAssetReference(client, f.ownerId, {
       context,

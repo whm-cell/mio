@@ -39,7 +39,12 @@ export const nativeInputTypesSQL = "'media:input','compute:input','image_input',
 export const ordinaryUploadSQL = `((h.holder_type='asset' AND h.holder_id=a.id::text)
   OR (h.holder_type='upload_lease' AND h.holder_id='upload' AND a.expires_at>statement_timestamp()))`;
 
+const taskSegment = '/task/';
+export const savedPositionSQL = `h.holder_id NOT LIKE '%${taskSegment}%'`;
+
 type BindingOptions = {
+  // Only the writing domain can identify a saved work. Reservations omit it.
+  work?: ResolveContext;
   ownerLocked?: boolean;
   // Set only by the domain transferring a frozen reference, never by the upload request.
   source?:
@@ -143,19 +148,20 @@ function insertAssetHolders(
   client: PoolClient,
   ownerId: string,
   holders: readonly StorageHolder[],
+  work?: ResolveContext,
 ) {
   return client.query(
     `WITH installed AS (
       INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
       SELECT $1,a.id,h.type,h.id FROM ${holderRecords}
       CROSS JOIN LATERAL unnest(h."assetIds") AS a(id) ON CONFLICT DO NOTHING
-      RETURNING asset_id,holder_type
+      RETURNING asset_id,holder_type,holder_id
     )
-    DELETE FROM mio_asset_holders l USING installed i
-      WHERE l.owner_id=$1 AND l.asset_id=i.asset_id AND l.holder_type='upload_lease' AND l.holder_id='upload'
-        AND (i.holder_type IN ('personal_item','creation_turn_input','history_input','provider_voice')
-          OR i.holder_type LIKE 'drama_project:%' OR i.holder_type LIKE 'canvas:%')`,
-    [ownerId, JSON.stringify(holders)],
+    DELETE FROM mio_asset_holders l USING installed h
+      WHERE l.owner_id=$1 AND l.asset_id=h.asset_id AND l.holder_type='upload_lease' AND l.holder_id='upload'
+        AND (h.holder_type IN ('personal_item','creation_turn_input','history_input','provider_voice')
+          OR (h.holder_type=$3 AND ${savedPositionSQL}))`,
+    [ownerId, JSON.stringify(holders), work ? businessHolderType(work) : null],
   );
 }
 
@@ -172,7 +178,7 @@ export async function addAssetHolders(
   const target = options?.source ?? (holders.every((h) => h.type === type) ? type : undefined);
   await lockAssetBinding(client, ownerId, ids, media, target ? { ...options, target } : options);
   if (ids.length === 0) return;
-  await insertAssetHolders(client, ownerId, holders);
+  await insertAssetHolders(client, ownerId, holders, options?.work);
 }
 
 /** The owner lock is already held. Preserve the request order while protecting surviving outputs. */
@@ -224,7 +230,7 @@ async function releaseWorkBootstrap(
     return (kind === 'canvas' || kind === 'drama_project') &&
       id !== undefined &&
       isUuidV4(id) &&
-      !holder_id.includes('/task/')
+      !holder_id.includes(taskSegment)
       ? [{ asset_id, kind, id }]
       : [];
   });
@@ -257,13 +263,19 @@ export function replaceBusinessAssetReference(
   ownerId: string,
   reference: BusinessAssetReference,
 ): Promise<void> {
-  return replaceAssetHolders(client, ownerId, [
-    {
-      type: businessHolderType(reference.context),
-      id: reference.positionId,
-      assetIds: reference.assetIds,
-    },
-  ]);
+  return replaceAssetHolders(
+    client,
+    ownerId,
+    [
+      {
+        type: businessHolderType(reference.context),
+        id: reference.positionId,
+        assetIds: reference.assetIds,
+      },
+    ],
+    undefined,
+    { work: reference.context },
+  );
 }
 
 /** Query exact saved positions; neither selection nor URL signing calls the mutation above. */
@@ -274,8 +286,8 @@ export async function businessAssetReferences(
 ): Promise<readonly { positionId: string; assetId: string }[]> {
   return (
     await client.query<{ positionId: string; assetId: string }>(
-      `SELECT holder_id AS "positionId",asset_id AS "assetId" FROM mio_asset_holders
-      WHERE owner_id=$1 AND holder_type=$2 ORDER BY holder_id,asset_id`,
+      `SELECT holder_id AS "positionId",asset_id AS "assetId" FROM mio_asset_holders h
+      WHERE owner_id=$1 AND holder_type=$2 AND ${savedPositionSQL} ORDER BY holder_id,asset_id`,
       [ownerId, businessHolderType(context)],
     )
   ).rows;

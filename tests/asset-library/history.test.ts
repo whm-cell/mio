@@ -231,8 +231,8 @@ it.each(['VIDEO/MP4', 'Image/PNg', 'AuDiO/MpEg'])(
   'resolves a saved business reference without history for a legal mixed-case MIME: %s',
   async (contentType) => {
     const f = await libraryFixture();
-    const assetId = await f.asset(f.ownerId, contentType);
-    const context = { type: 'canvas', id: randomUUID() } as const;
+    const assetId = await f.upload(contentType);
+    const context = await f.canvas();
     await f.transaction((client) =>
       replaceBusinessAssetReference(client, f.ownerId, {
         context,
@@ -266,8 +266,8 @@ it('L01-L05/L14: deleting history transfers only its hold and saved positions st
     assetId: await f.asset(f.ownerId, 'audio/mpeg'),
     durationSeconds: 0,
   });
-  const context = { type: 'canvas', id: randomUUID() } as const;
-  const siblingContext = { type: 'drama_project', id: randomUUID() } as const;
+  const context = await f.canvas();
+  const siblingContext = await f.drama();
   await f.transaction(async (client) => {
     await replaceBusinessAssetReference(client, f.ownerId, {
       context,
@@ -341,18 +341,15 @@ it('L01-L05/L14: deleting history transfers only its hold and saved positions st
   expect((await resolve({ canvasId: randomUUID() })).assets[0].available).toBe(false);
   expect((await resolve({ canvasId: context.id }, 'other')).assets[0].available).toBe(false);
   expect((await resolve({ canvasId: context.id })).assets[0].available).toBe(true);
-  // U3 terminal mutation represented directly; existing business holds remain independent.
+  expect(
+    (
+      await f.call('/api/v1/recycle-bin/purges', {
+        requestId: randomUUID(),
+        batchIds: [receipt.items[0].recycleBatchId],
+      })
+    ).status,
+  ).toBe(200);
   await f.transaction(async (client) => {
-    await client.query("UPDATE mio_asset_history SET state='purged',asset_id=NULL WHERE id=$1", [
-      first.historyId,
-    ]);
-    await client.query(
-      "DELETE FROM mio_asset_holders WHERE holder_type='recycle_batch' AND holder_id=$1",
-      [receipt.items[0].recycleBatchId],
-    );
-    await client.query("UPDATE mio_recycle_batches SET state='purged' WHERE id=$1", [
-      receipt.items[0].recycleBatchId,
-    ]);
     await replaceBusinessAssetReference(client, f.ownerId, {
       context,
       positionId: 'node/version/0',

@@ -62,7 +62,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 输入：`{filename,contentType,size,uploadLease?,canvasId?}`；文件名非空且 UTF-8 不超过 255 字节，contentType 是不带参数的 MIME，size 是 1 至 1073741824 的整数。MIME 类型按大小写不敏感语义分类及映射历史默认扩展名，保留既有存储和响应中的原始拼写，不改写资产元数据。
 
-可选 `uploadLease` 仅接受 `true`。Web 的通用直传统一申请临时租约。可选 `canvasId` 为本人活动画布的 UUID v4，指定时租约仅适用于该画布。申请与首次登记都复核画布和所属项目，越权或不存在返回 404 ASSET_NOT_FOUND，归档返回 409 ASSET_INPUT_INVALID。同时省略两个字段时维持旧客户端的独立上传。个人库仍走专用入口。
+可选 `uploadLease` 仅接受 `true`。Web 的通用直传统一申请临时租约。可选 `canvasId` 为本人活动画布的 UUID v4，指定时租约仅由该画布的正式位置接管。申请与首次登记都复核画布和所属项目，越权或不存在返回 404 ASSET_NOT_FOUND，归档返回 409 ASSET_INPUT_INVALID。同时省略两个字段时维持旧客户端的独立上传。个人库仍走专用入口。
 
 成功：201 `{assetId,uploadUrl,expiresIn:300,uploadHeaders}`。调用方以 PUT 直传对应长度的文件至服务端签发的不可覆盖对象键 `mio/raw/<assetId>/<attemptId>` 并原样发送 `uploadHeaders`（固定为 `{"x-cos-acl":"private","x-cos-forbid-overwrite":"true"}`）。签名绑定 `content-length`、`host`、`x-cos-acl` 与 `x-cos-forbid-overwrite`；丢弃或改变任一请求头会导致签名验证失败。浏览器直传的 COS CORS 须允许调用方精确 Origin、PUT 和签发的请求头。地址到期后新建上传。
 
@@ -78,7 +78,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 成功：200 AssetView；已登记时重复调用返回同一原件，下载和播放 URL 可重新签发。
 
-租约上传待确认时不计量，首次 ready 由 `upload_lease` 接替引导持有并从数据库当前时间保护 24 小时，重复确认不续期。普通租约由本人在正式位置采用，限定画布的租约仅由目标画布采用。先安装正式持有再撤销租约。自动派生输入及跨库预保护不提前接管。过期未采用由下次成功对账释放。草稿解除最后一处引用后，仍在有效期且未被 GC 认领的本人原件可重新绑定。画布彻删立即终止未采用原件的限定租约并使未完成上传失效。旧版独立原件不按租约到期处理。其他独立引用按原授权判断。
+租约上传待确认时不计量，首次 ready 由 `upload_lease` 接替引导持有并从数据库当前时间保护 24 小时，重复确认不续期。普通租约由本人在正式位置采用，限定画布的租约仅由目标画布采用。先安装正式持有再撤销租约。自动派生输入、跨库预保护、作品任务临时位置及复制预占均不接管。漫剧复制成功建成目标时，只有冻结快照中仍由目标确切位置持有的资产才接管对应普通租约。复制失败只撤销预占。过期未采用由下次成功对账释放。草稿解除最后一处引用后，仍在有效期且未被 GC 认领的本人原件可重新绑定。画布彻删立即终止未采用原件的限定租约并使未完成上传失效。旧版独立原件不按租约到期处理。其他独立引用按原授权判断。
 
 错误：404 ASSET_NOT_FOUND；409 ASSET_UPLOAD_NOT_FOUND/ASSET_SIZE_MISMATCH/ASSET_SOURCE_CHANGED/ASSET_BUSY/ASSET_EXPIRED/ASSET_FINALIZE_SUPERSEDED；个人库尚未完成的绑定返回 409 ASSET_INPUT_INVALID，必须使用个人库 complete；其余见共同约定。冲突可在明确原因后重试，源内容改变后应新建资产。
 
@@ -150,7 +150,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 输入：无查询参数，仅 `{assetIds,materialIds?,canvasId?,dramaProjectId?,historyId?,turnId?}`。`assetIds` 必填数组（可空），`materialIds` 省略时为空。两数组总数为 1..200，每个数组内的重复 ID 返回 400，ID 均为 UUID v4。`canvasId`、`dramaProjectId`、`historyId`、`turnId` 至多提供一个，且必须为 UUID v4。未知字段和旧参数别名不兼容。
 
-成功：200 `{assets,materials}`，分别保持各自输入顺序。可用资产为 `{assetId,available:true,filename,contentType,size,...预览结构}`，`filename` 为原件文件名，`size` 为原件字节数。仅凭跨账号画布授权访问时省略原作者的文件名。缺失、他人、无合法来源、非 ready 或已被 GC 认领的资产一律 `{assetId,available:false}`，不返回归属详情。选材（无上下文）须存在本人的活动历史、活动个人库持有或有效认证素材；只有回收批次或旧 `asset` 引导持有不能用于新选材。以 `canvasId` 或 `dramaProjectId` 重开须存在该账号和该上下文对应的已保存作品持有，即使来源历史已回收或 purged 也可重签；另一张未绑定作品不能借旧 assetId 重开。
+成功：200 `{assets,materials}`，分别保持各自输入顺序。可用资产为 `{assetId,available:true,filename,contentType,size,...预览结构}`，`filename` 为原件文件名，`size` 为原件字节数。仅凭跨账号画布授权访问时省略原作者的文件名。缺失、他人、无合法来源、非 ready 或已被 GC 认领的资产一律 `{assetId,available:false}`，不返回归属详情。选材（无上下文）须存在本人的活动历史、活动个人库持有或有效认证素材；只有回收批次或旧 `asset` 引导持有不能用于新选材。以 `canvasId` 或 `dramaProjectId` 重开须在本人已创建的对应作品中有至少一处正式位置持有该资产，归档作品仍有效，任务临时位置和复制预占不授权，即使来源历史已回收或 purged 也可重签；另一张未绑定作品不能借旧 assetId 重开。
 
 工作台重新编辑以 `historyId` 重签本人活动工作台历史实际采用的输入资产，要求该历史与该资产之间存在 `history_input` 持有。其他来源、回收中、已清除、他人或不存在的历史均按输入逐项返回 `{assetId,available:false}`。恢复后可再重签，返回的原 `assetId` 可以重新提交生成。认证素材项仍核对当前归属和有效状态。
 
@@ -279,11 +279,11 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 输入：`{requestId,targetFolderId?,sources}`。每项仅支持以下两类来源，禁止仅凭资产归属或旧签名冒充保存授权：
 
 - `{kind:"generation_history",historyId}`：本人当前活动历史。
-- `{kind:"business_reference"|"project_upload",assetId,context:{type:"canvas"|"drama_project",id},positionId}`：服务端已登记的本人受控上下文与确切业务位置持有，positionId 为 1..255 字符的完整 Unicode 字符串。U+0000 在 HTTP 边界返回 400 BODY_INVALID，其他原已允许的控制字符不受此限制。上下文 ID 本身不授予权限；必须匹配持久 holder_type、holder_id、assetId 和 owner。
+- `{kind:"business_reference"|"project_upload",assetId,context:{type:"canvas"|"drama_project",id},positionId}`：两种来源都要求本人已创建的作品（含归档）中确切正式位置持有该资产，任务临时位置和复制预占无效，positionId 为 1..255 字符的完整 Unicode 字符串。U+0000 在 HTTP 边界返回 400 BODY_INVALID，其他原已允许的控制字符不受此限制。上下文 ID 本身不授予权限；必须匹配持久 holder_type、holder_id、assetId 和 owner。
 
 单次 1..200 项；重复 historyId 或同一上下文+位置返回 400，不能以更换来源标签规避重复。目标目录省略/null 为根，目标不存在/非本人为 404，已回收为 409，不暗改根目录。
 
-成功：200 `{items:[{libraryItemId,folderId,name,assetId,mediaType,revision}]}`，按请求顺序返回。每次明确新请求创建全新逻辑副本；同 requestId 重试回放。保存已生成或已上传业务媒体不受个人库本地上传 20 MiB、5 后缀限制，不下载/重传原件、不新建生成历史；持有及幂等响应同事务提交。
+成功：200 `{items:[{libraryItemId,folderId,name,assetId,mediaType,revision}]}`，按请求顺序返回。每次明确新请求创建全新逻辑副本；同 requestId 重试回放。保存已生成或已上传业务媒体不受个人库本地上传 20 MiB、5 后缀限制，不下载/重传原件、不新建生成历史；持有及幂等响应同事务提交。任一业务来源无权时整批返回 404 SOURCE_NOT_FOUND，不新增条目、持有或成功回执。
 
 ## GET /api/v1/personal-library/search
 
@@ -357,7 +357,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 - `{kind:"generation_history",historyId}` 选取本人的活动历史。
 - `{kind:"item",libraryItemId}` 选取本人的活动个人库文件。
-- `{kind:"business_reference",assetId,context:{type:"canvas"|"drama_project",id},positionId}` 选取该作品中本人已保存的确切媒体位置。作品归档和来源历史回收后仍可按现存位置访问。清单和单文件解析均验证作品确实已创建且属于当前账号。
+- `{kind:"business_reference",assetId,context:{type:"canvas"|"drama_project",id},positionId}` 选取该作品中本人已保存的确切媒体位置。作品归档和来源历史回收后仍可按现存位置访问。清单和单文件解析均验证作品确实已创建且属于当前账号，完整位置与资产必须匹配。任务临时位置和复制预占均返回 404 ASSET_NOT_FOUND。
 
 成功：200 `{source,assetId,name,contentType,size,downloadUrl,expiresAt}`。`name` 使用逻辑名称及对应已登记媒体类型的扩展名，`size` 为原件字节数，`expiresAt` 为 UTC 秒级签名截止时间。临时 COS 凭据可提前失效。签名以 attachment 方式授权浏览器直连私有 COS GET，默认有效 5 分钟。续签时重新提交同一 `source`，并重新核对归属、状态和保存位置。
 

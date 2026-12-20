@@ -439,3 +439,206 @@ describe('private download API', () => {
     expect((await revised.json()).files).toEqual([expect.objectContaining({ assetId: candidate })]);
   });
 });
+
+test.each(['canvas', 'drama_project'] as const)(
+  'checks %s creation, owner and exact positions across signing, downloads and saves',
+  async (type) => {
+    const f = await downloadFixture();
+    const assetId = await f.upload('Image/PNg');
+    const other = await f.upload();
+    const field = type === 'canvas' ? 'canvasId' : 'dramaProjectId';
+    const pending = { type, id: randomUUID() };
+    const source = {
+      kind: 'business_reference' as const,
+      context: pending,
+      assetId,
+      positionId: 'cover',
+    };
+    const sign = async (id: string, cookie = 'owner') => {
+      const response = await f.call(
+        '/api/v1/assets/resolve',
+        { [field]: id, assetIds: [other, assetId] },
+        cookie,
+      );
+      expect(response.status).toBe(200);
+      return (await response.json()).assets;
+    };
+    const denied = [
+      { assetId: other, available: false },
+      { assetId, available: false },
+    ];
+    const position = async (id: string, positionId: string, assetIds: string[]) =>
+      f.transaction((client) =>
+        replaceBusinessAssetReference(client, f.ownerId, {
+          context: { type, id },
+          positionId,
+          assetIds,
+        }),
+      );
+    const invalid = async (item: typeof source) => {
+      for (const response of [
+        await f.call(resolve, { source: item }),
+        await f.call(manifest, { items: [item] }),
+      ]) {
+        expect(response.status).toBe(404);
+        expect(await response.json()).toMatchObject({ error: { code: 'ASSET_NOT_FOUND' } });
+      }
+      for (const kind of ['business_reference', 'project_upload']) {
+        const requestId = randomUUID();
+        const result = await f.personalCall('/saves', {
+          requestId,
+          sources: [history(visible.historyId), { ...item, kind }],
+        });
+        expect(result.status).toBe(404);
+        expect(await result.json()).toMatchObject({ error: { code: 'SOURCE_NOT_FOUND' } });
+        expect(
+          (
+            await f.pool.query('SELECT 1 FROM mio_asset_library_requests WHERE request_id=$1', [
+              requestId,
+            ])
+          ).rows,
+        ).toEqual([]);
+      }
+    };
+    const visible = await f.history({ assetId });
+    await position(pending.id, 'cover', [assetId]);
+    expect(await sign(pending.id)).toEqual(denied);
+    await invalid(source);
+    expect(
+      (await (await f.call('/api/v1/assets/resolve', { assetIds: [assetId] })).json()).assets[0]
+        .available,
+    ).toBe(true);
+    const context = type === 'canvas' ? await f.canvas() : await f.drama();
+    const foreign = type === 'canvas' ? await f.canvas(f.otherId) : await f.drama(f.otherId);
+    await position(foreign.id, 'cover', [assetId]);
+    expect(await sign(foreign.id)).toEqual(denied);
+    await invalid({ ...source, context: foreign });
+    const valid = { ...source, context };
+    const task = { ...valid, positionId: 'subject/' + randomUUID() + '/task/' + randomUUID() };
+    await position(context.id, task.positionId, [assetId, other]);
+    expect(await sign(context.id)).toEqual(denied);
+    await position(context.id, 'cover', [assetId]);
+    await position(context.id, 'second', [assetId]);
+    expect(await sign(context.id)).toEqual([
+      denied[0],
+      expect.objectContaining({ assetId, available: true }),
+    ]);
+    expect(await sign(context.id, 'other')).toEqual(denied);
+    await invalid(task);
+    await invalid(source);
+    await invalid({ ...valid, positionId: 'missing' });
+    await invalid({ ...valid, assetId: other });
+    for (const kind of ['business_reference', 'project_upload']) {
+      const result = await f.personalCall(
+        '/saves',
+        { requestId: randomUUID(), sources: [{ ...valid, kind }] },
+        'other',
+      );
+      expect(result.status).toBe(404);
+      expect(await result.json()).toMatchObject({ error: { code: 'SOURCE_NOT_FOUND' } });
+    }
+    expect((await f.pool.query('SELECT id FROM mio_personal_items')).rows).toEqual([]);
+    expect(
+      (await f.pool.query("SELECT 1 FROM mio_asset_holders WHERE holder_type='personal_item'"))
+        .rows,
+    ).toEqual([]);
+    if (type === 'canvas')
+      await f.pool.query('UPDATE mio_canvases SET archived_at=now() WHERE id=$1', [context.id]);
+    else
+      await f.pool.query("UPDATE mio_drama_projects SET status='archived' WHERE id=$1", [
+        context.id,
+      ]);
+    await f.store.history.delete(f.ownerId, {
+      requestId: randomUUID(),
+      historyIds: [visible.historyId],
+    });
+    const recycled = history(visible.historyId);
+    for (const kind of ['business_reference', 'project_upload']) {
+      const deniedTask = { ...task, kind };
+      for (const sources of [
+        [recycled, deniedTask],
+        [deniedTask, recycled],
+      ]) {
+        const requestId = randomUUID();
+        const result = await f.personalCall('/saves', { requestId, sources });
+        expect(result.status).toBe(404);
+        expect(await result.json()).toMatchObject({ error: { code: 'SOURCE_NOT_FOUND' } });
+        expect(
+          (
+            await f.pool.query('SELECT 1 FROM mio_asset_library_requests WHERE request_id=$1', [
+              requestId,
+            ])
+          ).rows,
+        ).toEqual([]);
+      }
+      const inactive = await f.personalCall('/saves', {
+        requestId: randomUUID(),
+        sources: [recycled, { ...valid, kind }],
+      });
+      expect(inactive.status).toBe(409);
+      expect(await inactive.json()).toMatchObject({ error: { code: 'SOURCE_NOT_ACTIVE' } });
+    }
+    expect((await f.pool.query('SELECT id FROM mio_personal_items')).rows).toEqual([]);
+    expect(
+      (await f.pool.query("SELECT 1 FROM mio_asset_holders WHERE holder_type='personal_item'"))
+        .rows,
+    ).toEqual([]);
+    await f.store.recycle.empty(f.ownerId, randomUUID());
+    expect(await sign(context.id)).toEqual([
+      denied[0],
+      expect.objectContaining({ assetId, available: true }),
+    ]);
+    expect((await f.call(resolve, { source: valid })).status).toBe(200);
+    expect((await f.call(manifest, { items: [valid] })).status).toBe(200);
+    const body = {
+      requestId: randomUUID(),
+      sources: [
+        { ...valid, kind: 'project_upload' },
+        { ...valid, positionId: 'second' },
+      ],
+    };
+    const save = async () => {
+      const res = await f.personalCall('/saves', body);
+      expect(res.status).toBe(200);
+      return res.json();
+    };
+    const requests = await f.transaction(async (gate) => {
+      const { rows } = await gate.query(
+        'SELECT pg_backend_pid() pid FROM mio_assets WHERE owner_id=$1 AND id=$2 FOR UPDATE',
+        [f.ownerId, assetId],
+      );
+      const write = save();
+      const writer = await f.waitForBlocked(rows[0].pid);
+      const retry = save();
+      await f.waitForBlocked(writer);
+      return [write, retry] as const;
+    });
+    const [first, replay] = await Promise.all(requests);
+    expect(
+      (
+        await f.pool.query(
+          'SELECT 1 FROM mio_asset_library_requests WHERE owner_id=$1 AND request_id=$2',
+          [f.ownerId, body.requestId],
+        )
+      ).rowCount,
+    ).toBe(1);
+    expect(first.items).toHaveLength(2);
+    expect(replay).toEqual(first);
+    const conflict = await f.personalCall('/saves', { ...body, sources: [valid] });
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({ error: { code: 'IDEMPOTENCY_CONFLICT' } });
+    expect((await f.personalCall('/saves', { ...body, requestId: randomUUID() })).status).toBe(200);
+    await position(context.id, 'cover', []);
+    expect((await sign(context.id))[1].available).toBe(true);
+    await position(context.id, 'second', []);
+    expect(await sign(context.id)).toEqual(denied);
+    expect((await f.call(resolve, { source: valid })).status).toBe(404);
+    expect((await f.call(manifest, { items: [task] })).status).toBe(404);
+    expect(await save()).toEqual(first);
+    expect((await f.pool.query('SELECT id FROM mio_personal_items')).rowCount).toBe(4);
+    expect(
+      (await f.pool.query("SELECT 1 FROM mio_asset_holders WHERE holder_type='personal_item'"))
+        .rowCount,
+    ).toBe(4);
+  },
+);

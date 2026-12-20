@@ -552,6 +552,35 @@ test('reconnects after the actual acknowledgement connection is terminated', asy
   expect((await f.journal(exactKey))?.state).toBe('deleted');
 });
 
+test.each(['canvas', 'drama_project'] as const)(
+  'a %s task alone keeps an original alive without work access',
+  async (type) => {
+    const f = await gcFixture();
+    const context = type === 'canvas' ? await f.canvas() : await f.drama();
+    const assetId = await f.upload();
+    const key = await f.key(assetId);
+    const hold = (positionId: string, assetIds: string[]) =>
+      f.transaction((client) =>
+        replaceBusinessAssetReference(client, f.ownerId, { context, positionId, assetIds }),
+      );
+    const task = 'subject/' + randomUUID() + '/task/' + randomUUID();
+    await hold('cover', [assetId]);
+    await hold(task, [assetId]);
+    await hold('cover', []);
+    const accounting = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+    expect(await accounting.usage(f.ownerId)).toMatchObject({ usedBytes: 42, objectCount: 1 });
+    expect(await f.gc.inspect(f.ownerId, assetId)).toBeNull();
+    expect(
+      await f.store.resolve(f.ownerId, { context, assetIds: [assetId], materialIds: [] }),
+    ).toEqual([]);
+    await hold(task, []);
+    expect(await accounting.usage(f.ownerId)).toMatchObject({ usedBytes: 0, objectCount: 0 });
+    expect(await f.gc.inspect(f.ownerId, assetId)).toMatchObject({ exactObjectKeys: [key] });
+    await expect(hold('cover', [assetId])).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+    expect(await accounting.usage(f.ownerId)).toMatchObject({ usedBytes: 0, objectCount: 0 });
+  },
+);
+
 test('retains a normally completed upload until a real work adopts and releases it', async () => {
   const f = await gcFixture();
   const store = new AssetStore(f.pool);

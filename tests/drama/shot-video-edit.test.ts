@@ -652,10 +652,23 @@ it('rejects unavailable 4K and short originals before provider traffic and keeps
     baseRevision: candidate.revision,
   };
   const unknown = await json<EditTask>(await s.submit(same), 202);
+  const pins = async () =>
+    (
+      await f.pool.query(
+        'SELECT asset_id FROM mio_asset_holders WHERE owner_id=$1 AND holder_type=$2 AND holder_id LIKE $3',
+        [
+          s.ownerId,
+          'drama_project:' + s.project.id,
+          `episode/%/shot-candidate/${s.shot.id}/task/${unknown.id}`,
+        ],
+      )
+    ).rows;
+  expect(await pins()).toEqual([{ asset_id: longSource }]);
   await publishMedia(await nextMedia(s, 'media.probe', longSource), probe(4));
   expect(await settle(s, unknown, 'unknown')).toMatchObject({ output: [{ candidateIds: [] }] });
   expect(await json(await s.submit(same), 202)).toMatchObject({ id: unknown.id });
   await s.native.advance();
+  expect(await pins()).toEqual([{ asset_id: longSource }]);
   expect(s.native.submissions).toHaveLength(1);
   expect((await s.current()).finalVideoCandidateId).toBe(s.candidate.id);
 }, 30_000);

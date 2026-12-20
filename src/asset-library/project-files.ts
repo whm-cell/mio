@@ -7,7 +7,7 @@ import { enqueueAssetGc } from '../assets/gc.ts';
 import { PERSONAL_SUBTREE_LIMIT } from '../personal-library/contracts.ts';
 import type { BusinessDownloadSource } from './download-contracts.ts';
 import { AssetLibraryError } from './contracts.ts';
-import { businessHolderType, ordinaryUploadSQL } from './references.ts';
+import { businessHolderType, ordinaryUploadSQL, savedPositionSQL } from './references.ts';
 
 const textTypes = ['text/plain', 'text/markdown', 'text/x-markdown'];
 const pdfType = 'application/pdf';
@@ -18,6 +18,43 @@ export const dramaSourceMimeTypes = [...textTypes, pdfType, docType, docxType, x
 export const dramaExportMimeType = 'application/zip';
 export const dramaSourceHolderPattern = '^(episode/[^/]+/)?source/[^/]+$';
 export const dramaExportHolderPattern = '^(episode/[^/]+/)?export/[^/]+$';
+
+export function workPosition(source: Omit<BusinessDownloadSource, 'kind'>, index: number) {
+  return {
+    index,
+    asset_id: source.assetId,
+    holder_type: businessHolderType(source.context),
+    holder_id: source.positionId,
+    context_id: source.context.id,
+    drama: source.context.type === 'drama_project',
+  };
+}
+
+export const exactWorkFilesSQL = `FROM jsonb_to_recordset($2::jsonb)
+  r(index integer,asset_id uuid,holder_type text,holder_id text,context_id uuid,drama boolean)
+  JOIN mio_asset_holders h ON h.asset_id=r.asset_id AND h.holder_id=r.holder_id
+  JOIN mio_assets a ON a.owner_id=h.owner_id AND a.id=h.asset_id`;
+
+/** r is the requested work, h its actual holder. Missing optional domains confer no access. */
+export async function workPositionSQL(db: Pick<PoolClient, 'query'>) {
+  const {
+    rows: [installed],
+  } = await db.query<{ canvas: boolean; drama: boolean }>(
+    `SELECT to_regclass('mio_canvases') IS NOT NULL AS canvas,
+      to_regclass('mio_drama_projects') IS NOT NULL AS drama`,
+  );
+  const canvas = installed!.canvas
+    ? 'EXISTS(SELECT 1 FROM mio_canvases c WHERE c.owner_id=$1 AND c.id=r.context_id)'
+    : 'false';
+  const drama = installed!.drama
+    ? 'EXISTS(SELECT 1 FROM mio_drama_projects p WHERE p.owner_id=$1 AND p.id=r.context_id)'
+    : 'false';
+  return {
+    dramaInstalled: installed!.drama,
+    predicate: `h.owner_id=$1 AND h.holder_type=r.holder_type AND ${savedPositionSQL}
+     AND (CASE WHEN r.drama THEN ${drama} ELSE ${canvas} END)`,
+  };
+}
 
 export interface ReadyProjectMedia {
   readonly assetId: string;
@@ -40,8 +77,8 @@ export async function loadDramaProjectMedia(
     FROM mio_assets a
     WHERE a.owner_id=$1 AND a.id=ANY($2::uuid[]) AND a.state='ready' AND a.raw_key IS NOT NULL
       AND a.storage_class='content' AND a.content_type ~* '^(image|audio|video)/'
-      AND EXISTS(SELECT 1 FROM mio_asset_holders r WHERE r.owner_id=a.owner_id
-        AND r.asset_id=a.id AND r.holder_type=$3 AND r.holder_id NOT LIKE '%/task/%')
+      AND EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=a.owner_id
+        AND h.asset_id=a.id AND h.holder_type=$3 AND ${savedPositionSQL})
       AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
         AND gc.state IN ('pending','deleting','deleted'))`,
     [ownerId, assetIds, businessHolderType({ type: 'drama_project', id: projectId })],
@@ -234,11 +271,7 @@ export async function adoptedProjectDownloads(
   ownerId: string,
   projectId: string,
 ): Promise<BusinessDownloadSource[]> {
-  const installed = await client.query<{ installed: boolean }>(
-    "SELECT to_regclass('mio_drama_projects') IS NOT NULL AS installed",
-  );
   if (
-    !installed.rows[0]!.installed ||
     !(
       await client.query('SELECT 1 FROM mio_drama_projects WHERE owner_id=$1 AND id=$2', [
         ownerId,

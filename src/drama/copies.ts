@@ -20,7 +20,8 @@ import type { CompositionRow } from './composition-contracts.ts';
 import {
   businessAssetReferences,
   businessHolderType,
-  replaceAssetHolders,
+  addAssetHolders,
+  savedPositionSQL,
 } from '../asset-library/references.ts';
 
 interface ImportCopySnapshot {
@@ -197,7 +198,7 @@ export class CopyStore {
           ),
         };
         // Reserve the frozen media now: editing the source before the worker runs cannot orphan it.
-        await replaceAssetHolders(
+        await addAssetHolders(
           client,
           ownerId,
           [...holds].map(([positionId, assetIds]) => ({
@@ -205,6 +206,8 @@ export class CopyStore {
             id: positionId,
             assetIds: [...assetIds],
           })),
+          undefined,
+          { ownerLocked: true },
         );
         return (
           await client.query<OperationRow>(
@@ -266,18 +269,14 @@ export class CopyStore {
         !(await this.db.portraitBindingsCurrent(client, ownerId, snapshot.subjects.subjects))
       )
         failure = 'MATERIAL_NOT_ACTIVE';
+      const target = businessHolderType({ type: 'drama_project', id: row.projectId });
+      const reserved = `jsonb_to_recordset($3::jsonb) r("positionId" text,"assetId" uuid)`;
+      const match = `h.owner_id=$1 AND h.holder_type=$2 AND h.holder_id=r."positionId" AND h.asset_id=r."assetId"`;
+      const values = [ownerId, target, JSON.stringify(snapshot.references)];
       if (failure) {
-        const positions = [
-          ...new Set(snapshot.references.map((reference) => reference.positionId)),
-        ];
-        await replaceAssetHolders(
-          client,
-          ownerId,
-          positions.map((positionId) => ({
-            type: businessHolderType({ type: 'drama_project', id: row.projectId }),
-            id: positionId,
-            assetIds: [],
-          })),
+        await client.query(
+          `DELETE FROM mio_asset_holders h USING ${reserved} WHERE ${match}`,
+          values,
         );
         await client.query(
           "UPDATE mio_drama_operations SET state='failed',error_code=$2,snapshot='{}' WHERE id=$1",
@@ -332,6 +331,14 @@ export class CopyStore {
       }
       if (snapshot.compositions !== undefined)
         await insertCompositions(client, ownerId, row.projectId, snapshot.compositions);
+      // The target reuses its reservations. Adopt only the exact frozen positions still held.
+      if (snapshot.references.length)
+        await client.query(
+          `DELETE FROM mio_asset_holders l USING mio_asset_holders h, ${reserved}
+          WHERE ${match} AND ${savedPositionSQL}
+            AND l.owner_id=$1 AND l.asset_id=h.asset_id AND l.holder_type='upload_lease' AND l.holder_id='upload'`,
+          values,
+        );
       await client.query(
         "UPDATE mio_drama_operations SET state='succeeded',snapshot='{}' WHERE id=$1",
         [id],

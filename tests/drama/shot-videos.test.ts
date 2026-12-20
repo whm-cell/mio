@@ -481,10 +481,31 @@ it('extracts the selected timestamp, head and tail, switches the export to the f
     finalVideoCandidateId: null,
   });
   const exportsPath = episodePath + '/jianying-exports';
-  const direct = await json<{ id: string }>(
-    await call(exportsPath, { ...requestId(), baseRevision: picked.set.revision }),
-    202,
-  );
+  const pins = async (position: string) =>
+    (
+      await f.pool.query(
+        'SELECT asset_id FROM mio_asset_holders WHERE holder_type=$1 AND holder_id=$2',
+        ['drama_project:' + project.id, `episode/${episodePath.split('/').at(-1)}/${position}`],
+      )
+    ).rows;
+  const release = Promise.withResolvers<void>();
+  const put = f.archiveTransport.getMockImplementation()!;
+  f.archiveTransport.mockImplementationOnce(async (...args) => {
+    await release.promise;
+    return put(...args);
+  });
+  let direct: { id: string };
+  try {
+    direct = await json<{ id: string }>(
+      await call(exportsPath, { ...requestId(), baseRevision: picked.set.revision }),
+      202,
+    );
+    expect(await pins(`export/${direct.id}/task/inputs`)).toEqual([
+      { asset_id: extracted.assetId },
+    ]);
+  } finally {
+    release.resolve();
+  }
   const archive = await vi.waitFor(
     async () => {
       const result = await json<{ state: string; assetId: string; filename: string }>(
@@ -495,6 +516,7 @@ it('extracts the selected timestamp, head and tail, switches the export to the f
     },
     { timeout: 8000 },
   );
+  expect(await pins(`export/${direct.id}/task/inputs`)).toEqual([]);
   const zip = openZip(f.stored.get(`mio/raw/${archive.assetId}/${archive.assetId}`)!.bytes);
   const root = archive.filename.slice(0, -4);
   expect(JSON.parse(zip.read(root + '/draft_content.json').toString())).toMatchObject({
@@ -514,6 +536,8 @@ it('extracts the selected timestamp, head and tail, switches the export to the f
   const trim = await json<EditReceipt>(await call(path + '/candidate-edits', input), 202);
   expect(trim).toMatchObject({ action: 'shot_video_trim', state: 'pending', output: null });
   expect(await json(await call(path + '/candidate-edits', input), 202)).toEqual(trim);
+  const trimPosition = `shot-candidate/${shot.id}/task/${trim.id}`;
+  expect(await pins(trimPosition)).toEqual([{ asset_id: originalId }]);
   const native = await nextMedia('video.trim', originalId, commandOffset);
   expect(native.parameters).toEqual({ startSeconds: 0, endSeconds: 1.25 });
   await workerSuccess(native);
@@ -525,6 +549,7 @@ it('extracts the selected timestamp, head and tail, switches the export to the f
     },
   );
   const trimmed = (await json<EditReceipt>(await call(taskPath))).output!;
+  expect(await pins(trimPosition)).toEqual([]);
   expect(trimmed.assetId).not.toBe(originalId);
   const candidates = await json<CandidateRead>(await call(path + '/candidates'));
   expect(candidates).toMatchObject({
@@ -798,6 +823,17 @@ it('sends the previous shot’s extracted frame through the native video provide
       accepted,
     );
     const taskPath = projectPath + '/tasks/' + accepted.id;
+    const videoPins = async () =>
+      (
+        await f.pool.query(
+          'SELECT asset_id FROM mio_asset_holders WHERE holder_type=$1 AND holder_id=$2',
+          [
+            'drama_project:' + project.id,
+            `episode/${episodePath.split('/').at(-1)}/shot-candidate/${next.id}/task/${accepted.id}`,
+          ],
+        )
+      ).rows;
+    expect(await videoPins()).toEqual([{ asset_id: assetId }]);
     await vi.waitFor(
       async () => {
         await native.advance();
@@ -808,6 +844,7 @@ it('sends the previous shot’s extracted frame through the native video provide
       },
       { timeout: 12_000 },
     );
+    expect(await videoPins()).toEqual([]);
     const rawKey = (
       await f.pool.query<{ key: string }>('SELECT raw_key AS key FROM mio_assets WHERE id=$1', [
         assetId,

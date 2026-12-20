@@ -37,7 +37,8 @@ export function syncDramaReferences(
   mediaType?: MediaType | readonly ExpectedReferenceMedia[],
   options?: { ownerLocked?: boolean },
 ): Promise<void> {
-  const type = businessHolderType({ type: 'drama_project', id: projectId });
+  const work = { type: 'drama_project', id: projectId } as const;
+  const type = businessHolderType(work);
   return replaceAssetHolders(
     client,
     ownerId,
@@ -47,7 +48,7 @@ export function syncDramaReferences(
       assetIds: reference.assetIds,
     })),
     mediaType,
-    options,
+    { ...options, work },
   );
 }
 
@@ -68,6 +69,8 @@ export async function releaseDramaReferences(
     client,
     ownerId,
     positions.rows.map(({ id }) => ({ type, id, assetIds: [] })),
+    undefined,
+    { ownerLocked: true },
   );
 }
 

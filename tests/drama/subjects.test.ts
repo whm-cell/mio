@@ -3254,8 +3254,12 @@ it('outpaints only the selected subject candidate through the platform scene', a
   const route = makeKlingExpandRoute('subject-expand-private');
   await bindImageSceneFixture(f.pool, provider, sceneKey, [route]);
   const upstream = 'subject-expand';
+  const release = Promise.withResolvers<void>();
   f.imageTransport
-    .mockResolvedValueOnce(Response.json({ code: 0, data: { task_id: upstream } }))
+    .mockImplementationOnce(async () => {
+      await release.promise;
+      return Response.json({ code: 0, data: { task_id: upstream } });
+    })
     .mockResolvedValueOnce(
       Response.json({
         code: 0,
@@ -3269,7 +3273,17 @@ it('outpaints only the selected subject candidate through the platform scene', a
   try {
     const started = await json<Task>(await edit(input), 202);
     expect(started).toMatchObject({ sceneKey, modelRef: null });
+    const pins = async () =>
+      (
+        await f.pool.query(
+          'SELECT asset_id FROM mio_asset_holders WHERE holder_type=$1 AND holder_id=$2',
+          ['drama_project:' + p.id, `subject/${s.id}/task/${started.id}`],
+        )
+      ).rows;
+    expect(await pins()).toEqual([{ asset_id: source!.assetId }]);
+    release.resolve();
     const finished = await task(p.id, started.id);
+    expect(await pins()).toEqual([]);
     const items = await candidates();
     const edited = items.find((item) => item.taskId === finished.id);
     expect(items).toHaveLength(2);
@@ -3297,6 +3311,7 @@ it('outpaints only the selected subject candidate through the platform scene', a
     expect(await json(await edit(input), 202)).toEqual(started);
     expect(f.imageTransport).toHaveBeenCalledTimes(calls + 2);
   } finally {
+    release.resolve();
     await f.pool.query('DELETE FROM mio_provider_scene_bindings WHERE scene_key=$1', [sceneKey]);
   }
 }, 15000);

@@ -6,7 +6,6 @@ import { selectTree } from '../personal-library/tree.ts';
 import { AssetLibraryError } from './contracts.ts';
 import type { HistoryState } from './contracts.ts';
 import type {
-  BusinessDownloadSource,
   DownloadFile,
   DownloadFolder,
   DownloadManifest,
@@ -23,6 +22,9 @@ import { PersonalLibraryStore } from '../personal-library/store.ts';
 import { PersonalUploadStore } from '../personal-library/upload-store.ts';
 import {
   adoptedProjectDownloads,
+  workPosition,
+  workPositionSQL,
+  exactWorkFilesSQL,
   dramaExportHolderPattern,
   dramaExportMimeType,
   dramaSourceHolderPattern,
@@ -78,6 +80,7 @@ export class AssetLibraryStore {
   }
 
   async resolve(ownerId: string, input: ResolveInput): Promise<ResolvableAsset[]> {
+    const work = input.context ? (await workPositionSQL(this.pool)).predicate : 'false';
     const materialAccess = this.materials
       ? `OR EXISTS(
       SELECT 1 FROM mio_materials m JOIN mio_material_groups g ON g.id=m.group_id AND g.owner_id=m.owner_id
@@ -120,11 +123,12 @@ export class AssetLibraryStore {
              WHERE $11::boolean AND h.state='active'
            )
          WHEN $3::text IS NOT NULL THEN EXISTS(
-           SELECT 1 FROM mio_asset_holders r WHERE r.owner_id=a.owner_id AND r.asset_id=a.id AND r.holder_type=$3
+           SELECT 1 FROM mio_asset_holders h, (SELECT $3::text holder_type,$4::boolean drama,$12::uuid context_id) r
+           WHERE h.asset_id=a.id AND ${work}
              AND (a.content_type ~* '^(image|video|audio)/'
                OR ($4::boolean AND (
-                 (lower(a.content_type)=ANY($5::text[]) AND r.holder_id ~ $6)
-                 OR (lower(a.content_type)=$7 AND r.holder_id ~ $8)
+                 (lower(a.content_type)=ANY($5::text[]) AND h.holder_id ~ $6)
+                 OR (lower(a.content_type)=$7 AND h.holder_id ~ $8)
                )))
          ) ELSE a.content_type ~* '^(image|video|audio)/'
            AND (EXISTS(SELECT 1 FROM mio_asset_history visible WHERE visible.owner_id=a.owner_id
@@ -145,6 +149,7 @@ export class AssetLibraryStore {
         input.historyId ?? null,
         input.turnId === undefined ? input.turnIds : [input.turnId],
         input.turnIds !== undefined,
+        input.context?.id ?? null,
       ],
     );
     return rows;
@@ -215,16 +220,9 @@ export class AssetLibraryStore {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-      const items =
-        'items' in input
-          ? input.items
-          : await adoptedProjectDownloads(client, ownerId, input.dramaProjectId);
+      const items = 'items' in input ? input.items : [];
       const histories = await historyFiles(client, ownerId, items);
-      const business = await businessFiles(
-        client,
-        ownerId,
-        items.filter((item) => item.kind === 'business_reference'),
-      );
+      const business = await businessFiles(client, ownerId, input);
       const { folders, files } = await personalFiles(client, ownerId, items);
       if (
         histories.length + business.length + files.length + folders.length >
@@ -322,37 +320,22 @@ async function historyFiles(
 async function businessFiles(
   client: PoolClient,
   ownerId: string,
-  sources: readonly BusinessDownloadSource[],
+  input: DownloadManifest,
 ): Promise<LogicalFile[]> {
+  let sources =
+    'items' in input ? input.items.filter((item) => item.kind === 'business_reference') : [];
+  if ('items' in input && sources.length === 0) return [];
+  const work = await workPositionSQL(client);
+  if ('dramaProjectId' in input) {
+    if (!work.dramaInstalled)
+      throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'PROJECT_NOT_FOUND');
+    sources = await adoptedProjectDownloads(client, ownerId, input.dramaProjectId);
+  }
   if (sources.length === 0) return [];
-  const {
-    rows: [installed],
-  } = await client.query<{ canvas: boolean; drama: boolean }>(
-    `SELECT to_regclass('mio_canvases') IS NOT NULL AS canvas,
-      to_regclass('mio_drama_projects') IS NOT NULL AS drama`,
-  );
-  const canvas = installed!.canvas
-    ? 'EXISTS(SELECT 1 FROM mio_canvases c WHERE c.owner_id=$1 AND c.id=r.context_id)'
-    : 'false';
-  const drama = installed!.drama
-    ? 'EXISTS(SELECT 1 FROM mio_drama_projects p WHERE p.owner_id=$1 AND p.id=r.context_id)'
-    : 'false';
-  const positions = sources.map((source, index) => ({
-    index,
-    asset_id: source.assetId,
-    holder_type: businessHolderType(source.context),
-    holder_id: source.positionId,
-    context_id: source.context.id,
-    drama: source.context.type === 'drama_project',
-  }));
+  const positions = sources.map(workPosition);
   const { rowCount } = await client.query(
-    `SELECT r.index FROM jsonb_to_recordset($2::jsonb)
-      r(index integer,asset_id uuid,holder_type text,holder_id text,context_id uuid,drama boolean)
-    JOIN mio_asset_holders h ON h.owner_id=$1 AND h.asset_id=r.asset_id
-      AND h.holder_type=r.holder_type AND h.holder_id=r.holder_id
-    JOIN mio_assets a ON a.owner_id=h.owner_id AND a.id=h.asset_id
-    WHERE (CASE WHEN r.drama THEN ${drama} ELSE ${canvas} END)
-      AND h.holder_id NOT LIKE '%/task/%' AND (a.content_type ~* '^(image|audio|video)/'
+    `SELECT r.index ${exactWorkFilesSQL}
+    WHERE ${work.predicate} AND (a.content_type ~* '^(image|audio|video)/'
       OR (r.drama AND ((lower(a.content_type)=ANY($3::text[]) AND h.holder_id ~ $4)
         OR (lower(a.content_type)=$5 AND h.holder_id ~ $6))))`,
     [

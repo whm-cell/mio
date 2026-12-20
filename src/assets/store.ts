@@ -1,4 +1,3 @@
-import { checkUploadCanvas } from '../canvas/media-bindings.ts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
@@ -75,13 +74,28 @@ interface DerivativeProfile {
 // Never select or delete a ready/GC-owned direct-to-raw object whose staging_key equals raw_key.
 const cleanableStaging = `((state<>'ready' AND raw_key IS NULL) OR (raw_key IS NOT NULL AND staging_key<>raw_key AND staging_key LIKE 'mio/staging/%'))`;
 
+type UploadCanvasCheck = (
+  client: PoolClient,
+  owner: string,
+  canvasId: string,
+) => Promise<void> | undefined;
+
 export class AssetStore {
   private readonly pool: Pool;
   private readonly derivativesEnabled: boolean;
+  private readonly checkUploadCanvas: UploadCanvasCheck | undefined;
 
-  constructor(pool: Pool, derivativesEnabled = false) {
+  constructor(pool: Pool, derivativesEnabled = false, checkUploadCanvas?: UploadCanvasCheck) {
     this.pool = pool;
     this.derivativesEnabled = derivativesEnabled;
+    this.checkUploadCanvas = checkUploadCanvas;
+  }
+
+  private async checkUploadScope(client: PoolClient, owner: string, scope: string) {
+    if (scope === 'upload') return;
+    const check = this.checkUploadCanvas?.(client, owner, scope);
+    if (check === undefined) throw new AssetError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+    await check;
   }
 
   startMediaGc(
@@ -137,7 +151,7 @@ export class AssetStore {
     if (!uploadLease) return insert(this.pool);
     return transaction(this.pool, async (client) => {
       await lockAssetOwner(client, owner);
-      if (uploadLease !== 'upload') await checkUploadCanvas(client, owner, uploadLease);
+      await this.checkUploadScope(client, owner, uploadLease);
       const row = await insert(client);
       await client.query(
         `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
@@ -389,8 +403,7 @@ export class AssetStore {
         "SELECT holder_id FROM mio_asset_holders WHERE owner_id=$1 AND asset_id=$2 AND holder_type='upload_lease'",
         [owner, id],
       );
-      if (upload && upload.holder_id !== 'upload')
-        await checkUploadCanvas(client, owner, upload.holder_id);
+      if (upload) await this.checkUploadScope(client, owner, upload.holder_id);
       const ready = (
         await client.query<AssetRow>(
           `UPDATE mio_assets SET state='ready', raw_key=$4,
@@ -568,6 +581,7 @@ export class AssetStore {
 export async function createAssetStore(
   databaseURL: string,
   derivativesEnabled = false,
+  checkUploadCanvas?: UploadCanvasCheck,
 ): Promise<AssetStore> {
   const pool = new Pool({
     connectionString: databaseURL,
@@ -580,7 +594,7 @@ export async function createAssetStore(
   pool.on('error', () => log.error('ASSET_DATABASE_CONNECTION_ERROR'));
   try {
     await checkAssetSchema(pool);
-    return new AssetStore(pool, derivativesEnabled);
+    return new AssetStore(pool, derivativesEnabled, checkUploadCanvas);
   } catch {
     await pool.end();
     throw new Error('ASSET_SCHEMA: run assets:migrate and check database access');

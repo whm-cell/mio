@@ -113,7 +113,7 @@ export async function appendManualResult(
         assetIds: media!.assetIds,
       });
     if (media!.bootstrapAssetId !== null)
-      await handoffAssetBootstrap(client, owner, [media!.bootstrapAssetId]);
+      await handoffAssetBootstrap(client, owner, [media!.bootstrapAssetId], { ownerLocked: true });
     if (media!.uploadedVideoId !== null)
       await enqueueCanvasDerivatives(client, owner, [media!.uploadedVideoId]);
   }

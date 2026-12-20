@@ -1,5 +1,4 @@
 import type { PoolClient } from 'pg';
-import { isUuidV4 } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { AssetLibraryError } from './contracts.ts';
 import type { MediaType, ResolveContext } from './contracts.ts';
@@ -210,50 +209,40 @@ export async function replaceAssetHolders(
 ): Promise<void> {
   await addAssetHolders(client, ownerId, holders, media, options);
   if (holders.length === 0) return;
-  const { rows } = await client.query<{ asset_id: string; holder_type: string; holder_id: string }>(
-    `DELETE FROM mio_asset_holders p USING ${holderRecords}
+  const remove = `DELETE FROM mio_asset_holders p USING ${holderRecords}
       WHERE p.owner_id=$1 AND p.holder_type=h.type AND p.holder_id=h.id
-        AND NOT(p.asset_id=ANY(h."assetIds")) RETURNING p.asset_id,p.holder_type,p.holder_id`,
-    [ownerId, JSON.stringify(holders)],
+        AND NOT(p.asset_id=ANY(h."assetIds"))`;
+  const values = [ownerId, JSON.stringify(holders)];
+  if (!options?.work) {
+    await client.query(remove, values);
+    return;
+  }
+  const type = businessHolderType(options.work);
+  const { rows } = await client.query<{ asset_id: string; holder_type: string; holder_id: string }>(
+    `${remove} RETURNING p.asset_id,p.holder_type,p.holder_id`,
+    values,
   );
-  await releaseWorkBootstrap(client, ownerId, rows);
+  await releaseDeletedWorkBootstraps(
+    client,
+    ownerId,
+    rows.filter((row) => row.holder_type === type),
+  );
 }
 
-/** A removed saved position proves adoption. A prepared copy with no project yet proves only a reservation. */
-async function releaseWorkBootstrap(
+/** The domain holds the owner lock and supplies only positions deleted from its own saved work. */
+export async function releaseDeletedWorkBootstraps(
   client: PoolClient,
   ownerId: string,
-  released: readonly { asset_id: string; holder_type: string; holder_id: string }[],
+  deleted: readonly { asset_id: string; holder_id: string }[],
 ): Promise<void> {
-  const work = released.flatMap(({ asset_id, holder_type, holder_id }) => {
-    const [kind, id] = holder_type.split(':');
-    return (kind === 'canvas' || kind === 'drama_project') &&
-      id !== undefined &&
-      isUuidV4(id) &&
-      !holder_id.includes(taskSegment)
-      ? [{ asset_id, kind, id }]
-      : [];
-  });
-  if (work.length === 0) return;
-  const {
-    rows: [installed],
-  } = await client.query<{ canvas: boolean; drama: boolean }>(
-    `SELECT to_regclass('mio_canvases') IS NOT NULL AS canvas,
-      to_regclass('mio_drama_projects') IS NOT NULL AS drama`,
-  );
-  const canvas = installed!.canvas
-    ? `OR (b.kind='canvas' AND EXISTS(SELECT 1 FROM mio_canvases c WHERE c.owner_id=$1 AND c.id=b.id))`
-    : '';
-  const drama = installed!.drama
-    ? `OR (b.kind='drama_project' AND EXISTS(SELECT 1 FROM mio_drama_projects p WHERE p.owner_id=$1 AND p.id=b.id))`
-    : '';
-  if (!canvas && !drama) return;
+  const ids = deleted
+    .filter((row) => !row.holder_id.includes(taskSegment))
+    .map((row) => row.asset_id);
+  if (ids.length === 0) return;
   await client.query(
-    `DELETE FROM mio_asset_holders h
-      USING jsonb_to_recordset($2::jsonb) b(asset_id uuid,kind text,id uuid)
-      WHERE h.owner_id=$1 AND h.holder_type='asset' AND h.holder_id=h.asset_id::text
-        AND h.asset_id=b.asset_id AND (false ${canvas} ${drama})`,
-    [ownerId, JSON.stringify(work)],
+    `DELETE FROM mio_asset_holders WHERE owner_id=$1 AND holder_type='asset'
+      AND holder_id=asset_id::text AND asset_id=ANY($2::uuid[])`,
+    [ownerId, ids],
   );
 }
 

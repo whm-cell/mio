@@ -78,6 +78,7 @@ import {
 } from './custom-providers/storage/policy.ts';
 import { readAssetConfig, readMediaGcConfig } from './assets/config.ts';
 import { createAssetStore } from './assets/store.ts';
+import { checkUploadCanvas } from './canvas/media-bindings.ts';
 import type { AssetStore } from './assets/store.ts';
 import type { AssetObjectStore } from './assets/contracts.ts';
 import { createAudioHandler } from './audio/http.ts';
@@ -440,7 +441,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       },
     );
     if (assetConfig) {
-      const store = await createAssetStore(assetConfig.databaseURL, derivativesEnabled);
+      // Opening the canvas store starts its copy worker. Check installation at request time
+      // so the asset schema is validated before that worker can consume queued operations.
+      const store = await createAssetStore(
+        assetConfig.databaseURL,
+        derivativesEnabled,
+        (client, owner, canvasId) => canvasStore && checkUploadCanvas(client, owner, canvasId),
+      );
       try {
         storage = await createStorageAccounting(assetConfig.databaseURL, getStoragePolicy);
         const objects = createCosStorage(assetConfig);

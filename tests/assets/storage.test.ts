@@ -11,6 +11,7 @@ import { handoffAssetBootstrap } from '../../src/asset-library/references.ts';
 import { enqueueVideoDerivativeIntents } from '../../src/assets/media-ready.ts';
 import { MediaStore } from '../../src/compute/media/store.ts';
 import { AssetStore } from '../../src/assets/store.ts';
+import { checkUploadCanvas } from '../../src/canvas/media-bindings.ts';
 import { StorageAccounting } from '../../src/assets/storage-store.ts';
 import { defaultStoragePolicy } from '../../src/assets/storage.ts';
 import type { StoragePolicy } from '../../src/assets/storage.ts';
@@ -792,7 +793,7 @@ it('leases ordinary uploads from ready, hands off a real project cover and only 
   const f = await canvasFixture();
   const user = f.ownerId;
   await f.pool.query(dramaSchemaSQL);
-  const store = new AssetStore(f.pool);
+  const store = new AssetStore(f.pool, false, checkUploadCanvas);
   const accounting = new StorageAccounting(f.pool, () => defaultStoragePolicy);
   const projects = new ProjectStore(
     new DramaDatabase(f.pool, async () => {
@@ -887,28 +888,37 @@ it('leases ordinary uploads from ready, hands off a real project cover and only 
   expect(await holds(legacy)).toEqual(['asset']);
 });
 
-it('keeps a lease through prospective protection, consumes at committed source and never touches an unrelated bare hold', async () => {
-  const store = new AssetStore(pool);
-  const id = randomUUID(),
-    claim = randomUUID(),
-    ticket = await store.create(id, owner, 'image.png', 'image/png', 422, 'upload');
-  await store.claim(id, owner, 'etag', claim);
-  await store.commit(id, owner, claim, ticket.staging_key!);
-  const protectedAvatar = { type: 'avatar' as const, id: owner, assetIds: [id] };
-  await storage.protectHolder(owner, protectedAvatar);
-  const holds = async () =>
-    (
-      await pool.query(
-        'SELECT holder_type FROM mio_asset_holders WHERE owner_id=$1 AND asset_id=$2 ORDER BY holder_type',
-        [owner, id],
-      )
-    ).rows.map((h) => h.holder_type);
-  expect(await holds()).toEqual(['avatar', 'upload_lease']);
-  await storage.replaceHolder(owner, protectedAvatar);
-  expect(await holds()).toEqual(['avatar']);
-  await storage.replaceHolder(owner, { ...protectedAvatar, assetIds: [] });
-  expect(await storage.usage(owner)).toMatchObject({ usedBytes: 0, objectCount: 0 });
-});
+it.each(['avatar', 'conversation'] as const)(
+  'keeps a lease through %s pre-protection and consumes it only at confirmed handoff',
+  async (type) => {
+    const store = new AssetStore(pool);
+    const id = randomUUID(),
+      claim = randomUUID(),
+      ticket = await store.create(id, owner, 'image.png', 'image/png', 422, 'upload');
+    await store.claim(id, owner, 'etag', claim);
+    await store.commit(id, owner, claim, ticket.staging_key!);
+    const reference = { type, id: type === 'avatar' ? owner : randomUUID(), assetIds: [id] };
+    await storage.protectHolder(owner, reference);
+    const holds = async () =>
+      (
+        await pool.query(
+          'SELECT holder_type FROM mio_asset_holders WHERE owner_id=$1 AND asset_id=$2 ORDER BY holder_type',
+          [owner, id],
+        )
+      ).rows.map((h) => h.holder_type);
+    expect(await holds()).toEqual([type, 'upload_lease']);
+    if (type === 'conversation') {
+      expect(
+        await storage.protectAvailableConversationAssets(owner, reference.id, [id, randomUUID()]),
+      ).toEqual([id]);
+      expect(await holds()).toEqual([type, 'upload_lease']);
+    }
+    await storage.replaceHolder(owner, reference);
+    expect(await holds()).toEqual([type]);
+    await storage.replaceHolder(owner, { ...reference, assetIds: [] });
+    expect(await storage.usage(owner)).toMatchObject({ usedBytes: 0, objectCount: 0 });
+  },
+);
 
 it('an automatic media input protects expired leased bytes without conferring adoption rights', async () => {
   const f = await canvasFixture(true);

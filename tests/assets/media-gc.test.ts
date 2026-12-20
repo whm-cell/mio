@@ -17,11 +17,18 @@ import { generationSchemaSQL } from '../../src/generations/schema.ts';
 import { releaseGenerationInputs, StorageAccounting } from '../../src/assets/storage-store.ts';
 import { defaultStoragePolicy } from '../../src/assets/storage.ts';
 import { AssetStore } from '../../src/assets/store.ts';
+import { checkUploadCanvas } from '../../src/canvas/media-bindings.ts';
 import { readMediaGcConfig } from '../../src/assets/config.ts';
 import {
   replaceAssetHolders,
   replaceBusinessAssetReference,
 } from '../../src/asset-library/references.ts';
+import { document, node, serveCanvas } from '../canvas/fixture.ts';
+import { DramaDatabase } from '../../src/drama/database.ts';
+import { ProjectStore } from '../../src/drama/projects.ts';
+import { EpisodeStore } from '../../src/drama/episodes.ts';
+import { CopyStore } from '../../src/drama/copies.ts';
+import { syncDramaReferences } from '../../src/drama/references.ts';
 import { libraryFixture } from '../asset-library/fixture.ts';
 
 async function gcFixture(compute = false) {
@@ -600,15 +607,240 @@ test('retains a normally completed upload until a real work adopts and releases 
         assetIds,
       }),
     );
-  const pending = { type: 'canvas' as const, id: randomUUID() };
-  await relation(pending, [assetId]);
-  await relation(pending, []);
+  // A reserved position never goes through the domain's committed-work mutation.
+  const pending = { type: 'canvas:' + randomUUID(), id: 'result:native' };
+  for (const assetIds of [[assetId], []])
+    await f.transaction((client) =>
+      replaceAssetHolders(client, f.ownerId, [{ ...pending, assetIds }]),
+    );
+  expect(
+    (await f.pool.query('SELECT holder_type FROM mio_asset_holders WHERE asset_id=$1', [assetId]))
+      .rows,
+  ).toEqual([{ holder_type: 'asset' }]);
   expect(await f.gc.inspect(f.ownerId, assetId)).toBeNull();
   const canvas = await f.canvas();
   await relation(canvas, [assetId]);
   await relation(canvas, []);
   expect(await f.gc.inspect(f.ownerId, assetId)).toMatchObject({ exactObjectKeys: [rawKey] });
 });
+
+// Pre-lease writer a07dd2cb, assets/store.ts create/claim/commit. The direct raw key is
+// also staging, the original issue deadline is retained, and the ready trigger owns the bootstrap.
+async function legacyScene() {
+  const f = await gcFixture();
+  const owner = f.ownerId;
+  const accounting = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+  const original = async () => {
+    const id = randomUUID();
+    const key = `mio/raw/${id}/${randomUUID()}`;
+    await f.pool.query(
+      `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,source_etag,
+      state,created_at,expires_at,staging_deleted_at)
+      VALUES ($1,$2,'old.png','image/png',42,$3,$3,'"source-etag"','ready',
+      '2026-12-12T09:00:00Z','2026-12-13T09:00:00Z','2026-12-12T09:05:00Z')`,
+      [id, owner, key],
+    );
+    return { id, key };
+  };
+  const check = async (live: { id: string; key: string }[], bare: string[]) => {
+    expect(
+      (
+        await f.pool.query(
+          'SELECT object_key FROM mio_storage_objects WHERE owner_id=$1 ORDER BY object_key',
+          [owner],
+        )
+      ).rows.map((r) => r.object_key),
+    ).toEqual(live.map((a) => a.key).sort());
+    expect(
+      (
+        await f.pool.query(
+          "SELECT asset_id,holder_id FROM mio_asset_holders WHERE owner_id=$1 AND holder_type='asset' ORDER BY asset_id",
+          [owner],
+        )
+      ).rows,
+    ).toEqual([...bare].sort().map((id) => ({ asset_id: id, holder_id: id })));
+    expect(await accounting.usage(owner)).toMatchObject({
+      objectCount: live.length,
+      usedBytes: 42 * live.length,
+    });
+  };
+  return { ...f, owner, original, check, accounting };
+}
+
+test('retires only deleted drama adoptions across cover replacement, episode removal and purge', async () => {
+  const f = await legacyScene();
+  const { owner, original, check } = f;
+  await f.drama();
+  const db = new DramaDatabase(f.pool, async () => {
+    throw new Error('unexpected voice');
+  });
+  const projects = new ProjectStore(db),
+    episodes = new EpisodeStore(db),
+    copies = new CopyStore(db);
+  const cover = await original(),
+    replacement = await original(),
+    episodeOnly = await original(),
+    taskOnly = await original(),
+    spare = await original();
+  const all = [cover, replacement, episodeOnly, taskOnly, spare];
+  await f.accounting.reconcileOwner(owner);
+  await check(
+    all,
+    all.map((a) => a.id),
+  );
+  const project = await projects.create(owner, {
+    requestId: randomUUID(),
+    name: '旧封面',
+    description: '',
+    coverAssetId: cover.id,
+    narratorVoiceRef: null,
+    aspectRatio: '16:9',
+    creationMode: 'narration',
+    visualStyle: '水墨',
+    language: 'zh-CN',
+    notes: '',
+  });
+  const episode = await episodes.create(owner, project.id, {
+    requestId: randomUUID(),
+    episodeNumber: 1,
+    title: '第一集',
+    summary: '',
+  });
+  await db.write(owner, (client) =>
+    syncDramaReferences(client, owner, project.id, [
+      {
+        position: { kind: 'source', id: randomUUID(), episodeId: episode.id },
+        assetIds: [cover.id, episodeOnly.id],
+      },
+      {
+        position: {
+          kind: 'shot-candidate',
+          id: randomUUID() + '/task/' + randomUUID(),
+          episodeId: episode.id,
+        },
+        assetIds: [taskOnly.id],
+      },
+    ]),
+  );
+  await check(
+    all,
+    all.map((a) => a.id),
+  );
+  const changed = await projects.patch(owner, project.id, {
+    baseRevision: project.revision,
+    coverAssetId: replacement.id,
+  });
+  await check(all, [replacement.id, episodeOnly.id, taskOnly.id, spare.id]);
+  expect(await f.gc.inspect(owner, cover.id)).toBeNull();
+  await expect(episodes.remove(owner, episode.id, episode.revision + 1)).rejects.toMatchObject({
+    code: 'REVISION_CONFLICT',
+  });
+  await check(all, [replacement.id, episodeOnly.id, taskOnly.id, spare.id]);
+  await episodes.remove(owner, episode.id, episode.revision);
+  const left = [replacement, taskOnly, spare];
+  await check(
+    left,
+    left.map((a) => a.id),
+  );
+  for (const a of [cover, episodeOnly])
+    expect(await f.gc.inspect(owner, a.id)).toMatchObject({ exactObjectKeys: [a.key] });
+  const copy = await copies.create(owner, project.id, {
+    baseRevision: changed.revision,
+    requestId: randomUUID(),
+  });
+  await check(
+    left,
+    left.map((a) => a.id),
+  );
+  const archived = await projects.archive(owner, project.id, changed.revision);
+  await copies.round();
+  expect((await copies.get(owner, copy.id)).state).toBe('failed');
+  expect(
+    (
+      await f.pool.query('SELECT 1 FROM mio_asset_holders WHERE owner_id=$1 AND holder_type=$2', [
+        owner,
+        'drama_project:' + copy.projectId,
+      ])
+    ).rows,
+  ).toEqual([]);
+  await check(
+    left,
+    left.map((a) => a.id),
+  );
+  const purge = { baseRevision: archived.revision, requestId: randomUUID() };
+  const receipt = await projects.purge(owner, project.id, purge);
+  expect(await projects.purge(owner, project.id, purge)).toEqual(receipt);
+  expect(await f.gc.inspect(owner, replacement.id)).toMatchObject({
+    exactObjectKeys: [replacement.key],
+  });
+  await check([taskOnly, spare], [taskOnly.id, spare.id]);
+  for (const a of [taskOnly, spare]) expect(await f.gc.inspect(owner, a.id)).toBeNull();
+});
+
+test.each(['save', 'purge'])(
+  'uses actual canvas input and result removals to retire old overlapping bootstraps on %s',
+  async (method) => {
+    const f = await legacyScene();
+    const { owner, original, check } = f;
+    const api = await serveCanvas(f.database.url, f.actor, f.otherId, false, f);
+    const { projectId, firstCanvasId } = await api.project();
+    const source = await original(),
+      result = await original(),
+      spare = await original();
+    const path = 'canvases/' + firstCanvasId;
+    const patch = (baseRevision: number, records: ReturnType<typeof node>[]) =>
+      api.request(path, 'PATCH', {
+        requestId: randomUUID(),
+        baseRevision,
+        document: document(records),
+      });
+    const input = node('source', 'image', { assetId: source.id });
+    expect(
+      (
+        await patch(0, [
+          input,
+          node('second', 'image', { assetId: source.id }),
+          node('output', 'image'),
+        ])
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await api.request(path + '/nodes/output/results', 'POST', {
+          requestId: randomUUID(),
+          expectedOutputVersion: 0,
+          assetId: result.id,
+        })
+      ).status,
+    ).toBe(201);
+    await check([source, result, spare], [spare.id]);
+    // Historical setup v1 could have inserted a bootstrap alongside already-persisted holds.
+    await f.pool.query(
+      `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+    SELECT owner_id,id,'asset',id::text FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[])`,
+      [owner, [source.id, result.id]],
+    );
+    await check([source, result, spare], [source.id, result.id, spare.id]);
+    if (method === 'save') {
+      expect((await patch(1, [input])).status).toBe(200);
+      await check([source, spare], [spare.id]);
+      expect(await f.gc.inspect(owner, source.id)).toBeNull();
+      expect((await patch(2, [])).status).toBe(200);
+    } else {
+      expect(
+        (
+          await api.request('canvas-projects/' + projectId + '/purge', 'POST', {
+            requestId: randomUUID(),
+          })
+        ).status,
+      ).toBe(200);
+    }
+    await check([spare], [spare.id]);
+    for (const a of [source, result])
+      expect(await f.gc.inspect(owner, a.id)).toMatchObject({ exactObjectKeys: [a.key] });
+    expect(await f.gc.inspect(owner, spare.id)).toBeNull();
+  },
+);
 
 test('keeps ordinary claims reserved for the dedicated collector through disabled mode and process restart', async () => {
   const f = await gcFixture();
@@ -792,7 +1024,7 @@ test.each([
 
 test('GC protects a new canvas upload exactly until adoption or expiry, independent uploads remain live', async () => {
   const f = await gcFixture();
-  const store = new AssetStore(f.pool);
+  const store = new AssetStore(f.pool, false, checkUploadCanvas);
   const canvas = await f.canvas();
   for (const target of [canvas.id, 'upload', undefined]) {
     const id = randomUUID(),

@@ -23,6 +23,7 @@ import type { AssetConfig } from '../../src/assets/config.ts';
 import { createAssetHandler } from '../../src/assets/http.ts';
 import { createAssetService } from '../../src/assets/service.ts';
 import { createAssetStore } from '../../src/assets/store.ts';
+import { checkUploadCanvas } from '../../src/canvas/media-bindings.ts';
 import { readAuthConfig } from '../../src/auth/config.ts';
 import { startCanvasDerivatives } from '../../src/canvas/derivatives.ts';
 import { startCanvasExecutions } from '../../src/canvas/execution-worker.ts';
@@ -459,7 +460,11 @@ export async function openStableCanvasServices(
   const compute = readComputeConfig(env);
   const close: Close[] = [];
   try {
-    const assetStore = await createAssetStore(config.databaseURL, Boolean(compute));
+    const assetStore = await createAssetStore(
+      config.databaseURL,
+      Boolean(compute),
+      checkUploadCanvas,
+    );
     close.push(() => assetStore.close());
     const assets = createAssetService(assetStore, objects);
     close[close.length - 1] = () => assets.close();

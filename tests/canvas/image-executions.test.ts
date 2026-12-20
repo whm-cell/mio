@@ -1,4 +1,5 @@
 import { AssetStore } from '../../src/assets/store.ts';
+import { checkUploadCanvas } from '../../src/canvas/media-bindings.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import sharp from 'sharp';
 import { expect, it, vi } from 'vitest';
@@ -854,7 +855,7 @@ it.each([false, true])('repaints selected pixels (leased mask %s)', async (lease
     const bytes = await canvasMask();
     const mask = leased ? { assetId: randomUUID() } : await f.addImageSource(bytes);
     if (leased) {
-      const store = new AssetStore(f.pool);
+      const store = new AssetStore(f.pool, false, checkUploadCanvas);
       const ticket = await store.create(
         mask.assetId,
         f.actor.userId,

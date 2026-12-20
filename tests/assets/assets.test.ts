@@ -13,6 +13,7 @@ import * as Mio from '../../src/plugin.ts';
 import * as AssetServices from '../../src/assets/service.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { registerAssetHistory } from '../../src/asset-library/history.ts';
+import { serveCanvas } from '../canvas/fixture.ts';
 import { computeSchemaSQL } from '../../src/compute/schema.ts';
 import { authDatabase } from '../support/auth-database.ts';
 
@@ -101,10 +102,15 @@ const cookies = (response: Response) =>
     .getSetCookie()
     .map((item) => item.split(';')[0])
     .join('; ');
-async function create(bytes = Buffer.from('example video'), contentType = 'video/mp4') {
+async function create(
+  bytes = Buffer.from('example video'),
+  contentType = 'video/mp4',
+  canvasId?: string,
+) {
   const response = await call('/api/v1/assets/uploads', {
     filename: contentType.replace('/', '.'),
     contentType,
+    canvasId,
     size: bytes.length,
   });
   expect(response.status, await response.clone().text()).toBe(201);
@@ -217,6 +223,28 @@ afterAll(async () => {
       );
   }
 }, 30000);
+
+it('rejects a scoped upload through the registered plugin when canvas tables are absent', async () => {
+  const count = async () =>
+    (
+      await observer.query(
+        "SELECT count(*)::int AS n FROM mio_assets WHERE filename='no-canvas.png'",
+      )
+    ).rows[0].n;
+  expect((await observer.query("SELECT to_regclass('mio_canvases') AS installed")).rows).toEqual([
+    { installed: null },
+  ]);
+  const before = await count();
+  const response = await call('/api/v1/assets/uploads', {
+    filename: 'no-canvas.png',
+    contentType: 'image/png',
+    size: 42,
+    canvasId: randomUUID(),
+  });
+  expect(response.status).toBe(404);
+  expect(await response.json()).toMatchObject({ error: { code: 'ASSET_NOT_FOUND' } });
+  expect(await count()).toBe(before);
+});
 
 it('enforces cookie, Origin, ownership and input boundaries through the registered plugin', async () => {
   const value = { filename: 'video.mp4', contentType: 'video/mp4', size: 4 };
@@ -685,6 +713,68 @@ it('bounds shutdown of a stalled HEAD without publishing a late result', async (
   await plugin;
   expect((await call(`/api/v1/assets/${asset.assetId}/complete`, {})).status).toBe(200);
 }, 12000);
+
+it('wires scoped issue and confirmation when the plugin detects the canvas installation', async () => {
+  await plugin.dispose();
+  const api = await serveCanvas(
+    database.url,
+    { userId: randomUUID(), sessionId: randomUUID() },
+    randomUUID(),
+    false,
+  );
+  await api.store.operations.close();
+  const pending = await api.project();
+  const copy = await api.request('canvases/' + pending.firstCanvasId + '/copies', 'POST', {
+    requestId: randomUUID(),
+  });
+  expect(copy.status).toBe(202);
+  const { operationId } = await copy.json();
+  const state = async () =>
+    (await observer.query('SELECT status FROM mio_canvas_operations WHERE id=$1', [operationId]))
+      .rows[0].status;
+  expect(await state()).toBe('queued');
+
+  // Both startup paths must wait on this connection. Opening the canvas pool first
+  // would start consuming pending copies before the asset schema is known to be usable.
+  const gate = await observer.connect();
+  let first: string | undefined;
+  try {
+    await gate.query('BEGIN');
+    await gate.query('LOCK TABLE mio_storage_setup,mio_canvas_operations IN ACCESS EXCLUSIVE MODE');
+    plugin = ctx.plugin(Mio, { tokenEnv: 'MIO_API_TOKEN', allowedOrigins: [] });
+    await expect
+      .poll(async () => {
+        const { rows } = await gate.query(`SELECT relation::regclass::text AS name FROM pg_locks
+        WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))
+          AND relation IN ('mio_storage_setup'::regclass,'mio_canvas_operations'::regclass)`);
+        first = rows[0]?.name;
+        return first;
+      })
+      .toBeDefined();
+  } finally {
+    await gate.query('ROLLBACK');
+    gate.release();
+  }
+  await plugin;
+  expect(first).toBe('mio_storage_setup');
+  await expect.poll(state).toBe('succeeded');
+  const project = await call('/api/v1/canvas-projects', {
+    requestId: randomUUID(),
+    name: '限定上传',
+  });
+  expect(project.status).toBe(201);
+  const { firstCanvasId } = await project.json();
+  const upload = await create(Buffer.from('canvas clip'), 'video/mp4', firstCanvasId);
+  expect((await call(`/api/v1/assets/${upload.assetId}/complete`, {})).status).toBe(200);
+  expect(
+    (
+      await observer.query(
+        'SELECT holder_type,holder_id FROM mio_asset_holders WHERE asset_id=$1',
+        [upload.assetId],
+      )
+    ).rows,
+  ).toEqual([{ holder_type: 'upload_lease', holder_id: firstCanvasId }]);
+});
 
 it('drains an in-flight HEAD before closing the plugin and its metadata pool', async () => {
   const asset = await create();

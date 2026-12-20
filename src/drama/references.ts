@@ -1,5 +1,9 @@
 import type { PoolClient } from 'pg';
-import { businessHolderType, replaceAssetHolders } from '../asset-library/references.ts';
+import {
+  businessHolderType,
+  replaceAssetHolders,
+  releaseDeletedWorkBootstraps,
+} from '../asset-library/references.ts';
 import type { ExpectedReferenceMedia } from '../asset-library/references.ts';
 import type { MediaType } from '../asset-library/contracts.ts';
 
@@ -60,18 +64,13 @@ export async function releaseDramaReferences(
   episodeId?: string,
 ): Promise<void> {
   const type = businessHolderType({ type: 'drama_project', id: projectId });
-  const positions = await client.query<{ id: string }>(
-    `SELECT DISTINCT holder_id AS id FROM mio_asset_holders
-    WHERE owner_id=$1 AND holder_type=$2 AND ($3::text IS NULL OR holder_id LIKE $3)`,
+  const { rows } = await client.query<{ holder_id: string; asset_id: string }>(
+    `DELETE FROM mio_asset_holders WHERE owner_id=$1 AND holder_type=$2
+      AND ($3::text IS NULL OR holder_id LIKE $3)
+      RETURNING holder_id,asset_id`,
     [ownerId, type, episodeId === undefined ? null : `episode/${episodeId}/%`],
   );
-  await replaceAssetHolders(
-    client,
-    ownerId,
-    positions.rows.map(({ id }) => ({ type, id, assetIds: [] })),
-    undefined,
-    { ownerLocked: true },
-  );
+  await releaseDeletedWorkBootstraps(client, ownerId, rows);
 }
 
 export function releaseEpisodeReferences(

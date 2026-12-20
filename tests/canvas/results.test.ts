@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { handoffAssetBootstrap, lockAssetOwner } from '../../src/asset-library/references.ts';
 import { AssetStore } from '../../src/assets/store.ts';
+import { checkUploadCanvas } from '../../src/canvas/media-bindings.ts';
 import { StorageAccounting } from '../../src/assets/storage-store.ts';
 import { defaultStoragePolicy } from '../../src/assets/storage.ts';
 import { PersonalLibraryStore } from '../../src/personal-library/store.ts';
@@ -511,7 +512,7 @@ it('charges scoped uploads once, adopts only inside the target and rejects expir
   const f = await canvasFixture();
   const { firstCanvasId: id } = await f.project();
   const other = await f.project();
-  const store = new AssetStore(f.pool);
+  const store = new AssetStore(f.pool, false, checkUploadCanvas);
   const storage = new StorageAccounting(f.pool, () => defaultStoragePolicy);
   await storage.reconcileOwner(f.ownerId);
   const upload = async (canvasId?: string) => {
@@ -588,7 +589,7 @@ it('charges scoped uploads once, adopts only inside the target and rejects expir
 it('hands a general upload lease to a canvas position and releases the last position immediately', async () => {
   const f = await canvasFixture();
   const { firstCanvasId: id } = await f.project();
-  const store = new AssetStore(f.pool);
+  const store = new AssetStore(f.pool, false, checkUploadCanvas);
   const storage = new StorageAccounting(f.pool, () => defaultStoragePolicy);
   const asset = randomUUID(),
     lease = randomUUID();
@@ -612,7 +613,7 @@ it('hands a general upload lease to a canvas position and releases the last posi
 
 it('serializes scoped upload confirmation with archive and invalidates all outstanding leases at purge', async () => {
   const f = await canvasFixture(),
-    store = new AssetStore(f.pool);
+    store = new AssetStore(f.pool, false, checkUploadCanvas);
   const { projectId, firstCanvasId: id } = await f.project();
   const ticket = (owner = f.ownerId) =>
     store.create(randomUUID(), owner, 'blue.png', 'image/png', 422, id);
@@ -643,4 +644,97 @@ it('serializes scoped upload confirmation with archive and invalidates all outst
   expect(await store.expiredStaging()).toHaveLength(0);
   expect(await commit(claimed)).toBeNull();
   expect(await bytes()).toBe('0');
+});
+
+it.each(['missing', 'foreign', 'archived', 'unwired'])(
+  'rejects a %s canvas scope on issue and first ready',
+  async (fault) => {
+    const f = await canvasFixture();
+    const { projectId, firstCanvasId: id } = await f.project();
+    const wired = new AssetStore(f.pool, false, checkUploadCanvas);
+    const issue = (store: AssetStore, scope: string) =>
+      store.create(randomUUID(), f.ownerId, 'scope.png', 'image/png', 42, scope);
+    const ticket = await issue(wired, id);
+    const claim = randomUUID();
+    expect(await wired.claim(ticket.id, f.ownerId, 'etag', claim)).not.toBeNull();
+    const store = fault === 'unwired' ? new AssetStore(f.pool) : wired;
+    let scope: string = id;
+    if (fault === 'archived') {
+      expect(
+        (
+          await f.request('canvases', 'POST', {
+            projectId,
+            title: 'sibling',
+            requestId: randomUUID(),
+          })
+        ).status,
+      ).toBe(201);
+      expect(
+        (await f.request('canvases/' + id, 'DELETE', { requestId: randomUUID() })).status,
+      ).toBe(200);
+    } else if (fault !== 'unwired') {
+      scope = fault === 'missing' ? randomUUID() : (await f.project('other', 'bob')).firstCanvasId;
+      // Model a stale stored scope after a successful issue, before the asset becomes ready.
+      await f.pool.query(
+        "UPDATE mio_asset_holders SET holder_id=$1 WHERE owner_id=$2 AND asset_id=$3 AND holder_type='upload_lease'",
+        [scope, f.ownerId, ticket.id],
+      );
+    }
+    const error =
+      fault === 'archived'
+        ? { status: 409, code: 'ASSET_INPUT_INVALID' }
+        : { status: 404, code: 'ASSET_NOT_FOUND' };
+    await expect(issue(store, scope)).rejects.toMatchObject(error);
+    await expect(
+      store.commit(ticket.id, f.ownerId, claim, ticket.staging_key!),
+    ).rejects.toMatchObject(error);
+    expect(
+      (await f.pool.query('SELECT id,state,raw_key FROM mio_assets WHERE owner_id=$1', [f.ownerId]))
+        .rows,
+    ).toEqual([{ id: ticket.id, state: 'finalizing', raw_key: null }]);
+    expect(
+      (
+        await f.pool.query(
+          'SELECT holder_id,holder_type FROM mio_asset_holders WHERE owner_id=$1',
+          [f.ownerId],
+        )
+      ).rows,
+    ).toEqual([{ holder_id: scope, holder_type: 'upload_lease' }]);
+  },
+);
+
+it('takes the account lock before checking the project at issue and the canvas at first ready', async () => {
+  const f = await canvasFixture();
+  const { projectId, firstCanvasId: id } = await f.project();
+  const store = new AssetStore(f.pool, false, checkUploadCanvas);
+  const accounting = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+  const asset = randomUUID(),
+    claim = randomUUID();
+  const whileLocked = async <T>(
+    table: 'mio_canvas_projects' | 'mio_canvases',
+    target: string,
+    run: () => Promise<T>,
+  ) => {
+    const attempts = await f.transaction(async (gate) => {
+      const { rows } = await gate.query(
+        `SELECT pg_backend_pid() AS pid FROM ${table} WHERE id=$1 FOR UPDATE`,
+        [target],
+      );
+      const operation = run();
+      const writer = await f.waitForBlocked(rows[0].pid);
+      const reconcile = accounting.reconcileOwner(f.ownerId);
+      await f.waitForBlocked(writer);
+      return [operation, reconcile] as const;
+    });
+    return (await Promise.all(attempts))[0];
+  };
+  const ticket = await whileLocked('mio_canvas_projects', projectId, () =>
+    store.create(asset, f.ownerId, 'blue.png', 'image/png', 42, id),
+  );
+  await store.claim(asset, f.ownerId, 'etag', claim);
+  const ready = await whileLocked('mio_canvases', id, () =>
+    store.commit(asset, f.ownerId, claim, ticket.staging_key!),
+  );
+  expect(ready?.state).toBe('ready');
+  expect(await accounting.usage(f.ownerId)).toMatchObject({ usedBytes: 42, objectCount: 1 });
 });

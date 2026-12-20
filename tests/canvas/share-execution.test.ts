@@ -79,7 +79,7 @@ it('rejects granted media consumption before admission and keeps recipient-owned
     },
   );
   await api.stopExecutions();
-  const { firstCanvasId } = await api.project();
+  const { projectId, firstCanvasId } = await api.project();
   const root = 'canvases/' + firstCanvasId;
   const directId = await f.asset();
   const linkedId = await f.asset();
@@ -241,6 +241,21 @@ it('rejects granted media consumption before admission and keeps recipient-owned
       )
     ).rowCount,
   ).toBe(0);
+
+  expect(
+    (
+      await api.request('canvas-projects/' + projectId + '/purge', 'POST', {
+        requestId: randomUUID(),
+      })
+    ).status,
+  ).toBe(200);
+  const signed = await bob('assets/resolve', 'POST', { canvasId, assetIds: [directId] });
+  expect((await signed.json()).assets[0]).toMatchObject({ available: true, assetId: directId });
+  const readOnly = await execute('image-saved', { ...image, operation: 'image.edit' });
+  expect(readOnly.status).toBe(409);
+  expect(await readOnly.json()).toMatchObject({
+    error: { code: 'CANVAS_GRANTED_MEDIA_READ_ONLY' },
+  });
 
   const admitted = async (nodeId: string, input: object) => {
     const response = await execute(nodeId, input);

@@ -132,7 +132,8 @@ export async function saveCanvasPositions(
   const bootstraps = media.flatMap((row) =>
     row.bootstrapAssetId === null ? [] : [row.bootstrapAssetId],
   );
-  if (bootstraps.length > 0) await handoffAssetBootstrap(client, owner, bootstraps);
+  if (bootstraps.length > 0)
+    await handoffAssetBootstrap(client, owner, bootstraps, { ownerLocked: true });
   await enqueueCanvasDerivatives(
     client,
     owner,
@@ -252,17 +253,6 @@ async function purgeCanvasPositions(client: PoolClient, owner: string, canvasId:
   const { rows } = await client.query<{ node_id: string }>(
     'SELECT node_id FROM mio_canvas_nodes WHERE owner_id=$1 AND canvas_id=$2',
     args,
-  );
-  const adopted = await client.query<{ asset_id: string }>(
-    `SELECT asset_id FROM mio_canvas_inputs WHERE owner_id=$1 AND canvas_id=$2 AND asset_id IS NOT NULL
-     UNION SELECT asset_id FROM mio_canvas_results WHERE owner_id=$1 AND canvas_id=$2 AND asset_id IS NOT NULL`,
-    args,
-  );
-  await handoffAssetBootstrap(
-    client,
-    owner,
-    adopted.rows.map((row) => row.asset_id),
-    { ownerLocked: true },
   );
   const results = await removeNodeResults(
     client,

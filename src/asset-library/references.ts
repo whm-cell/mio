@@ -33,6 +33,8 @@ export type ExpectedReferenceMedia = Readonly<
   { assetId: string } & ({ mediaType: MediaType } | { mediaTypes: readonly MediaType[] })
 >;
 
+export const nativeInputTypesSQL = "'media:input','compute:input','image_input','video_input'";
+
 // First use of an ordinary direct upload, independent of any project or canvas scope.
 export const ordinaryUploadSQL = `((h.holder_type='asset' AND h.holder_id=a.id::text)
   OR (h.holder_type='upload_lease' AND h.holder_id='upload' AND a.expires_at>statement_timestamp()))`;
@@ -59,20 +61,20 @@ function lockReadyAssets(
   target: string | undefined,
 ) {
   return client.query<{ id: string; raw_key: string; content_type: string }>(
-    `SELECT id,raw_key,content_type FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[])
+    `SELECT id,raw_key,content_type FROM mio_assets a WHERE owner_id=$1 AND id=ANY($2::uuid[])
       AND state='ready' AND raw_key IS NOT NULL
       AND (staging_key IS DISTINCT FROM raw_key OR expires_at<=created_at OR source_etag IS NULL
-        OR raw_key NOT LIKE 'mio/raw/'||mio_assets.id::text||'/%'
+        OR raw_key NOT LIKE 'mio/raw/'||a.id::text||'/%'
         -- In-flight task inputs must not block reattaching a fresh original after draft removal.
-        OR (mio_assets.expires_at>statement_timestamp() AND NOT EXISTS(
-          SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=$1 AND h.asset_id=mio_assets.id
-            AND h.holder_type NOT IN ('media:input','compute:input','image_input','video_input')))
-        OR EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=$1 AND h.asset_id=mio_assets.id AND (
-          (h.holder_type='asset' AND h.holder_id=h.asset_id::text)
+        OR (a.expires_at>statement_timestamp() AND NOT EXISTS(
+          SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=$1 AND h.asset_id=a.id
+            AND h.holder_type NOT IN (${nativeInputTypesSQL})))
+        OR EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=$1 AND h.asset_id=a.id AND (
+          ${ordinaryUploadSQL}
           OR h.holder_type IN ('material','history','history_input','personal_item','creation_turn_input')
           OR h.holder_type LIKE 'canvas:%' OR h.holder_type LIKE 'drama_project:%'
-          OR (h.holder_type='upload_lease' AND mio_assets.expires_at>statement_timestamp()
-            AND (h.holder_id='upload' OR $4::text='canvas:'||h.holder_id))
+          OR (h.holder_type='upload_lease' AND a.expires_at>statement_timestamp()
+            AND $4::text='canvas:'||h.holder_id)
           OR (h.holder_type IN ('avatar','conversation') AND h.holder_type=$4)
           OR ($4='recycle_batch' AND h.holder_type='recycle_batch')
           OR ($4='provider_voice' AND h.holder_type='audio_job')

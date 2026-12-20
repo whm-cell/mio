@@ -10,6 +10,7 @@ import {
 } from '../asset-library/references.ts';
 import { releaseReservedVideoMaterials } from '../materials/video-references.ts';
 import type { ChatRuntimeSnapshot } from '../providers/contracts.ts';
+import { imageRecoverableSQL, queryDeadline } from '../generations/image/recovery.ts';
 import { transaction } from '../generations/transaction.ts';
 import { CanvasError, invalidBody } from './contracts.ts';
 import type { PageInput, UsedInput } from './contracts.ts';
@@ -592,15 +593,10 @@ export async function readImageRecovery(
       recoveryUntil: Date | null;
       checkpoint: ImageRecoveryCheckpoint;
     }>(
-      `SELECT (j.state='materialization_failed' AND j.active_recovery_seq<2147483647
-          OR j.state IN ('failed','unknown') AND j.upstream_task_id IS NOT NULL
-            AND j.query_attempt<j.async_max_queries AND j.async_deadline>statement_timestamp()
-            AND to_timestamp((j.command->>'expiresAt')::double precision/1000)>statement_timestamp()) IS TRUE AS "canRecover",
-        CASE WHEN j.state IN ('failed','unknown') THEN
-          LEAST(j.async_deadline,to_timestamp((j.command->>'expiresAt')::double precision/1000))
-        END AS "recoveryUntil",
+      `SELECT ${imageRecoverableSQL} AS "canRecover",
+        CASE WHEN j.state IN ('failed','unknown') THEN ${queryDeadline} END AS "recoveryUntil",
         jsonb_build_object('sequence',j.active_recovery_seq,'queryAttempt',j.query_attempt) AS checkpoint
-        FROM mio_image_jobs j JOIN mio_image_executions x ON x.job_id=j.id
+        FROM mio_image_jobs j JOIN mio_image_executions e ON e.job_id=j.id
         WHERE j.owner_id=$1 AND j.id=$2`,
       [owner, id],
     )

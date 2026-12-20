@@ -32,6 +32,7 @@ import {
   handoffAssetBootstrap,
   lockAssetBinding,
   lockAssetOwner,
+  nativeInputTypesSQL,
   replaceAssetHolders,
 } from '../../asset-library/references.ts';
 import {
@@ -73,7 +74,7 @@ async function automaticDerivative(
     `SELECT EXISTS(SELECT 1 FROM mio_asset_holders h JOIN mio_assets a ON a.id=h.asset_id AND a.owner_id=h.owner_id
         WHERE h.owner_id=$1 AND h.asset_id=$3
           AND (h.holder_type<>'upload_lease' OR a.expires_at>statement_timestamp())
-          AND h.holder_type NOT IN ('media:input','compute:input','image_input','video_input','canvas_execution')
+          AND h.holder_type NOT IN (${nativeInputTypesSQL},'canvas_execution')
           ${canvas ? "AND h.holder_type LIKE 'canvas:%'" : ''}) AS held
       FROM ${canvas ? 'mio_canvas_derivatives' : 'mio_asset_derivative_intents'}
       WHERE owner_id=$1 AND request_id=$2 AND asset_id=$3 AND job_id IS NULL AND error_code IS NULL

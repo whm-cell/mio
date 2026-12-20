@@ -11,6 +11,11 @@ import {
   enqueueAssetGc,
   rememberAssetObjects,
 } from '../../src/assets/gc.ts';
+import { readImageRecovery } from '../../src/canvas/execution-store.ts';
+import { VideoGenerationStore } from '../../src/generations/video/store.ts';
+import { generationSchemaSQL } from '../../src/generations/schema.ts';
+import { releaseGenerationInputs, StorageAccounting } from '../../src/assets/storage-store.ts';
+import { defaultStoragePolicy } from '../../src/assets/storage.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { readMediaGcConfig } from '../../src/assets/config.ts';
 import {
@@ -775,4 +780,207 @@ test('GC protects a new canvas upload exactly until adoption or expiry, independ
     if (target) expect(candidate).toMatchObject({ exactObjectKeys: [ticket.staging_key] });
     else expect(candidate).toBeNull();
   }
+});
+
+async function generationInput(kind: 'image' | 'video') {
+  const f = await gcFixture();
+  await f.pool.query(generationSchemaSQL);
+  const store = new AssetStore(f.pool);
+  const job = randomUUID(),
+    assetId = randomUUID(),
+    claim = randomUUID();
+  const ticket = await store.create(assetId, f.ownerId, 'source.png', 'image/png', 42, 'upload');
+  const key = ticket.staging_key!;
+  await store.claim(assetId, f.ownerId, 'etag', claim);
+  expect((await store.commit(assetId, f.ownerId, claim, key))?.state).toBe('ready');
+  const type = kind + '_input';
+  await f.transaction((client) =>
+    replaceAssetHolders(client, f.ownerId, [
+      { type, id: job, assetIds: [assetId] },
+      { type: 'upload_lease', id: 'upload', assetIds: [] },
+    ]),
+  );
+  const settle = () =>
+    f.transaction((client) => releaseGenerationInputs(client, f.ownerId, kind, job));
+  const pins = async () =>
+    (
+      await f.pool.query(
+        'SELECT awaiting_recovery FROM mio_asset_holders WHERE owner_id=$1 AND asset_id=$2 AND holder_type=$3 AND holder_id=$4',
+        [f.ownerId, assetId, type, job],
+      )
+    ).rows;
+  const inspect = () => f.dry.inspect(f.ownerId, assetId);
+  const accounting = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+  return { ...f, job, assetId, key, settle, pins, inspect, accounting };
+}
+
+test.each([
+  ['materialization_failed', 2147483646, 2, 'none', true],
+  ['materialization_failed', 2147483647, 2, 'none', false],
+  ['unknown', 1, 1, 'async', true],
+  ['failed', 2, 1, 'command', true],
+  ['unknown', 3, 2, 'async', false],
+  ['failed', 4, 1, 'expired-command', false],
+  ['unknown', 5, 1, 'expired-async', false],
+] as const)(
+  'matches canvas, GC and settlement for image %s sequence %i attempt %i (%s)',
+  async (state, sequence, queryAttempt, window, canRecover) => {
+    const f = await generationInput('image');
+    const now = Number(
+      (await f.pool.query('SELECT floor(extract(epoch FROM statement_timestamp())*1000) AS ms'))
+        .rows[0].ms,
+    );
+    const first = new Date(now + (window.startsWith('expired') ? -60000 : 60000));
+    const last = new Date(now + 120000);
+    const commandFirst = window.endsWith('command');
+    await f.pool.query(
+      `INSERT INTO mio_image_jobs(id,owner_id,request_id,input_hash,command,state,active_recovery_seq,upstream_task_id,query_attempt,async_max_queries,async_deadline)
+    VALUES($1,$2,$3,'hash',$4,$5,$6,$7,$8,2,$9)`,
+      [
+        f.job,
+        f.ownerId,
+        randomUUID(),
+        window === 'none' ? {} : { expiresAt: (commandFirst ? first : last).getTime() },
+        state,
+        sequence,
+        window === 'none' ? null : 'original',
+        queryAttempt,
+        commandFirst ? last : first,
+      ],
+    );
+    await f.pool.query("INSERT INTO mio_image_executions(job_id,phase) VALUES($1,'done')", [f.job]);
+    const read = () => readImageRecovery(f.pool, f.ownerId, f.job);
+    expect(await read()).toEqual({
+      canRecover,
+      recoveryUntil: window === 'none' ? null : first,
+      checkpoint: { sequence, queryAttempt },
+    });
+    if (canRecover) expect(await f.inspect()).toBeNull();
+    else expect(await f.inspect()).toMatchObject({ exactObjectKeys: [f.key] });
+    // Older inputs predate awaiting_recovery. Reconciliation alone cannot opt them in.
+    await f.accounting.reconcileOwner(f.ownerId);
+    expect(await f.pins()).toEqual([{ awaiting_recovery: null }]);
+    await f.settle();
+    expect(await f.pins()).toEqual(
+      canRecover ? [{ awaiting_recovery: window === 'none' ? null : true }] : [],
+    );
+    if (canRecover && window !== 'none') {
+      await f.pool.query(
+        'UPDATE mio_image_jobs SET async_deadline=statement_timestamp() WHERE id=$1',
+        [f.job],
+      );
+      expect((await read()).canRecover).toBe(false);
+      await f.accounting.reconcileOwner(f.ownerId);
+      expect(await f.pins()).toEqual([]);
+      expect(await f.inspect()).toMatchObject({ exactObjectKeys: [f.key] });
+    }
+  },
+);
+
+test('retains the input for an unknown video receipt only within its query budget', async () => {
+  const f = await generationInput('video');
+  await f.pool.query(
+    `INSERT INTO mio_video_jobs(id,owner_id,request_id,input_hash,command,state,error_code)
+    VALUES($1,$2,$3,'hash','{}','unknown','VIDEO_SUBMISSION_UNKNOWN')`,
+    [f.job, f.ownerId, randomUUID()],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_video_executions(job_id,phase,snapshot,async_max_queries,async_deadline)
+    VALUES($1,'done','{}',2,now()+interval '1 hour')`,
+    [f.job],
+  );
+  await f.settle();
+  expect(await f.pins()).toEqual([{ awaiting_recovery: true }]);
+  expect(await f.inspect()).toBeNull();
+  await f.pool.query(
+    'UPDATE mio_video_executions SET query_attempt=async_max_queries WHERE job_id=$1',
+    [f.job],
+  );
+  await f.accounting.reconcileOwner(f.ownerId);
+  expect(await f.pins()).toEqual([]);
+  expect(await f.inspect()).toMatchObject({ exactObjectKeys: [f.key] });
+});
+
+test('partial video retains input without history, then hands it to the recovered output history', async () => {
+  const f = await generationInput('video');
+  const store = new VideoGenerationStore(f.pool);
+  const execution = store.executorStore();
+  const requestId = randomUUID();
+  const command = {
+    source: 'workbench',
+    request: {
+      requestId,
+      modelRef: 'onelink:model:' + randomUUID(),
+      parameters: { mode: 'first_frame', firstFrame: { assetId: f.assetId }, prompt: 'movie' },
+    },
+    inputSnapshot: [{ assetId: f.assetId, mediaType: 'image', role: 'first_frame' }],
+  };
+  await f.pool.query(
+    `INSERT INTO mio_video_jobs(id,owner_id,request_id,input_hash,command,state)
+    VALUES($1,$2,$3,'hash',$4,'materializing')`,
+    [f.job, f.ownerId, requestId, command],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_video_executions(job_id,phase,snapshot,checkpoint)
+    VALUES($1,'materializing','{}',$2)`,
+    [
+      f.job,
+      {
+        videos: [
+          { url: 'https://provider.invalid/1' },
+          { errorCode: 'VIDEO_RESULT_INVALID' },
+          { url: 'https://provider.invalid/2' },
+        ],
+        materializationAttempts: 3,
+      },
+    ],
+  );
+  const output = (index: number) => ({
+    index,
+    assetId: randomUUID(),
+    key: 'mio/derived/video/' + randomUUID() + '.mp4',
+    etag: 'etag',
+    sha256: 'a'.repeat(64),
+    sizeBytes: 400,
+    contentType: 'video/mp4' as const,
+    width: 32,
+    height: 32,
+    durationMs: 4000,
+    hasAudio: false,
+  });
+  const history = async (index: number) =>
+    (
+      await f.pool.query(
+        `SELECT h.id FROM mio_asset_history h JOIN mio_asset_holders i ON i.owner_id=h.owner_id AND i.holder_id=h.id::text
+    WHERE h.business_task_id=$1 AND h.output_index=$2 AND i.holder_type='history_input' AND i.asset_id=$3`,
+        [f.job, index, f.assetId],
+      )
+    ).rows[0].id;
+  const row = (await execution.claim())!;
+  expect(await execution.writeOutput(row, 0, output(0), signal())).toBe('registered');
+  expect(await execution.writeOutput(row, 1, 'VIDEO_RESULT_INVALID', signal())).toBe('failed');
+  expect(await execution.writeOutput(row, 2, 'VIDEO_MATERIALIZATION_FAILED', signal())).toBe(
+    'failed',
+  );
+  expect(await execution.terminal(row, 'partial', null, null)).toBe(true);
+  await f.store.history.delete(f.ownerId, {
+    requestId: randomUUID(),
+    historyIds: [await history(0)],
+  });
+  await f.store.recycle.empty(f.ownerId, randomUUID());
+  expect(await f.pins()).toEqual([{ awaiting_recovery: null }]);
+  expect(await f.inspect()).toBeNull();
+  await store.recover(f.ownerId, f.job);
+  const retry = (await execution.claim())!;
+  expect(await execution.writeOutput(retry, 2, output(2), signal())).toBe('registered');
+  expect(await execution.terminal(retry, 'partial', null, null)).toBe(true);
+  await expect(store.recover(f.ownerId, f.job)).rejects.toMatchObject({ code: 'RESULT_CONFLICT' });
+  expect(await f.pins()).toEqual([]);
+  expect(await f.inspect()).toBeNull();
+  await f.store.history.delete(f.ownerId, {
+    requestId: randomUUID(),
+    historyIds: [await history(2)],
+  });
+  await f.store.recycle.empty(f.ownerId, randomUUID());
+  expect(await f.inspect()).toMatchObject({ exactObjectKeys: [f.key] });
 });

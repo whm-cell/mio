@@ -1015,3 +1015,50 @@ it('refuses a late automatic admission once an unadopted lease expires, before r
   await accounting.reconcileOwner(owner);
   expect(await accounting.usage(owner)).toMatchObject({ usedBytes: 0, objectCount: 0 });
 });
+
+it.each(['media:input', 'compute:input', 'image_input', 'video_input', 'canvas_execution'])(
+  '%s alone cannot admit an automatic derivative, only native inputs allow fresh rebinding',
+  async (type) => {
+    const f = await canvasFixture(true);
+    const owner = f.ownerId;
+    const store = new AssetStore(f.pool, true);
+    const storage = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+    const id = randomUUID(),
+      claim = randomUUID();
+    const ticket = await store.create(id, owner, 'clip.mp4', 'video/mp4', 422, 'upload');
+    await store.claim(id, owner, 'etag', claim);
+    const ready = await store.commit(id, owner, claim, ticket.staging_key!);
+    const intent = (await store.claimDerivative())!;
+    await storage.replaceHolder(owner, { type, id: randomUUID(), assetIds: [id] });
+    await storage.replaceHolder(owner, { type: 'upload_lease', id: 'upload', assetIds: [] });
+    const create = (requestId: string) =>
+      new MediaStore(f.pool).create(
+        owner,
+        {
+          requestId,
+          operation: 'video.derivatives',
+          parameters: { profile: intent.profile },
+          inputs: [{ assetId: id }],
+        },
+        [{ assetId: id, key: ready!.raw_key!, sizeBytes: 422, etag: 'etag' }],
+      );
+    await expect(create(intent.request_id)).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+    expect((await f.pool.query('SELECT id FROM mio_media_outbox')).rows).toEqual([]);
+    if (type === 'canvas_execution') {
+      await expect(create(randomUUID())).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+    } else {
+      const { job } = await create(randomUUID());
+      expect(
+        (
+          await f.pool.query('SELECT automatic_derivative FROM mio_media_jobs WHERE id=$1', [
+            job.id,
+          ])
+        ).rows,
+      ).toEqual([{ automatic_derivative: false }]);
+      await f.pool.query('UPDATE mio_assets SET expires_at=statement_timestamp() WHERE id=$1', [
+        id,
+      ]);
+      await expect(create(randomUUID())).rejects.toMatchObject({ code: 'ASSET_NOT_FOUND' });
+    }
+  },
+);

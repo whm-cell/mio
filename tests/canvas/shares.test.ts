@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { createAccountDomainStore } from '../../src/account-deletion/domain-store.ts';
 import { releaseDeletedAccountHolds } from '../../src/assets/account-deletion.ts';
 import { lockAssetOwner } from '../../src/asset-library/references.ts';
@@ -348,7 +348,7 @@ it('clones to a new recipient project and manages independent holds after share 
   const { canvasId, projectId } = completed.result;
   expect(
     (await (await f.request('canvas-projects', 'GET', undefined, 'bob')).json()).items,
-  ).toMatchObject([{ id: projectId }]);
+  ).toMatchObject([{ id: projectId, coverUrl: expect.stringContaining('/mio/raw/' + assetId) }]);
   const ownCanvas = 'canvases/' + canvasId;
   const bob = (route: string, method = 'GET', input?: unknown) =>
     f.request(route, method, input, 'bob');
@@ -520,7 +520,19 @@ it('clones to a new recipient project and manages independent holds after share 
   expect(await physicalUsage()).toEqual(initialUsage);
   const domain = await createAccountDomainStore(f.database.url, 'canvas-grants');
   try {
+    const covers = async () => {
+      const page: { items: { coverUrl: string | null }[] } = await (
+        await bob('canvas-projects')
+      ).json();
+      return page.items.map(({ coverUrl }) => coverUrl);
+    };
+    expect(await covers()).toContainEqual(expect.stringContaining('/mio/raw/' + assetId));
     await domain.closeAccount(f.otherId, new Date());
+    // The fixture still authenticates the old cookie before the receiver's rows are cleaned.
+    const sign = vi.spyOn(f.objects, 'originalUrl');
+    expect(await covers()).not.toContainEqual(expect.any(String));
+    expect(sign).not.toHaveBeenCalled();
+    sign.mockRestore();
     await releaseDeletedAccountHolds(domain, f.otherId);
     expect(await releaseDeletedAccountHolds(domain, f.otherId)).toMatchObject({
       done: true,
@@ -615,6 +627,9 @@ it('clears unavailable granted input slots when copying after a lost original an
   ).json();
   const imported = await awaitOperation(f, accepted.operationId, 'succeeded');
   const received = 'canvases/' + imported.result.canvasId;
+  expect((await (await bob('canvas-projects')).json()).items[0].coverUrl).toContain(
+    '/mio/raw/' + grantedAssetId,
+  );
   expect(
     (
       await bob(received, 'PATCH', {

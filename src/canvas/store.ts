@@ -84,12 +84,19 @@ export async function ownedNode(database: Query, owner: string, canvasId: string
 export class CanvasStore {
   readonly pool: Pool;
   readonly materialsInstalled: boolean;
+  readonly mediaInstalled: boolean;
   readonly derivativesEnabled: boolean;
   readonly operations: ReturnType<typeof startCanvasOperations>;
 
-  constructor(pool: Pool, materialsInstalled: boolean, derivativesEnabled: boolean) {
+  constructor(
+    pool: Pool,
+    materialsInstalled: boolean,
+    derivativesEnabled: boolean,
+    mediaInstalled = derivativesEnabled,
+  ) {
     this.pool = pool;
     this.materialsInstalled = materialsInstalled;
+    this.mediaInstalled = mediaInstalled;
     this.derivativesEnabled = derivativesEnabled;
     this.operations = startCanvasOperations(pool, materialsInstalled);
   }
@@ -362,10 +369,12 @@ export async function openCanvasStore(
   pool.on('error', () => log.error('CANVAS_DATABASE_CONNECTION_ERROR'));
   try {
     if (await checkCanvasSchema(pool)) {
-      const installations = await pool.query<{ materials: boolean }>(
-        "SELECT to_regclass('mio_materials') IS NOT NULL AND to_regclass('mio_material_groups') IS NOT NULL AS materials",
+      const installations = await pool.query<{ materials: boolean; media: boolean }>(
+        `SELECT to_regclass('mio_materials') IS NOT NULL AND to_regclass('mio_material_groups') IS NOT NULL AS materials,
+                to_regclass('mio_media_jobs') IS NOT NULL AND to_regclass('mio_media_files') IS NOT NULL AS media`,
       );
-      return new CanvasStore(pool, installations.rows[0]!.materials, derivativesEnabled);
+      const { materials, media } = installations.rows[0]!;
+      return new CanvasStore(pool, materials, derivativesEnabled, media);
     }
   } catch (error) {
     await pool.end();

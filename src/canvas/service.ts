@@ -13,6 +13,7 @@ import { scopedHistoryCursor } from './history-query.ts';
 import { importCanvasProject } from './import-project.ts';
 import type { ProjectImport } from './import-project.ts';
 import { queueOperation, readOperation } from './operations.ts';
+import { projectCovers } from './project-covers.ts';
 import { ownedProject, requireActiveProject, writeCanvasOrder } from './project-store.ts';
 import type { AppendResult, CanvasPatch, PageInput, SelectResult } from './contracts.ts';
 import { purgeCanvasScope, saveCanvasPositions } from './document-store.ts';
@@ -70,8 +71,19 @@ export function createCanvasService(
         store.createProject(client, owner, name),
       );
     },
-    projects: (owner: string, query: PageInput, search: string | null, archived = false) =>
-      store.projects(owner, query, search, archived),
+    async projects(owner: string, query: PageInput, search: string | null, archived = false) {
+      const { items, nextCursor } = await store.projects(owner, query, search, archived);
+      const covers = await projectCovers(
+        store,
+        owner,
+        items.map((item) => item.id),
+        objects,
+      );
+      return {
+        items: items.map((item) => ({ ...item, coverUrl: covers.get(item.id) ?? null })),
+        nextCursor,
+      };
+    },
     project: (owner: string, projectId: string) => store.project(owner, projectId),
     renameProject(owner: string, projectId: string, requestId: string, name: string) {
       return store.write(

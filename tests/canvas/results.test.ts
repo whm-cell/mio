@@ -212,6 +212,13 @@ it('resolves bound certification materials and preserves manual text without cre
     { materialId: materialIds[2], available: false },
   ]);
   expect(JSON.stringify(resolved)).not.toContain('fixture-supplier-');
+  const cover = async () => (await (await f.request('canvas-projects')).json()).items[0].coverUrl;
+  expect(await cover()).toContain('/mio/raw/' + history.input.assetId);
+  await f.pool.query("UPDATE mio_material_groups SET state='deleting' WHERE id=$1", [group]);
+  expect(await cover()).toBeNull();
+  await f.pool.query("UPDATE mio_material_groups SET state='ready' WHERE id=$1", [group]);
+  await f.pool.query("UPDATE mio_materials SET state='rejected' WHERE id=$1", [materialIds[0]]);
+  expect(await cover()).toBeNull();
 
   const text = await f.request(canvas + '/nodes/n2/results', 'POST', {
     requestId: randomUUID(),

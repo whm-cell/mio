@@ -54,7 +54,11 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 输入：可选 `q`、`limit`、`cursor`、`status=active|archived`，默认 active，游标按状态隔离。搜索按去除首尾空白后的名称子串匹配，忽略大小写。
 
-成功：200 `{items,nextCursor}`。每项为 `{id,name,createdAt,updatedAt,archivedAt,lastActivityAt}`，按创建次序倒序返回本人对应状态的项目。
+成功：200 `{items,nextCursor}`，响应带 `Cache-Control: no-store`。每项为 `{id,name,createdAt,updatedAt,archivedAt,lastActivityAt,coverUrl}`，按创建次序倒序返回本人对应状态的项目。
+
+仅列表返回 `coverUrl: string | null`。读取本页各项目未归档画布上未删除的图片、视频节点，优先从当前选中的结果批次中按批次从新到旧、批内输出索引从小到大、资产创建时间从新到旧选图。无可用结果静图时，按资产创建时间从新到旧、输入位置从后到前回退到节点输入。同序时按资产 ID 升序。
+
+只使用本人资产、本人活动且分组就绪的认证素材原件或本画布已获授权的跨账号资产。原件须就绪且未被 GC 认领。图片优先用可用缩略图，缺失或已被 GC 认领时用原图。视频只用已就绪且未被 GC 认领的首帧静图，优先 `poster`，其次 `thumbnail`，跳过没有静图的视频。服务端本地签发短期私有 inline URL，接收账号已关闭、无可用静图或未配置签名能力时返回 `null`。列表不访问 COS、不触发转码、不保存签名。
 
 仅列表返回 `lastActivityAt`（ISO 8601 UTC 字符串）。读取时取本人该项目的 `updatedAt`、未归档画布的最近更新时间和活跃资产历史（`state=active`）的最近完成时间三者中的最大值。`updatedAt` 仍表示项目自身的更新时间。活动时间不参与排序或游标计算。
 

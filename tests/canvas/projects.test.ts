@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import { createCanvasService } from '../../src/canvas/service.ts';
 import { startCanvasOperations } from '../../src/canvas/operations.ts';
-import { canvasFixture, document, node } from './fixture.ts';
+import { libraryFixture } from '../asset-library/fixture.ts';
+import { canvasFixture, document, node, serveCanvas } from './fixture.ts';
 
 it('replays project creation, pages privately, and serializes competing saves and archives', async () => {
   const f = await canvasFixture();
@@ -162,9 +164,11 @@ it('lists canvas and active history activity without changing project timestamps
   const history = await f.history({ context, completedAt });
   await f.history({ context, completedAt: updatedAt });
   await f.history({ context, ownerId: f.otherId, completedAt: ignoredAt });
-  const first = await (await f.request('canvas-projects?limit=1')).json();
+  const firstPage = await f.request('canvas-projects?limit=1');
+  expect(firstPage.headers.get('cache-control')).toBe('no-store');
+  const first = await firstPage.json();
   expect(first).toMatchObject({
-    items: [{ id: newest.projectId, updatedAt, lastActivityAt: updatedAt }],
+    items: [{ id: newest.projectId, updatedAt, lastActivityAt: updatedAt, coverUrl: null }],
     nextCursor: expect.any(String),
   });
   const next = async () =>
@@ -184,9 +188,12 @@ it('lists canvas and active history activity without changing project timestamps
   const detail = await (await f.request(path)).json();
   expect(detail.updatedAt).toBe(updatedAt);
   expect(detail).not.toHaveProperty('lastActivityAt');
+  expect(detail).not.toHaveProperty('coverUrl');
   const renamed = await f.request(path, 'PATCH', { requestId: randomUUID(), name: '新名称' });
   expect(renamed.status).toBe(200);
-  expect(await renamed.json()).not.toHaveProperty('lastActivityAt');
+  const updated = await renamed.json();
+  expect(updated).not.toHaveProperty('lastActivityAt');
+  expect(updated).not.toHaveProperty('coverUrl');
 });
 
 it('enforces route-specific JSON byte limits and rejects old canvas write fields', async () => {
@@ -368,4 +375,218 @@ it('preserves restorable snapshots, scopes deletion by canvas and fences pending
     state: 'active',
   });
   expect((await read(second.historyId)).source_deleted).toBe(false);
+});
+
+it('signs only this page in bulk and falls back by input date and position without object reads', async () => {
+  const f = await canvasFixture();
+  await f.store.operations.close();
+  const add = async (records: Parameters<typeof document>[0]) => {
+    const project = await f.project();
+    const saved = await f.request('canvases/' + project.firstCanvasId, 'PATCH', {
+      requestId: randomUUID(),
+      baseRevision: 0,
+      document: document(records),
+    });
+    expect(saved.status).toBe(200);
+    return project.projectId;
+  };
+  const video = await f.asset(f.ownerId, 'video/mp4');
+  const outside = await add([node('outside-page', 'video', { assetId: video })]);
+  const poster = await f.asset();
+  await f.pool.query("UPDATE mio_assets SET source_etag='frozen' WHERE id=$1", [poster]);
+  await f.pool.query(
+    "INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id) VALUES($1,$2,'canvas_video_poster',$3)",
+    [f.ownerId, poster, video],
+  );
+  const first = await f.asset();
+  const later = await f.asset();
+  const project = await add([
+    node('earlier', 'image', { assetId: first }),
+    node('later', 'image', { assetId: later }),
+  ]);
+  const third = await f.asset();
+  const newest = await add([node('input', 'image', { assetId: third })]);
+  await f.pool.query('UPDATE mio_assets SET created_at=now() WHERE id=ANY($1::uuid[])', [
+    [first, later],
+  ]);
+  const query = vi.spyOn(f.store.pool, 'query');
+  const sign = vi.spyOn(f.objects, 'originalUrl');
+  const head = vi.spyOn(f.objects, 'head');
+  const list = async () => (await (await f.request('canvas-projects?limit=2')).json()).items;
+  expect(await list()).toMatchObject([
+    { id: newest, coverUrl: expect.stringContaining('/mio/raw/' + third) },
+    { id: project, coverUrl: expect.stringContaining('/mio/raw/' + later) },
+  ]);
+  expect(query).toHaveBeenCalledTimes(2);
+  expect(sign).toHaveBeenCalledTimes(2);
+  expect(head).not.toHaveBeenCalled();
+  query.mockClear();
+  sign.mockClear();
+  const all = await (await f.request('canvas-projects')).json();
+  expect(all.items[2]).toMatchObject({
+    id: outside,
+    coverUrl: expect.stringContaining('/mio/raw/' + poster),
+  });
+  expect(query).toHaveBeenCalledTimes(2);
+  expect(sign).toHaveBeenCalledTimes(3);
+  expect(head).not.toHaveBeenCalled();
+  query.mockRestore();
+  sign.mockRestore();
+  head.mockRestore();
+  await f.pool.query("UPDATE mio_assets SET created_at=now()-interval '1 day' WHERE id=$1", [
+    later,
+  ]);
+  expect((await list())[1].coverUrl).toContain('/mio/raw/' + first);
+  const metadata = await createCanvasService(f.store).projects(
+    f.ownerId,
+    { scope: 'metadata', limit: 2, after: null },
+    null,
+  );
+  expect(metadata.items.map((item) => item.coverUrl)).toEqual([null, null]);
+});
+
+it('selects the current batch across active canvases and skips unavailable originals or thumbnails', async () => {
+  const f = await canvasFixture();
+  const { projectId, firstCanvasId } = await f.project();
+  const first = 'canvases/' + firstCanvasId;
+  const { canvasId } = await (
+    await f.request('canvases', 'POST', { requestId: randomUUID(), projectId, title: '另一画布' })
+  ).json();
+  const second = 'canvases/' + canvasId;
+  const recent = await f.asset();
+  const image = await f.asset();
+  const sibling = await f.asset();
+  const fallback = await f.asset();
+  const input = node('input', 'image', { assetId: fallback });
+  const save = async (
+    path: string,
+    baseRevision: number,
+    records: Parameters<typeof document>[0],
+  ) =>
+    f.request(path, 'PATCH', {
+      requestId: randomUUID(),
+      baseRevision,
+      document: document(records),
+    });
+  expect((await save(first, 0, [node('out', 'image'), input])).status).toBe(200);
+  expect((await save(second, 0, [node('out', 'image')])).status).toBe(200);
+  const append = async (path: string, assetId: string, expectedOutputVersion = 0) => {
+    const response = await f.request(path + '/nodes/out/results', 'POST', {
+      requestId: randomUUID(),
+      assetId,
+      expectedOutputVersion,
+    });
+    expect(response.status).toBe(201);
+    return response.json();
+  };
+  const { batch } = await append(first, image);
+  const selected = randomUUID();
+  await f.pool.query(
+    `INSERT INTO mio_canvas_results(id,owner_id,canvas_id,node_id,batch_id,output_index,asset_id)
+      VALUES($1,$2,$3,'out',$4,1,$5)`,
+    [selected, f.ownerId, firstCanvasId, batch.batchId, sibling],
+  );
+  await append(first, await f.asset(), 1);
+  const switched = await f.request(first + '/nodes/out/current-result', 'PUT', {
+    requestId: randomUUID(),
+    resultId: selected,
+    expectedOutputVersion: 2,
+  });
+  expect(switched.status).toBe(200);
+  await append(second, recent);
+  const cover = async () => (await (await f.request('canvas-projects')).json()).items[0].coverUrl;
+  expect(await cover()).toContain('/mio/raw/' + recent);
+  expect((await f.request(second, 'DELETE', { requestId: randomUUID() })).status).toBe(200);
+  const key = 'mio/thumbnails/' + image + '.webp';
+  await f.pool.query(
+    `INSERT INTO mio_asset_thumbnails(asset_id,owner_id,thumbnail_key,content_type,size_bytes,width,height)
+      VALUES($1,$2,$3,'image/webp',42,480,240)`,
+    [image, f.ownerId, key],
+  );
+  expect(await cover()).toBe('https://cos.invalid/' + key + '?inline=image%2Fwebp');
+  await f.pool.query(
+    "INSERT INTO mio_asset_gc_objects(object_key,owner_id,state) VALUES($1,$2,'pending')",
+    [key, f.ownerId],
+  );
+  expect(await cover()).toMatch(new RegExp('/mio/raw/' + image + '/.+[?]inline=image%2Fpng$'));
+  await f.pool.query(
+    `INSERT INTO mio_asset_gc_objects(object_key,owner_id,state)
+     SELECT raw_key,owner_id,'deleting' FROM mio_assets WHERE id=$1`,
+    [image],
+  );
+  expect(await cover()).toContain('/mio/raw/' + sibling);
+  expect((await save(first, 1, [input])).status).toBe(200);
+  expect(await cover()).toContain('/mio/raw/' + fallback);
+  expect((await save(first, 2, [])).status).toBe(200);
+  expect(await cover()).toBeNull();
+});
+
+it('uses ready video posters ahead of frozen thumbnails, never a preview or the video original', async () => {
+  const library = await libraryFixture(true);
+  // Previously computed posters remain usable after disabling the worker.
+  const f = {
+    ...library,
+    ...(await serveCanvas(library.database.url, library.actor, library.otherId, false, library)),
+  };
+  await f.store.operations.close();
+  const { firstCanvasId } = await f.project();
+  const path = 'canvases/' + firstCanvasId;
+  const video = await f.asset(f.ownerId, 'video/mp4');
+  const fallback = await f.asset();
+  const saved = await f.request(path, 'PATCH', {
+    requestId: randomUUID(),
+    baseRevision: 0,
+    document: document([node('clip', 'video'), node('ref', 'image', { assetId: fallback })]),
+  });
+  expect(saved.status).toBe(200);
+  const result = await f.request(path + '/nodes/clip/results', 'POST', {
+    requestId: randomUUID(),
+    expectedOutputVersion: 0,
+    assetId: video,
+  });
+  expect(result.status).toBe(201);
+  const cover = async () => (await (await f.request('canvas-projects')).json()).items[0].coverUrl;
+  expect(await cover()).toContain('/mio/raw/' + fallback);
+  const preview = await f.asset(f.ownerId, 'video/mp4');
+  const thumbnail = await f.asset(f.ownerId, 'image/webp');
+  await f.pool.query("UPDATE mio_assets SET source_etag='frozen' WHERE id=ANY($1::uuid[])", [
+    [thumbnail, preview],
+  ]);
+  await f.pool.query(
+    `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+     VALUES ($1,$2,'canvas_video_thumbnail',$4),($1,$3,'canvas_video_preview',$4)`,
+    [f.ownerId, thumbnail, preview, video],
+  );
+  const poster = await f.asset(f.ownerId, 'image/jpeg');
+  const job = randomUUID();
+  await f.pool.query(
+    `WITH job AS (
+       INSERT INTO mio_media_jobs(id,owner_id,request_id,request_hash,operation,parameters,inputs,
+         profile,state,attempt,attempt_id,command_id) VALUES(
+         $1,$2,gen_random_uuid(),'fixture','video.derivatives','{"profile":"poster"}',$3,
+         'standard-media','running',1,gen_random_uuid(),gen_random_uuid()) RETURNING id
+     )
+     INSERT INTO mio_media_files(asset_id,job_id,name,role,object_key,size_bytes,etag,sha256,content_type)
+     SELECT a.id,j.id,'poster.jpg','poster',a.raw_key,a.size_bytes,'etag','sha256',a.content_type
+     FROM job j CROSS JOIN mio_assets a WHERE a.id=$4`,
+    [job, f.ownerId, JSON.stringify([{ assetId: video }]), poster],
+  );
+  expect(await cover()).toContain('/mio/raw/' + thumbnail);
+  await f.pool.query("UPDATE mio_media_jobs SET state='succeeded' WHERE id=$1", [job]);
+  const query = vi.spyOn(f.store.pool, 'query');
+  expect(await cover()).toContain('/mio/raw/' + poster);
+  expect(query).toHaveBeenCalledTimes(2);
+  query.mockRestore();
+  const collect = (id: string) =>
+    f.pool.query(
+      `INSERT INTO mio_asset_gc_objects(object_key,owner_id,state)
+     SELECT raw_key,owner_id,'deleted' FROM mio_assets WHERE id=$1`,
+      [id],
+    );
+  await collect(poster);
+  expect(await cover()).toContain('/mio/raw/' + thumbnail);
+  await collect(thumbnail);
+  expect(await cover()).toContain('/mio/raw/' + fallback);
+  await collect(fallback);
+  expect(await cover()).toBeNull();
 });

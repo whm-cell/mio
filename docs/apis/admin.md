@@ -10,9 +10,15 @@
 
 计算 Worker 观测与调限接口（`/api/v1/admin/compute/*`）均为纯 JSON 管理接口，由独立管理前端 `mio-admin-web`（「计算 Worker」一级菜单）消费，本后端不托管任何静态前端页。只要配置 `MIO_COMPUTE_WORKER_INSTANCE_IDS`，A 即持续消费并落盘 Worker 遥测以防队列积压；启用 `MIO_ADMIN_ENABLED=true` 后经同一 `/api/v1/admin` 前缀开放查询与动态调限。启用管理后台但未配置计算 Worker 实例时，`/api/v1/admin/compute/*` 的 `OPTIONS` 仍返回合法 CORS 预检，其余请求先完成管理员会话鉴权（未登录严格返回 401 `ADMIN_UNAUTHORIZED`，不泄露配置状态），鉴权通过后返回 503 `COMPUTE_OPS_UNAVAILABLE`。Worker 观测跟踪最近一次观测和 A 接收时间，按 5 秒采样与轮询，超过 15 秒为过期，超过 60 秒为离线；`PUT /api/v1/admin/compute/workers/{id}/limits` 的审计操作人 `requestedBy` 记录当前管理员用户名 `admin.username`。
 
-所有响应携带 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 与 `X-Request-Id`，错误统一为 `{error:{code,message,requestId}}`，绝不返回密码哈希、会话令牌明文、API Key 明文/密文、OneLink SSO 加密密钥、监控连接密码、数据库栈或带签名的 COS URL。通用状态：400 `BODY_INVALID`/`QUERY_INVALID`/`ADMIN_INPUT_INVALID`/`ONELINK_SSO_NOT_CONFIGURED`/`WORKER_HARD_LIMIT_EXCEEDED`、401 `ADMIN_UNAUTHORIZED`/`ADMIN_INVALID_CREDENTIALS`/`ADMIN_PASSWORD_MISMATCH`、403 `ORIGIN_DENIED`/`ORIGIN_REQUIRED`、404 `NOT_FOUND`/`WORKER_NOT_FOUND`/`SCENE_NOT_FOUND`、405 `METHOD_NOT_ALLOWED`、408 `BODY_TIMEOUT`、409 `ADMIN_USERNAME_TAKEN`/`MODEL_ALREADY_EXISTS`/`TEMPLATE_KEY_TAKEN`/`SETTINGS_CONFLICT`/`SCENE_BINDING_IN_USE`/`ONELINK_REGISTER_IN_PROGRESS`/`WORKER_REVISION_CONFLICT`/`WORKER_NOT_OBSERVED`、413 `BODY_TOO_LARGE`、415 `JSON_REQUIRED`、503 `ADMIN_UNAVAILABLE`/`ONELINK_SSO_UNAVAILABLE`/`COMPUTE_OPS_UNAVAILABLE`。
+所有响应携带 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 与 `X-Request-Id`，错误统一为 `{error:{code,message,requestId}}`，绝不返回密码哈希、会话令牌明文、API Key 明文/密文、OneLink SSO 加密密钥、监控连接密码、数据库栈。签名 COS 地址仅允许出现在成功读取首页示例时的 `coverUrl`，仅限已公开的系统封面图片，使用短时只读签名，禁止写入错误或审计。通用状态：400 `BODY_INVALID`/`QUERY_INVALID`/`ADMIN_INPUT_INVALID`/`ONELINK_SSO_NOT_CONFIGURED`/`WORKER_HARD_LIMIT_EXCEEDED`、401 `ADMIN_UNAUTHORIZED`/`ADMIN_INVALID_CREDENTIALS`/`ADMIN_PASSWORD_MISMATCH`、403 `ORIGIN_DENIED`/`ORIGIN_REQUIRED`、404 `NOT_FOUND`/`WORKER_NOT_FOUND`/`SCENE_NOT_FOUND`、405 `METHOD_NOT_ALLOWED`、408 `BODY_TIMEOUT`、409 `ADMIN_USERNAME_TAKEN`/`MODEL_ALREADY_EXISTS`/`TEMPLATE_KEY_TAKEN`/`SETTINGS_CONFLICT`/`SCENE_BINDING_IN_USE`/`ONELINK_REGISTER_IN_PROGRESS`/`WORKER_REVISION_CONFLICT`/`WORKER_NOT_OBSERVED`、413 `BODY_TOO_LARGE`、415 `JSON_REQUIRED`、503 `ADMIN_UNAVAILABLE`/`ONELINK_SSO_UNAVAILABLE`/`COMPUTE_OPS_UNAVAILABLE`。
 
 永久注销属于认证独立终态，管理员会话与 `mio.admin_session` 仍隔离。全局认证策略和普通账号解禁均不能恢复已注销的旧 userId，不新增管理端“恢复注销”入口。全局设置写体仍仅 `{expectedRevision,auth}`，不以注销实现扩展该写体；审计不保存明文 smsBypassCode。注销任务监控与备份恢复走[认证运维规则](../auth.md#独立监控与灾备恢复)，不混入现有模型／Worker 运行期热配置。
+
+### 首页示例
+
+启用资产服务前，针对 `MIO_ASSETS_DATABASE_URL` 执行 `pnpm assets:migrate --apply`。四张表、领用记录的账号注销约束和进行中任务的部分唯一索引均在资产库内创建。服务启动只检查结构。
+
+`slot` 仅取 `canvas` 或 `drama`。管理员写入沿用管理员 Cookie、精确 Origin 和 JSON 约定。以下示例接口缺少所需会话时返回 401 `UNAUTHORIZED`。非法或重复查询参数返回 400 `QUERY_INVALID`，管理写入体非法返回 400 `ADMIN_INPUT_INVALID`。管理库先记录请求审计，再执行业务库操作。实际结果以写入响应和发布任务为准。
 
 ## POST /api/v1/admin/auth/login
 
@@ -1156,3 +1162,99 @@
 A 启动时读取一次配置。本实例保存事务提交后立即更新调度内存值，其他实例及外部数据库变更通过约 10 秒一次的异步读取收敛。刷新失败时继续使用最近有效值，正在读取的旧快照不能覆盖本实例刚保存的新值。主体生图和模型编辑在单用户派发准入前同步读取内存，已派发任务继续观察和结算。
 
 合并 main 后执行非破坏的 `pnpm admin:migrate --apply` 并重启 A，再通过 Wave 2B 管理后台实测保存与回读。
+
+## GET /api/v1/admin/users/{userId}/example-candidates
+
+身份：管理员 Cookie 会话。
+
+输入：先通过 `GET /api/v1/admin/users?q=` 选人。查询参数 `kind=canvas|drama` 必填。可选 `q` 按项目名作不区分大小写的子串搜索，最长 100 字。可选 `limit` 为 1 到 100 的整数，默认 20。下一页原样传回上页的 `nextCursor` 作为 `cursor`。
+
+成功：200 `{items:[{projectId,name,updatedAt,isCurrentSourceExample}],nextCursor}`，仅含该用户未归档项目，按更新时间和项目 ID 降序排列。尾页游标为 null。
+
+错误：来源用户不存在或已注销时返回 404 `USER_NOT_FOUND`。
+
+副作用：只读。
+
+## GET /api/v1/admin/home-examples
+
+身份：管理员 Cookie 会话。
+
+输入：无查询参数。
+
+成功：200 `{slots:{canvas,drama},activeJobs:{canvas,drama}}`。槽位为 null 或 `{slot,revision,title,coverUrl,sourceOwnerId,sourceOwnerName,sourceProjectId,updatedBy,updatedAt}`。已注销作者名称为 null。每个槽位仅返回排队或执行中的发布任务，结构同发布任务查询，空闲时为 null。
+
+错误：沿用共同约定。
+
+副作用：只读。任务执行期间原示例保持可用。
+
+## PUT /api/v1/admin/home-examples/{slot}
+
+身份：管理员 Cookie 会话和允许的 Origin。
+
+输入：无查询参数。正文 `{userId,projectId,expectedRevision,title?}`。空槽传 0，已有配置传当前版本。可选标题去除首尾空白后为 1 到 100 字，省略时取冻结时的项目名。
+
+成功：202 `{jobId,slot,status:"pending"}`。随后按任务 ID 查询结果。
+
+错误：404 `USER_NOT_FOUND` 或 `PROJECT_NOT_FOUND`，已归档返回 409 `PROJECT_ARCHIVED`。版本冲突返回 409 `HOME_EXAMPLE_REVISION_CONFLICT`，同槽发布中返回 409 `HOME_EXAMPLE_PUBLISH_IN_PROGRESS`。
+
+副作用：记录 `home_example.publish` 请求审计。后台在事务外复制文件到系统账号，每个任务最多同时复制 8 个对象。画布素材库输入和授权输入需有可复制的来源文件。封面只取图片或静态帧，取不到时为 null。失败保留原槽位。成功时在单事务中切换副本、递增版本并登记旧副本回收。作者随后归档、删除、改稿或注销均不影响冻结内容。
+
+## GET /api/v1/admin/home-examples/jobs/{jobId}
+
+身份：管理员 Cookie 会话。
+
+输入：发布任务 ID，无查询参数。
+
+成功：200 `{jobId,slot,status,errorCode}`。状态为 `pending`、`running`、`succeeded` 或 `failed`，失败时读取错误码，成功后重新读取槽位。
+
+错误：任务不存在或属于领用任务时返回 404 `PROJECT_NOT_FOUND`。
+
+副作用：只读。
+
+## DELETE /api/v1/admin/home-examples/{slot}
+
+身份：管理员 Cookie 会话和允许的 Origin。
+
+输入：无查询参数。正文 `{expectedRevision}`。
+
+成功：200 `{slot,cleared:true,revision}`。再次向空槽发布时传 0，成功后分配新版本，不会复用历史领用身份。
+
+错误：空槽返回 404 `HOME_EXAMPLE_NOT_CONFIGURED`，并发错误同指定接口。
+
+副作用：记录 `home_example.clear` 请求审计，清空槽位并登记回收。回收等待引用旧漫剧的领用任务结束，并保留其他用户已获授权的画布资产及持有记录。
+
+## GET /api/v1/home-examples
+
+身份：匿名可访问，来源规则同 `GET /api/v1/site-display`。
+
+输入：无查询参数。
+
+成功：200 `{canvas,drama}`。未配置的槽位为 null，已配置的卡片仅含 `{slot,revision,title,coverUrl}`，不公开来源身份或系统项目 ID。
+
+错误：非法来源返回 403 `ORIGIN_DENIED`，读取不可用返回 503 `HOME_EXAMPLES_UNAVAILABLE`。
+
+副作用：只读，不检查会话。
+
+## POST /api/v1/home-examples/{slot}/claim
+
+身份：普通用户会话和允许的 Origin。
+
+输入：无查询参数，可发送空正文或 JSON `{}`。
+
+成功：画布同步领用，两类项目有相同版本可用副本时均直接复用，返回 200 `{status:"ready",slot,projectId,defaultCanvasId?,reused}`。漫剧新领返回 202 `{status:"pending",slot:"drama",jobId}`，并发请求共享进行中的任务。
+
+错误：未配置时返回 404 `HOME_EXAMPLE_NOT_CONFIGURED`。
+
+副作用：创建独立项目，归档或删除后可重新领用。画布按授权共享素材。漫剧复制素材和自定义画风。官方音色匹配领用者自己的供应商记录，未匹配和私有音色清空可重新合成的绑定，保留已有的配音成品。
+
+## GET /api/v1/home-examples/claims/{jobId}
+
+身份：仅限发起领用的用户。
+
+输入：领用任务 ID，无查询参数。
+
+成功：200 `{jobId,slot,status,projectId,errorCode}`，状态同发布任务。成功后使用 `projectId` 打开副本。
+
+错误：任务不存在、属于其他用户或属于发布任务均返回 404 `PROJECT_NOT_FOUND`。排队时如发生换版且进程重启，旧音色绑定无法恢复的任务会在 30 分钟后失败，用户可重新领用当前版本。
+
+副作用：只读。

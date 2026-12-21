@@ -28,6 +28,7 @@ import { epochMs, utcISOString } from '@mio/foundation/time';
 import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
 import type { UserAudit } from '../auth/account.ts';
+import type { Slot } from '../home-examples/contracts.ts';
 import type { AuthRuntimePolicy, AuthSmsMode } from '../auth/config.ts';
 import type { DiscoveredModel } from '../integrations/onelink/models.ts';
 import type { OneLinkSsoRegisterResult } from '../integrations/onelink/sso.ts';
@@ -79,6 +80,10 @@ import type { ProbeKeyEnvelope } from './credentials.ts';
 import { checkAdminSchema } from './schema.ts';
 
 const log = createLogger('app', 'admin-store');
+
+export type HomeExampleAudit = { slot: Slot; expectedRevision: number } & (
+  { action: 'publish'; userId: string; projectId: string } | { action: 'clear' }
+);
 
 type CustomProviderPolicyUpdate = {
   expectedRevision: number;
@@ -451,6 +456,26 @@ export class AdminStore {
         summary,
         entry.before,
         entry.after,
+      ],
+    );
+  }
+
+  async recordHomeExampleRequest(
+    actor: AdminAccountView,
+    { slot, action, ...requested }: HomeExampleAudit,
+  ): Promise<void> {
+    // The media database commits separately. Only the request is known at this point.
+    await this.pool.query(
+      `INSERT INTO mio_admin_audit_logs(id,actor_id,actor_name,action,target_id,summary,after_state)
+       VALUES($1,$2,$3,$4,$5,$6,$7)`,
+      [
+        createId(),
+        actor.id,
+        actor.username,
+        `home_example.${action}`,
+        slot,
+        `Requested home example ${action}`,
+        { requested },
       ],
     );
   }

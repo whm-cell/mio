@@ -1,4 +1,4 @@
-import { createHomeExamples } from './home-examples/service.ts';
+import { createHomeExamples, type HomeExamples } from './home-examples/service.ts';
 import { checkHomeExamplesSchema } from './home-examples/schema.ts';
 import { createHomeExamplesHandler } from './home-examples/http.ts';
 import { createDramaStore } from './drama/store.ts';
@@ -853,6 +853,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         throw error;
       }
     }
+    let examplesAdmin: HomeExamples['management'] | undefined;
     if (assetResources) {
       const { pool } = assetResources.store;
       await checkHomeExamplesSchema(pool);
@@ -866,6 +867,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           }),
         media,
       });
+      examplesAdmin = examples.management;
       ctx.effect(() => () => examples.close());
       ctx.effect(() =>
         ctx.webServer.register({
@@ -955,6 +957,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               computeHandler,
               notifications,
               auth,
+              examplesAdmin,
             ),
           }),
         );

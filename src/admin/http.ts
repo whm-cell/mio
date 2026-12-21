@@ -4,6 +4,7 @@ import type { AutofillDraft } from '../integrations/model-autofill.ts';
 import { isSafeRouteIdentifier } from '../generations/image/contracts.ts';
 import { isPatchSource } from './input-format-patch.ts';
 import type { FormatPatchItem } from './input-format-patch.ts';
+import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -13,6 +14,8 @@ import { AdminError, isValidRawModelId } from './contracts.ts';
 import type { AdminPrincipal } from './contracts.ts';
 import type { AdminService } from './service.ts';
 import { announcementMethods, handleAnnouncementRequest } from './announcements.ts';
+import { handleHomeExampleRequest, homeExampleRoute } from './home-examples.ts';
+import type { ExampleManagement } from '../home-examples/management.ts';
 import { handleUserRequest, userRoute } from './users.ts';
 import { previewBodyLimit, voiceFields } from './voice-library.ts';
 import type { Authentication } from '../auth/service.ts';
@@ -29,12 +32,18 @@ const MODEL_IMPORT_BODY_LIMIT = 262_144;
 
 const ERROR_MESSAGES: Record<string, string> = {
   ADMIN_UNAUTHORIZED: 'Administrator session is required',
+  UNAUTHORIZED: 'Administrator session is required',
   ADMIN_INVALID_CREDENTIALS: 'Invalid administrator username or password',
   ADMIN_PASSWORD_MISMATCH: 'Current password is incorrect',
   ADMIN_USERNAME_TAKEN: 'Username is already taken',
   ADMIN_INPUT_INVALID: 'Administrator request input is invalid',
   ADMIN_UNAVAILABLE: 'Administrator service is unavailable',
   USER_NOT_FOUND: 'User was not found',
+  PROJECT_NOT_FOUND: 'Project or publication job was not found',
+  PROJECT_ARCHIVED: 'The project has been archived',
+  HOME_EXAMPLE_NOT_CONFIGURED: 'No example is configured for this slot',
+  HOME_EXAMPLE_REVISION_CONFLICT: 'The example changed. Reload before editing',
+  HOME_EXAMPLE_PUBLISH_IN_PROGRESS: 'An example is already being published for this slot',
   ACCOUNT_DELETED: 'The account has been permanently deleted',
   ACCOUNT_DISABLED: 'The account is disabled',
   TRIAL_ALREADY_CLAIMED: 'The trial has already been claimed',
@@ -786,6 +795,7 @@ export function createAdminHandler(
   computeHandler?: (request: IncomingMessage, response: ServerResponse) => Promise<void>,
   notifications?: NotificationService,
   auth?: Authentication,
+  management?: ExampleManagement,
 ) {
   const origins = new Set(allowedOrigins);
 
@@ -834,10 +844,15 @@ export function createAdminHandler(
       return;
     }
 
+    const example = homeExampleRoute(subPath);
     const requireAdmin = async (): Promise<AdminPrincipal> => {
       const token = readAdminSessionCookie(request.headers.cookie);
       const principal = await service.authenticate(token);
-      if (!principal) throw new AdminError(HTTP_STATUS.UNAUTHORIZED, 'ADMIN_UNAUTHORIZED');
+      if (!principal)
+        throw new AdminError(
+          HTTP_STATUS.UNAUTHORIZED,
+          example ? 'UNAUTHORIZED' : 'ADMIN_UNAUTHORIZED',
+        );
       return principal;
     };
 
@@ -876,14 +891,17 @@ export function createAdminHandler(
     }
     const method = request.method ?? 'GET';
     const usersPath = subPath === '/users' || subPath?.startsWith('/users/') ? subPath : null;
-    if (usersPath) setCorsHeaders(response, rawOrigin);
+    const authenticateFirst = usersPath !== null || example !== undefined;
+    if (authenticateFirst) setCorsHeaders(response, rawOrigin);
     try {
-      const userPrincipal = usersPath && method !== 'OPTIONS' ? await requireAdmin() : undefined;
-      const users = usersPath ? userRoute(usersPath) : undefined;
+      const principal =
+        authenticateFirst && method !== 'OPTIONS' ? await requireAdmin() : undefined;
+      const users = usersPath && !example ? userRoute(usersPath) : undefined;
       const voice = voiceRoute(subPath);
       const notificationMethods = subPath ? announcementMethods(subPath) : undefined;
       const dynamicSceneKey = matchDynamicSceneKey(subPath);
       const methods =
+        example?.methods ??
         users?.methods ??
         voice?.methods ??
         notificationMethods ??
@@ -899,7 +917,7 @@ export function createAdminHandler(
           fail(HTTP_STATUS.FORBIDDEN, 'ORIGIN_REQUIRED');
           return;
         }
-        if (!usersPath) setCorsHeaders(response, rawOrigin);
+        if (!authenticateFirst) setCorsHeaders(response, rawOrigin);
         response.setHeader('Access-Control-Allow-Methods', [...methods, 'OPTIONS'].join(', '));
         response.setHeader('Access-Control-Allow-Headers', 'Content-Type');
         response.statusCode = HTTP_STATUS.NO_CONTENT;
@@ -916,7 +934,7 @@ export function createAdminHandler(
         fail(HTTP_STATUS.FORBIDDEN, 'ORIGIN_REQUIRED');
         return;
       }
-      if (!usersPath) setCorsHeaders(response, rawOrigin);
+      if (!authenticateFirst) setCorsHeaders(response, rawOrigin);
 
       const readAuthJson = async (
         allowedKeys: readonly string[],
@@ -925,12 +943,29 @@ export function createAdminHandler(
         if (!isJsonContentType(request.headers['content-type'])) {
           throw new AdminError(HTTP_STATUS.UNSUPPORTED_MEDIA_TYPE, 'JSON_REQUIRED');
         }
-        const principal = await requireAdmin();
-        const body = await readJsonBody(request, maxBytes, !!voice);
+        const actor = principal ?? (await requireAdmin());
+        const body = await readJsonBody(request, maxBytes, !!voice || !!example);
         assertExactKeys(body, allowedKeys);
-        return { principal, body };
+        return { principal: actor, body };
       };
 
+      if (example && principal) {
+        assertAllowedQuery(
+          url,
+          example.kind === 'candidates' ? ['kind', 'q', 'cursor', 'limit'] : [],
+        );
+        const result = await handleHomeExampleRequest(example, {
+          principal,
+          service,
+          auth,
+          management,
+          params: url.searchParams,
+          method,
+          readAuthJson,
+        });
+        sendJson(response, method === 'PUT' ? HTTP_STATUS.ACCEPTED : HTTP_STATUS.OK, result);
+        return;
+      }
       if (voice) {
         await handleVoiceRequest(voice, {
           request,
@@ -943,14 +978,14 @@ export function createAdminHandler(
         });
         return;
       }
-      if (users && userPrincipal) {
+      if (users && principal) {
         const result = await handleUserRequest(auth, users, {
           request,
           url,
           method,
           isJson: isJsonContentType(request.headers['content-type']),
           bodyLimit: DEFAULT_BODY_LIMIT,
-          principal: userPrincipal,
+          principal,
           service,
         });
         if ('claim' in result) {
@@ -1008,6 +1043,10 @@ export function createAdminHandler(
       });
     } catch (error) {
       if (response.writableEnded) return;
+      if (example && error instanceof HttpError) {
+        fail(error.status, error.code === 'BODY_INVALID' ? 'ADMIN_INPUT_INVALID' : error.code);
+        return;
+      }
       if (
         error instanceof RequestBodyError ||
         error instanceof AdminError ||

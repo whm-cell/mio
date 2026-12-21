@@ -81,7 +81,7 @@ type UploadCanvasCheck = (
 ) => Promise<void> | undefined;
 
 export class AssetStore {
-  private readonly pool: Pool;
+  readonly pool: Pool;
   private readonly derivativesEnabled: boolean;
   private readonly checkUploadCanvas: UploadCanvasCheck | undefined;
 

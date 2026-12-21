@@ -2,6 +2,7 @@ import type { CanvasStore } from './store.ts';
 
 export interface VideoDerivative {
   sourceId: string;
+  sourceOwnerId: string;
   assetId: string;
   role: 'poster' | 'thumbnail' | 'preview';
   key: string;
@@ -63,7 +64,7 @@ export async function videoDerivatives(
          AND h.holder_type='canvas_video_'||r.role
        ${installed.rows[0]!.media ? computed : ''}
      )
-     SELECT f.id AS "sourceId",f.asset_id AS "assetId",f.role,a.raw_key AS key,
+     SELECT f.id AS "sourceId",f.owner_id AS "sourceOwnerId",f.asset_id AS "assetId",f.role,a.raw_key AS key,
        lower(a.content_type) AS "contentType",a.size_bytes::int AS size,COALESCE(f.etag,a.source_etag) AS etag
      FROM files f JOIN mio_assets a ON a.owner_id=f.owner_id AND a.id=f.asset_id
        AND a.state='ready' AND a.raw_key IS NOT NULL

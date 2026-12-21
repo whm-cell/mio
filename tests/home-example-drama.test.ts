@@ -1,3 +1,4 @@
+import { createHomeExamples } from '../src/home-examples/service.ts';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { Pool } from 'pg';
@@ -7,7 +8,7 @@ import type { ShotRow } from '../src/drama/storyboard-contracts.ts';
 import { listenLoopback } from './support/http-server.ts';
 import { expect, it, onTestFinished } from 'vitest';
 import { AccountDomainStore } from '../src/account-deletion/domain-store.ts';
-import { lockAssetOwner } from '../src/asset-library/references.ts';
+import { admitClaim, claimJob } from '../src/home-examples/claims.ts';
 import type { AssetObjectStore } from '../src/assets/contracts.ts';
 import { assetSchemaSQL } from '../src/assets/schema.ts';
 import { deleteDramaAccount } from '../src/drama/account-deletion.ts';
@@ -24,14 +25,14 @@ import {
 } from '../src/drama/shot-media-plan.ts';
 import { DramaStore } from '../src/drama/store.ts';
 import { transaction } from '../src/generations/transaction.ts';
-import { planCopies, withCopies } from '../src/home-examples/assets.ts';
+import { cleanupRetired } from '../src/home-examples/cleanup.ts';
 import {
   HOME_EXAMPLE_OWNER_ID as system,
   type VoiceBindings,
 } from '../src/home-examples/contracts.ts';
-import { snapshotDrama } from '../src/home-examples/drama.ts';
+
 import { runNextExample } from '../src/home-examples/jobs.ts';
-import { enqueuePublish } from '../src/home-examples/slots.ts';
+import { enqueuePublish, clearExample } from '../src/home-examples/slots.ts';
 import { providerSqlFixture } from './providers/fixtures/provider-sql-fixture.ts';
 import { authDatabase } from './support/auth-database.ts';
 
@@ -330,21 +331,40 @@ it('freezes independent artwork, voices and media, then claims after the origina
     [original, clone],
   ]);
   for (const id of f.ids) f.bytes.delete('raw/' + id);
-  async function claim(owner: string) {
-    const snapshot = await transaction(pool, async (client) => {
-      await lockAssetOwner(client, system);
-      return snapshotDrama(client, system, frozen.project, voices, frozen.bindings);
+  async function claim(owner: string, retire = false) {
+    const [one, two] = await Promise.all([
+      admitClaim(pool, owner, 'drama'),
+      admitClaim(pool, owner, 'drama'),
+    ]);
+    expect(one.status).toBe('pending');
+    expect(two.status).toBe('pending');
+    if (one.status !== 'pending' || two.status !== 'pending') throw new Error('claim not queued');
+    expect(one.jobId).toBe(two.jobId);
+    const bindings = one.bindings ?? two.bindings!;
+    expect(bindings).toEqual(frozen.bindings);
+    await expect(claimJob(pool, randomUUID(), one.jobId)).rejects.toMatchObject({ status: 404 });
+    if (retire) {
+      await clearExample(pool, 'drama', 1);
+      expect(await cleanupRetired(pool)).toBe(false);
+    }
+    expect(
+      await runNextExample({ pool, objects: f.objects, voices }, new Map([[one.jobId, bindings]])),
+    ).toBe(true);
+    const job = await claimJob(pool, owner, one.jobId);
+    expect(job).toMatchObject({
+      status: 'succeeded',
+      errorCode: null,
+      projectId: expect.any(String),
     });
-    expect(snapshot.assets.size).toBe(f.ids.length);
-    expect(new Set(snapshot.assets.values())).toEqual(new Set([system]));
-    const plan = await planCopies(pool, f.objects, snapshot, null, false);
-    return withCopies(f.objects, plan.transfers, () =>
-      transaction(pool, async (client) => {
-        await lockAssetOwner(client, owner);
-        await plan.register(client, owner);
-        return snapshot.restore(client, owner, plan.ids);
-      }),
-    );
+    expect(
+      (
+        await pool.query(
+          "SELECT 1 FROM mio_asset_holders WHERE owner_id=$1 AND holder_type='asset'",
+          [owner],
+        )
+      ).rowCount,
+    ).toBe(0);
+    return job.projectId!;
   }
   const id = await claim(reader);
   const store = new DramaStore(new Pool({ connectionString: database.url }), async (owner, ref) => {
@@ -556,12 +576,101 @@ it('freezes independent artwork, voices and media, then claims after the origina
     changed.dialogues.map((line, index) => (index === 0 ? { ...line, text: '新对白' } : line)),
   );
   expect(await exportAudio()).toEqual([media.get('speech')]);
+  expect(await admitClaim(pool, reader, 'drama')).toEqual({
+    status: 'ready',
+    slot: 'drama',
+    projectId: id,
+    reused: true,
+  });
+  await pool.query("UPDATE mio_drama_projects SET status='archived' WHERE id=$1", [id]);
+  expect(await claim(reader)).not.toBe(id);
   const noProvider = randomUUID();
-  const other = await claim(noProvider);
+  const other = await claim(noProvider, true);
+  expect(await cleanupRetired(pool)).toBe(true);
+  expect(
+    (await pool.query('SELECT 1 FROM mio_drama_projects WHERE owner_id=$1', [system])).rows,
+  ).toEqual([]);
   expect((await store.projects.get(noProvider, other)).narratorVoiceRef).toBeNull();
   expect(
     (await pool.query('SELECT dialogues FROM mio_drama_shots WHERE project_id=$1', [other])).rows[0]
       .dialogues[1].voiceRef,
   ).toBeNull();
   expect((await pool.query('SELECT * FROM mio_drama_operations')).rowCount).toBe(0);
+});
+
+it('pins the admitted revision through replacement and compensates an account closure during a real worker copy', async () => {
+  const voice = await voiceFixture();
+  const database = await authDatabase();
+  const pool = new Pool({ connectionString: database.url });
+  onTestFinished(async () => {
+    await pool.end();
+    await database.close();
+  });
+  await pool.query(assetSchemaSQL);
+  await pool.query(dramaSchemaSQL);
+  const f = await seedProject(pool, voice);
+  const runtime = { objects: f.objects, pool, voices: voice.voices };
+  await enqueuePublish(pool, 'admin', 'drama', {
+    userId: voice.author,
+    projectId: f.project,
+    expectedRevision: 0,
+  });
+  await runNextExample(runtime);
+  const before = f.bytes.size;
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const copy = f.objects.copy;
+  f.objects.copy = async (...params) => {
+    started.resolve();
+    await resume.promise;
+    return copy(...params);
+  };
+  const interrupted = randomUUID();
+  const service = createHomeExamples(runtime);
+  try {
+    const queued = await service.claim(voice.reader, 'drama');
+    expect(queued).toMatchObject({ status: 'pending', slot: 'drama' });
+    if (queued.status !== 'pending') throw new Error('not admitted');
+    await started.promise;
+    const second = randomUUID();
+    const another = await service.claim(second, 'drama');
+    if (another.status !== 'pending') throw new Error('second not admitted');
+    // Simulate a second process exiting between admission and dispatch.
+    await admitClaim(pool, interrupted, 'drama');
+    await clearExample(pool, 'drama', 1);
+    await new AccountDomainStore(pool).closeAccount(voice.reader, new Date());
+    expect(await cleanupRetired(pool)).toBe(false);
+    resume.resolve();
+    await expect
+      .poll(async () => (await service.claimJob(voice.reader, queued.jobId)).status)
+      .toBe('failed');
+    await expect
+      .poll(async () => (await service.claimJob(second, another.jobId)).status)
+      .toBe('succeeded');
+    expect(
+      (await pool.query('SELECT 1 FROM mio_home_example_claims WHERE owner_id=$1', [voice.reader]))
+        .rowCount,
+    ).toBe(0);
+    expect(
+      (await pool.query('SELECT 1 FROM mio_assets WHERE owner_id=$1', [voice.reader])).rowCount,
+    ).toBe(0);
+    expect(f.bytes.size).toBe(before + f.ids.length);
+    expect(await service.cards()).toEqual({ canvas: null, drama: null });
+  } finally {
+    resume.resolve();
+    await service.close();
+  }
+  expect(await cleanupRetired(pool)).toBe(false);
+  const lost = await pool.query<{ id: string }>(
+    `UPDATE mio_home_example_jobs SET created_at=now()-interval '31 minutes'
+     WHERE actor_id=$1 AND status='pending' RETURNING id`,
+    [interrupted],
+  );
+  expect(await runNextExample(runtime)).toBe(true);
+  expect(await claimJob(pool, interrupted, lost.rows[0]!.id)).toMatchObject({
+    status: 'failed',
+    errorCode: 'HOME_EXAMPLE_REVISION_CONFLICT',
+    projectId: null,
+  });
+  expect(await cleanupRetired(pool)).toBe(true);
 });

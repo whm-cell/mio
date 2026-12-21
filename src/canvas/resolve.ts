@@ -3,6 +3,7 @@ import { mediaExtension } from '../assets/contracts.ts';
 import type { AssetObjectStore } from '../assets/contracts.ts';
 import { mediaHlsPath } from '../compute/media/hls.ts';
 import { readGrantedAssets } from './granted-assets.ts';
+import { videoDerivatives, type VideoDerivative } from './video-derivatives.ts';
 import type { CanvasStore } from './store.ts';
 
 interface Derivative {
@@ -36,11 +37,27 @@ export function withCanvasAssetResolution(
         readGrantedAssets(store.pool, actor.userId, input.context.id, input.assetIds),
       ]);
       const grants = new Map(granted.map((asset) => [asset.id, asset]));
+      // A frozen grant can have retained preview files even without a local compute worker.
+      const grantedVideos = granted.flatMap((source) =>
+        source.content_type.toLowerCase().startsWith('video/') ? [source.id] : [],
+      );
+      const previews = Map.groupBy(
+        await videoDerivatives(store.pool, grantedVideos),
+        (file) => file.sourceId,
+      );
       const assets = resolved.assets.map((item) => {
         if (item.available) return item;
         const source = grants.get(item.assetId);
         if (!source || !objects.originalUrl) return item;
         const format = mediaExtension(source.content_type);
+        const previewUrl = (role: VideoDerivative['role']) => {
+          const file = previews
+            .get(source.id)
+            ?.find(
+              (entry) => entry.sourceOwnerId === source.source_owner_id && entry.role === role,
+            );
+          return file ? objects.originalUrl!(file.key, file.contentType) : null;
+        };
         return {
           assetId: source.id,
           available: true as const,
@@ -52,11 +69,12 @@ export function withCanvasAssetResolution(
             format === undefined ? 'media' : 'media.' + format,
           ),
           thumbnailUrl:
-            source.thumbnail_key && source.thumbnail_content_type
+            previewUrl('thumbnail') ??
+            (source.thumbnail_key && source.thumbnail_content_type
               ? objects.originalUrl(source.thumbnail_key, source.thumbnail_content_type)
-              : null,
-          posterUrl: null,
-          previewVideoUrl: null,
+              : null),
+          posterUrl: previewUrl('poster'),
+          previewVideoUrl: previewUrl('preview'),
           hlsUrl: null,
           width: null,
           height: null,

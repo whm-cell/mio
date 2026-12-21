@@ -31,17 +31,17 @@ export function retainDialogueAudio(
   return lines.map((line, index) => {
     const prior = previous[index];
     if (!prior || line.speaker !== prior.speaker || line.subjectId !== prior.subjectId) return line;
-    const updated =
-      prior.voiceRef === null && line.voiceRef === undefined ? { ...line, voiceRef: null } : line;
     if (
       prior.frozenAudioAssetId !== undefined &&
-      prior.voiceRef === updated.voiceRef &&
       prior.text === line.text &&
       prior.speed === line.speed &&
-      prior.emotion === line.emotion
+      prior.emotion === line.emotion &&
+      (line.voiceRef === undefined
+        ? prior.voiceRef === null || prior.voiceRef === undefined
+        : prior.voiceRef === line.voiceRef)
     )
       return prior;
-    return updated;
+    return line;
   });
 }
 

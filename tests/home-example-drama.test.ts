@@ -11,6 +11,8 @@ import { AccountDomainStore } from '../src/account-deletion/domain-store.ts';
 import { admitClaim, claimJob } from '../src/home-examples/claims.ts';
 import type { AssetObjectStore } from '../src/assets/contracts.ts';
 import { assetSchemaSQL } from '../src/assets/schema.ts';
+import { AssetStore } from '../src/assets/store.ts';
+import { createAudioJobService } from '../src/audio/jobs/service.ts';
 import { deleteDramaAccount } from '../src/drama/account-deletion.ts';
 import {
   compositionExportSource,
@@ -19,6 +21,7 @@ import {
 import { dramaSchemaSQL } from '../src/drama/schema.ts';
 import {
   latestShotSpeechClips,
+  loadShotGenerationScope,
   planShotAudio,
   projectMediaSubjects,
   shotMediaDialogues,
@@ -33,14 +36,16 @@ import {
 
 import { runNextExample } from '../src/home-examples/jobs.ts';
 import { enqueuePublish, clearExample } from '../src/home-examples/slots.ts';
+import { makeAudioRouteFixture } from './providers/fixtures/onelink-audio-route.ts';
 import { providerSqlFixture } from './providers/fixtures/provider-sql-fixture.ts';
 import { authDatabase } from './support/auth-database.ts';
 
 async function voiceFixture() {
-  const f = await providerSqlFixture([]);
-  const author = f.actor.userId,
-    reader = randomUUID();
-  await f.store.save(reader, 0, 'synthetic-key');
+  const f = await providerSqlFixture(['reader-tts']);
+  await f.store.importRoutes([makeAudioRouteFixture('reader-tts')]);
+  const author = randomUUID(),
+    reader = f.actor.userId;
+  await f.store.save(author, 0, 'synthetic-key');
   const official = randomUUID(),
     original = randomUUID(),
     local = randomUUID(),
@@ -57,8 +62,8 @@ async function voiceFixture() {
   );
   await f.pool.query(
     `INSERT INTO mio_provider_voices(id,provider_id,source,upstream_id,name,descriptions,seen_seq)
-   VALUES($1,$2,'voice_cloning','private','自有','[]',1)`,
-    [clone, f.providerId],
+     SELECT $1,id,'voice_cloning','private','自有','[]',1 FROM mio_provider_configs WHERE owner_id=$2`,
+    [clone, author],
   );
   // The provider pool deliberately has no access to the drama schema.
   return {
@@ -69,6 +74,7 @@ async function voiceFixture() {
     local,
     clone,
     voices: f.service.exampleVoices,
+    providers: f.service,
     providerPool: f.pool,
   };
 }
@@ -367,8 +373,29 @@ it('freezes independent artwork, voices and media, then claims after the origina
     return job.projectId!;
   }
   const id = await claim(reader);
+  const narrator = randomUUID();
+  await voice.providerPool.query(
+    `INSERT INTO mio_provider_voices(id,provider_id,source,upstream_id,name,descriptions,seen_seq)
+     SELECT $1,id,'system','reader-narrator','新旁白','[]',1 FROM mio_provider_configs WHERE owner_id=$2`,
+    [narrator, reader],
+  );
+  const audio = createAudioJobService(
+    voice.providers.audioStore,
+    voice.providers,
+    f.objects,
+    {
+      async inspect() {
+        throw new Error('Unexpected audio inspection');
+      },
+      async close() {},
+    },
+    new AssetStore(pool),
+  );
+  onTestFinished(() => audio.close());
+  const modelRef = (await audio.listModels({ userId: reader }, 'tts'))[0]!.modelRef;
   const store = new DramaStore(new Pool({ connectionString: database.url }), async (owner, ref) => {
-    expect([owner, ref]).toEqual([reader, local]);
+    expect(owner).toBe(reader);
+    expect((await audio.resolveVoice({ userId: owner }, ref)).voiceRef).toBe(ref);
   });
   const service = createDramaService(store);
   onTestFinished(() => service.close());
@@ -503,20 +530,6 @@ it('freezes independent artwork, voices and media, then claims after the origina
       media.get('official'),
       media.get('speech'),
     ]);
-    // A private override must not fall through to the reader's official narration voice.
-    await expect(
-      planShotAudio(
-        client,
-        project,
-        [{ ...shot, dialogues: [shot.dialogues[0]!] }],
-        { requestId: randomUUID(), baseRevision: 1, modelRef: 'fixture' },
-        {
-          async findIncompatibleVoice() {
-            throw new Error('Unexpected TTS admission');
-          },
-        },
-      ),
-    ).rejects.toMatchObject({ code: 'SHOT_VOICE_REQUIRED' });
     const dialogues = shotMediaDialogues(
       [shot],
       project,
@@ -526,6 +539,50 @@ it('freezes independent artwork, voices and media, then claims after the origina
       ...(await latestShotSpeechClips(client, project, dialogues)).get(shot.id)!.keys(),
     ]).toEqual([1]);
   });
+  async function exportAudio() {
+    const result = await transaction(pool, (client) =>
+      storyboardExportSource(client, store.storyboards, reader, draft.episode_id, {}),
+    );
+    return result.snapshot.shots[0]!.audioClips.map((clip) => clip.assetId);
+  }
+  async function planVoices(revision: number) {
+    return transaction(pool, async (client) => {
+      const scope = await loadShotGenerationScope(
+        store.storyboards,
+        client,
+        reader,
+        { shotId: shot.id },
+        revision,
+      );
+      const [target] = await planShotAudio(
+        client,
+        scope.project,
+        scope.shots,
+        { requestId: randomUUID(), baseRevision: revision, modelRef },
+        audio,
+      );
+      return target!.lines.map((line) => line.voiceRef);
+    });
+  }
+  const missingVoice = { status: 409, code: 'SHOT_VOICE_REQUIRED' };
+  await expect(planVoices(shot.revision)).rejects.toMatchObject(missingVoice);
+  await store.subjects.patch(reader, role.id, { baseRevision: role.revision, voiceRef: local });
+  const unbound = await store.projects.patch(reader, id, {
+    baseRevision: project.revision,
+    narratorVoiceRef: null,
+  });
+  await expect(planVoices(shot.revision)).rejects.toMatchObject(missingVoice);
+  await store.projects.patch(reader, id, {
+    baseRevision: unbound.revision,
+    narratorVoiceRef: narrator,
+  });
+  const expectedVoices = [narrator, local, local, narrator];
+  expect(await planVoices(shot.revision)).toEqual(expectedVoices);
+  expect(await exportAudio()).toEqual([
+    media.get('speech'),
+    media.get('official'),
+    media.get('speech'),
+  ]);
   const origin = 'https://example.test';
   const server = createServer(
     createDramaHandler(service, async () => ({ userId: reader, sessionId: 'example' }), [origin]),
@@ -555,27 +612,36 @@ it('freezes independent artwork, voices and media, then claims after the origina
     return body;
   }
   await patch(1, [{ ...view.dialogues[0]!, frozenAudioAssetId: randomUUID() }], 400);
-  const same = await patch(1, view.dialogues);
-  expect(same.revision).toBe(1);
-  expect(same.dialogues).toEqual(view.dialogues);
+  // The fourth line has no frozen take. Its null marker is discarded on the first write.
+  const normalized = await patch(1, view.dialogues);
+  expect(normalized.revision).toBe(2);
+  expect(normalized.dialogues).toStrictEqual([
+    ...view.dialogues.slice(0, 3),
+    { speaker: '旁白', text: '仅旧音色有成品' },
+  ]);
+  const same = await patch(normalized.revision, normalized.dialogues);
+  expect(same.revision).toBe(normalized.revision);
+  expect(same.dialogues).toEqual(normalized.dialogues);
   const changed = await patch(
-    1,
-    view.dialogues.map((line, index) => (index === 1 ? { ...line, text: '改写旁白' } : line)),
+    same.revision,
+    same.dialogues.map((line, index) => (index === 1 ? { ...line, text: '改写旁白' } : line)),
   );
   expect(changed.dialogues[0]?.voiceRef).toBeNull();
-  expect(changed.revision).toBe(2);
-  async function exportAudio() {
-    const result = await transaction(pool, (client) =>
-      storyboardExportSource(client, store.storyboards, reader, draft.episode_id, {}),
-    );
-    return result.snapshot.shots[0]!.audioClips.map((clip) => clip.assetId);
-  }
+  expect(changed.revision).toBe(3);
   expect(await exportAudio()).toEqual([media.get('speech'), media.get('speech')]);
-  await patch(
-    2,
-    changed.dialogues.map((line, index) => (index === 0 ? { ...line, text: '新对白' } : line)),
+  const narration = await patch(
+    changed.revision,
+    changed.dialogues.map((line, index) => (index === 0 ? { ...line, text: '新旁白' } : line)),
   );
+  expect(narration.dialogues[0]).not.toHaveProperty('voiceRef');
   expect(await exportAudio()).toEqual([media.get('speech')]);
+  const rewritten = await patch(
+    narration.revision,
+    narration.dialogues.map((line, index) => (index === 2 ? { ...line, text: '新对白' } : line)),
+  );
+  expect(rewritten.dialogues[2]).not.toHaveProperty('voiceRef');
+  expect(await planVoices(rewritten.revision)).toEqual(expectedVoices);
+  expect(await exportAudio()).toEqual([]);
   expect(await admitClaim(pool, reader, 'drama')).toEqual({
     status: 'ready',
     slot: 'drama',

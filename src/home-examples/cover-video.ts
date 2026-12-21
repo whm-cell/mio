@@ -31,6 +31,8 @@ export async function requestPoster(
   ownerId: string,
   assetId: string,
 ) {
+  const closed = await pool.query('SELECT 1 FROM mio_closed_accounts WHERE user_id=$1', [ownerId]);
+  if (closed.rowCount) return false;
   const { rows } = await pool.query<{ request_id: string }>(
     `SELECT i.request_id FROM mio_asset_derivative_intents i
      WHERE i.owner_id=$1 AND i.asset_id=$2 AND i.profile='poster' AND i.error_code IS NULL

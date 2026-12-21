@@ -353,11 +353,7 @@ export async function planShotAudio(
         const narration = speaker === '旁白';
         const role = narration ? undefined : speakerFor(dialogue);
         const voiceRef =
-          dialogue.voiceRef !== undefined
-            ? dialogue.voiceRef
-            : narration
-              ? project.narratorVoiceRef
-              : role?.voiceRef;
+          dialogue.voiceRef ?? (narration ? project.narratorVoiceRef : role?.voiceRef);
         if (voiceRef === null || voiceRef === undefined)
           throw new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VOICE_REQUIRED');
         if (!firstUse.has(voiceRef))

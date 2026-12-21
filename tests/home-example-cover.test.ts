@@ -297,10 +297,22 @@ it('preserves a frozen poster even when the media job tables are absent', async 
   });
 });
 
+function posterAdmission(store: MediaStore): CoverMedia['create'] {
+  return async (actor, request) => {
+    const video = request.inputs[0].assetId;
+    const [asset] = await store.inputs(actor.userId, [video]);
+    const { job } = await store.create(actor.userId, request, [
+      { assetId: video, key: asset!.raw_key, sizeBytes: 42, etag: 'original' },
+    ]);
+    return { job: { jobId: job.id, status: job.state } };
+  };
+}
+
 it('admits one poster job as the actual source owner and waits for the persisted media file', async () => {
   const f = await fixture(true);
   const video = await f.asset(f.otherId, 'video/mp4');
   const store = new MediaStore(f.pool);
+  const admit = posterAdmission(store);
   const calls: string[] = [];
   const media: CoverMedia = {
     async create(actor, request) {
@@ -311,11 +323,7 @@ it('admits one poster job as the actual source owner and waits for the persisted
         inputs: [{ assetId: video }],
         parameters: { profile: 'poster' },
       });
-      const [asset] = await store.inputs(actor.userId, [video]);
-      const { job } = await store.create(actor.userId, request, [
-        { assetId: video, key: asset!.raw_key, sizeBytes: 42, etag: 'original' },
-      ]);
-      return { job: { jobId: job.id, status: job.state } };
+      return admit(actor, request);
     },
     async get(actor, id) {
       calls.push('get');
@@ -372,6 +380,47 @@ it('admits one poster job as the actual source owner and waits for the persisted
   });
   expect(await prepareCover(f.pool, f.objects, [video], media)).toEqual(ready);
   expect(calls).toEqual(['video.derivatives', 'get']);
+});
+
+it('skips poster admission for a closed grantor and uses the next canvas image', async () => {
+  const f = await fixture(true);
+  const image = await f.image(
+    await sharp({ create: { width: 8, height: 8, channels: 3, background: '#48a' } })
+      .png()
+      .toBuffer(),
+  );
+  const video = await f.asset(f.otherId, 'video/mp4');
+  await f.pool.query(
+    `INSERT INTO mio_canvas_nodes(owner_id,canvas_id,node_id,node_type)
+     VALUES($1,$2,'v','video'),($1,$2,'i','image')`,
+    [f.ownerId, f.first],
+  );
+  await f.pool.query(
+    'INSERT INTO mio_canvas_granted_assets(owner_id,canvas_id,asset_id,source_owner_id) VALUES($1,$2,$3,$4)',
+    [f.ownerId, f.first, video, f.otherId],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_canvas_inputs(owner_id,canvas_id,node_id,position_id,position_order,granted_asset_id,asset_id)
+     VALUES($1,$2,'v','v',0,$3,NULL),($1,$2,'i','i',0,NULL,$4)`,
+    [f.ownerId, f.first, video, image],
+  );
+  await f.pool.query('INSERT INTO mio_closed_accounts(user_id,finalized_at) VALUES($1,now())', [
+    f.otherId,
+  ]);
+  const ids = await f.candidates();
+  expect(ids).toEqual([video, image]);
+  const create = vi.fn(posterAdmission(new MediaStore(f.pool)));
+  const media: CoverMedia = {
+    create,
+    async get() {
+      throw new Error('unexpected poll');
+    },
+  };
+  expect(await prepareCover(f.pool, f.objects, ids, media)).toMatchObject({
+    bytes: expect.any(Uint8Array),
+  });
+  expect(await prepareCover(f.pool, f.objects, [video], media)).toBeNull();
+  expect(create).not.toHaveBeenCalled();
 });
 
 it('bounds a stalled compute admission at 15 seconds, then continues with the next static candidate', async () => {

@@ -11,6 +11,9 @@ import type {
 } from '@mio/compute-contracts';
 import { mediaObjectPrefix } from '@mio/compute-contracts';
 import { AssetStore } from '../../src/assets/store.ts';
+import { StorageAccounting } from '../../src/assets/storage-store.ts';
+import { defaultStoragePolicy } from '../../src/assets/storage.ts';
+import type { StorageHolder } from '../../src/assets/storage.ts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import { ComputeBroker } from '../../src/integrations/rabbitmq.ts';
 import { ComputeStore } from '../../src/compute/transcode/store.ts';
@@ -26,6 +29,7 @@ import { createMediaService } from '../../src/compute/media/service.ts';
 import { PersonalLibraryStore } from '../../src/personal-library/store.ts';
 import { enqueueVideoDerivativeIntents } from '../../src/assets/media-ready.ts';
 import {
+  addAssetHolders,
   handoffAssetBootstrap,
   lockAssetOwner,
   replaceAssetHolders,
@@ -266,7 +270,37 @@ it.each(['pending', 'deleting', 'deleted'] as const)(
   },
 );
 
-it('registers verified single transcode output atomically and retains business holds after history deletion', async () => {
+async function checkPurgeAndLegacyHolds(
+  f: Awaited<ReturnType<typeof producers>>,
+  activeHistoryIds: readonly string[],
+  oldHolds: readonly StorageHolder[],
+) {
+  // Give the fixture source its own deletable history so no bootstrap masks the final tally.
+  const source = await f.history({ producerKind: 'video', mediaType: 'video', assetId: f.assetId });
+  await f.transaction((client) => handoffAssetBootstrap(client, f.ownerId, [f.assetId]));
+  const storage = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+  const usage = () => storage.usage(f.ownerId);
+  const { usedBytes, objectCount } = await usage();
+  expect(objectCount).toBe(1 + oldHolds.flatMap((h) => h.assetIds).length);
+  expect(usedBytes).toBeGreaterThan(42);
+  await f.service.deleteHistory(f.actor, {
+    requestId: randomUUID(),
+    historyIds: [source.historyId, ...activeHistoryIds],
+  });
+  expect(await usage()).toMatchObject({ usedBytes, objectCount });
+  expect(await f.service.recycle.empty(f.ownerId, randomUUID())).toEqual({
+    purgedBatchCount: objectCount,
+  });
+  expect(await usage()).toMatchObject({ usedBytes: 0, objectCount: 0 });
+
+  // Replay the pre-upgrade task holds on the now purged outputs.
+  await f.transaction((client) => addAssetHolders(client, f.ownerId, oldHolds));
+  expect(await usage()).toMatchObject({ usedBytes: usedBytes - 42, objectCount: objectCount - 1 });
+  await storage.reconcileOwner(f.ownerId);
+  expect(await usage()).toMatchObject({ usedBytes: 0, objectCount: 0 });
+}
+
+it('hands the verified transcode output to history and releases storage on purge', async () => {
   const f = await producers();
   const job = await f.transcode();
   const result = f.transcodeSuccess(job);
@@ -315,24 +349,19 @@ it('registers verified single transcode output atomically and retains business h
   await f.receiveTranscode(result);
   await f.receiveTranscode({ ...result, messageId: randomUUID() });
   expect(await f.histories(job.id)).toEqual([history]);
-  await f.service.deleteHistory(f.actor, { requestId: randomUUID(), historyIds: [history.id] });
-  const holds = (
-    await f.pool.query(
-      'SELECT asset_id,holder_type FROM mio_asset_holders WHERE holder_id=$1 ORDER BY holder_type',
-      [job.id],
-    )
-  ).rows;
-  expect(holds).toEqual([{ asset_id: history.asset_id, holder_type: 'compute:result' }]);
-  await f.transaction(async (client) => {
-    await lockAssetOwner(client, f.ownerId);
-    await client.query("UPDATE mio_asset_history SET state='purged',asset_id=NULL WHERE id=$1", [
-      history.id,
-    ]);
-    await client.query(
-      "DELETE FROM mio_asset_holders WHERE holder_type='recycle_batch' AND asset_id=$1",
-      [history.asset_id],
-    );
-  });
+  expect(
+    (
+      await f.pool.query(
+        'SELECT holder_type,holder_id FROM mio_asset_holders WHERE holder_id=$1 OR asset_id=$2',
+        [job.id, history.asset_id],
+      )
+    ).rows,
+  ).toEqual([{ holder_type: 'history', holder_id: history.id }]);
+  await checkPurgeAndLegacyHolds(
+    f,
+    [history.id],
+    [{ type: 'compute:result', id: job.id, assetIds: [history.asset_id] }],
+  );
   await f.receiveTranscode({ ...result, messageId: randomUUID() });
   const [tombstone] = await f.histories(job.id);
   expect(tombstone).toMatchObject({
@@ -434,14 +463,16 @@ it('registers trim and multi-frame independent outputs in manifest order, exclud
       )
     ).rows,
   ).toEqual([]);
-  expect(
+  const resultHolds = async () =>
     (
       await f.pool.query(
-        "SELECT asset_id FROM mio_asset_holders WHERE holder_type='media:result' AND holder_id=$1",
-        [frames.id],
+        `SELECT f.role FROM mio_asset_holders h JOIN mio_media_files f ON f.asset_id=h.asset_id
+         WHERE h.holder_type='media:result' AND h.holder_id=ANY($1::text[]) ORDER BY f.ordinal`,
+        [[trimmed.id, frames.id]],
       )
-    ).rows,
-  ).toHaveLength(4);
+    ).rows;
+  const internal = [{ role: 'preview' }, { role: 'poster' }];
+  expect(await resultHolds()).toEqual(internal);
   await f.service.deleteHistory(f.actor, {
     requestId: randomUUID(),
     historyIds: [histories[0]!.id],
@@ -449,6 +480,77 @@ it('registers trim and multi-frame independent outputs in manifest order, exclud
   await f.receiveMedia({ ...output.result, messageId: randomUUID() });
   expect((await f.histories(frames.id)).map((h) => h.state)).toEqual(['recycled', 'active']);
   expect((await f.media.ownerView(frames.id, f.ownerId))!.outputs).toHaveLength(4);
+  await checkPurgeAndLegacyHolds(
+    f,
+    [trimHistory.id, histories[1]!.id],
+    [
+      { type: 'media:result', id: trimmed.id, assetIds: [trimHistory.asset_id] },
+      { type: 'media:result', id: frames.id, assetIds: histories.map((h) => h.asset_id) },
+    ],
+  );
+  expect(await resultHolds()).toEqual(internal);
+});
+
+it('charges only the selected last frame when a shot edit extracts both endpoints', async () => {
+  const f = await producers();
+  const requestId = randomUUID();
+  const { job } = await f.mediaService.createForBusiness(
+    f.actor,
+    {
+      requestId,
+      operation: 'frames.extract',
+      inputs: [{ assetId: f.assetId }],
+      parameters: { mode: 'first_last', maxFrames: 2 },
+    },
+    {
+      context: { projectId: randomUUID(), contextType: 'drama_shot', contextId: randomUUID() },
+      output: { role: 'frame', name: 'frame-1.jpg' },
+      sourceLabel: '镜头抽帧',
+      sourceSnapshot: { shotNumber: 1 },
+    },
+  );
+  const pending = (await f.media.ownerView(job.jobId, f.ownerId))!;
+  const output = f.success(pending, [
+    { name: 'frame-0.jpg', role: 'frame', contentType: 'image/jpeg' },
+    { name: 'frame-1.jpg', role: 'frame', contentType: 'image/jpeg' },
+  ]);
+  await f.receiveMedia(output.result);
+  const { outputs } = (await f.media.ownerView(job.jobId, f.ownerId))!;
+  expect(outputs).toHaveLength(2);
+  const histories = await f.histories(job.jobId);
+  expect(histories).toMatchObject([{ asset_id: outputs[1]!.assetId, output_index: 1 }]);
+  await checkPurgeAndLegacyHolds(
+    f,
+    [histories[0].id],
+    [{ type: 'media:result', id: job.jobId, assetIds: [outputs[1]!.assetId] }],
+  );
+});
+
+it('retains the unpublished upscale result for the video job without a second history', async () => {
+  const f = await producers();
+  const { job } = await f.mediaService.createForBusiness(
+    f.actor,
+    {
+      requestId: randomUUID(),
+      operation: 'video.trim',
+      inputs: [{ assetId: f.assetId }],
+      parameters: { startSeconds: 0, endSeconds: 2 },
+    },
+    { output: { role: 'primary' }, publish: false },
+  );
+  const pending = (await f.media.ownerView(job.jobId, f.ownerId))!;
+  await f.receiveMedia(f.success(pending, [primary]).result);
+  const processed = (await f.media.ownerView(job.jobId, f.ownerId))!;
+  expect(processed.state).toBe('succeeded');
+  expect(await f.histories(job.jobId)).toEqual([]);
+  expect(
+    (
+      await f.pool.query(
+        'SELECT holder_type,holder_id FROM mio_asset_holders WHERE holder_id=$1 OR asset_id=$2',
+        [job.jobId, processed.outputs[0]!.assetId],
+      )
+    ).rows,
+  ).toEqual([{ holder_type: 'media:result', holder_id: job.jobId }]);
 });
 
 it('keeps rejected media in reconciliation with no history and commits only a verified recovery', async () => {

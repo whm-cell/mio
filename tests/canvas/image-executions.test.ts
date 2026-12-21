@@ -1,3 +1,6 @@
+import { HistoryStore, RecycleStore } from '../../src/asset-library/history-store.ts';
+import { StorageAccounting } from '../../src/assets/storage-store.ts';
+import { defaultStoragePolicy } from '../../src/assets/storage.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { checkUploadCanvas } from '../../src/canvas/media-bindings.ts';
 import { createHash, randomUUID } from 'node:crypto';
@@ -21,6 +24,70 @@ const bound = (fromId: string, toId: string, role: 'prompt' | 'reference', order
   role,
   order,
   enabled: true,
+});
+
+it('charges a canvas image once until the project and the recycled history are permanently removed', async () => {
+  const f = await generationFixture();
+  let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
+  try {
+    const owner = f.actor.userId;
+    const storage = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+    const history = new HistoryStore(f.pool);
+    const key = () => ({ requestId: randomUUID() });
+    api = await serveCanvas(
+      f.database.url,
+      f.actor,
+      randomUUID(),
+      false,
+      undefined,
+      await f.start(),
+    );
+    const { projectId, firstCanvasId } = await api.project();
+    const canvas = 'canvases/' + firstCanvasId;
+    const root = 'canvas-projects/' + projectId;
+    const initial = await api.request(canvas, 'PATCH', {
+      ...key(),
+      baseRevision: 0,
+      document: document([node('picture', 'image')]),
+    });
+    expect(initial.status).toBe(200);
+    const created = await api.request(canvas + '/executions', 'POST', {
+      ...key(),
+      nodeId: 'picture',
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      operation: 'image.generate',
+      modelRef: f.modelRef,
+      parameters: { prompt: 'at the lake' },
+    });
+    expect(created.status).toBe(202);
+    const { executionId } = await created.json();
+    const read = async () => (await api!.request(canvas + '/executions/' + executionId)).json();
+    await expect.poll(read, { timeout: 7000 }).toMatchObject({ status: 'succeeded' });
+    const charged = { usedBytes: f.bytes.length, objectCount: 1 };
+    expect(await storage.usage(owner)).toMatchObject(charged);
+    const removed = await api.request(canvas, 'PATCH', {
+      ...key(),
+      baseRevision: 1,
+      document: document(),
+    });
+    expect(removed.status, await removed.clone().text()).toBe(200);
+    expect(await storage.usage(owner)).toMatchObject(charged);
+    expect((await api.request(root, 'DELETE', key())).status).toBe(200);
+    expect((await api.request(root + '/purge', 'POST', key())).status).toBe(200);
+    expect(await storage.usage(owner)).toMatchObject(charged);
+    const items = await history.list(owner, { mediaType: 'image', cursor: null, limit: 10 });
+    expect(items).toHaveLength(1);
+    await history.delete(owner, { ...key(), historyIds: [items[0]!.id] });
+    expect(await storage.usage(owner)).toMatchObject(charged);
+    expect(await new RecycleStore(f.pool).empty(owner, randomUUID())).toEqual({
+      purgedBatchCount: 1,
+    });
+    expect(await storage.usage(owner)).toMatchObject({ usedBytes: 0, objectCount: 0 });
+  } finally {
+    await api?.stopExecutions();
+    await f.close();
+  }
 });
 
 it('upscales only the explicit source while freezing the linked text and output version', async () => {

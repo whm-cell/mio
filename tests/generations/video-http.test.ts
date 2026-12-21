@@ -3479,7 +3479,7 @@ describe('workbench video editing scenes', () => {
         parameters: { sourceRanges: true },
         inputs: [{ assetId, key }],
       });
-      expect(await outputHolders(created.id)).toEqual([{ asset_id: resultId }]);
+      expect(await outputHolders(created.id)).toEqual([]);
       return resultId;
     }
     return {

@@ -1,5 +1,7 @@
 import type { PoolClient } from 'pg';
 import { registerAssetHistory } from '../asset-library/history.ts';
+import { replaceAssetHolders } from '../asset-library/references.ts';
+import { videoRecoverableSQL } from '../generations/video/recovery.ts';
 import type { VideoJobView } from '../generations/video/contracts.ts';
 import type { DramaVideos, ShotVideoResult, ShotVideoTaskRow } from './shot-video-contracts.ts';
 import { aggregateMedia } from './media-dispatch.ts';
@@ -175,6 +177,22 @@ export class ShotVideoResults {
       (result.status !== 'unknown' || (result.jobId !== null && task.input.edit === undefined))
     ) {
       await releaseShotVideoInputs(client, task, target);
+      if (target.request?.history.publish === false && result.jobId && !result.recovery) {
+        // A failed edit can still have a recoverable partial native result.
+        const terminal = await client.query(
+          `SELECT 1 FROM mio_video_jobs j JOIN mio_video_executions e ON e.job_id=j.id
+           WHERE j.owner_id=$1 AND j.id=$2 AND e.phase='done' AND NOT (${videoRecoverableSQL})`,
+          [task.ownerId, result.jobId],
+        );
+        if (terminal.rowCount)
+          await replaceAssetHolders(
+            client,
+            task.ownerId,
+            [{ type: 'video_output', id: result.jobId, assetIds: [] }],
+            undefined,
+            { ownerLocked: true },
+          );
+      }
       if (target.request !== null && result.jobId === null)
         await videos.releaseForBusiness(client, { userId: task.ownerId }, [
           target.request.requestId,

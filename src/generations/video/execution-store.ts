@@ -583,19 +583,33 @@ export class VideoExecutionStore {
           [row.id, row.claim_id],
         );
         if (!changed.rowCount) return false;
-        const { rows } = await client.query<{ owner_id: string; has_materials: boolean }>(
+        const { rows } = await client.query<{
+          owner_id: string;
+          has_materials: boolean;
+          postprocess_id: string | null;
+        }>(
           `UPDATE mio_video_jobs SET state=$2,error_code=$3,error_message=$4,completed_at=now(),updated_at=now()
-            WHERE id=$1 RETURNING owner_id,(command?'certifiedImages') AS has_materials`,
+            WHERE id=$1 RETURNING owner_id,(command?'certifiedImages') AS has_materials,
+              CASE WHEN command?'upscale' AND to_regclass('mio_media_jobs') IS NOT NULL
+                THEN command#>>'{upscale,postprocessId}' END AS postprocess_id`,
           [row.id, state, code, errorMessage],
         );
         const job = rows[0]!;
         if (
-          code === 'VIDEO_UPSCALE_OUTPUT_INVALID' ||
-          code === 'VIDEO_UPSCALE_POSTPROCESS_FAILED'
+          job.postprocess_id &&
+          (code === 'VIDEO_UPSCALE_OUTPUT_INVALID' || code === 'VIDEO_UPSCALE_POSTPROCESS_FAILED')
         ) {
-          await replaceAssetHolders(client, job.owner_id, [
-            { type: 'video_output', id: row.id, assetIds: [] },
-          ]);
+          const {
+            rows: [media],
+          } = await client.query<{ id: string }>(
+            `SELECT id FROM mio_media_jobs WHERE owner_id=$1 AND request_id=$2
+              AND business_context->>'publish'='false'`,
+            [job.owner_id, job.postprocess_id],
+          );
+          if (media)
+            await replaceAssetHolders(client, job.owner_id, [
+              { type: 'media:result', id: media.id, assetIds: [] },
+            ]);
         }
         await releaseGenerationInputs(client, job.owner_id, 'video', row.id);
         if (job.has_materials && state !== 'unknown' && code !== 'VIDEO_QUERY_LIMIT')
@@ -812,6 +826,14 @@ export class VideoExecutionStore {
               { type: 'history_input', id: registered.historyId, assetIds: inputAssetIds },
             ]);
           await handoffAssetBootstrap(client, row.owner_id, [output.assetId, ...inputAssetIds]);
+          if ('mediaJobId' in output)
+            await replaceAssetHolders(
+              client,
+              row.owner_id,
+              [{ type: 'media:result', id: output.mediaJobId, assetIds: [] }],
+              undefined,
+              { ownerLocked: true },
+            );
         }
         if (row.checkpoint?.recoveryQuery?.refreshed?.[index] === 'pending')
           await client.query(

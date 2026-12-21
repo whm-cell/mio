@@ -676,7 +676,8 @@ export class GenerationStore {
         'UPDATE mio_image_executions SET phase=$3,claim_id=NULL,checkpoint=$4,snapshot=NULL WHERE job_id=$1 AND claim_id=$2',
         [row.id, row.claim_id, phase, ref === null ? null : JSON.stringify(ref)],
       );
-      // A newly installed batch has already taken the owner lock for all its outputs.
+      // Keep output holds across batches. At settlement history owns each published image
+      // and a newly installed batch already holds the owner lock.
       if (phase === 'done')
         await releaseGenerationInputs(client, row.owner_id, 'image', row.id, addedOutputs);
       return { state, phase, addedOutputs };

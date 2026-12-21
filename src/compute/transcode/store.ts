@@ -267,11 +267,6 @@ export class ComputeStore {
             [job.id, asset],
           )
         ).rows[0]!;
-        await client.query(
-          `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
-            VALUES($1,$2,'compute:result',$3)`,
-          [job.owner_id, asset, job.id],
-        );
         await registerAssetHistory(client, {
           ownerId: job.owner_id,
           producerKind: 'compute.transcode',

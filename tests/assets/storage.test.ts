@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { canvasFixture, document, node } from '../canvas/fixture.ts';
+import { libraryFixture } from '../asset-library/fixture.ts';
+import { VideoGenerationStore } from '../../src/generations/video/store.ts';
 import { topLevelInputPositionId } from '../../src/canvas/document.ts';
 import { dramaSchemaSQL } from '../../src/drama/schema.ts';
 import { DramaDatabase } from '../../src/drama/database.ts';
@@ -266,6 +268,129 @@ it('reconciles drift and holder changes, advances the epoch on a reconciled full
   await storage.reconcileOwner(owner, [source]);
   expect(await storage.usage(owner)).toMatchObject({ usedBytes: 1000, objectCount: 2 });
 });
+
+it('reconciles unmarked generation outputs without locking jobs or discarding a pending private shot edit', async () => {
+  const f = await libraryFixture();
+  const project = await f.drama();
+  const accounting = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+  const user = f.ownerId;
+  const output = async (kind: 'image' | 'video', publish = true) => {
+    const id = randomUUID();
+    const requestId = randomUUID();
+    const assetId = await f.asset(user, kind === 'image' ? 'image/png' : 'video/mp4');
+    await f.pool.query(
+      `INSERT INTO mio_${kind}_jobs(id,owner_id,request_id,input_hash,command,state)
+       VALUES($1,$2,$3,'legacy',$4,'completed')`,
+      [id, user, requestId, publish ? {} : { history: { publish: false } }],
+    );
+    await f.pool.query(
+      `INSERT INTO mio_${kind}_executions(job_id,phase,snapshot) VALUES($1,'done','{}')`,
+      [id],
+    );
+    await accounting.replaceHolder(user, { type: kind + '_output', id, assetIds: [assetId] });
+    await f.transaction((client) => handoffAssetBootstrap(client, user, [assetId]));
+    return { id, requestId, assetId };
+  };
+  await output('image');
+  await output('video');
+  const edit = await output('video', false);
+  // Before the first observation only the frozen request links the edit to its private output.
+  await f.pool.query(
+    `INSERT INTO mio_drama_tasks(owner_id,project_id,request_id,base_revision,action,state,model_ref,
+      template_version,snapshot,credential_snapshot,input,output)
+     VALUES($1,$2,gen_random_uuid(),1,'shot_video','running','fixture','v1','{}','{}',$3,$4)`,
+    [
+      user,
+      project.id,
+      { targets: [{ request: { requestId: edit.requestId } }] },
+      JSON.stringify([{ status: 'processing', jobId: null }]),
+    ],
+  );
+  expect(await accounting.usage(user)).toMatchObject({ usedBytes: 126, objectCount: 3 });
+  await f.transaction(async (client) => {
+    await client.query('UPDATE mio_image_jobs SET state=state WHERE owner_id=$1', [user]);
+    await client.query('UPDATE mio_video_jobs SET state=state WHERE owner_id=$1', [user]);
+    await accounting.reconcileOwner(user);
+  });
+  expect(
+    (await f.pool.query('SELECT asset_id FROM mio_asset_holders WHERE owner_id=$1', [user])).rows,
+  ).toEqual([{ asset_id: edit.assetId }]);
+  await f.pool.query("UPDATE mio_drama_tasks SET state='unknown',output=$2 WHERE project_id=$1", [
+    project.id,
+    JSON.stringify([
+      { status: 'unknown', jobId: edit.id, errorCode: 'SHOT_VIDEO_EDIT_MEDIA_UNKNOWN' },
+    ]),
+  ]);
+  await accounting.reconcileOwner(user);
+  expect(await accounting.usage(user)).toMatchObject({ usedBytes: 42, objectCount: 1 });
+  await f.pool.query(
+    "UPDATE mio_drama_tasks SET state='conflicted',output=$2 WHERE project_id=$1",
+    [project.id, JSON.stringify([{ status: 'conflicted', jobId: edit.id }])],
+  );
+  await accounting.reconcileOwner(user);
+  expect(await accounting.usage(user)).toMatchObject({ usedBytes: 0, objectCount: 0 });
+});
+
+it.each([true, false])(
+  'releases staged video and any private remux on upscale failure (media installed %s)',
+  async (installed) => {
+    const f = await libraryFixture(installed);
+    await f.drama();
+    const user = f.ownerId;
+    const accounting = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+    const id = randomUUID();
+    const claim = randomUUID();
+    const mediaJobId = randomUUID();
+    const postprocessId = randomUUID();
+    const assetId = await f.asset(user, 'video/mp4');
+    await f.pool.query(
+      `INSERT INTO mio_video_jobs(id,owner_id,request_id,input_hash,command,state)
+     VALUES($1,$2,gen_random_uuid(),'hash',$3,'materializing')`,
+      [id, user, { upscale: { postprocessId } }],
+    );
+    await f.pool.query(
+      "INSERT INTO mio_video_executions(job_id,phase,claim_id,snapshot) VALUES($1,'materializing',$2,'{}')",
+      [id, claim],
+    );
+    await accounting.replaceHolder(user, { type: 'video_output', id, assetIds: [assetId] });
+    await f.transaction((client) => handoffAssetBootstrap(client, user, [assetId]));
+    const pin = (remux: string) =>
+      accounting.replaceHolder(user, { type: 'media:result', id: mediaJobId, assetIds: [remux] });
+    const remux = installed ? await f.asset(user, 'video/mp4') : null;
+    if (remux) {
+      await f.pool.query(
+        `INSERT INTO mio_media_jobs(id,owner_id,request_id,request_hash,operation,parameters,inputs,profile,
+      state,attempt,attempt_id,command_id,business_context)
+     VALUES($1,$2,$3,'hash','audio.remux','{}','[]','standard-media',
+       'succeeded',1,gen_random_uuid(),gen_random_uuid(),'{"publish":false,"output":{"role":"primary"}}')`,
+        [mediaJobId, user, postprocessId],
+      );
+      await pin(remux);
+      await f.transaction((client) => handoffAssetBootstrap(client, user, [remux]));
+    }
+    await accounting.reconcileOwner(user);
+    expect(await accounting.usage(user)).toMatchObject({
+      usedBytes: installed ? 84 : 42,
+      objectCount: installed ? 2 : 1,
+    });
+    const store = new VideoGenerationStore(f.pool).executorStore();
+    expect(
+      await store.terminal(
+        { id, claim_id: claim },
+        'failed',
+        'VIDEO_UPSCALE_POSTPROCESS_FAILED',
+        null,
+      ),
+    ).toBe(true);
+    expect(await accounting.usage(user)).toMatchObject({ usedBytes: 0, objectCount: 0 });
+    if (!remux) return;
+    // Simulate an orphan left by a pre-upgrade failed upscale.
+    await pin(remux);
+    expect(await accounting.usage(user)).toMatchObject({ usedBytes: 42, objectCount: 1 });
+    await accounting.reconcileOwner(user);
+    expect(await accounting.usage(user)).toMatchObject({ usedBytes: 0, objectCount: 0 });
+  },
+);
 
 it('previews historical object drift read-only, recounts one owner and repeats without another write', async () => {
   await asset(42);

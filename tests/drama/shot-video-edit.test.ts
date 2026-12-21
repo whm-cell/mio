@@ -6,11 +6,14 @@ import {
   customVideoAdmission,
   customVideoCapabilities,
 } from '../../src/custom-providers/bridge/video.ts';
+import { StorageAccounting } from '../../src/assets/storage-store.ts';
+import { defaultStoragePolicy } from '../../src/assets/storage.ts';
 import { CustomProviderStore } from '../../src/custom-providers/storage/index.ts';
 import { writeCustomProviderPolicy } from '../../src/custom-providers/storage/policy.ts';
 import { createVideoGenerationService } from '../../src/generations/video/service.ts';
 import { VideoGenerationStore } from '../../src/generations/video/store.ts';
 import { SEEDANCE_ARK_V25_MODEL_ID } from '../../src/generations/video/contracts.ts';
+import { ShotVideoRunner } from '../../src/drama/shot-video-runner.ts';
 import type { ShotRow } from '../../src/drama/storyboard-contracts.ts';
 import { dramaFixture } from './fixture.ts';
 import { nativeShotVideoFixture } from './shot-video-generation-fixture.ts';
@@ -123,7 +126,7 @@ async function shotWithFinal(native: Awaited<ReturnType<typeof nativeShotVideoFi
     modelRef: native.modelRef,
     expectedCapabilitiesVersion: native.capabilitiesVersion,
   };
-  const observe = async (task: EditTask) =>
+  const observe = async (task: Pick<EditTask, 'id'>) =>
     json<EditTask>(
       await f.api(
         `/api/v1/drama-projects/${project.id}/tasks/${task.id}`,
@@ -449,10 +452,10 @@ async function rejectCustomSeedanceEdit(s: Awaited<ReturnType<typeof stage>>) {
   expect(s.native.submissions).toHaveLength(0);
 }
 
-it('rejects a custom Ark namesake and restores the source aspect and audio for a OneLink Seedance 4K edit', async () => {
+it('rejects a custom Ark namesake, restores 4K aspect and audio, and retires native and queued video_ref outputs', async () => {
   const s = await stage({ durationOptions: [7, 8, 10] });
   await rejectCustomSeedanceEdit(s);
-  f.installDramaVideoPort(s.native.native);
+  const pauseDispatch = f.installDramaVideoPort(s.native.native);
   const task = await json<EditTask>(
     await s.submit({ ...s.edit, mode: 'upscale', resolution: '4k' }),
     202,
@@ -524,15 +527,167 @@ it('rejects a custom Ark namesake and restores the source aspect and audio for a
     ),
   ).toHaveLength(1);
   expect((await s.current()).finalVideoCandidateId).toBe(s.candidate.id);
+  // A verified remux schedules its own derivatives. Close those independent inputs first.
+  const derivatives = await vi.waitFor(
+    () => {
+      const jobs = f.mediaCommands.filter(
+        (command) =>
+          command.operation === 'video.derivatives' &&
+          command.inputs[0]!.assetId === output!.asset_id,
+      );
+      expect(jobs).toHaveLength(2);
+      return jobs;
+    },
+    { timeout: 5000 },
+  );
+  for (const job of derivatives) await f.receiveMedia({ ...mediaResult(job), state: 'cancelled' });
+  await purgeEditedVideo(s, output!.asset_id);
+  pauseDispatch();
+  for (const state of ['succeeded', 'failed', 'conflicted'] as const)
+    await checkQueuedEdit(await shotWithFinal(s.native), state);
+  f.installDramaVideoPort(s.native.native);
   await checkFailedRemux(await shotWithFinal(s.native));
 }, 26_000);
+
+async function holders(ownerId: string, assetId: string) {
+  const { rows } = await f.pool.query<{ holder_type: string }>(
+    'SELECT holder_type FROM mio_asset_holders WHERE owner_id=$1 AND asset_id=$2 ORDER BY holder_type',
+    [ownerId, assetId],
+  );
+  return rows.map((row) => row.holder_type);
+}
+
+async function purgeEditedVideo(s: Awaited<ReturnType<typeof stage>>, assetId: string) {
+  const { ownerId, project, native } = s;
+  const storage = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+  expect(await holders(ownerId, assetId)).toEqual(['drama_project:' + project.id, 'history']);
+  const { revision } = await f.dramaStore.projects.get(ownerId, project.id);
+  await f.dramaStore.projects.purge(ownerId, project.id, {
+    ...requestId(),
+    baseRevision: revision,
+  });
+  const { usedBytes, objectCount } = await storage.usage(ownerId);
+  expect(objectCount).toBe(1);
+  expect(usedBytes).toBeGreaterThan(0);
+  const history = await f.pool.query<{ id: string }>(
+    'SELECT id FROM mio_asset_history WHERE owner_id=$1 AND asset_id=$2',
+    [ownerId, assetId],
+  );
+  await json(
+    await f.api(
+      '/api/v1/asset-history/deletions',
+      {
+        ...requestId(),
+        historyIds: [history.rows[0]!.id],
+      },
+      native.owner.cookie,
+    ),
+  );
+  expect(await storage.usage(ownerId)).toMatchObject({ usedBytes, objectCount });
+  expect(
+    await json(await f.api('/api/v1/recycle-bin/empty', requestId(), native.owner.cookie)),
+  ).toEqual({ purgedBatchCount: 1 });
+  expect(await storage.usage(ownerId)).toMatchObject({ usedBytes: 0, objectCount: 0 });
+}
+
+async function checkQueuedEdit(
+  s: Awaited<ReturnType<typeof stage>>,
+  state: 'succeeded' | 'failed' | 'conflicted',
+) {
+  const { ownerId, native } = s;
+  const runner = new ShotVideoRunner(
+    f.dramaStore.shotVideos,
+    () => native.native,
+    () => f.dramaMedia,
+  );
+  const receipt = await f.dramaStore.shotVideos.create(
+    ownerId,
+    { shotId: s.shot.id },
+    { ...s.edit, mode: 'upscale', resolution: '4k' },
+    {
+      ...native.native,
+      async planUpscaleForBusiness(...args) {
+        const scene = await native.native.planUpscaleForBusiness(...args);
+        return {
+          ...scene,
+          modelRef: native.modelRef,
+          expectedCapabilitiesVersion: native.capabilitiesVersion,
+        };
+      },
+    },
+  );
+  // Before native upscale, queued edits owned their probes and published only at shot settlement.
+  await f.pool.query(
+    `UPDATE mio_drama_tasks t SET scene_key=NULL, model_ref=$3, input=jsonb_set(t.input #- '{targets,0,request,sceneKey}',
+        '{edit}', jsonb_build_object('assetId',a.id,'key',a.raw_key,'requestId',gen_random_uuid(),
+          'postprocessRequestId',gen_random_uuid(),'ratios',ARRAY['adaptive'],'durations',ARRAY[7]))
+        FROM mio_assets a WHERE t.id=$1 AND t.state='pending' AND a.id=$2`,
+    [receipt.id, s.source, native.modelRef],
+  );
+  await runner.round();
+  await publishMedia(await nextMedia(s, 'media.probe', s.source), probe(7, false));
+  await runner.round();
+  const jobId = (await s.observe(receipt)).output[0]!.jobId;
+  await native.advanceNative();
+  await native.advanceNative();
+  const {
+    rows: [result],
+  } = await f.pool.query<{ asset_id: string }>(
+    `SELECT o.asset_id FROM mio_video_jobs j JOIN mio_video_outputs o ON o.job_id=j.id
+       WHERE j.id=$1 AND j.state='completed' AND j.command#>>'{history,publish}'='false'`,
+    [jobId],
+  );
+  expect(result).toBeDefined();
+  const assetId = result!.asset_id;
+  const storage = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+  await storage.reconcileOwner(ownerId);
+  expect(await holders(ownerId, assetId)).toEqual(['video_output']);
+  await runner.round();
+  const outputProbe = await nextMedia(s, 'media.probe', assetId);
+  await f.receiveMedia({
+    ...mediaResult(outputProbe),
+    state: 'reconciling',
+    errorCode: 'PROCESS_UNKNOWN',
+  });
+  await runner.round();
+  expect((await s.observe(receipt)).state).toBe('unknown');
+  await storage.reconcileOwner(ownerId);
+  expect(await holders(ownerId, assetId)).toEqual(['media:input', 'video_output']);
+  if (state === 'conflicted') {
+    const { revision } = await f.dramaStore.projects.get(ownerId, s.project.id);
+    await f.dramaStore.projects.archive(ownerId, s.project.id, revision);
+  }
+  if (state === 'failed')
+    await f.receiveMedia({
+      ...mediaResult(outputProbe),
+      state: 'failed',
+      errorCode: 'INPUT_INVALID',
+    });
+  else await publishMedia(outputProbe, probe(7, false));
+  await runner.round();
+  const done = await s.observe(receipt);
+  expect(done.state).toBe(state);
+  if (state === 'succeeded') {
+    expect(done.output[0]!.candidateIds).toHaveLength(1);
+    await purgeEditedVideo(s, assetId);
+  } else {
+    expect(done.output[0]!.candidateIds).toEqual([]);
+    expect(await holders(ownerId, assetId)).toEqual([]);
+    const { revision } = await f.dramaStore.projects.get(ownerId, s.project.id);
+    await f.dramaStore.projects.purge(ownerId, s.project.id, {
+      ...requestId(),
+      baseRevision: revision,
+    });
+    expect(await storage.usage(ownerId)).toMatchObject({ usedBytes: 0, objectCount: 0 });
+  }
+}
 
 async function checkFailedRemux(s: Awaited<ReturnType<typeof stage>>) {
   const submitted = s.native.submissions.length;
   const input = { ...s.edit, mode: 'upscale', resolution: '4k' };
   const task = await json<EditTask>(await s.submit(input), 202);
   await publishMedia(await nextMedia(s, 'media.probe', s.source), probe(7.75));
-  await publishRenderedProbe(s, task, 8);
+  const staged = await publishRenderedProbe(s, task, 8);
   const remux = await nextMedia(s, 'audio.remux', s.source);
   await f.receiveMedia({
     ...mediaResult(remux),
@@ -549,6 +704,7 @@ async function checkFailedRemux(s: Awaited<ReturnType<typeof stage>>) {
     s.project.id,
   ]);
   expect(history.rowCount).toBe(0);
+  expect(await holders(s.ownerId, staged)).toEqual([]);
   expect((await s.current()).finalVideoCandidateId).toBe(s.candidate.id);
 }
 

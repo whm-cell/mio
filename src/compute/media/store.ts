@@ -672,6 +672,13 @@ async function registerFiles(
 ) {
   await lockAssetOwner(client, job.owner_id);
   const ids = manifest.files.map(() => createId());
+  const business = job.business_context;
+  const published = business?.output && !('publish' in business) ? business : undefined;
+  const sourceLabel =
+    business === null ? historySources[job.operation] : (published?.sourceLabel ?? null);
+  const historyIndexes: number[] = [];
+  const retainedIds: string[] = [];
+  const discardedIds: string[] = [];
   const videoIds: string[] = [];
   const images: ReadyImage[] = [];
   if (manifest.files.length) {
@@ -687,8 +694,21 @@ async function registerFiles(
         : 'content',
     );
     for (const [index, file] of manifest.files.entries()) {
-      if (storageClasses[index] !== 'content') continue;
       const assetId = ids[index]!;
+      if (storageClasses[index] === 'internal') {
+        retainedIds.push(assetId);
+        continue;
+      }
+      const publish = business
+        ? businessOutput(file, business)
+        : ['primary', 'frame', 'audio'].includes(file.role) ||
+          (job.operation === 'video.split' && file.role === 'segment');
+      if (sourceLabel !== null && publish) historyIndexes.push(index);
+      else if (published) {
+        // A shot requesting only the last frame also produces an unused first frame.
+        discardedIds.push(assetId);
+        continue;
+      } else retainedIds.push(assetId);
       if (file.contentType.startsWith('video/')) videoIds.push(assetId);
       if (file.contentType.startsWith('image/'))
         images.push({ ownerId: job.owner_id, assetId, file });
@@ -716,11 +736,6 @@ async function registerFiles(
         types,
       ],
     );
-    await client.query(
-      `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
-        SELECT $1,id,'media:result',$2 FROM unnest($3::uuid[]) id`,
-      [job.owner_id, job.id, ids],
-    );
   }
   const completed = (
     await client.query<{ completed_at: string }>(
@@ -729,18 +744,10 @@ async function registerFiles(
       [job.id, JSON.stringify(manifest.data)],
     )
   ).rows[0]!;
-  const business = job.business_context;
-  const published = business?.output && !('publish' in business) ? business : undefined;
-  const sourceLabel =
-    business === null ? historySources[job.operation] : (published?.sourceLabel ?? null);
   if (sourceLabel !== null) {
     // One workbench card per turn. Other callers retain the manifest ordinal including gaps.
-    for (const [outputIndex, file] of manifest.files.entries()) {
-      const publish = business
-        ? businessOutput(file, business)
-        : ['primary', 'frame', 'audio'].includes(file.role) ||
-          (job.operation === 'video.split' && file.role === 'segment');
-      if (!publish) continue;
+    for (const outputIndex of historyIndexes) {
+      const file = manifest.files[outputIndex]!;
       const mediaType = file.contentType.split('/')[0];
       if (mediaType !== 'image' && mediaType !== 'video' && mediaType !== 'audio')
         throw new MediaError(HTTP_STATUS.CONFLICT, 'MEDIA_MANIFEST_MISMATCH');
@@ -769,6 +776,20 @@ async function registerFiles(
       });
     }
   }
+  if (retainedIds.length)
+    await client.query(
+      `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+        SELECT $1,id,'media:result',$2 FROM unnest($3::uuid[]) id`,
+      [job.owner_id, job.id, retainedIds],
+    );
+  if (discardedIds.length)
+    await replaceAssetHolders(
+      client,
+      job.owner_id,
+      discardedIds.map((id) => ({ type: 'asset', id, assetIds: [] })),
+      undefined,
+      { ownerLocked: true },
+    );
   await handoffAssetBootstrap(client, job.owner_id, ids);
   const hasCompanionPoster =
     job.operation !== 'video.derivatives' &&

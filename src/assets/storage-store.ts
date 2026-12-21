@@ -172,16 +172,50 @@ export class StorageAccounting {
       }
       const {
         rows: [tables],
-      } = await client.query<{ materials: boolean; image: boolean; video: boolean }>(
+      } = await client.query<{
+        materials: boolean;
+        image: boolean;
+        video: boolean;
+        drama: boolean;
+        compute: boolean;
+        media: boolean;
+        video_jobs: boolean;
+      }>(
         `SELECT to_regclass('mio_materials') IS NOT NULL AS materials,
-          to_regclass('mio_image_executions') IS NOT NULL AND EXISTS(
-            SELECT 1 FROM mio_asset_holders WHERE owner_id=$1 AND holder_type='image_input' AND awaiting_recovery) AS image,
-          to_regclass('mio_video_executions') IS NOT NULL AND EXISTS(
-            SELECT 1 FROM mio_asset_holders WHERE owner_id=$1 AND holder_type='video_input' AND awaiting_recovery) AS video`,
+          to_regclass('mio_image_jobs') IS NOT NULL AND to_regclass('mio_image_executions') IS NOT NULL
+            AND EXISTS(SELECT 1 FROM mio_asset_holders WHERE owner_id=$1
+              AND (holder_type='image_output' OR (holder_type='image_input' AND awaiting_recovery))) AS image,
+          to_regclass('mio_video_jobs') IS NOT NULL AS video_jobs,
+          to_regclass('mio_video_jobs') IS NOT NULL AND to_regclass('mio_video_executions') IS NOT NULL
+            AND to_regclass('mio_video_outputs') IS NOT NULL
+            AND EXISTS(SELECT 1 FROM mio_asset_holders WHERE owner_id=$1
+              AND (holder_type='video_output' OR (holder_type='video_input' AND awaiting_recovery))) AS video,
+          to_regclass('mio_drama_tasks') IS NOT NULL AS drama,
+          to_regclass('mio_compute_jobs') IS NOT NULL AND EXISTS(SELECT 1 FROM mio_asset_holders
+            WHERE owner_id=$1 AND holder_type='compute:result') AS compute,
+          to_regclass('mio_media_jobs') IS NOT NULL AND EXISTS(SELECT 1 FROM mio_asset_holders h
+            JOIN mio_assets a ON a.owner_id=h.owner_id AND a.id=h.asset_id
+            WHERE h.owner_id=$1 AND h.holder_type='media:result' AND a.storage_class='content') AS media`,
         [owner],
       );
-      if (tables?.image) await releaseGenerationInputs(client, owner, 'image');
-      if (tables?.video) await releaseGenerationInputs(client, owner, 'video');
+      if (tables?.image) await reconcileGenerationHolders(client, owner, 'image');
+      if (tables?.video) await reconcileGenerationHolders(client, owner, 'video', tables.drama);
+      if (tables?.compute)
+        await client.query(
+          `DELETE FROM mio_asset_holders h USING mio_compute_jobs j
+           WHERE h.owner_id=$1 AND h.holder_type='compute:result' AND j.owner_id=h.owner_id
+             AND j.id::text=h.holder_id AND j.state IN ('succeeded','failed')`,
+          [owner],
+        );
+      if (tables?.media)
+        await client.query(
+          `DELETE FROM mio_asset_holders h USING mio_media_jobs j,mio_assets a
+           WHERE h.owner_id=$1 AND h.holder_type='media:result' AND j.owner_id=h.owner_id
+             AND j.id::text=h.holder_id AND j.state IN ('succeeded','failed','cancelled')
+             AND a.owner_id=h.owner_id AND a.id=h.asset_id AND a.storage_class='content'
+             ${tables.video_jobs ? pendingUpscaleExclusion : ''}`,
+          [owner],
+        );
       if (tables?.materials) {
         await client.query(
           `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
@@ -241,46 +275,92 @@ export async function recountStorage(client: PoolClient, owner: string) {
   );
 }
 
-// Settlement owns the job row. The owner reconciliation already owns the usage row
-// and only revisits timed recoveries, without taking a job lock in reverse order.
+const terminalGeneration =
+  "j.state IN ('completed','partial','materialization_failed','unknown','failed','rejected','cancelled')";
+const timedRecovery = {
+  image: "j.state IN ('failed','unknown') AND j.upstream_task_id IS NOT NULL",
+  video: "j.state='unknown' AND j.error_code='VIDEO_SUBMISSION_UNKNOWN'",
+};
+const videoPublished = "COALESCE((j.command#>>'{history,publish}')::boolean,true)";
+
+const pendingUpscaleExclusion = `AND (COALESCE((j.business_context->>'publish')::boolean,true)
+  OR NOT EXISTS(SELECT 1 FROM mio_video_jobs v WHERE v.owner_id=j.owner_id
+    AND v.state IN ('accepted','submitted','processing','materializing')
+    AND v.command#>>'{upscale,postprocessId}'=j.request_id::text))`;
+
+// The runner can still be waiting for the native receipt, before output.jobId is saved.
+const pendingShotEdit = `EXISTS (
+  SELECT 1 FROM mio_drama_tasks t
+  CROSS JOIN LATERAL jsonb_array_elements(t.input->'targets') WITH ORDINALITY v(target,pos)
+  CROSS JOIN LATERAL (SELECT t.output->(pos::integer-1) AS item) r
+  WHERE t.owner_id=j.owner_id AND t.action='shot_video'
+    AND (v.target#>>'{request,requestId}'=j.request_id::text OR item->>'jobId'=j.id::text)
+    AND (t.state IN ('pending','running')
+      OR (t.state='unknown' AND (item->>'jobId' IS NULL OR item->>'errorCode'='SHOT_VIDEO_EDIT_MEDIA_UNKNOWN'
+        OR j.state NOT IN ('unknown','materialization_failed')))
+      OR (t.state IN ('failed','conflicted','unknown') AND item ? 'recovery'))
+)`;
+
+// The owner lock is already held. Read job state without locking jobs in reverse order.
+// Unmarked legacy inputs stay untouched. Terminal outputs can predate the recovery marker.
+async function reconcileGenerationHolders(
+  client: PoolClient,
+  owner: string,
+  kind: 'image' | 'video',
+  drama = false,
+) {
+  const recovery = kind === 'image' ? imageRecoverableSQL : videoRecoverableSQL;
+  await client.query(
+    `DELETE FROM mio_asset_holders h USING mio_${kind}_jobs j
+       JOIN mio_${kind}_executions e ON e.job_id=j.id
+     WHERE h.owner_id=$1 AND j.owner_id=h.owner_id AND h.holder_id=j.id::text
+       AND e.phase='done' AND ${terminalGeneration} AND NOT (${recovery})
+       AND ((h.holder_type='${kind}_input' AND h.awaiting_recovery AND ${timedRecovery[kind]})
+         OR (h.holder_type='${kind}_output' ${drama ? `AND (${videoPublished} OR NOT ${pendingShotEdit})` : ''}))`,
+    [owner],
+  );
+}
+
+// Settlement owns the job row. Published outputs follow the same recovery window as inputs.
+// A private shot edit keeps its output until the storyboard transaction takes it over.
 export async function releaseGenerationInputs(
   client: PoolClient,
   owner: string,
   kind: 'image' | 'video',
-  jobId?: string,
-  ownerLocked = jobId === undefined,
+  jobId: string,
+  ownerLocked = false,
 ) {
   const recovery = kind === 'image' ? imageRecoverableSQL : videoRecoverableSQL;
-  const timed =
-    kind === 'image'
-      ? "j.state IN ('failed','unknown') AND j.upstream_task_id IS NOT NULL"
-      : "j.state='unknown' AND j.error_code='VIDEO_SUBMISSION_UNKNOWN'";
-  const type = kind + '_input';
-  const { rows } = await client.query<{ id: string; recoverable: boolean; timed: boolean }>(
-    `SELECT j.id, ${recovery} AS recoverable, (${timed}) AS timed
-       FROM mio_${kind}_jobs j JOIN mio_${kind}_executions e ON e.job_id=j.id
-       WHERE j.owner_id=$1 AND e.phase='done'
-         AND ${jobId ? "j.id=$3 AND j.state IN ('completed','partial','materialization_failed','unknown','failed','rejected','cancelled')" : timed}
-         AND EXISTS (SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=j.owner_id
-           AND h.holder_type=$2 AND h.holder_id=j.id::text ${jobId ? '' : 'AND h.awaiting_recovery'})`,
-    jobId ? [owner, type, jobId] : [owner, type],
+  const {
+    rows: [job],
+  } = await client.query<{ recoverable: boolean; timed: boolean; published: boolean }>(
+    `SELECT ${recovery} AS recoverable, (${timedRecovery[kind]}) AS timed,
+       ${kind === 'video' ? videoPublished : 'true'} AS published
+     FROM mio_${kind}_jobs j JOIN mio_${kind}_executions e ON e.job_id=j.id
+     WHERE j.owner_id=$1 AND j.id=$2 AND e.phase='done'
+       AND ${terminalGeneration}
+       AND EXISTS (SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=j.owner_id
+         AND h.holder_type IN ('${kind}_input','${kind}_output') AND h.holder_id=j.id::text)`,
+    [owner, jobId],
   );
-  // Only a real settlement can opt a pin into the timed recheck. Old pins stay unmarked.
-  if (jobId && rows[0]?.recoverable && rows[0].timed) {
+  if (!job || (job.recoverable && !job.timed)) return;
+  const types = [kind + '_input'];
+  if (job.published) types.push(kind + '_output');
+  if (job.recoverable) {
     if (!ownerLocked) await lockAssetOwner(client, owner);
     await client.query(
-      'UPDATE mio_asset_holders SET awaiting_recovery=true WHERE owner_id=$1 AND holder_type=$2 AND holder_id=$3',
-      [owner, type, jobId],
+      'UPDATE mio_asset_holders SET awaiting_recovery=true WHERE owner_id=$1 AND holder_type=ANY($2::text[]) AND holder_id=$3',
+      [owner, types, jobId],
     );
     return;
   }
-  const release = rows
-    .filter((row) => !row.recoverable)
-    .map(({ id }) => ({ type, id, assetIds: [] }));
-  if (release.length)
-    await replaceAssetHolders(client, owner, release, undefined, {
-      ownerLocked,
-    });
+  await replaceAssetHolders(
+    client,
+    owner,
+    types.map((type) => ({ type, id: jobId, assetIds: [] })),
+    undefined,
+    { ownerLocked },
+  );
 }
 
 export const intentJob = `j.owner_id=i.owner_id AND j.request_id=i.request_id AND j.operation='video.derivatives'

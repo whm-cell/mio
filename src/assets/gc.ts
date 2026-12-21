@@ -480,8 +480,11 @@ interface MediaPackFile {
 const liveGeneration = "'accepted','submitted','processing','materializing'";
 function liveHolderConditions(tables: ReadonlySet<string>, audioSource: boolean): string {
   const conditions = [
-    "h.holder_type IN ('avatar','conversation','provider_voice','audio_record','audio_job')",
+    "h.holder_type IN ('avatar','conversation','provider_voice','audio_record','audio_job','home_example_cover')",
     "h.holder_type='upload_lease' AND a.expires_at>statement_timestamp()",
+    `h.holder_type IN ('canvas_video_poster','canvas_video_thumbnail','canvas_video_preview') AND EXISTS(
+      SELECT 1 FROM mio_asset_holders v WHERE v.owner_id=h.owner_id AND v.asset_id::text=h.holder_id
+        AND (v.holder_type LIKE 'canvas:%' OR v.holder_type LIKE 'canvas-shared:%'))`,
     "h.holder_type LIKE 'canvas:%' OR h.holder_type LIKE 'drama_project:%'",
     `h.holder_type='creation_turn_input' AND EXISTS(
       SELECT 1 FROM mio_creation_turns t

@@ -1,7 +1,13 @@
 import { createId } from '@mio/foundation/identifiers';
 import type { PoolClient } from 'pg';
 import type { MediaType } from '../asset-library/contracts.ts';
-import type { CopySnapshot } from './contracts.ts';
+import type { CopySnapshot, ProjectRow } from './contracts.ts';
+import {
+  latestShotSpeechClips,
+  projectMediaSubjects,
+  shotMediaDialogues,
+} from './shot-media-plan.ts';
+import { publicDialogues } from './storyboard-contracts.ts';
 import type {
   ShotAudioClipRow,
   ShotCandidate,
@@ -36,13 +42,17 @@ export async function copiedShotMedia(
   client: PoolClient,
   shots: readonly ShotRow[],
   shotIds: ReadonlyMap<string, string>,
+  selection: 'adopted' | 'all' = 'adopted',
 ) {
-  const selected = shots.flatMap(({ finalImageCandidateId, finalVideoCandidateId }) =>
-    [finalImageCandidateId, finalVideoCandidateId].filter((id) => id !== null),
-  );
+  const selected =
+    selection === 'all'
+      ? [...shotIds.keys()]
+      : shots.flatMap(({ finalImageCandidateId, finalVideoCandidateId }) =>
+          [finalImageCandidateId, finalVideoCandidateId].filter((id) => id !== null),
+        );
   const candidates = (
     await client.query<ShotCandidate>(
-      `SELECT ${shotCandidateColumns} FROM mio_drama_shot_candidates WHERE id=ANY($1::uuid[])`,
+      `SELECT ${shotCandidateColumns} FROM mio_drama_shot_candidates WHERE ${selection === 'all' ? 'shot_id' : 'id'}=ANY($1::uuid[])`,
       [selected],
     )
   ).rows;
@@ -134,14 +144,46 @@ export function syncCopiedShotMedia(
   );
 }
 
-export async function snapshotStoryboards(
+// A video snapshot can contain the author's certified portrait ID. Use only the
+// underlying image held by that owner. A remote-only portrait has no local file.
+async function independentCandidates(
   client: PoolClient,
   ownerId: string,
-  projectId: string,
+  candidates: readonly ShotCandidate[],
+) {
+  const materials = new Set<string>();
+  for (const candidate of candidates)
+    for (const ref of candidate.generation?.references ?? [])
+      if ('materialId' in ref) materials.add(ref.materialId);
+  if (materials.size === 0) return candidates;
+  const { rows } = await client.query<{ materialId: string; assetId: string }>(
+    `SELECT holder_id AS "materialId", asset_id AS "assetId" FROM mio_asset_holders
+ WHERE owner_id=$1 AND holder_type='material' AND holder_id=ANY($2::text[])`,
+    [ownerId, [...materials]],
+  );
+  const images = new Map(rows.map(({ materialId, assetId }) => [materialId, assetId]));
+  return candidates.map((candidate) => {
+    const { generation } = candidate;
+    if (!generation || !('mediaType' in generation)) return candidate;
+    const references = generation.references.flatMap((ref) => {
+      if ('assetId' in ref) return [ref];
+      const { materialId, ...fields } = ref;
+      const assetId = images.get(materialId);
+      return assetId === undefined ? [] : [{ ...fields, assetId }];
+    });
+    return { ...candidate, generation: { ...generation, references } };
+  });
+}
+
+export async function snapshotStoryboards(
+  client: PoolClient,
+  project: ProjectRow,
   episodeIds: ReadonlyMap<string, string>,
   sourceIds: ReadonlyMap<string, string>,
   subjectIds: ReadonlyMap<string, string>,
+  selection: 'adopted' | 'all',
 ) {
+  const { ownerId, id: projectId } = project;
   const originalSets = (
     await client.query<StoryboardSetRow>(
       `SELECT ${storyboardSetColumns} FROM mio_drama_storyboard_sets
@@ -163,21 +205,53 @@ export async function snapshotStoryboards(
   ).rows;
   const setIds = new Map(originalSets.map(({ id }) => [id, createId()]));
   const shotIds = new Map(originalShots.map(({ id }) => [id, createId()]));
-  const { candidateIds, ...media } = await copiedShotMedia(client, originalShots, shotIds);
+  const { candidateIds, candidates, clips } = await copiedShotMedia(
+    client,
+    originalShots,
+    shotIds,
+    selection,
+  );
+  const media = {
+    clips,
+    candidates:
+      selection === 'all' ? await independentCandidates(client, ownerId, candidates) : candidates,
+  };
+  // Select with the source task timestamps and effective voices before either is discarded.
+  const speech =
+    selection === 'all' && clips.length
+      ? await latestShotSpeechClips(
+          client,
+          project,
+          shotMediaDialogues(originalShots, project, await projectMediaSubjects(client, project)),
+          'export',
+        )
+      : undefined;
   const sets = originalSets.map((set) => ({
     id: setIds.get(set.id)!,
     episodeId: episodeIds.get(set.episodeId)!,
     sourceId: set.sourceId === null ? null : sourceIds.get(set.sourceId)!,
     version: 1,
   }));
-  const shots = originalShots.map((shot) => ({
-    ...mapShotReferences(shot, (id) => subjectIds.get(id)),
-    id: shotIds.get(shot.id)!,
-    setId: setIds.get(shot.setId)!,
-    sortOrder: shot.sortOrder,
-    finalImageCandidateId: candidateIds.get(shot.finalImageCandidateId ?? '') ?? null,
-    finalVideoCandidateId: candidateIds.get(shot.finalVideoCandidateId ?? '') ?? null,
-  }));
+  const shots = originalShots.map((shot) => {
+    const fields = mapShotReferences(shot, (id) => subjectIds.get(id));
+    const current = speech?.get(shot.id);
+    const dialogues =
+      selection === 'adopted'
+        ? fields.dialogues
+        : publicDialogues(fields.dialogues).map((line, index) => {
+            const frozenAudioAssetId = current?.get(index)?.assetId;
+            return frozenAudioAssetId === undefined ? line : { ...line, frozenAudioAssetId };
+          });
+    return {
+      ...fields,
+      dialogues,
+      id: shotIds.get(shot.id)!,
+      setId: setIds.get(shot.setId)!,
+      sortOrder: shot.sortOrder,
+      finalImageCandidateId: candidateIds.get(shot.finalImageCandidateId ?? '') ?? null,
+      finalVideoCandidateId: candidateIds.get(shot.finalVideoCandidateId ?? '') ?? null,
+    };
+  });
   const episodesByShot = new Map(
     originalShots.map((shot) => [shotIds.get(shot.id)!, episodeIds.get(shot.episodeId)!]),
   );

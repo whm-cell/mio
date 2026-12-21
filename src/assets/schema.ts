@@ -1,3 +1,4 @@
+import { homeExamplesSchemaSQL } from '../home-examples/schema.ts';
 import { storageSchemaSQL, checkStorageSchema } from './storage-schema.ts';
 import type { Pool } from 'pg';
 import { accountClosureSchemaSQL } from '../account-deletion/domain-schema.ts';
@@ -65,7 +66,8 @@ ${accountClosureSchemaSQL([
 ${assetGcSchemaSQL}
 ${assetLibrarySchemaSQL}
 ${creationSessionSchemaSQL}
-${personalLibrarySchemaSQL}`;
+${personalLibrarySchemaSQL}
+${homeExamplesSchemaSQL}`;
 
 export async function checkAssetSchema(database: Pick<Pool, 'query'>): Promise<void> {
   await checkStorageSchema(database);

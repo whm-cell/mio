@@ -2,11 +2,18 @@ import type { PoolClient } from 'pg';
 import { createId } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { DramaError } from './contracts.ts';
-import type { CopyInput, CopySnapshot, EpisodeRow, OperationRow } from './contracts.ts';
+import type {
+  CopyInput,
+  CopySnapshot,
+  EpisodeRow,
+  OperationRow,
+  ProjectRow,
+  WorkspaceRow,
+} from './contracts.ts';
 import type { DramaDatabase } from './database.ts';
-import { checkRevision, episodeColumns } from './database.ts';
+import { checkRevision, episodeColumns, workspaceColumns } from './database.ts';
 import { insertProject } from './projects.ts';
-import { ScriptWorkspace } from './script-workspace.ts';
+import { structureColumns } from './script-workspace.ts';
 import type { StructureRow } from './script-contracts.ts';
 import { snapshotSubjects, restoreSubjects } from './subject-copy.ts';
 import type { SubjectCopySnapshot } from './subject-copy.ts';
@@ -31,12 +38,13 @@ interface ImportCopySnapshot {
 
 async function importCopy(
   client: PoolClient,
-  ownerId: string,
-  projectId: string,
+  project: ProjectRow,
   episodeIds: ReadonlyMap<string, string>,
   references: CopySnapshot['references'],
   subjectIds: ReadonlyMap<string, string>,
+  selection: 'adopted' | 'all',
 ) {
+  const projectId = project.id;
   const originalSources = (
     await client.query<CopiedScriptSource>(
       `${copiedScriptSourcesQuery} WHERE s.project_id=$1 ORDER BY s.import_order`,
@@ -53,7 +61,7 @@ async function importCopy(
     storyboard,
     episodesWithStoryboards,
     references: adopted,
-  } = await snapshotStoryboards(client, ownerId, projectId, episodeIds, sourceIds, subjectIds);
+  } = await snapshotStoryboards(client, project, episodeIds, sourceIds, subjectIds, selection);
   const copiedReferences = references.flatMap((reference) => {
     const parts = reference.positionId.split('/');
     const [scope, id, kind, position] = parts;
@@ -101,6 +109,172 @@ async function snapshotCompositions(
   }));
 }
 
+export type DramaCopySnapshot = CopySnapshot & {
+  readonly compositions: readonly CopiedComposition[];
+  readonly structure: StructureRow | null;
+  readonly subjects: SubjectCopySnapshot;
+  readonly imports: ImportCopySnapshot;
+};
+type StoredDramaCopy = CopySnapshot & Partial<DramaCopySnapshot>;
+
+/** A caller holds the source owner/project lock. No operations or media are written here. */
+export async function snapshotDramaCopy(
+  client: PoolClient,
+  project: ProjectRow,
+  selection: 'adopted' | 'all',
+) {
+  const { id: projectId, ownerId } = project;
+  const { workspace, structure } = (
+    await client.query<{ workspace: WorkspaceRow; structure: StructureRow | null }>(
+      `SELECT row_to_json(w) AS workspace,row_to_json(s) AS structure
+FROM (SELECT ${workspaceColumns} FROM mio_drama_script_workspaces WHERE project_id=$1) w
+LEFT JOIN (SELECT ${structureColumns} FROM mio_drama_structures WHERE project_id=$1) s ON true`,
+      [projectId],
+    )
+  ).rows[0]!;
+  const episodes = (
+    await client.query<EpisodeRow>(
+      `SELECT ${episodeColumns} FROM mio_drama_episodes WHERE project_id=$1 ORDER BY episode_number,id`,
+      [projectId],
+    )
+  ).rows;
+  const targetId = createId();
+  const episodeIds = new Map(episodes.map((episode) => [episode.id, createId()]));
+  // An independent copy takes its positions exclusively from the saved records below.
+  const references =
+    selection === 'adopted'
+      ? await businessAssetReferences(client, ownerId, { type: 'drama_project', id: projectId })
+      : project.coverAssetId === null
+        ? []
+        : [{ positionId: 'cover', assetId: project.coverAssetId }];
+  const { snapshot: subjects, ids: subjectIds } = await snapshotSubjects(
+    client,
+    projectId,
+    targetId,
+    episodeIds,
+    selection,
+  );
+  const { imports, copiedReferences } = await importCopy(
+    client,
+    project,
+    episodeIds,
+    references,
+    subjectIds,
+    selection,
+  );
+  for (const candidate of subjects.candidates) {
+    const positionId = `subject/${candidate.subjectId}`;
+    copiedReferences.push({ positionId, assetId: candidate.assetId });
+    for (const { assetId } of candidate.generation?.references ?? [])
+      copiedReferences.push({ positionId, assetId });
+  }
+  for (const reference of subjects.references)
+    copiedReferences.push({
+      positionId: `subject/${reference.subjectId}`,
+      assetId: reference.assetId,
+    });
+  const compositions = await snapshotCompositions(client, ownerId, projectId, episodeIds);
+  for (const draft of compositions)
+    for (const assetId of compositionAssetIds(draft.draft))
+      copiedReferences.push({
+        positionId: `episode/${draft.episodeId}/composition/${draft.id}`,
+        assetId,
+      });
+  const holds = new Map<string, Set<string>>();
+  for (const { positionId, assetId } of copiedReferences) {
+    const assetIds = holds.get(positionId) ?? new Set<string>();
+    assetIds.add(assetId);
+    holds.set(positionId, assetIds);
+  }
+  const snapshot: DramaCopySnapshot = {
+    structure,
+    subjects,
+    imports,
+    compositions,
+    project: { ...project, id: targetId },
+    workspace,
+    episodes: episodes.map((episode) => ({
+      ...episode,
+      id: episodeIds.get(episode.id)!,
+      projectId: targetId,
+    })),
+    references: [...holds].flatMap(([positionId, ids]) =>
+      Array.from(ids, (assetId) => ({ positionId, assetId })),
+    ),
+  };
+
+  const type = businessHolderType({ type: 'drama_project', id: targetId });
+  return {
+    snapshot,
+    holders: Array.from(holds, ([id, assets]) => ({ type, id, assetIds: [...assets] })),
+  };
+}
+
+export function dramaVoiceRefs({ project, subjects, imports }: DramaCopySnapshot) {
+  const voices = new Set<string>();
+  if (project.narratorVoiceRef) voices.add(project.narratorVoiceRef);
+  for (const subject of subjects.subjects) if (subject.voiceRef) voices.add(subject.voiceRef);
+  for (const shot of imports.storyboard.shots)
+    for (const line of shot.dialogues) if (line.voiceRef) voices.add(line.voiceRef);
+  return voices;
+}
+
+/** Older local operations omit later workspaces and media. New snapshots always carry them. */
+export async function restoreDramaCopy(
+  client: PoolClient,
+  ownerId: string,
+  projectId: string,
+  snapshot: StoredDramaCopy,
+) {
+  await insertProject(client, ownerId, snapshot.project, projectId);
+  await client.query(
+    `INSERT INTO mio_drama_script_workspaces(project_id,owner_id,stage,text)
+  VALUES($1,$2,$3,$4)`,
+    [
+      projectId,
+      ownerId,
+      snapshot.workspace.stage === 'dialogue' ? 'draft' : snapshot.workspace.stage,
+      snapshot.workspace.text,
+    ],
+  );
+  // Already-admitted B1 copies have no structure snapshot. New copies retain both versions,
+  // never the source conversation, task queue or revision history.
+  if (snapshot.structure !== undefined && snapshot.structure !== null)
+    await client.query(
+      `INSERT INTO mio_drama_structures(project_id,owner_id,revision,data,published_revision,published_data)
+    VALUES($1,$2,1,$3,CASE WHEN $4::jsonb IS NULL THEN NULL ELSE 1 END,$4::jsonb)`,
+      [
+        projectId,
+        ownerId,
+        snapshot.structure.data === null ? null : JSON.stringify(snapshot.structure.data),
+        snapshot.structure.publishedData === null
+          ? null
+          : JSON.stringify(snapshot.structure.publishedData),
+      ],
+    );
+  if (snapshot.episodes.length > 0)
+    await client.query(
+      `INSERT INTO mio_drama_episodes(id,owner_id,project_id,episode_number,title,summary,text,item_id,status)
+  SELECT e.id,$1,$2,e."episodeNumber",e.title,e.summary,e.text,e."itemId",
+    CASE WHEN e.status='editing' AND NOT(e.id=ANY($4::uuid[])) THEN 'storyboarded' ELSE e.status END
+  FROM jsonb_to_recordset($3::jsonb) AS e(id uuid,"episodeNumber" integer,title text,summary text,text text,"itemId" uuid,status text)`,
+      [
+        ownerId,
+        projectId,
+        JSON.stringify(snapshot.episodes),
+        snapshot.compositions?.map(({ episodeId }) => episodeId) ?? [],
+      ],
+    );
+  if (snapshot.subjects !== undefined)
+    await restoreSubjects(client, ownerId, projectId, snapshot.subjects);
+  if (snapshot.imports !== undefined) {
+    await copyScriptSources(client, ownerId, projectId, snapshot.imports.sources);
+    await copyStoryboards(client, ownerId, projectId, snapshot.imports.storyboard);
+  }
+  if (snapshot.compositions !== undefined)
+    await insertCompositions(client, ownerId, projectId, snapshot.compositions);
+}
+
 const operationColumns = `id,project_id AS "projectId",state,error_code AS "errorCode"`;
 
 /** Durable, local-only copy. No generation job, physical object copy or history registration. */
@@ -115,100 +289,17 @@ export class CopyStore {
       this.db.replay(client, ownerId, `copy:${projectId}`, input.requestId, input, async () => {
         const project = await this.db.project(client, ownerId, projectId, true);
         checkRevision(project.revision, input.baseRevision);
-        const workspace = await this.db.workspace(client, projectId);
-        const structure = await new ScriptWorkspace(this.db).structure(client, projectId);
-        const episodes = (
-          await client.query<EpisodeRow>(
-            `SELECT ${episodeColumns} FROM mio_drama_episodes WHERE project_id=$1 ORDER BY episode_number,id`,
-            [projectId],
-          )
-        ).rows;
-        const targetId = createId();
-        const episodeIds = new Map(episodes.map((episode) => [episode.id, createId()]));
-        const references = await businessAssetReferences(client, ownerId, {
-          type: 'drama_project',
-          id: projectId,
-        });
-        const { snapshot: subjects, ids: subjectIds } = await snapshotSubjects(
+        const { snapshot, holders } = await snapshotDramaCopy(
           client,
-          projectId,
-          targetId,
-          episodeIds,
+          { ...project, name: input.name ?? project.name },
+          'adopted',
         );
-        if (!(await this.db.portraitBindingsCurrent(client, ownerId, subjects.subjects)))
+        const targetId = snapshot.project.id;
+        if (!(await this.db.portraitBindingsCurrent(client, ownerId, snapshot.subjects.subjects)))
           throw new DramaError(HTTP_STATUS.CONFLICT, 'MATERIAL_NOT_ACTIVE');
-        const { imports, copiedReferences } = await importCopy(
-          client,
-          ownerId,
-          projectId,
-          episodeIds,
-          references,
-          subjectIds,
-        );
-        const voices = new Set([
-          project.narratorVoiceRef,
-          ...subjects.subjects.map((subject) => subject.voiceRef),
-        ]);
-        for (const shot of imports.storyboard.shots)
-          for (const line of shot.dialogues) if (line.voiceRef) voices.add(line.voiceRef);
-        for (const id of voices) if (id) await this.db.checkVoice(ownerId, id);
-        for (const candidate of subjects.candidates) {
-          const positionId = `subject/${candidate.subjectId}`;
-          copiedReferences.push({ positionId, assetId: candidate.assetId });
-          for (const { assetId } of candidate.generation?.references ?? [])
-            copiedReferences.push({ positionId, assetId });
-        }
-        for (const reference of subjects.references)
-          copiedReferences.push({
-            positionId: `subject/${reference.subjectId}`,
-            assetId: reference.assetId,
-          });
-        const compositions = await snapshotCompositions(client, ownerId, projectId, episodeIds);
-        for (const draft of compositions)
-          for (const assetId of compositionAssetIds(draft.draft))
-            copiedReferences.push({
-              positionId: `episode/${draft.episodeId}/composition/${draft.id}`,
-              assetId,
-            });
-        const holds = new Map<string, Set<string>>();
-        for (const { positionId, assetId } of copiedReferences) {
-          const assetIds = holds.get(positionId) ?? new Set<string>();
-          assetIds.add(assetId);
-          holds.set(positionId, assetIds);
-        }
-        const snapshot: CopySnapshot & {
-          readonly compositions: readonly CopiedComposition[];
-          readonly structure: StructureRow | null;
-          readonly subjects: SubjectCopySnapshot;
-          readonly imports: ImportCopySnapshot;
-        } = {
-          structure,
-          subjects,
-          imports,
-          compositions,
-          project: { ...project, id: targetId, name: input.name ?? project.name },
-          workspace,
-          episodes: episodes.map((episode) => ({
-            ...episode,
-            id: episodeIds.get(episode.id)!,
-            projectId: targetId,
-          })),
-          references: [...holds].flatMap(([positionId, ids]) =>
-            Array.from(ids, (assetId) => ({ positionId, assetId })),
-          ),
-        };
+        for (const id of dramaVoiceRefs(snapshot)) await this.db.checkVoice(ownerId, id);
         // Reserve the frozen media now: editing the source before the worker runs cannot orphan it.
-        await addAssetHolders(
-          client,
-          ownerId,
-          [...holds].map(([positionId, assetIds]) => ({
-            type: businessHolderType({ type: 'drama_project', id: targetId }),
-            id: positionId,
-            assetIds: [...assetIds],
-          })),
-          undefined,
-          { ownerLocked: true },
-        );
+        await addAssetHolders(client, ownerId, holders, undefined, { ownerLocked: true });
         return (
           await client.query<OperationRow>(
             `INSERT INTO mio_drama_operations(owner_id,source_project_id,project_id,snapshot)
@@ -245,12 +336,7 @@ export class CopyStore {
       const row = (
         await client.query<
           OperationRow & {
-            snapshot: CopySnapshot & {
-              readonly structure?: StructureRow | null;
-              readonly subjects?: SubjectCopySnapshot;
-              readonly imports?: ImportCopySnapshot;
-              readonly compositions?: readonly CopiedComposition[];
-            };
+            snapshot: StoredDramaCopy;
             sourceId: string;
           }
         >(
@@ -284,53 +370,7 @@ export class CopyStore {
         );
         return;
       }
-      await insertProject(client, ownerId, snapshot.project, row.projectId);
-      await client.query(
-        `INSERT INTO mio_drama_script_workspaces(project_id,owner_id,stage,text)
-        VALUES($1,$2,$3,$4)`,
-        [
-          row.projectId,
-          ownerId,
-          snapshot.workspace.stage === 'dialogue' ? 'draft' : snapshot.workspace.stage,
-          snapshot.workspace.text,
-        ],
-      );
-      // Already-admitted B1 copies have no structure snapshot. New copies retain both versions,
-      // never the source conversation, task queue or revision history.
-      if (snapshot.structure !== undefined && snapshot.structure !== null)
-        await client.query(
-          `INSERT INTO mio_drama_structures(project_id,owner_id,revision,data,published_revision,published_data)
-          VALUES($1,$2,1,$3,CASE WHEN $4::jsonb IS NULL THEN NULL ELSE 1 END,$4::jsonb)`,
-          [
-            row.projectId,
-            ownerId,
-            snapshot.structure.data === null ? null : JSON.stringify(snapshot.structure.data),
-            snapshot.structure.publishedData === null
-              ? null
-              : JSON.stringify(snapshot.structure.publishedData),
-          ],
-        );
-      if (snapshot.episodes.length > 0)
-        await client.query(
-          `INSERT INTO mio_drama_episodes(id,owner_id,project_id,episode_number,title,summary,text,item_id,status)
-        SELECT e.id,$1,$2,e."episodeNumber",e.title,e.summary,e.text,e."itemId",
-          CASE WHEN e.status='editing' AND NOT(e.id=ANY($4::uuid[])) THEN 'storyboarded' ELSE e.status END
-        FROM jsonb_to_recordset($3::jsonb) AS e(id uuid,"episodeNumber" integer,title text,summary text,text text,"itemId" uuid,status text)`,
-          [
-            ownerId,
-            row.projectId,
-            JSON.stringify(snapshot.episodes),
-            snapshot.compositions?.map(({ episodeId }) => episodeId) ?? [],
-          ],
-        );
-      if (snapshot.subjects !== undefined)
-        await restoreSubjects(client, ownerId, row.projectId, snapshot.subjects);
-      if (snapshot.imports !== undefined) {
-        await copyScriptSources(client, ownerId, row.projectId, snapshot.imports.sources);
-        await copyStoryboards(client, ownerId, row.projectId, snapshot.imports.storyboard);
-      }
-      if (snapshot.compositions !== undefined)
-        await insertCompositions(client, ownerId, row.projectId, snapshot.compositions);
+      await restoreDramaCopy(client, ownerId, row.projectId, snapshot);
       // The target reuses its reservations. Adopt only the exact frozen positions still held.
       if (snapshot.references.length)
         await client.query(

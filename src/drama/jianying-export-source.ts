@@ -154,6 +154,7 @@ export async function storyboardExportSource(
         client,
         project,
         shotMediaDialogues(shots, project, await projectMediaSubjects(client, project)),
+        'export',
       )
     : null;
   const ids = new Set<string>();

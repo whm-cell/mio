@@ -16,12 +16,13 @@ export interface SubjectCopySnapshot {
   readonly appearances: readonly { readonly subjectId: string; readonly episodeId: string }[];
 }
 
-/** Copy only adopted images, reference sets and appearances; no task or history identities are copied. */
+/** Keep all candidate images for independent copies. Never inherit producer or task identities. */
 export async function snapshotSubjects(
   client: PoolClient,
   projectId: string,
   targetId: string,
   episodeIds: ReadonlyMap<string, string>,
+  selection: 'adopted' | 'all',
 ) {
   const subjects = (
     await client.query<SubjectRow>(
@@ -33,7 +34,7 @@ export async function snapshotSubjects(
   const candidates = (
     await client.query<CandidateRow>(
       `SELECT ${candidateColumns} FROM mio_drama_subject_candidates
-    WHERE id IN (SELECT primary_candidate_id FROM mio_drama_subjects WHERE project_id=$1) ORDER BY id`,
+    WHERE ${selection === 'all' ? 'project_id=$1' : 'id IN (SELECT primary_candidate_id FROM mio_drama_subjects WHERE project_id=$1)'} ORDER BY id`,
       [projectId],
     )
   ).rows;

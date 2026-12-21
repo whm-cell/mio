@@ -24,6 +24,7 @@ it('removes rejected audio placeholders, including a new empty session, without 
   });
   expect(created.status).toBe(202);
   const { session, turn } = await created.json();
+  expect(session).toMatchObject({ title: f.videoInput.parameters.prompt, titleCustomized: false });
   const failed = await f.call('/turns', { ...rejected, sessionId: session.id });
   expect(failed.status).toBe(404);
   expect(await (await f.call('/sessions')).json()).toEqual({
@@ -36,6 +37,89 @@ it('removes rejected audio placeholders, including a new empty session, without 
     nextCursor: null,
   });
   expect(f.submitAudio).not.toHaveBeenCalled();
+});
+
+it('uses only the newest linked audio text in a batch and ignores late receipts after a newer turn or rename', async () => {
+  const f = await creationFixture();
+  const initial = await f.call('/turns', {
+    requestId: randomUUID(),
+    kind: 'image.generate',
+    input: f.imageInput,
+  });
+  expect(initial.status).toBe(202);
+  const { session, turn } = await initial.json();
+  await f.settled(turn.id, 'completed');
+  const path = '/sessions/' + session.id;
+  const jobs = vi.spyOn(f.audio, 'workbenchJobs');
+  const pending = async (text: string, before: object) => {
+    // The provider accepts the job, but the first reconciliation cannot see its receipt yet.
+    jobs.mockResolvedValueOnce([]);
+    const requestId = randomUUID();
+    const response = await f.call('/turns', {
+      requestId,
+      sessionId: session.id,
+      kind: 'audio.generate',
+      input: { ...f.audioInput, text },
+    });
+    expect(response.status).toBe(202);
+    expect(await response.json()).toMatchObject({
+      session: before,
+      turn: { taskId: null, state: 'unknown' },
+    });
+    return '/turns/by-request/' + requestId;
+  };
+  await pending('同批较早的配音', session);
+  await pending('海风  吹过\n海岸', session);
+  const page = await (await f.call(path + '/turns')).json();
+  expect(page.items).toMatchObject([
+    { sequence: 3, taskId: expect.any(String) },
+    { sequence: 2, taskId: expect.any(String) },
+    { sequence: 1, id: turn.id },
+  ]);
+  const [latest] = (await (await f.call('/sessions')).json()).items;
+  expect(latest).toMatchObject({ title: '海风 吹过 海岸', titleCustomized: false });
+  await vi.waitFor(
+    async () => {
+      for (const item of page.items.slice(0, 2))
+        expect(await f.audio.get(f.actor, item.taskId)).toMatchObject({ status: 'ready' });
+    },
+    { timeout: 6000 },
+  );
+
+  const delayed = await pending('迟到的配音', latest);
+  const requests = await f.transaction(async (gate) => {
+    const { rows } = await gate.query(
+      'SELECT pg_backend_pid() AS pid FROM mio_creation_sessions WHERE id=$1 FOR UPDATE',
+      [session.id],
+    );
+    const video = f.call('/turns', {
+      requestId: randomUUID(),
+      sessionId: session.id,
+      kind: 'video.generate',
+      input: f.videoInput,
+    });
+    const writer = await f.waitForBlocked(rows[0].pid);
+    // Start reconciliation before the newer video commits, but queue it behind the writer.
+    const receipt = f.call(delayed);
+    await f.waitForBlocked(writer);
+    return [video, receipt] as const;
+  });
+  const [video, receipt] = await Promise.all(requests);
+  expect(video.status).toBe(202);
+  const { session: newer } = await video.json();
+  expect(newer.title).toBe(f.videoInput.parameters.prompt);
+  expect(await receipt.json()).toMatchObject({
+    session: newer,
+    turn: { sequence: 4, taskId: expect.any(String) },
+  });
+
+  const locked = await pending('改名前的占位', newer);
+  const rename = await f.call(path, { title: '手动标题' }, 'PATCH');
+  expect(rename.status).toBe(200);
+  expect(await (await f.call(locked)).json()).toMatchObject({
+    session: { title: '手动标题', titleCustomized: true },
+    turn: { sequence: 6, taskId: expect.any(String) },
+  });
 });
 
 it('reconciles interrupted provider admission by request, then shows media only after outbox delivery', async () => {
@@ -79,7 +163,11 @@ it('reconciles interrupted provider admission by request, then shows media only 
   const found = await f.call(lookup);
   expect(found.status).toBe(200);
   const { session, turn } = await found.json();
-  expect(session).toMatchObject({ id: pending.session_id, title: f.audioInput.text });
+  expect(session).toMatchObject({
+    id: pending.session_id,
+    title: f.audioInput.text,
+    titleCustomized: false,
+  });
   expect(turn).toMatchObject({
     id: pending.id,
     sequence: 1,

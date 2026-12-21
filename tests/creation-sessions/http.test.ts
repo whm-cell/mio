@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { parseSubmission } from '../../src/creation-sessions/input.ts';
+import {
+  checkCreationSessionSchema,
+  creationSessionSchemaSQL,
+} from '../../src/creation-sessions/schema.ts';
 import { creationFixture } from './fixture.ts';
 
 async function rejected(response: Response, status: number, code?: string, message = code) {
@@ -15,6 +19,46 @@ async function rejected(response: Response, status: number, code?: string, messa
     },
   });
 }
+
+it('preserves pre-migration titles and keeps new sessions automatic across repeated migrations', async () => {
+  const f = await creationFixture();
+  const id = randomUUID();
+  await f.pool.query('ALTER TABLE mio_creation_sessions DROP COLUMN title_customized');
+  await f.pool.query(
+    `INSERT INTO mio_creation_sessions(id,owner_id,title,last_accepted_at) VALUES($1,$2,'旧标题',now())`,
+    [id, f.ownerId],
+  );
+  await f.pool.query(creationSessionSchemaSQL);
+  const append = (sessionId?: string) =>
+    f.call('/turns', {
+      sessionId,
+      requestId: randomUUID(),
+      kind: 'video.generate',
+      input: f.videoInput,
+    });
+  const existing = await append(id);
+  expect(existing.status).toBe(202);
+  expect(await existing.json()).toMatchObject({
+    session: { id, title: '旧标题', titleCustomized: true },
+  });
+  const created = await append();
+  expect(created.status).toBe(202);
+  const { session } = await created.json();
+  expect(session.titleCustomized).toBe(false);
+  await f.pool.query(creationSessionSchemaSQL);
+  await checkCreationSessionSchema(f.pool);
+  expect(await (await f.call('/sessions')).json()).toMatchObject({
+    items: [session, { id, title: '旧标题', titleCustomized: true }],
+  });
+  const alter = 'ALTER TABLE mio_creation_sessions ALTER COLUMN title_customized ';
+  await f.pool.query(alter + 'SET DEFAULT true');
+  await expect(checkCreationSessionSchema(f.pool)).rejects.toThrow('CREATION_SESSION_SCHEMA');
+  await f.pool.query(alter + 'SET DEFAULT false');
+  await f.pool.query(alter + 'DROP NOT NULL');
+  await expect(checkCreationSessionSchema(f.pool)).rejects.toThrow('CREATION_SESSION_SCHEMA');
+  await f.pool.query(alter + 'TYPE text USING title_customized::text');
+  await expect(checkCreationSessionSchema(f.pool)).rejects.toThrow('incompatible columns');
+});
 
 it('authenticates the owner, requires JSON and exact Origin, and rejects unknown fields before admission', async () => {
   const f = await creationFixture();
@@ -155,6 +199,7 @@ it('paginates turns backwards, scopes lookups and watched turns, and renames wit
   const path = '/sessions/' + session.id;
   expect(session).toMatchObject({
     title: f.videoInput.parameters.prompt,
+    titleCustomized: false,
     createdAt: expect.any(String),
     lastAcceptedAt: expect.any(String),
   });
@@ -184,7 +229,7 @@ it('paginates turns backwards, scopes lookups and watched turns, and renames wit
   );
   const renamed = await f.call(path, { title: '已改名' }, 'PATCH');
   expect(renamed.status).toBe(200);
-  expect(await renamed.json()).toEqual({ ...session, title: '已改名' });
+  expect(await renamed.json()).toEqual({ ...session, title: '已改名', titleCustomized: true });
   const first = await (await f.call(path + '/turns')).json();
   expect(first.items.map((t: { sequence: number }) => t.sequence)).toEqual([
     12, 11, 10, 9, 8, 7, 6, 5, 4, 3,
@@ -230,6 +275,37 @@ it('paginates turns backwards, scopes lookups and watched turns, and renames wit
     nextCursor: null,
   });
   await rejected(await f.call(path, {}, 'DELETE'), 409, 'SESSION_HAS_ACTIVE_TASKS');
+});
+
+it('locks even a same-title rename and accepts another rename up to 80 Unicode code points', async () => {
+  const f = await creationFixture();
+  const image = await f.call('/turns', {
+    kind: 'image.generate',
+    requestId: randomUUID(),
+    input: f.imageInput,
+  });
+  expect(image.status).toBe(202);
+  const { session, turn } = await image.json();
+  await f.settled(turn.id, 'completed');
+  const patch = (title: string) => f.call('/sessions/' + session.id, { title }, 'PATCH');
+  const renamed = await patch(session.title);
+  expect(await renamed.json()).toEqual({ ...session, titleCustomized: true });
+  const video = await f.call('/turns', {
+    kind: 'video.generate',
+    requestId: randomUUID(),
+    sessionId: session.id,
+    input: f.videoInput,
+  });
+  expect(video.status).toBe(202);
+  const { session: appended } = await video.json();
+  expect(appended).toMatchObject({ id: session.id, title: session.title, titleCustomized: true });
+  const title = '🌊'.repeat(80);
+  expect(await (await patch('  ' + title + ' ')).json()).toEqual({ ...appended, title });
+  await rejected(await patch(' \t '), 400, 'BODY_INVALID');
+  await rejected(await patch(title + '浪'), 400, 'BODY_INVALID');
+  expect(await (await f.call('/sessions')).json()).toMatchObject({
+    items: [{ ...appended, title }],
+  });
 });
 
 it('serializes a competing append and deletion, leaving no active job in a deleted session', async () => {

@@ -30,6 +30,7 @@ type Session = {
   businessDate: string | null;
   id: string;
   title: string;
+  titleCustomized: boolean;
   lastAcceptedAt: string;
   createdAt: string;
 };
@@ -47,7 +48,8 @@ export interface TurnRow {
   createdAt: Date;
 }
 
-const sessionFields = `id,title,session_type AS "sessionType",to_char(business_date,'YYYY-MM-DD') AS "businessDate",to_char(last_accepted_at AT TIME ZONE 'UTC',
+const sessionFields = `id,title,title_customized AS "titleCustomized",session_type AS "sessionType",
+  to_char(business_date,'YYYY-MM-DD') AS "businessDate",to_char(last_accepted_at AT TIME ZONE 'UTC',
   'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "lastAcceptedAt",
   to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAt"`;
 const turnFields = `t.id,t.session_id AS "sessionId",t.sequence,t.request_id AS "requestId",
@@ -109,6 +111,7 @@ async function beginTurn(
     day = rows[0]!;
     if (rows[0]!.id) sessionId = rows[0]!.id;
   }
+  const title = text.trim() ? defaultTitle(media, text) : null;
   if (sessionId === undefined) {
     const { rows } = await client.query<{ total: number }>(
       'SELECT count(*)::int AS total FROM mio_creation_sessions WHERE owner_id=$1 AND deleted_at IS NULL',
@@ -122,7 +125,7 @@ async function beginTurn(
       [
         sessionId,
         owner,
-        day ? day.title : defaultTitle(media, text),
+        day?.title ?? title ?? defaultTitle(media, text),
         day ? 'daily_edit' : 'normal',
         day ? day.date : null,
       ],
@@ -133,7 +136,7 @@ async function beginTurn(
      FROM mio_creation_turns WHERE session_id=$1`,
     [sessionId],
   );
-  return { sessionId, sequence: rows[0]!.sequence, turnId: createId() } as const;
+  return { sessionId, sequence: rows[0]!.sequence, turnId: createId(), title } as const;
 }
 
 async function existing(db: Pool | PoolClient, owner: string, submission: Submission) {
@@ -148,7 +151,7 @@ async function existing(db: Pool | PoolClient, owner: string, submission: Submis
   return row;
 }
 
-type Position = { sessionId: string; turnId: string; sequence: number };
+type Position = { sessionId: string; turnId: string; sequence: number; title: string | null };
 type Admission = {
   taskId: string | null;
   expectedCount: number;
@@ -171,7 +174,10 @@ async function insertTurn(
         (id,session_id,owner_id,sequence,request_id,input_hash,media_type,task_id,expected_count,input_snapshot,task_kind,created_at)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,clock_timestamp())
       RETURNING created_at,task_id
-    ) UPDATE mio_creation_sessions SET last_accepted_at=added.created_at FROM added
+    ) UPDATE mio_creation_sessions SET last_accepted_at=added.created_at,
+        title=CASE WHEN session_type='normal' AND NOT title_customized AND $12::text IS NOT NULL
+          THEN $12 ELSE title END
+      FROM added
       WHERE id=$2 AND owner_id=$3 AND ($11='local' OR added.task_id IS NOT NULL)`,
     [
       turnId,
@@ -185,6 +191,7 @@ async function insertTurn(
       job.expectedCount,
       job.references.length ? { ...job.input, references: job.references } : job.input,
       taskKind,
+      position.title,
     ],
   );
   const assetIds = job.references.flatMap((ref) => ('assetId' in ref ? [ref.assetId] : []));
@@ -417,7 +424,7 @@ export function creationStore(pool: Pool, hasMedia: boolean) {
     },
     async rename(owner: string, id: string, title: string) {
       const { rows } = await pool.query<Session>(
-        `UPDATE mio_creation_sessions SET title=$3
+        `UPDATE mio_creation_sessions SET title=$3,title_customized=true
         WHERE owner_id=$1 AND id=$2 AND deleted_at IS NULL RETURNING ${sessionFields}`,
         [owner, id, title],
       );
@@ -528,12 +535,14 @@ export function creationStore(pool: Pool, hasMedia: boolean) {
         transaction(
           pool,
           async (client) => {
+            const parameters =
+              request.kind === 'media.edit' ? request.input.parameters : request.input;
             const position = await beginTurn(
               client,
               owner,
               request,
               'image',
-              request.kind === 'media.edit' ? '' : request.input.prompt,
+              'prompt' in parameters ? parameters.prompt : '',
             );
             if (position.replay) return { id: position.replay.task_id!, created: false };
             const job = await write(client);
@@ -707,17 +716,48 @@ export function creationStore(pool: Pool, hasMedia: boolean) {
       owner: string,
       jobs: readonly { requestId: string; turnId: string; jobId: string; input: object }[],
     ) {
-      await pool.query(
-        `WITH linked AS (
-        UPDATE mio_creation_turns t SET task_id=j."jobId",input_snapshot=j.input
-          FROM jsonb_to_recordset($2::jsonb) j("requestId" uuid,"turnId" uuid,"jobId" uuid,input jsonb)
-          WHERE t.owner_id=$1 AND t.request_id=j."requestId" AND t.id=j."turnId" AND t.task_id IS NULL AND t.task_kind='audio'
-          RETURNING t.session_id,t.created_at
-        ) UPDATE mio_creation_sessions s SET last_accepted_at=greatest(s.last_accepted_at,l.accepted)
-          FROM (SELECT session_id,max(created_at) AS accepted FROM linked GROUP BY session_id) l
+      await transaction(pool, async (client) => {
+        // Lock sessions in a stable order before linking. The following statement then sees
+        // any newer admissions committed while this batch waited for those locks.
+        const { rows } = await client.query<{
+          session_id: string;
+          sequence: number;
+          text: string | null;
+          accepted: string;
+        }>(
+          `WITH pending AS (
+            SELECT t.id,j."jobId",j.input ${visibleTurns}
+            JOIN jsonb_to_recordset($2::jsonb) j("requestId" uuid,"turnId" uuid,"jobId" uuid,input jsonb)
+              ON t.request_id=j."requestId" AND t.id=j."turnId"
+            WHERE t.owner_id=$1 AND t.task_id IS NULL AND t.task_kind='audio'
+            ORDER BY s.id FOR UPDATE OF s
+          ), linked AS (
+            UPDATE mio_creation_turns t SET task_id=p."jobId",input_snapshot=p.input
+            FROM pending p WHERE t.id=p.id AND t.task_id IS NULL
+            RETURNING t.session_id,t.sequence,t.created_at,t.input_snapshot->>'text' AS text
+          )
+          SELECT DISTINCT ON (session_id) session_id,sequence,text,
+            (max(created_at) OVER (PARTITION BY session_id))::text AS accepted
+          FROM linked ORDER BY session_id,sequence DESC`,
+          [owner, JSON.stringify(jobs)],
+        );
+        if (!rows.length) return;
+        const updates = rows.map(({ text, ...row }) => ({
+          ...row,
+          title: text?.trim() ? defaultTitle('audio', text) : null,
+        }));
+        await client.query(
+          `UPDATE mio_creation_sessions s SET last_accepted_at=greatest(s.last_accepted_at,l.accepted),
+            title=CASE WHEN s.session_type='normal' AND NOT s.title_customized AND l.title IS NOT NULL
+              AND NOT EXISTS (
+                SELECT 1 FROM mio_creation_turns newer WHERE newer.session_id=s.id AND newer.sequence>l.sequence
+                  AND (newer.task_id IS NOT NULL OR newer.task_kind='local')
+              ) THEN l.title ELSE s.title END
+          FROM jsonb_to_recordset($2::jsonb) l(session_id uuid,sequence integer,accepted timestamptz,title text)
           WHERE s.id=l.session_id AND s.owner_id=$1`,
-        [owner, JSON.stringify(jobs)],
-      );
+          [owner, JSON.stringify(updates)],
+        );
+      });
     },
   };
 }

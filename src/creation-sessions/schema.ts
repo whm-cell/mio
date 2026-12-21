@@ -10,6 +10,11 @@ CREATE TABLE IF NOT EXISTS mio_creation_sessions (
   last_accepted_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
   deleted_at timestamptz
 );
+-- Older sessions have no rename history. Preserve all their titles.
+ALTER TABLE mio_creation_sessions
+  ADD COLUMN IF NOT EXISTS title_customized boolean NOT NULL DEFAULT true;
+ALTER TABLE mio_creation_sessions
+  ALTER COLUMN title_customized SET DEFAULT false;
 ALTER TABLE mio_creation_sessions
   ADD COLUMN IF NOT EXISTS session_type text NOT NULL DEFAULT 'normal'
     CHECK (session_type IN ('normal','daily_edit')),
@@ -41,8 +46,8 @@ ${accountClosureSchemaSQL(tables.map((table) => [table, 'owner_id']))}`;
 export async function checkCreationSessionSchema(pool: Pick<Pool, 'query'>): Promise<void> {
   for (const [sql, types] of [
     [
-      'SELECT id,owner_id,title,last_accepted_at,created_at,deleted_at,session_type,business_date FROM mio_creation_sessions LIMIT 0',
-      [2950, 25, 25, 1184, 1184, 1184, 25, 1082],
+      'SELECT id,owner_id,title,title_customized,last_accepted_at,created_at,deleted_at,session_type,business_date FROM mio_creation_sessions LIMIT 0',
+      [2950, 25, 25, 16, 1184, 1184, 1184, 25, 1082],
     ],
     [
       `SELECT id,session_id,owner_id,sequence,request_id,input_hash,media_type,task_id,expected_count,
@@ -82,11 +87,12 @@ export async function checkCreationSessionSchema(pool: Pick<Pool, 'query'>): Pro
     LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
     WHERE a.attnotnull AND NOT a.attisdropped AND (
       (a.attrelid='mio_creation_sessions'::regclass AND a.attname='session_type' AND pg_get_expr(d.adbin,d.adrelid)=$1)
+      OR (a.attrelid='mio_creation_sessions'::regclass AND a.attname='title_customized' AND pg_get_expr(d.adbin,d.adrelid)='false')
       OR (a.attrelid='mio_creation_turns'::regclass AND a.attname='task_kind'))`,
     ["'normal'::text"],
   );
-  if (columns.rowCount !== 2)
-    throw new Error('CREATION_SESSION_SCHEMA: missing session or task type');
+  if (columns.rowCount !== 3)
+    throw new Error('CREATION_SESSION_SCHEMA: invalid session or task columns');
   const indexes = await pool.query<{ definition: string }>(
     `SELECT pg_get_indexdef(indexrelid) AS definition FROM pg_index
       WHERE indrelid=ANY($1::regclass[]) AND indisvalid AND indisready`,

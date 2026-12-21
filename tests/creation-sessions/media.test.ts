@@ -188,7 +188,7 @@ it('replays concurrent requests once and projects partial output indices, watch,
   expect(f.transport).toHaveBeenCalledTimes(1);
 });
 
-it('appends video and audio to a multi-angle image session with a stable title and ordered references', async () => {
+it('follows accepted image, video and audio prompts while retaining ordered references on replay', async () => {
   const f = await creationFixture();
   const assetId = await f.reference();
   const prompt = '从正面移到左侧，保持主体和环境一致，视角平移到人物侧后方，远景。';
@@ -204,6 +204,7 @@ it('appends video and audio to a multi-angle image session with a stable title a
   expect(response.status).toBe(202);
   const { session, turn } = await response.json();
   expect(session.title).toBe(Array.from(prompt).slice(0, 30).join(''));
+  expect(session.titleCustomized).toBe(false);
   expect(turn.input).toMatchObject({ ...input, references: [{ assetId, mediaType: 'image' }] });
   await f.settled(turn.id, 'completed');
   const append = (kind: string, input: object) =>
@@ -212,8 +213,20 @@ it('appends video and audio to a multi-angle image session with a stable title a
   expect(video.status).toBe(202);
   const audio = await append('audio.generate', f.audioInput);
   expect(audio.status).toBe(202);
-  const videoTurn = (await video.json()).turn;
-  const audioTurn = (await audio.json()).turn;
+  const { turn: videoTurn, session: videoSession } = await video.json();
+  const { turn: audioTurn, session: audioSession } = await audio.json();
+  expect(videoSession).toMatchObject({
+    title: f.videoInput.parameters.prompt,
+    titleCustomized: false,
+  });
+  expect(audioSession).toMatchObject({ title: f.audioInput.text, titleCustomized: false });
+  const replay = await f.call('/turns', {
+    requestId: turn.requestId,
+    kind: 'image.generate',
+    input,
+  });
+  expect(replay.status).toBe(202);
+  expect(await replay.json()).toMatchObject({ session: audioSession, turn: { id: turn.id } });
   const output = await f.asset(f.ownerId, 'video/mp4');
   await f.pool.query("UPDATE mio_video_jobs SET state='completed' WHERE id=$1", [videoTurn.taskId]);
   await f.history({
@@ -242,13 +255,75 @@ it('appends video and audio to a multi-angle image session with a stable title a
   ]);
   expect(await (await f.call('/sessions')).json()).toMatchObject({
     total: 1,
-    items: [{ id: session.id, title: session.title }],
+    items: [audioSession],
+  });
+  const image = await append('image.generate', f.imageInput);
+  expect(image.status).toBe(202);
+  expect(await image.json()).toMatchObject({
+    session: { id: session.id, title: f.imageInput.parameters.prompt, titleCustomized: false },
+    turn: { sequence: 4 },
   });
   const saved = await f.pool.query(
     'SELECT input_snapshot FROM mio_creation_turns WHERE session_id=$1',
     [session.id],
   );
   expect(JSON.stringify(saved.rows)).not.toMatch(/providerPrompt|https?:|creationTurnId/);
+});
+
+it('follows explicit edit prompts, ignores generated instructions and leaves daily titles intact', async () => {
+  const f = await creationFixture();
+  const create = await f.call('/turns', {
+    requestId: randomUUID(),
+    kind: 'image.generate',
+    input: f.imageInput,
+  });
+  expect(create.status).toBe(202);
+  const { session, turn } = await create.json();
+  const { assetId, historyId } = (await f.settled(turn.id, 'completed')).cards[0];
+  await bindImageSceneFixture(f.providerPool, f.provider, 'image.outpaint', [
+    { ...findFixtureRoute('gpt-image-2', 'image.generate'), rawModelId: 'image-outpaint-fixture' },
+  ]);
+  const source = { type: 'creation_turn', turnId: turn.id, cardIndex: 0, assetId };
+  const geometry = { left: 1, right: 0, top: 0, bottom: 0 };
+  const edit = async (prompt: string, daily = false) => {
+    const response = await f.call('/turns', {
+      requestId: randomUUID(),
+      sessionId: daily ? undefined : session.id,
+      kind: 'media.edit',
+      input: {
+        operation: 'image.outpaint',
+        source: daily ? { type: 'generation_history', historyId, assetId } : source,
+        parameters: { geometry, prompt },
+      },
+    });
+    expect(response.status).toBe(202);
+    const receipt = await response.json();
+    await f.settled(receipt.turn.id, 'completed');
+    return receipt.session;
+  };
+  const title = '海风 ' + '🌊'.repeat(27);
+  expect(await edit('  海风 \t\n' + '🌊'.repeat(30) + '远景')).toMatchObject({
+    id: session.id,
+    title,
+    titleCustomized: false,
+  });
+  expect(await edit(' \t ')).toMatchObject({ id: session.id, title, titleCustomized: false });
+  const daily = await edit('不改变每日标题', true);
+  expect(daily).toMatchObject({
+    sessionType: 'daily_edit',
+    title: expect.stringMatching(/^二次编辑 · /),
+    titleCustomized: false,
+  });
+  const audio = await f.call('/turns', {
+    requestId: randomUUID(),
+    sessionId: daily.id,
+    kind: 'audio.generate',
+    input: f.audioInput,
+  });
+  expect(audio.status).toBe(202);
+  expect(await audio.json()).toMatchObject({
+    session: { id: daily.id, title: daily.title, titleCustomized: false },
+  });
 });
 
 it('holds each input on admission, batches signed thumbnails, and releases only the deleted session', async () => {
@@ -399,7 +474,8 @@ it('keeps scene intent in camelCase and never resubmits an unknown upstream outc
   };
   const accepted = await f.call('/turns', outpaint);
   expect(accepted.status).toBe(202);
-  const { turn: expanded } = await accepted.json();
+  const { turn: expanded, session: updated } = await accepted.json();
+  expect(updated).toMatchObject({ id: session.id, title: '延伸背景', titleCustomized: false });
   expect(expanded.input).toMatchObject(outpaint.input);
   const unknown = await f.settled(expanded.id, 'unknown');
   expect(unknown.cards[0]).not.toHaveProperty('errorMessage');

@@ -5,7 +5,7 @@ import type { MediaPool, Slot } from './contracts.ts';
 import type { ExampleRuntime } from './jobs.ts';
 import { clearExample, enqueuePublish, type PublishInput } from './slots.ts';
 
-interface CandidateQuery {
+export interface CandidateQuery {
   kind: Slot;
   q: string;
   limit: number;
@@ -80,7 +80,7 @@ export async function readCards(runtime: ExampleRuntime) {
   return { canvas: view('canvas'), drama: view('drama') };
 }
 
-interface PublishJob {
+export interface PublishJob {
   jobId: string;
   slot: Slot;
   status: 'pending' | 'running' | 'succeeded' | 'failed';

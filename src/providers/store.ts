@@ -126,6 +126,22 @@ export class ProviderStore {
     );
   }
 
+  /** Identity only. Freezing or claiming an example never registers or refreshes a voice. */
+  async exampleVoices(ownerId: string, by: 'voiceRef' | 'officialVoiceId', ids: readonly string[]) {
+    const predicate =
+      by === 'voiceRef'
+        ? 'v.id=ANY($2::uuid[])'
+        : `v.official_voice_id=ANY($2::uuid[]) AND p.enabled AND v.present AND v.deleted_at IS NULL
+        AND v.clone_status='ready' AND EXISTS(SELECT 1 FROM mio_official_voices o WHERE o.id=v.official_voice_id AND o.published)`;
+    const { rows } = await this.pool.query<{ voiceRef: string; officialVoiceId: string }>(
+      `SELECT v.id AS "voiceRef",v.official_voice_id AS "officialVoiceId"
+       FROM mio_provider_voices v JOIN mio_provider_configs p ON p.id=v.provider_id
+       WHERE p.owner_id=$1 AND v.official_voice_id IS NOT NULL AND ${predicate}`,
+      [ownerId, ids],
+    );
+    return rows;
+  }
+
   /** An API replica without the admin HTTP surface can share the same provider database. */
   async materialAuthSettingsReader(environmentOrigin: string | null) {
     const { rows } = await this.pool.query<{ installed: boolean }>(

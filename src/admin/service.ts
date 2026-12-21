@@ -99,7 +99,7 @@ import type {
   MonitoringWindow,
 } from './contracts.ts';
 import { decryptProbeKey, encryptProbeKey, maskProbeKeyHint } from './credentials.ts';
-import type { AdminStore, CustomProviderPolicyPort } from './store.ts';
+import type { AdminStore, CustomProviderPolicyPort, HomeExampleAudit } from './store.ts';
 import type { UserAudit } from '../auth/account.ts';
 
 const USERNAME_PATTERN = /^[A-Za-z0-9_.-]{3,64}$/;
@@ -687,6 +687,11 @@ export function createAdminService(
     recordUserOperation(principal: AdminPrincipal, userId: string, entry: UserAudit) {
       assertOpen();
       return store.recordUserOperation(principal.admin, userId, entry);
+    },
+
+    recordHomeExampleRequest(principal: AdminPrincipal, entry: HomeExampleAudit) {
+      assertOpen();
+      return store.recordHomeExampleRequest(principal.admin, entry);
     },
 
     recordAnnouncementOperation(

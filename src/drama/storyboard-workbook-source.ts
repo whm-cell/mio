@@ -173,7 +173,7 @@ export async function readStoryboardWorkbookRows(
     return {
       sourceRow: row.sourceRow,
       sourceFields: row.sourceFields,
-      shot: { ...freezeTaskShot(shot), dialogues, subjectIds: [...subjectIds] },
+      shot: freezeTaskShot({ ...shot, dialogues, subjectIds: [...subjectIds] }),
     };
   });
   return { rows, file, assetId: source.assetId };

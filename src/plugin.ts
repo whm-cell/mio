@@ -1,3 +1,6 @@
+import { createHomeExamples, type HomeExamples } from './home-examples/service.ts';
+import { checkHomeExamplesSchema } from './home-examples/schema.ts';
+import { createHomeExamplesHandler } from './home-examples/http.ts';
 import { createDramaStore } from './drama/store.ts';
 import { createDramaService } from './drama/service.ts';
 import { createDramaHandler } from './drama/http.ts';
@@ -851,6 +854,30 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         throw error;
       }
     }
+    let examplesAdmin: HomeExamples['management'] | undefined;
+    if (assetResources) {
+      const { pool } = assetResources.store;
+      await checkHomeExamplesSchema(pool);
+      const examples = createHomeExamples({
+        pool,
+        objects: assetResources.objects,
+        voices:
+          onelinkProviders?.exampleVoices ??
+          (async () => {
+            throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VOICE_UNAVAILABLE');
+          }),
+        media,
+      });
+      examplesAdmin = examples.management;
+      ctx.effect(() => () => examples.close());
+      ctx.effect(() =>
+        ctx.webServer.register({
+          kind: 'prefix',
+          path: '/api/v1/home-examples',
+          handler: createHomeExamplesHandler(examples, auth.identity, authConfig.origins),
+        }),
+      );
+    }
     if (adminConfig && onelinkProviders && providerConfig) {
       const store = await createAdminStore(adminConfig, oneLinkSsoConfig?.environment);
       let ownedAdmin: AdminService | undefined;
@@ -931,6 +958,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               computeHandler,
               notifications,
               auth,
+              examplesAdmin,
             ),
           }),
         );

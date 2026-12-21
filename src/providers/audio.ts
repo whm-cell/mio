@@ -84,6 +84,10 @@ export function createProviderAudioService(
   }
   return {
     voices: createVoiceService(store.voices, store.audio.deleteVoice),
+    exampleVoices(ownerId: string, by: 'voiceRef' | 'officialVoiceId', ids: readonly string[]) {
+      assertOpen();
+      return store.exampleVoices(ownerId, by, ids);
+    },
     audioStore: store.audio,
     async listVoiceModels(actor: Pick<ProviderPrincipal, 'userId'>) {
       const state = await currentState(actor.userId);

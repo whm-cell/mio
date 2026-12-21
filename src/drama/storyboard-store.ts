@@ -4,6 +4,7 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { MediaType } from '../asset-library/contracts.ts';
 import { DramaError } from './contracts.ts';
 import type { EpisodeRow } from './contracts.ts';
+import { publicDialogues, retainDialogueAudio } from './storyboard-contracts.ts';
 import type { DramaDatabase } from './database.ts';
 import type {
   ShotAudioClipRow,
@@ -212,6 +213,7 @@ export class StoryboardStore {
     const audio = Map.groupBy(clips, (clip) => clip.shotId);
     return finals.map((shot) => ({
       ...shot,
+      dialogues: publicDialogues(shot.dialogues),
       audioClips: audio.get(shot.id) ?? [],
     }));
   }
@@ -288,7 +290,15 @@ export class StoryboardStore {
       const shot = byId.get(shotId);
       if (shot === undefined || shot.episodeId !== episode.id)
         throw new DramaError(HTTP_STATUS.NOT_FOUND, 'SHOT_NOT_FOUND');
-      return { ...shot, ...changes, sourceRow: shot.sourceRow ?? sourceRow ?? null };
+      return {
+        ...shot,
+        ...changes,
+        dialogues:
+          changes.dialogues === undefined
+            ? shot.dialogues
+            : retainDialogueAudio(shot.dialogues, changes.dialogues),
+        sourceRow: shot.sourceRow ?? sourceRow ?? null,
+      };
     });
     await writeShotFields(client, ownerId, episode.projectId, edits);
     return touchStoryboardSet(client, current.id);

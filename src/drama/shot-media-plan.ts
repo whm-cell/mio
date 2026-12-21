@@ -102,9 +102,10 @@ export async function projectMediaSubjects(client: PoolClient, project: ProjectR
   ).rows;
 }
 
-export function resolveMediaSpeaker(subjects: readonly MediaSubject[]) {
-  const spokenBy = new Map<string, MediaSubject>();
-  const characters = new Map<string, MediaSubject>();
+type Speaker = Pick<MediaSubject, 'id' | 'kind' | 'name' | 'voiceRef'>;
+export function resolveMediaSpeaker(subjects: readonly Speaker[]) {
+  const spokenBy = new Map<string, Speaker>();
+  const characters = new Map<string, Speaker>();
   for (const subject of subjects) {
     if (subject.kind !== 'character') continue;
     characters.set(subject.id, subject);
@@ -118,6 +119,7 @@ export function resolveMediaSpeaker(subjects: readonly MediaSubject[]) {
 export type MediaDialogue = Pick<ShotDialogue, 'speaker' | 'text' | 'emotion' | 'speed'> & {
   readonly index: number;
   readonly voiceRef: string | null;
+  readonly frozenAudioAssetId?: string;
 };
 
 export interface SpeechReference extends Pick<ShotAudioClipRow, 'assetId' | 'durationMs'> {
@@ -139,30 +141,49 @@ export function shotMediaDialogues(
       shot.dialogues.map((dialogue, index) => {
         const narration = dialogue.speaker === '旁白';
         const subject = narration ? undefined : speakerFor(dialogue);
+        const voiceRef =
+          dialogue.voiceRef !== undefined
+            ? dialogue.voiceRef
+            : narration
+              ? project.narratorVoiceRef
+              : (subject?.voiceRef ?? null);
+        const { frozenAudioAssetId, ...fields } = dialogue;
         return {
-          ...dialogue,
+          ...fields,
           index,
           speaker: subject?.name ?? dialogue.speaker,
-          text: dialogue.text,
-          voiceRef:
-            dialogue.voiceRef ??
-            (narration ? project.narratorVoiceRef : (subject?.voiceRef ?? null)),
+          voiceRef,
+          ...(frozenAudioAssetId !== undefined && (voiceRef !== null || dialogue.voiceRef === null)
+            ? { frozenAudioAssetId }
+            : {}),
         };
       }),
     ]),
   );
 }
 
-/** Only the latest clip for the same line text and bound voice represents the current dialogue. */
+/** Export can keep a detached copy's existing audio, never feed it into new generation.
+ * Ordinary voice clearing omits the override. Only a copied, explicitly detached line has null. */
 export async function latestShotSpeechClips(
   client: PoolClient,
   project: ProjectRow,
   dialogueByShot: ReadonlyMap<string, readonly MediaDialogue[]>,
+  use: 'video' | 'export' = 'video',
 ) {
   const desired = Array.from(dialogueByShot).flatMap(([shotId, dialogues]) =>
     dialogues
-      .filter(({ voiceRef }) => voiceRef !== null)
-      .map(({ index, text, voiceRef, speed }) => ({ shotId, index, text, voiceRef, speed })),
+      .filter(
+        ({ voiceRef, frozenAudioAssetId }) =>
+          voiceRef !== null || (use === 'export' && frozenAudioAssetId !== undefined),
+      )
+      .map(({ index, text, voiceRef, speed, frozenAudioAssetId }) => ({
+        shotId,
+        index,
+        text,
+        voiceRef,
+        speed,
+        frozenAudioAssetId,
+      })),
   );
   if (desired.length === 0) return new Map<string, Map<number, SpeechReference>>();
   const clips = await client.query<SpeechReference>(
@@ -171,9 +192,11 @@ export async function latestShotSpeechClips(
       a.content_type AS "contentType",COALESCE(a.state='ready' AND a.raw_key IS NOT NULL
         AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects g WHERE g.object_key=a.raw_key
           AND g.state IN ('pending','deleting','deleted')),false) AS ready
-     FROM jsonb_to_recordset($3::jsonb) AS d("shotId" uuid,index integer,text text,"voiceRef" uuid,speed double precision)
+     FROM jsonb_to_recordset($3::jsonb) AS d("shotId" uuid,index integer,text text,"voiceRef" uuid,speed double precision,"frozenAudioAssetId" uuid)
      JOIN mio_drama_shot_audio_clips clip ON clip.shot_id=d."shotId" AND clip.dialogue_index=d.index
-       AND clip.transcript=d.text AND clip.voice_ref=d."voiceRef"
+       AND clip.transcript=d.text
+       AND (clip.voice_ref=d."voiceRef" OR (d."voiceRef" IS NULL AND clip.asset_id=d."frozenAudioAssetId"))
+       AND (d."frozenAudioAssetId" IS NULL OR clip.task_id IS NOT NULL OR clip.asset_id=d."frozenAudioAssetId")
        AND clip.dialogue_speed IS NOT DISTINCT FROM d.speed
        AND (d.speed IS NULL OR clip.speed=d.speed)
      LEFT JOIN mio_assets a ON a.id=clip.asset_id AND a.owner_id=clip.owner_id

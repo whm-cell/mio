@@ -3,7 +3,11 @@ import { createRefTable } from '../prompts/refs.ts';
 import type { RefTable } from '../prompts/refs.ts';
 import { modelText } from './structure-spec-fields.ts';
 import { STORYBOARD_SHOT_FIELDS } from './imports/shot-fields.ts';
-import { SHOT_SPEECH_MAX_SPEED, SHOT_SPEECH_MIN_SPEED } from './storyboard-contracts.ts';
+import {
+  publicDialogues,
+  SHOT_SPEECH_MAX_SPEED,
+  SHOT_SPEECH_MIN_SPEED,
+} from './storyboard-contracts.ts';
 import type { ShotDialogue } from './storyboard-contracts.ts';
 import type {
   StoryboardTaskContent,
@@ -162,6 +166,7 @@ export function freezeTaskShot(shot: StoryboardTaskShot): StoryboardTaskShot {
   );
   return {
     ...content,
+    dialogues: publicDialogues(shot.dialogues),
     id: shot.id,
     shotNumber: shot.shotNumber,
     subjectIds: shot.subjectIds,

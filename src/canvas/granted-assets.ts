@@ -43,6 +43,7 @@ export async function grantedSourceOwners(
 
 export interface GrantedAsset {
   readonly id: string;
+  readonly source_owner_id: string;
   readonly raw_key: string;
   readonly content_type: string;
   readonly size_bytes: string;
@@ -58,7 +59,7 @@ export async function readGrantedAssets(
 ) {
   if (ids.length === 0) return [];
   const { rows } = await database.query<GrantedAsset>(
-    `SELECT a.id,a.raw_key,a.content_type,a.size_bytes,t.thumbnail_key,t.content_type AS thumbnail_content_type
+    `SELECT a.id,g.source_owner_id,a.raw_key,a.content_type,a.size_bytes,t.thumbnail_key,t.content_type AS thumbnail_content_type
       FROM mio_canvas_granted_assets g
       JOIN mio_assets a ON a.id=g.asset_id AND a.owner_id=g.source_owner_id
       LEFT JOIN mio_asset_thumbnails t ON t.asset_id=a.id AND t.owner_id=a.owner_id

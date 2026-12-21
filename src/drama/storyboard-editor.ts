@@ -25,7 +25,7 @@ import {
   syncCreationForm,
 } from './storyboard-references.ts';
 import { copiedShotMedia, insertCopiedShotMedia, syncCopiedShotMedia } from './storyboard-copy.ts';
-import { shotDirectorMeta } from './storyboard-contracts.ts';
+import { publicDialogues, retainDialogueAudio, shotDirectorMeta } from './storyboard-contracts.ts';
 import type {
   ShotCandidateInput,
   ShotCandidate,
@@ -127,14 +127,23 @@ export class StoryboardEditor {
         });
         if (input.fields.dialogues !== undefined)
           await this.checkDialogueVoices(ownerId, input.fields.dialogues, shot.dialogues);
-        const updated = { ...shot, ...fields };
-        if (isDeepStrictEqual(updated, shot)) return { ...shot, setRevision: set.revision };
+        const updated = {
+          ...shot,
+          ...fields,
+          dialogues:
+            input.fields.dialogues === undefined
+              ? fields.dialogues
+              : retainDialogueAudio(shot.dialogues, fields.dialogues),
+        };
+        const dialogues = publicDialogues(updated.dialogues);
+        if (isDeepStrictEqual(updated, shot))
+          return { ...shot, dialogues, setRevision: set.revision };
         const saved = await writeShotFields(client, ownerId, shot.projectId, [updated]);
         const revision = saved[0]!.revision;
         if (input.fields.creationForm !== undefined)
           await syncCreationForm(client, ownerId, shot, fields.creationForm);
         const updatedSet = await touchStoryboardSet(client, shot.setId);
-        return { ...updated, revision, setRevision: updatedSet.revision };
+        return { ...updated, dialogues, revision, setRevision: updatedSet.revision };
       }),
     );
   }
@@ -194,7 +203,12 @@ export class StoryboardEditor {
         ids.splice(shot.sortOrder + 1, 0, id);
         await rewriteShotOrder(client, shot.setId, ids);
         const set = await touchStoryboardSet(client, shot.setId);
-        return { ...result, sortOrder: shot.sortOrder + 1, setRevision: set.revision };
+        return {
+          ...result,
+          dialogues: publicDialogues(result.dialogues),
+          sortOrder: shot.sortOrder + 1,
+          setRevision: set.revision,
+        };
       }),
     );
   }

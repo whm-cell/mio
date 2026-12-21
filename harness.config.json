@@ -44,6 +44,8 @@
       "src/conversations/schema.ts",
       "src/assets/config.ts",
       "src/assets/schema.ts",
+      "src/home-examples/schema.ts",
+      "src/home-examples/contracts.ts",
       "src/drama/schema.ts",
       "src/drama/image-observation.ts",
       "src/drama/import-schema.ts",

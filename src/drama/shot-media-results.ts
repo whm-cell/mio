@@ -158,12 +158,29 @@ export class ShotMediaResults {
           dialogueSpeed: input.speed ?? null,
         };
       });
+      // Retire copied takes only where a new clip landed. A real voice override stays explicit.
       await client.query(
-        `INSERT INTO mio_drama_shot_audio_clips(id,owner_id,project_id,shot_id,asset_id,task_id,output_index,
-          dialogue_index,voice_ref,transcript,duration_ms,speed,dialogue_speed)
-         SELECT id,$1,$2,$3,"assetId",$4,"dialogueIndex","dialogueIndex","voiceRef",transcript,"durationMs",speed,"dialogueSpeed"
-         FROM jsonb_to_recordset($5::jsonb) AS line(id uuid,"assetId" uuid,"dialogueIndex" integer,
-          "voiceRef" uuid,transcript text,"durationMs" integer,speed double precision,"dialogueSpeed" double precision)`,
+        `WITH inserted AS (
+           INSERT INTO mio_drama_shot_audio_clips(id,owner_id,project_id,shot_id,asset_id,task_id,output_index,
+             dialogue_index,voice_ref,transcript,duration_ms,speed,dialogue_speed)
+           SELECT id,$1,$2,$3,"assetId",$4,"dialogueIndex","dialogueIndex","voiceRef",transcript,"durationMs",speed,"dialogueSpeed"
+           FROM jsonb_to_recordset($5::jsonb) AS line(id uuid,"assetId" uuid,"dialogueIndex" integer,
+             "voiceRef" uuid,transcript text,"durationMs" integer,speed double precision,"dialogueSpeed" double precision)
+           RETURNING dialogue_index
+         )
+         UPDATE mio_drama_shots s SET dialogues=(
+           SELECT jsonb_agg(CASE
+             WHEN i.dialogue_index IS NULL THEN line
+             WHEN line->'voiceRef'='null'::jsonb THEN line - 'voiceRef' - 'frozenAudioAssetId'
+             ELSE line - 'frozenAudioAssetId'
+           END ORDER BY ord)
+           FROM jsonb_array_elements(s.dialogues) WITH ORDINALITY AS d(line,ord)
+           LEFT JOIN inserted i ON i.dialogue_index=ord-1
+         )
+         WHERE s.id=$3 AND s.owner_id=$1 AND EXISTS (
+           SELECT 1 FROM inserted WHERE s.dialogues->dialogue_index ? 'frozenAudioAssetId'
+             OR s.dialogues->dialogue_index->'voiceRef'='null'::jsonb
+         )`,
         [task.ownerId, task.projectId, shot.id, task.id, JSON.stringify(clips)],
       );
       await syncShotAudio(client, task.ownerId, shot);

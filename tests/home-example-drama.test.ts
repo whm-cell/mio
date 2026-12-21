@@ -26,7 +26,10 @@ import {
   projectMediaSubjects,
   shotMediaDialogues,
 } from '../src/drama/shot-media-plan.ts';
+import type { ShotAudioResult, ShotMediaTaskRow } from '../src/drama/shot-media-contracts.ts';
+import { ShotMediaResults } from '../src/drama/shot-media-results.ts';
 import { DramaStore } from '../src/drama/store.ts';
+import { taskColumns } from '../src/drama/tasks.ts';
 import { transaction } from '../src/generations/transaction.ts';
 import { cleanupRetired } from '../src/home-examples/cleanup.ts';
 import {
@@ -296,9 +299,9 @@ async function seedProject(pool: Pool, voice: Awaited<ReturnType<typeof voiceFix
   return { objects, bytes, project, ids, style, cover, role, clipOnly };
 }
 
-it('freezes independent artwork, voices and media, then claims after the original account is gone', async () => {
+async function claimedDrama() {
   const voice = await voiceFixture();
-  const { author, reader, voices, local, original, official, clone } = voice;
+  const { author, reader, voices, original, official, clone } = voice;
   const database = await authDatabase();
   const pool = new Pool({ connectionString: database.url });
   onTestFinished(async () => {
@@ -399,6 +402,13 @@ it('freezes independent artwork, voices and media, then claims after the origina
   });
   const service = createDramaService(store);
   onTestFinished(() => service.close());
+  return { pool, f, frozen, claim, id, voice, narrator, audio, modelRef, store, service };
+}
+
+it('freezes independent artwork, voices and media, then claims after the original account is gone', async () => {
+  const { pool, f, frozen, claim, id, voice, narrator, audio, modelRef, store, service } =
+    await claimedDrama();
+  const { reader, local, clone } = voice;
   const project = await store.projects.get(reader, id);
   expect(project.narratorVoiceRef).toBe(local);
   expect(project.visualStyle).not.toBe(frozen.style);
@@ -662,6 +672,89 @@ it('freezes independent artwork, voices and media, then claims after the origina
       .dialogues[1].voiceRef,
   ).toBeNull();
   expect((await pool.query('SELECT * FROM mio_drama_operations')).rowCount).toBe(0);
+});
+
+it('exports and references the new takes after finishAudio, keeping the failed line frozen', async () => {
+  const { pool, id, voice, narrator, audio, modelRef, store } = await claimedDrama();
+  const { reader, local } = voice;
+  const { rows } = await pool.query<{ id: string }>(
+    'SELECT id FROM mio_drama_shots WHERE project_id=$1',
+    [id],
+  );
+  const shot = await store.storyboards.findShot(pool, reader, rows[0]!.id);
+  const role = await store.subjects.get(reader, shot.dialogues[2]!.subjectId!);
+  await store.subjects.patch(reader, role.id, { baseRevision: role.revision, voiceRef: local });
+  const project = await store.projects.patch(reader, id, {
+    baseRevision: 1,
+    narratorVoiceRef: narrator,
+  });
+  const job = await store.shotMedia.createAudios(
+    reader,
+    { shotId: shot.id },
+    { requestId: randomUUID(), baseRevision: shot.revision, modelRef },
+    audio,
+  );
+  const task = (
+    await pool.query<ShotMediaTaskRow>(`SELECT ${taskColumns} FROM mio_drama_tasks WHERE id=$1`, [
+      job.id,
+    ])
+  ).rows[0]!;
+  const target = task.input.targets[0]!;
+  if (target.kind !== 'audio') throw new Error('Expected audio target');
+  const outputs = [null, randomUUID(), randomUUID(), randomUUID()] as const;
+  const assets = new AssetStore(pool);
+  for (const assetId of outputs) {
+    if (assetId)
+      await assets.publishAudio({
+        assetId,
+        ownerId: reader,
+        filename: 'new.mp3',
+        contentType: 'audio/mpeg',
+        sizeBytes: 42,
+        key: 'raw/' + assetId,
+        etag: assetId,
+      });
+  }
+  const result: ShotAudioResult = {
+    kind: 'audio',
+    shotId: shot.id,
+    status: 'processing',
+    errorCode: null,
+    lines: outputs.map((assetId, dialogueIndex) => ({
+      dialogueIndex,
+      assetId,
+      jobId: randomUUID(),
+      clipId: null,
+      status: assetId ? 'succeeded' : 'failed',
+      durationMs: assetId ? 400 : null,
+      errorCode: assetId ? null : 'AUDIO_FAILED',
+    })),
+  };
+  const results = new ShotMediaResults(store.storyboards);
+  const client = await pool.connect();
+  try {
+    await results.finishAudio(client, task, [result], 0, target, result);
+  } finally {
+    client.release();
+  }
+  const saved = await store.storyboards.findShot(pool, reader, shot.id);
+  expect(saved.revision).toBe(shot.revision + 1);
+  await transaction(pool, async (db) => {
+    const board = await storyboardExportSource(db, store.storyboards, reader, shot.episodeId, {});
+    expect(board.snapshot.shots[0]!.audioClips.map((clip) => clip.assetId)).toEqual([
+      shot.dialogues[0]!.frozenAudioAssetId,
+      ...outputs.slice(1),
+    ]);
+    const lines = shotMediaDialogues([saved], project, await projectMediaSubjects(db, project));
+    const video = (await latestShotSpeechClips(db, project, lines)).get(shot.id)!;
+    expect([...video.values()].map((clip) => clip.assetId)).toEqual(outputs.slice(1));
+  });
+  expect(saved.dialogues).toStrictEqual([
+    shot.dialogues[0],
+    { speaker: '旁白', text: '旁白', voiceRef: local },
+    { speaker: '主角', subjectId: role.id, text: '继承' },
+    { speaker: '旁白', text: '仅旧音色有成品' },
+  ]);
 });
 
 it('pins the admitted revision through replacement and compensates an account closure during a real worker copy', async () => {

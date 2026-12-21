@@ -136,6 +136,37 @@ it('uses the official SDK to bind PUT length and host and signs a private attach
   expect(punctuated.searchParams.get('q-url-param-list')).toBe('response-content-disposition');
 });
 
+it('signs a 24-hour attachment only when requested and rejects invalid lifetimes before signing', () => {
+  const storage = createCosStorage(copyFixture);
+  const key = 'mio/raw/example/attempt';
+  const sign = vi.spyOn(COS.prototype, 'getObjectUrl');
+  try {
+    for (const seconds of [86400, undefined]) {
+      const url = new URL(storage.downloadUrl(key, '原件.png', seconds));
+      expect(sign).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          Key: key,
+          Method: 'GET',
+          Expires: seconds ?? 300,
+        }),
+      );
+      expect(url.searchParams.get('response-content-disposition')).toBe(
+        `attachment; filename*=UTF-8''${encodeURIComponent('原件.png')}`,
+      );
+      const [start, end] = url.searchParams.get('q-sign-time')!.split(';').map(Number);
+      expect(end! - start!).toBe(seconds ?? 300);
+    }
+    for (const seconds of [0, -1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => storage.downloadUrl(key, undefined, seconds)).toThrow(
+        'COS_DOWNLOAD_EXPIRY_INVALID',
+      );
+    }
+    expect(sign).toHaveBeenCalledTimes(2);
+  } finally {
+    sign.mockRestore();
+  }
+});
+
 it('reuses exactly the same host-bound inline signature until the next ten-minute bucket', () => {
   const storage = createCosStorage(copyFixture);
   const key = 'mio/raw/图 1/a+b.png';

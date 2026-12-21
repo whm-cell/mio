@@ -46,7 +46,7 @@ export interface AssetObjectStore {
     signal: AbortSignal,
   ): AsyncIterable<{ userId: string; finalizedAt: string }>;
   uploadUrl(key: string, size: number): string;
-  downloadUrl(key: string, filename?: string): string;
+  downloadUrl(key: string, filename?: string, expiresSeconds?: number): string;
   originalUrl?(key: string, contentType: string): string;
   avatarInlineUrl?(key: string, contentType: string): string;
   audioPlaybackUrl?(key: string, contentType: string): string;

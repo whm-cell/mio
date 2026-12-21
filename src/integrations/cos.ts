@@ -347,14 +347,16 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
         }),
       );
     },
-    downloadUrl(Key, filename) {
+    downloadUrl(Key, filename, expiresSeconds = 300) {
+      if (!Number.isSafeInteger(expiresSeconds) || expiresSeconds <= 0)
+        throw new RangeError('COS_DOWNLOAD_EXPIRY_INVALID');
       return encodeUrlToken(
         cos.getObjectUrl({
           Bucket,
           Region,
           Key,
           Method: 'GET',
-          Expires: 300,
+          Expires: expiresSeconds,
           Query: {
             'response-content-disposition':
               filename === undefined

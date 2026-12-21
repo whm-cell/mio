@@ -1,8 +1,19 @@
 import { Pool } from 'pg';
 import { createLogger } from '@mio/foundation/logging';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { epochMs } from '@mio/foundation/time';
 import { NotificationError } from './contracts.ts';
-import { AUDIO_EVENT_MAX_AGE_DAYS, AUDIO_RECEIPT_TTL_DAYS } from './creation-contracts.ts';
-import type { CreationLog, CreationLogInput, CreationCursor } from './creation-contracts.ts';
+import {
+  AUDIO_EVENT_MAX_AGE_DAYS,
+  AUDIO_RECEIPT_TTL_DAYS,
+  CREATION_LOG_DOWNLOAD_TTL_SECONDS,
+} from './creation-contracts.ts';
+import type {
+  CreationLog,
+  CreationLogDownloads,
+  CreationLogInput,
+  CreationCursor,
+} from './creation-contracts.ts';
 import { checkCreationLogSchema } from './creation-schema.ts';
 import { writeCreationLog } from './creation-write.ts';
 
@@ -32,6 +43,10 @@ function retentionWindowSQL(days: number | null, parameter: string): string {
 export async function createCreationLogStore(
   databaseURL: string,
   retentionDays: () => number | null,
+  downloads?: {
+    downloadName: (displayName: string, contentType: string) => string;
+    signDownload: (key: string, filename: string, expiresSeconds: number) => string;
+  },
 ) {
   const pool = new Pool({
     connectionString: databaseURL,
@@ -118,6 +133,53 @@ export async function createCreationLogStore(
                 ).toString('base64url')
               : null,
         };
+      });
+    },
+    downloads(owner: string, id: string) {
+      return run(async () => {
+        const days = retentionDays();
+        const {
+          rows: [entry],
+        } = await pool.query<Pick<Row, 'media_type' | 'job_id' | 'event_kind'>>(
+          `SELECT media_type,job_id,event_kind FROM mio_creation_logs WHERE id=$1 AND owner_id=$2
+           AND ${retentionWindowSQL(days, '$3')}`,
+          [id, owner, days],
+        );
+        if (!entry) throw new NotificationError(HTTP_STATUS.NOT_FOUND, 'NOTIFICATION_NOT_FOUND');
+        const result: CreationLogDownloads = {
+          notificationId: id,
+          ttlSeconds: CREATION_LOG_DOWNLOAD_TTL_SECONDS,
+          items: [],
+        };
+        if (entry.event_kind === 'failed') return result;
+        if (!downloads)
+          throw new NotificationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'NOTIFICATIONS_UNAVAILABLE');
+        const { rows } = await pool.query<{
+          output_index: number;
+          display_name: string;
+          raw_key: string;
+          content_type: string;
+        }>(
+          `SELECT h.output_index,h.display_name,a.raw_key,a.content_type
+           FROM mio_asset_history h JOIN mio_assets a ON a.owner_id=h.owner_id AND a.id=h.asset_id
+           WHERE h.owner_id=$1 AND h.producer_kind=$2 AND h.business_task_id=$3 AND h.state='active'
+             AND a.state='ready' AND a.raw_key IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM mio_asset_gc_objects g WHERE g.object_key=a.raw_key
+               AND g.state IN ('pending','deleting','deleted'))
+           ORDER BY h.output_index ASC`,
+          [owner, entry.media_type, entry.job_id],
+        );
+        for (const row of rows) {
+          const name = downloads.downloadName(row.display_name, row.content_type);
+          const downloadUrl = downloads.signDownload(row.raw_key, name, result.ttlSeconds);
+          const signed = new URL(downloadUrl).searchParams.get('q-sign-time');
+          const end = signed?.match(/^\d+;(\d{1,10})$/)?.[1];
+          const expiresAt = new Date(
+            end === undefined ? epochMs() + result.ttlSeconds * 1000 : Number(end) * 1000,
+          ).toISOString();
+          result.items.push({ index: row.output_index, name, downloadUrl, expiresAt });
+        }
+        return result;
       });
     },
     unreadCount(owner: string) {

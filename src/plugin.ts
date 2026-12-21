@@ -91,6 +91,7 @@ import { createAssetHandler } from './assets/http.ts';
 import { createAssetLibraryStore } from './asset-library/store.ts';
 import { createAssetLibraryService } from './asset-library/service.ts';
 import { createAssetLibraryHandler } from './asset-library/http.ts';
+import { downloadName } from './asset-library/download-paths.ts';
 import { createPersonalLibraryHandler } from './personal-library/http.ts';
 import { createCanvasHandler } from './canvas/http.ts';
 import { createCanvasService } from './canvas/service.ts';
@@ -1169,12 +1170,15 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       onelinkProviders &&
       audio &&
       assetConfig &&
+      assetResources &&
       generationConfig?.videoEnabled &&
       computeConfig
     ) {
       const policy = admin;
-      const store = await createCreationLogStore(assetConfig.databaseURL, () =>
-        policy.getCreationLogRetentionDays(),
+      const store = await createCreationLogStore(
+        assetConfig.databaseURL,
+        () => policy.getCreationLogRetentionDays(),
+        { downloadName, signDownload: assetResources.objects.downloadUrl },
       );
       creationLogs = store;
       try {

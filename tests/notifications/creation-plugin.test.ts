@@ -83,7 +83,11 @@ it.each(['full', 'no-admin', 'no-video'] as const)(
           headers.get('cookie') === 'session=fixture' ? actor : null,
         close: async () => {},
       } as unknown as Authentication);
+      const downloadUrl = vi.fn(
+        () => 'https://cos.invalid/video?q-sign-time=1800000000;1800086400',
+      );
       vi.spyOn(Cos, 'createCosStorage').mockReturnValue({
+        downloadUrl,
         head: vi.fn().mockRejectedValue(new Error('unexpected COS')),
         putImage: vi.fn().mockRejectedValue(new Error('unexpected COS')),
         readMedia: vi.fn().mockRejectedValue(new Error('unexpected COS')),
@@ -126,6 +130,34 @@ it.each(['full', 'no-admin', 'no-video'] as const)(
         expect(list.items).toHaveLength(3);
         const notifications = `${origin}/api/v1/notifications`;
         const headers = { cookie: 'session=fixture', origin };
+        const video = list.items.find((item: { mediaType: string }) => item.mediaType === 'video');
+        const assetId = randomUUID();
+        const key = `mio/derived/${assetId}/video.mp4`;
+        await media.query(
+          `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at,asset_kind)
+           VALUES($1,$2,'video.mp4','video/mp4',128,$3,$3,'ready',now(),'derived')`,
+          [assetId, actor.userId, key],
+        );
+        await media.query(
+          `INSERT INTO mio_asset_history(owner_id,producer_kind,business_task_id,output_index,asset_id,media_type,display_name,source_snapshot)
+           VALUES($1,'video',$2,0,$3,'video','电影','{}')`,
+          [actor.userId, video.jobId, assetId],
+        );
+        const originals = await fetch(`${notifications}/${video.id}/downloads`, { headers });
+        expect(originals.status).toBe(200);
+        expect(await originals.json()).toEqual({
+          notificationId: video.id,
+          ttlSeconds: 86400,
+          items: [
+            {
+              index: 0,
+              name: '电影.mp4',
+              downloadUrl: 'https://cos.invalid/video?q-sign-time=1800000000;1800086400',
+              expiresAt: new Date(1800086400000).toISOString(),
+            },
+          ],
+        });
+        expect(downloadUrl).toHaveBeenCalledWith(key, '电影.mp4', 86400);
         const unread = await fetch(`${notifications}/unread-count?type=creation_log`, { headers });
         expect(unread.status).toBe(200);
         expect(await unread.json()).toEqual({ unreadCount: 3 });

@@ -23,6 +23,10 @@ import { listenLoopback } from '../support/http-server.ts';
 const base = '/api/v1/notifications';
 const unread = '/unread-count?type=creation_log';
 const readAll = '/read-all';
+const invalidDownloadPaths = [
+  '/invalid/downloads',
+  '/ABCDEF00-0000-4000-8000-000000000001/downloads',
+];
 const cookie = 'session=a';
 const jsonBody = '{"type":"creation_log"}';
 const readTime = '2026-01-01T00:00:00.123456Z';
@@ -202,7 +206,8 @@ it('never signs failed, recycled, purged, unavailable or GC-claimed originals', 
 it('requires a valid download request and a log owned by the caller before signing', async () => {
   const id = await addLog('owner-a', 'image');
   await addImageOutput(id, 0);
-  await expectError(await call(`/${id}/downloads?type=creation_log`), 400, 'QUERY_INVALID');
+  for (const path of [`/${id}/downloads`, ...invalidDownloadPaths])
+    await expectError(await call(`${path}?type=creation_log`), 400, 'QUERY_INVALID');
   const foreign = await addLog('owner-b', 'image');
   await addImageOutput(foreign, 0, 'owner-b');
   for (const target of [foreign, randomUUID(), 'invalid'])
@@ -399,6 +404,7 @@ it('enforces exact CORS, Cookie authentication and endpoint-specific input const
     [`/${id}`, 'DELETE'],
     [`/${id}/read`, 'PATCH'],
     [`/${id}/downloads`, 'GET'],
+    ...invalidDownloadPaths.map((path) => [path, 'GET'] as const),
   ] as const) {
     const preflight = await call(path, { method: 'OPTIONS', headers: { origin } });
     expect(preflight.status).toBe(204);
@@ -535,11 +541,10 @@ it('returns 503 for an expired retention snapshot across count, read-all, downlo
     now.mockReturnValue(Date.now() + 5001);
     await expectError(await call(unread), 503, 'NOTIFICATIONS_UNAVAILABLE');
     await expectError(await call(`/${id}/downloads`), 503, 'NOTIFICATIONS_UNAVAILABLE');
-    await expectError(
-      await call('/ABCDEF00-0000-4000-8000-000000000001/downloads'),
-      404,
-      'NOTIFICATION_NOT_FOUND',
-    );
+    identity.mockClear();
+    for (const path of invalidDownloadPaths)
+      await expectError(await call(path), 404, 'NOTIFICATION_NOT_FOUND');
+    expect(identity).toHaveBeenCalledTimes(invalidDownloadPaths.length);
     await expectError(await markAll(), 503, 'NOTIFICATIONS_UNAVAILABLE');
     await expectError(await call(`/${id}`, { method: 'DELETE' }), 503, 'NOTIFICATIONS_UNAVAILABLE');
     expect((await pool.query('SELECT id,read_at FROM mio_creation_logs')).rows).toEqual([

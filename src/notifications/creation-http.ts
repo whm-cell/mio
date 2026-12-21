@@ -17,10 +17,7 @@ function matchRoute(pathname: string, requestMethod: string | undefined) {
   const match = /^\/api\/v1\/notifications\/([^/]+)(\/read|\/downloads)?$/.exec(pathname);
   if (!match) return;
   const id = match[1]!;
-  if (match[2] === '/downloads') {
-    if (!isUuidV4(id)) throw new NotificationError(HTTP_STATUS.NOT_FOUND, 'NOTIFICATION_NOT_FOUND');
-    return { kind: 'downloads', method: 'GET', id } as const;
-  }
+  if (match[2] === '/downloads') return { kind: 'downloads', method: 'GET', id } as const;
   if (match[2]) {
     if (isUuidV4(id)) return { kind: 'read', method: 'PATCH', id } as const;
   } else if (requestMethod === 'DELETE' || isUuidV4(id)) {
@@ -130,6 +127,7 @@ export function createCreationLogHandler(
         result = { unreadCount: await store.unreadCount(actor.userId) };
       } else if (route.kind === 'downloads') {
         if (url.search) return fail(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
+        if (!isUuidV4(route.id)) return fail(HTTP_STATUS.NOT_FOUND, 'NOTIFICATION_NOT_FOUND');
         result = await store.downloads(actor.userId, route.id);
       } else if (route.kind === 'delete') {
         if (Number(request.headers['content-length'] ?? '0') !== 0)

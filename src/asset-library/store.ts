@@ -114,7 +114,7 @@ export class AssetLibraryStore {
              WITH turns AS (
                SELECT t.id,t.owner_id,t.task_kind,t.task_id,t.expected_count FROM mio_creation_turns t
                JOIN mio_creation_sessions s ON s.id=t.session_id AND s.owner_id=t.owner_id
-               WHERE t.owner_id=$1 AND t.id=ANY($10) AND s.deleted_at IS NULL
+               WHERE t.owner_id=$1 AND t.id=ANY($10) AND s.deleted_at IS NULL AND t.deleted_at IS NULL
              )
              SELECT r.asset_id FROM turns t JOIN mio_asset_holders r
                ON r.owner_id=$1 AND r.holder_type='creation_turn_input' AND r.holder_id=t.id::text

@@ -186,6 +186,9 @@ it('reconciles interrupted provider admission by request, then shows media only 
       [f.ownerId, jobId],
     );
   expect((await delivery()).rows).toEqual([{ delivered_at: null }]);
+  const removeTurn = await f.call('/turns/' + turn.id, {}, 'DELETE');
+  expect(removeTurn.status).toBe(409);
+  expect(await removeTurn.json()).toMatchObject({ error: { code: 'TURN_ACTIVE' } });
   expect(await (await f.call('/turns/active')).json()).toEqual({ items: [turn], nextCursor: null });
   const blocked = await f.call('/sessions/' + session.id, {}, 'DELETE');
   expect(blocked.status).toBe(409);
@@ -304,6 +307,11 @@ it('locks a pending audio turn against deletion and resolves it through the sess
     expect(await duplicate.json()).toMatchObject({ turn: unresolved });
     expect(await (await f.call('/turns/active')).json()).toMatchObject({ items: [unresolved] });
     expect(admission).toHaveBeenCalledTimes(1);
+    const reads = vi.spyOn(f.audio, 'workbenchJobs');
+    const blocked = await f.call('/turns/' + unresolved.id, {}, 'DELETE');
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toMatchObject({ error: { code: 'TURN_ACTIVE' } });
+    expect(reads.mock.calls).toEqual([[f.ownerId, [body.requestId]]]);
     const removed = await f.call('/sessions/' + pending.rows[0].session_id, {}, 'DELETE');
     expect(removed.status).toBe(409);
     expect(await removed.json()).toMatchObject({ error: { code: 'SESSION_HAS_ACTIVE_TASKS' } });
@@ -421,3 +429,105 @@ it('reads provider state and blocks deletion even when the audio executor is dis
   });
   expect(f.submitAudio).toHaveBeenCalledTimes(1);
 });
+
+it('links only the targeted delivered audio receipt and preserves its title across a late older receipt', async () => {
+  const f = await creationFixture();
+  const jobs = vi.spyOn(f.audio, 'workbenchJobs');
+  const pending = async (text: string, sessionId?: string) => {
+    // The first read races the provider commit. Both stores still perform real admissions.
+    jobs.mockResolvedValueOnce([]);
+    const requestId = randomUUID();
+    const response = await f.call('/turns', {
+      kind: 'audio.generate',
+      requestId,
+      sessionId,
+      input: { ...f.audioInput, text },
+    });
+    expect(response.status).toBe(202);
+    const { turn } = await response.json();
+    expect(turn).toMatchObject({ requestId, taskId: null });
+    await expect
+      .poll(
+        async () =>
+          (
+            await f.providerPool.query(
+              "SELECT id FROM mio_audio_jobs WHERE request_id=$1 AND status='ready'",
+              [requestId],
+            )
+          ).rowCount,
+      )
+      .toBe(1);
+    await f.deliver();
+    return turn;
+  };
+  const first = await pending('较早的配音');
+  const second = await pending('较新的配音', first.sessionId);
+  jobs.mockClear();
+  const path = '/turns/' + second.id;
+  expect((await f.call(path, {}, 'DELETE', 'other')).status).toBe(404);
+  expect(jobs).not.toHaveBeenCalled();
+  const response = await f.call(path, {}, 'DELETE');
+  expect(response.status).toBe(200);
+  const receipt = await response.json();
+  expect(receipt).toMatchObject({
+    deleted: true,
+    turnId: second.id,
+    session: { id: first.sessionId, title: '较新的配音' },
+  });
+  expect(jobs.mock.calls).toEqual([
+    [f.ownerId, [second.requestId]],
+    [f.ownerId, 'active'],
+  ]);
+  expect(
+    (await f.pool.query('SELECT task_id FROM mio_creation_turns ORDER BY sequence')).rows,
+  ).toEqual([{ task_id: null }, { task_id: expect.any(String) }]);
+  jobs.mockClear();
+  expect(await (await f.call(path, {}, 'DELETE')).json()).toEqual(receipt);
+  expect(jobs).not.toHaveBeenCalled();
+  const late = await f.call('/turns/by-request/' + first.requestId);
+  expect(await late.json()).toMatchObject({ session: receipt.session, turn: { state: 'ready' } });
+  expect(f.submitAudio).toHaveBeenCalledTimes(2);
+});
+
+it.each(['failed', 'cancelled'])(
+  'rejects unsettled audio including materialization errors, then allows %s',
+  async (terminal) => {
+    const f = await creationFixture();
+    const response = await f.call('/turns', {
+      kind: 'audio.generate',
+      requestId: randomUUID(),
+      input: f.audioInput,
+    });
+    expect(response.status).toBe(202);
+    const { turn, session } = await response.json();
+    const remove = () => f.call('/turns/' + turn.id, {}, 'DELETE');
+    await expect
+      .poll(
+        async () =>
+          (
+            await f.providerPool.query('SELECT status FROM mio_audio_jobs WHERE id=$1', [
+              turn.taskId,
+            ])
+          ).rows[0].status,
+      )
+      .toBe('ready');
+    for (const status of ['queued', 'submitted', 'unknown', 'materializing']) {
+      await f.providerPool.query(
+        `UPDATE mio_audio_jobs SET status=$2,
+        lease_until=CASE WHEN $2 IN ('queued','submitted') THEN now()+interval '1 minute' END,
+        error_code=CASE WHEN $2='materializing' THEN 'AUDIO_STORAGE_UNAVAILABLE' END WHERE id=$1`,
+        [turn.taskId, status],
+      );
+      const blocked = await remove();
+      expect(blocked.status).toBe(409);
+      expect(await blocked.json()).toMatchObject({ error: { code: 'TURN_ACTIVE' } });
+    }
+    await f.providerPool.query('UPDATE mio_audio_jobs SET status=$2,error_code=NULL WHERE id=$1', [
+      turn.taskId,
+      terminal,
+    ]);
+    const deleted = await remove();
+    expect(deleted.status).toBe(200);
+    expect(await deleted.json()).toEqual({ deleted: true, turnId: turn.id, session });
+  },
+);

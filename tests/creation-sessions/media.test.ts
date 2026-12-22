@@ -580,3 +580,43 @@ it('keeps the admitted slot count when a video provider returns additional resul
     cards: [{ index: 0, status: 'failed', errorCode: 'VIDEO_RESULT_INVALID' }],
   });
 });
+
+it.each(['image', 'video'] as const)(
+  'checks only the selected %s job through every supported deletion state',
+  async (kind) => {
+    const f = await creationFixture();
+    const terminal = ['completed', 'partial', 'failed', 'rejected', 'materialization_failed'];
+    if (kind === 'video') terminal.push('cancelled');
+    const table = kind === 'image' ? 'mio_image_jobs' : 'mio_video_jobs';
+    for (const state of terminal) {
+      const body = {
+        kind: kind + '.generate',
+        requestId: randomUUID(),
+        input: kind === 'image' ? f.imageInput : f.videoInput,
+      };
+      const admitted = await f.call('/turns', body);
+      expect(admitted.status).toBe(202);
+      const { turn, session } = await admitted.json();
+      // Wait for the fixture executor to finish before installing the persisted state under test.
+      if (kind === 'image') await f.settled(turn.id, 'completed');
+      const setState = (value: string) =>
+        f.pool.query(`UPDATE ${table} SET state=$2 WHERE id=$1`, [turn.taskId, value]);
+      const remove = () => f.call('/turns/' + turn.id, {}, 'DELETE');
+      if (state === 'completed') {
+        for (const pending of ['accepted', 'submitted', 'processing', 'materializing', 'unknown']) {
+          await setState(pending);
+          const blocked = await remove();
+          expect(blocked.status, pending).toBe(409);
+          expect(await blocked.json()).toMatchObject({ error: { code: 'TURN_ACTIVE' } });
+        }
+      }
+      await setState(state);
+      const removed = await remove();
+      expect(removed.status, state).toBe(200);
+      expect(await removed.json()).toEqual({ deleted: true, turnId: turn.id, session });
+      expect(
+        (await f.pool.query(`SELECT state FROM ${table} WHERE id=$1`, [turn.taskId])).rows,
+      ).toEqual([{ state }]);
+    }
+  },
+);

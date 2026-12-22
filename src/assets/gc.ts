@@ -489,7 +489,7 @@ function liveHolderConditions(tables: ReadonlySet<string>, audioSource: boolean)
     `h.holder_type='creation_turn_input' AND EXISTS(
       SELECT 1 FROM mio_creation_turns t
       JOIN mio_creation_sessions s ON s.id=t.session_id AND s.owner_id=t.owner_id
-      WHERE t.owner_id=a.owner_id AND s.deleted_at IS NULL
+      WHERE t.owner_id=a.owner_id AND s.deleted_at IS NULL AND t.deleted_at IS NULL
         AND t.id=CASE WHEN h.holder_type='creation_turn_input' THEN h.holder_id::uuid END)`,
     `h.holder_type='history_input' AND EXISTS(
       SELECT 1 FROM mio_asset_history history

@@ -6,6 +6,7 @@ import { addAssetHolders, handoffAssetBootstrap } from '../../src/asset-library/
 import { releaseDeletedAccountHolds } from '../../src/assets/account-deletion.ts';
 import { createMediaAssetGc } from '../../src/assets/gc.ts';
 import { assetSchemaSQL, checkAssetSchema } from '../../src/assets/schema.ts';
+import { creationFixture as workbenchFixture } from '../creation-sessions/fixture.ts';
 import { libraryFixture } from './fixture.ts';
 
 async function creationFixture() {
@@ -29,6 +30,15 @@ async function creationFixture() {
 
 it('checks the session migration at read-only startup and rejects missing fences, keys and indexes', async () => {
   const f = await creationFixture();
+  await f.pool.query('ALTER TABLE mio_creation_turns DROP COLUMN deleted_at');
+  await expect(checkAssetSchema(f.pool)).rejects.toThrow('deleted_at');
+  await f.pool.query(assetSchemaSQL);
+  expect((await f.pool.query('SELECT deleted_at FROM mio_creation_turns')).rows).toEqual([
+    { deleted_at: null },
+  ]);
+  await f.pool.query('ALTER TABLE mio_creation_turns ALTER COLUMN deleted_at TYPE timestamp');
+  await expect(checkAssetSchema(f.pool)).rejects.toThrow('incompatible columns');
+  await f.pool.query('ALTER TABLE mio_creation_turns ALTER COLUMN deleted_at TYPE timestamptz');
   await f.pool.query(assetSchemaSQL);
   await f.transaction(async (client) => {
     await client.query('SET TRANSACTION READ ONLY');
@@ -143,6 +153,60 @@ it('restricts turnId to held inputs, signs active outputs only for internal proj
   expect(await deleted.json()).toEqual(unavailable);
   expect(await page()).toEqual(unavailable);
   expect(await gc.inspect(f.ownerId, input)).toMatchObject({ assetId: input });
+});
+
+it('releases an exclusive input atomically and ignores a stale holder after a turn delete', async () => {
+  const f = await workbenchFixture();
+  const assetId = await f.uploadResult();
+  const parameters = { ...f.videoInput.parameters, mode: 'first_frame', firstFrame: { assetId } };
+  const response = await f.call('/turns', {
+    kind: 'video.generate',
+    requestId: randomUUID(),
+    input: { ...f.videoInput, parameters },
+  });
+  expect(response.status).toBe(202);
+  const { turn, session } = await response.json();
+  await f.pool.query("UPDATE mio_video_jobs SET state='failed' WHERE id=$1", [turn.taskId]);
+  const gc = createMediaAssetGc(new AccountDomainStore(f.pool), f.objects, [], true);
+  expect(await gc.inspect(f.ownerId, assetId)).toBeNull();
+  const resolve = async () => {
+    const r = await f.libraryCall('/api/v1/assets/resolve', {
+      assetIds: [assetId],
+      turnId: turn.id,
+    });
+    expect(r.status).toBe(200);
+    return (await r.json()).assets;
+  };
+  const remove = () => f.call('/turns/' + turn.id, {}, 'DELETE');
+  await f.pool.query(`
+    CREATE FUNCTION interrupt_release() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'holder release interrupted'; END $$;
+    CREATE TRIGGER interrupt_release BEFORE DELETE ON mio_asset_holders
+      FOR EACH ROW WHEN (OLD.holder_type='creation_turn_input') EXECUTE FUNCTION interrupt_release();`);
+  expect((await remove()).status).toBe(503);
+  expect((await f.call('/turns/' + turn.id)).status).toBe(200);
+  expect(await resolve()).toMatchObject([{ assetId, available: true }]);
+  await f.pool.query('DROP TRIGGER interrupt_release ON mio_asset_holders');
+  const removed = await remove();
+  expect(removed.status).toBe(200);
+  const receipt = await removed.json();
+  expect(receipt).toEqual({ deleted: true, turnId: turn.id, session });
+  const held = () =>
+    f.pool.query(
+      "SELECT asset_id FROM mio_asset_holders WHERE owner_id=$1 AND holder_type='creation_turn_input' AND holder_id=$2",
+      [f.ownerId, turn.id],
+    );
+  expect((await held()).rows).toEqual([]);
+  expect(await resolve()).toEqual([{ assetId, available: false }]);
+  // Simulate a stale holder. Neither a retry nor a read should repair it or trust it.
+  await f.pool.query(
+    "INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id) VALUES ($1,$2,'creation_turn_input',$3)",
+    [f.ownerId, assetId, turn.id],
+  );
+  expect(await (await remove()).json()).toEqual(receipt);
+  expect((await held()).rows).toEqual([{ asset_id: assetId }]);
+  expect(await resolve()).toEqual([{ assetId, available: false }]);
+  expect(await gc.inspect(f.ownerId, assetId)).toMatchObject({ assetId });
 });
 
 it('returns the held audio reference filename and byte size only for its own turn', async () => {

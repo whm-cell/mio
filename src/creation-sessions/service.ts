@@ -100,6 +100,11 @@ export async function createCreationService(
   const activeAudio = async (owner: string) => {
     return (await audio.workbenchJobs(owner, 'active')).map((job) => job.jobId);
   };
+  async function reconcileBeforeDelete(owner: string, id: string, target: 'session' | 'turn') {
+    // Reconcile before taking the session lock. The locked check still blocks any new placeholder.
+    const pending = await store.pendingAudioRequests(owner, id, target);
+    if (pending.length) await store.attachAudio(owner, await audio.workbenchJobs(owner, pending));
+  }
   async function audioFacts(owner: string, rows: TurnRow[]) {
     const turns = rows.filter((row) => row.taskKind === 'audio');
     if (!turns.length) return new Map<string, AudioJob>();
@@ -230,7 +235,7 @@ export async function createCreationService(
     const row = await store.lookup(actor.userId, key);
     try {
       const [turn] = await project(actor, [row]);
-      const session = await store.session(actor.userId, row.sessionId);
+      const session = await store.sessionForTurn(actor.userId, row.id);
       return { requestId, session, turn };
     } catch (error) {
       // Deletion can revoke media access or hide the turn after lookup. Recheck visibility only.
@@ -383,10 +388,12 @@ export async function createCreationService(
     sessions: store.sessions,
     rename: store.rename,
     async remove(owner: string, id: string) {
-      // Reconcile before taking the session lock. The locked check still blocks any new placeholder.
-      const pending = await store.pendingAudioRequests(owner, id);
-      if (pending.length) await store.attachAudio(owner, await audio.workbenchJobs(owner, pending));
+      await reconcileBeforeDelete(owner, id, 'session');
       return store.remove(owner, id, () => activeAudio(owner));
+    },
+    async removeTurn(owner: string, id: string) {
+      await reconcileBeforeDelete(owner, id, 'turn');
+      return store.removeTurn(owner, id, () => activeAudio(owner));
     },
     async list(actor: AssetPrincipal, id: string, page: ReturnType<typeof turnPage>) {
       const { rows, nextCursor } = await store.list(actor.userId, id, page);
@@ -394,8 +401,15 @@ export async function createCreationService(
     },
     async get(actor: AssetPrincipal, id: string) {
       const row = await store.lookup(actor.userId, { id });
-      const [turn] = await project(actor, [row]);
-      return turn;
+      try {
+        const [turn] = await project(actor, [row]);
+        return turn;
+      } catch (error) {
+        // A concurrent delete revokes signing. Preserve the original error if still visible.
+        if (error instanceof HttpError && error.code === 'ASSET_UNAVAILABLE')
+          await store.lookup(actor.userId, { id });
+        throw error;
+      }
     },
     async active(actor: AssetPrincipal, watch: string[]) {
       const rows = await store.active(actor.userId, watch, await activeAudio(actor.userId));

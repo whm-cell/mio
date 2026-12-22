@@ -57,7 +57,10 @@ const turnFields = `t.id,t.session_id AS "sessionId",t.sequence,t.request_id AS 
   t.input_snapshot AS input,t.created_at AS "createdAt"`;
 const joinedTurns = `FROM mio_creation_turns t JOIN mio_creation_sessions s
   ON s.id=t.session_id AND s.owner_id=t.owner_id`;
-const visibleTurns = `${joinedTurns} AND s.deleted_at IS NULL`;
+const visibleTurns = `${joinedTurns} AND s.deleted_at IS NULL AND t.deleted_at IS NULL`;
+const deletionFields =
+  's.deleted_at IS NOT NULL AS session_deleted,t.deleted_at IS NOT NULL AS turn_deleted';
+type DeletionFlags = { session_deleted: boolean; turn_deleted: boolean };
 const activeStates = "('accepted','submitted','processing','materializing','unknown')";
 function encodeCursor(data: object) {
   return Buffer.from(JSON.stringify(data)).toString('base64url');
@@ -97,6 +100,15 @@ async function beginTurn(
   if (sessionId !== undefined) {
     if (!(await session(client, owner, sessionId, true)))
       throw new HttpError(409, 'SESSION_DELETED');
+    if (submission.kind === 'media.edit' && submission.input.source.type === 'creation_turn') {
+      // Source authorization precedes admission. A deletion may have won the session lock.
+      const { rowCount } = await client.query(
+        `SELECT 1 FROM mio_creation_turns t
+         WHERE t.owner_id=$1 AND t.id=$2 AND t.session_id=$3 AND t.deleted_at IS NULL`,
+        [owner, submission.input.source.turnId, sessionId],
+      );
+      if (!rowCount) throw new HttpError(404, 'ASSET_NOT_FOUND');
+    }
   } else if (submission.kind === 'media.edit') {
     // Freeze a single database instant under the account lock, even across midnight.
     const { rows } = await client.query<{ date: string; title: string; id: string | null }>(
@@ -140,14 +152,15 @@ async function beginTurn(
 }
 
 async function existing(db: Pool | PoolClient, owner: string, submission: Submission) {
-  const { rows } = await db.query<{ task_id: string | null; input_hash: string; deleted: boolean }>(
-    `SELECT t.task_id,t.input_hash,s.deleted_at IS NOT NULL AS deleted ${joinedTurns}
+  const { rows } = await db.query<DeletionFlags & { task_id: string | null; input_hash: string }>(
+    `SELECT t.task_id,t.input_hash,${deletionFields} ${joinedTurns}
     WHERE t.owner_id=$1 AND t.request_id=$2`,
     [owner, submission.requestId],
   );
   const row = rows[0];
-  if (row?.deleted) throw new HttpError(409, 'SESSION_DELETED');
-  if (row && row.input_hash !== submission.hash) throw new HttpError(409, 'IDEMPOTENCY_CONFLICT');
+  if (row?.session_deleted) throw new HttpError(409, 'SESSION_DELETED');
+  if (row && (row.turn_deleted || row.input_hash !== submission.hash))
+    throw new HttpError(409, 'IDEMPOTENCY_CONFLICT');
   return row;
 }
 
@@ -213,7 +226,7 @@ async function authorizeSource(pool: Pool, owner: string, request: EditRequest) 
   const result =
     source.type === 'creation_turn'
       ? await pool.query(
-          `SELECT s.deleted_at IS NOT NULL AS deleted, h.duration_seconds ${joinedTurns} JOIN mio_asset_history h ON ${turnHistorySQL}
+          `SELECT ${deletionFields},h.duration_seconds ${joinedTurns} JOIN mio_asset_history h ON ${turnHistorySQL}
         WHERE t.owner_id=$1 AND h.asset_id=$2 AND h.media_type=$3 AND h.state='active'
           AND t.session_id=$4 AND t.id=$5 AND h.output_index=$6`,
           [...keys, request.sessionId, source.turnId, source.cardIndex],
@@ -224,8 +237,10 @@ async function authorizeSource(pool: Pool, owner: string, request: EditRequest) 
           [...keys, source.type === 'library_item' ? source.itemId : source.historyId],
         );
   if (!result.rowCount) throw new HttpError(404, 'ASSET_NOT_FOUND');
-  if (source.type === 'creation_turn' && result.rows[0].deleted)
-    throw new HttpError(409, 'SESSION_DELETED');
+  if (source.type === 'creation_turn') {
+    if (result.rows[0].session_deleted) throw new HttpError(409, 'SESSION_DELETED');
+    if (result.rows[0].turn_deleted) throw new HttpError(404, 'ASSET_NOT_FOUND');
+  }
   const duration: number | null = result.rows[0].duration_seconds;
   if (duration !== null) {
     const { operation, parameters } = request.input;
@@ -431,10 +446,11 @@ export function creationStore(pool: Pool, hasMedia: boolean) {
       if (!rows[0]) throw new HttpError(404, 'SESSION_NOT_FOUND');
       return rows[0];
     },
-    async pendingAudioRequests(owner: string, id: string) {
+    async pendingAudioRequests(owner: string, id: string, target: 'session' | 'turn') {
       const { rows } = await pool.query<{ request_id: string }>(
         `SELECT t.request_id ${visibleTurns}
-         WHERE t.owner_id=$1 AND t.session_id=$2 AND t.task_kind='audio' AND t.task_id IS NULL`,
+         WHERE t.owner_id=$1 AND t.${target === 'turn' ? 'id' : 'session_id'}=$2
+           AND t.task_kind='audio' AND t.task_id IS NULL`,
         [owner, id],
       );
       return rows.map((row) => row.request_id);
@@ -445,7 +461,7 @@ export function creationStore(pool: Pool, hasMedia: boolean) {
           throw new HttpError(404, 'SESSION_NOT_FOUND');
         const { rowCount } = await client.query(
           `SELECT 1 FROM mio_creation_turns t
-          WHERE t.owner_id=$1 AND t.session_id=$2 AND ${activeTasks} LIMIT 1`,
+          WHERE t.owner_id=$1 AND t.session_id=$2 AND t.deleted_at IS NULL AND ${activeTasks} LIMIT 1`,
           [owner, id, await activeAudio()],
         );
         if (rowCount) throw new HttpError(409, 'SESSION_HAS_ACTIVE_TASKS');
@@ -461,6 +477,56 @@ export function creationStore(pool: Pool, hasMedia: boolean) {
           [owner, id],
         );
         return { id };
+      });
+    },
+    removeTurn(owner: string, id: string, activeAudio: () => Promise<string[]>) {
+      return transaction(pool, async (client) => {
+        // Locate the parent without locking the turn. Appends and whole-session deletes lock it first.
+        const {
+          rows: [parent],
+        } = await client.query<Session & { deleted_at: Date | null }>(
+          `SELECT ${sessionFields},deleted_at FROM mio_creation_sessions s
+           WHERE s.owner_id=$1 AND s.id=(
+             SELECT session_id FROM mio_creation_turns WHERE owner_id=$1 AND id=$2
+           ) FOR UPDATE OF s`,
+          [owner, id],
+        );
+        if (!parent) throw new HttpError(404, 'TURN_NOT_FOUND');
+        const { deleted_at, ...summary } = parent;
+        if (deleted_at !== null) throw new HttpError(409, 'SESSION_DELETED');
+        const {
+          rows: [turn],
+        } = await client.query<{
+          task_kind: TurnRow['taskKind'];
+          task_id: string | null;
+          deleted_at: Date | null;
+        }>(
+          `SELECT task_kind,task_id,deleted_at FROM mio_creation_turns
+           WHERE owner_id=$1 AND id=$2 AND session_id=$3 FOR UPDATE`,
+          [owner, id, summary.id],
+        );
+        if (!turn) throw new HttpError(404, 'TURN_NOT_FOUND');
+        const result = { deleted: true, turnId: id, session: summary };
+        if (turn.deleted_at !== null) return result;
+
+        const audioIds =
+          turn.task_kind === 'audio' && turn.task_id !== null ? await activeAudio() : [];
+        const { rowCount } = await client.query(
+          `SELECT 1 FROM mio_creation_turns t WHERE t.owner_id=$1 AND t.id=$2 AND ${activeTasks}`,
+          [owner, id, audioIds],
+        );
+        if (rowCount) throw new HttpError(409, 'TURN_ACTIVE');
+        await lockAssetOwner(client, owner);
+        await client.query(
+          'UPDATE mio_creation_turns SET deleted_at=clock_timestamp() WHERE owner_id=$1 AND id=$2',
+          [owner, id],
+        );
+        await client.query(
+          `DELETE FROM mio_asset_holders
+           WHERE owner_id=$1 AND holder_type='creation_turn_input' AND holder_id=$2`,
+          [owner, id],
+        );
+        return result;
       });
     },
     async list(owner: string, sessionId: string, { limit, before }: ReturnType<typeof turnPage>) {
@@ -485,8 +551,8 @@ export function creationStore(pool: Pool, hasMedia: boolean) {
     async lookup(owner: string, key: { id: string } | { requestId: string; hash?: string }) {
       const byRequest = 'requestId' in key;
       const submitted = byRequest && key.hash !== undefined;
-      const { rows } = await pool.query<TurnRow & { input_hash: string; deleted: boolean }>(
-        `SELECT ${turnFields},t.input_hash,s.deleted_at IS NOT NULL AS deleted ${joinedTurns}
+      const { rows } = await pool.query<TurnRow & DeletionFlags & { input_hash: string }>(
+        `SELECT ${turnFields},t.input_hash,${deletionFields} ${joinedTurns}
         WHERE t.owner_id=$1 AND t.${byRequest ? 'request_id' : 'id'}=$2`,
         [owner, byRequest ? key.requestId : key.id],
       );
@@ -496,18 +562,22 @@ export function creationStore(pool: Pool, hasMedia: boolean) {
         if (submitted) throw new HttpError(409, 'IDEMPOTENCY_CONFLICT');
         throw new HttpError(404, 'TURN_NOT_FOUND');
       }
-      if (row.deleted) {
-        if (byRequest) throw new HttpError(409, 'SESSION_DELETED');
-        throw new HttpError(404, 'TURN_NOT_FOUND');
-      }
-      if (submitted && row.input_hash !== key.hash)
+      if (row.session_deleted && byRequest) throw new HttpError(409, 'SESSION_DELETED');
+      if (submitted && (row.turn_deleted || row.input_hash !== key.hash))
         throw new HttpError(409, 'IDEMPOTENCY_CONFLICT');
+      if (row.session_deleted || row.turn_deleted) throw new HttpError(404, 'TURN_NOT_FOUND');
       return row;
     },
-    async session(owner: string, id: string) {
-      const row = await session(pool, owner, id);
-      if (!row) throw new HttpError(404, 'TURN_NOT_FOUND');
-      return row;
+    async sessionForTurn(owner: string, turnId: string) {
+      // A delete can commit during media signing. Read the summary only for a still-visible turn.
+      const { rows } = await pool.query<Session>(
+        `SELECT ${sessionFields} FROM (
+           SELECT s.* ${visibleTurns} WHERE t.owner_id=$1 AND t.id=$2
+         ) AS parent`,
+        [owner, turnId],
+      );
+      if (!rows[0]) throw new HttpError(404, 'TURN_NOT_FOUND');
+      return rows[0];
     },
     async active(owner: string, watch: string[], audioIds: string[]) {
       const { rows } = await pool.query<TurnRow>(

@@ -23,8 +23,10 @@ import { createCreationService } from '../../src/creation-sessions/service.ts';
 import { createGenerationService } from '../../src/generations/image/service.ts';
 import { GenerationStore } from '../../src/generations/image/store.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
+import { createVideoGenerationHandler } from '../../src/generations/video/http.ts';
 import { createVideoInputResolver } from '../../src/generations/video/inputs.ts';
 import { createVideoGenerationService } from '../../src/generations/video/service.ts';
+import { createPersonalLibraryHandler } from '../../src/personal-library/http.ts';
 import { providerSchemaSQL } from '../../src/providers/schema.ts';
 import { createProviderService } from '../../src/providers/service.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
@@ -284,8 +286,13 @@ export async function creationFixture(
     });
   const handler = createCreationHandler(service, identity, [origin]);
   const audioHandler = createAudioHandler(p.provider, identity, [origin], audio, objects);
-  const server = createServer((req, res) => {
-    void (req.url?.startsWith('/api/v1/audio/') ? audioHandler : handler)(req, res);
+  const video = createVideoGenerationHandler(videos, identity, [origin]);
+  const personal = createPersonalLibraryHandler(f.store.personal, identity, [origin]);
+  const server = createServer((request, response) => {
+    if (request.url?.startsWith('/api/v1/audio/')) return audioHandler(request, response);
+    if (request.url?.startsWith('/api/v1/compute/videos/')) return video(request, response);
+    if (request.url?.startsWith('/api/v1/personal-library/')) return personal(request, response);
+    return handler(request, response);
   });
   const address = await listenLoopback(server);
   onTestFinished(
@@ -301,7 +308,7 @@ export async function creationFixture(
     method = body === undefined ? 'GET' : 'POST',
     cookie = protocol?.owner.cookie ?? 'owner',
   ) =>
-    fetch(path.startsWith('/api/') ? new URL(path, base) : base + path, {
+    fetch(path.startsWith('/api/v1/') ? new URL(path, base) : base + path, {
       method,
       headers: { origin, cookie, 'content-type': 'application/json' },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),

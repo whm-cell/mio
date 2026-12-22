@@ -14,7 +14,7 @@ import {
 import type { HomeExamples } from './service.ts';
 
 export function createHomeExamplesHandler(
-  service: Pick<HomeExamples, 'cards' | 'claim' | 'claimJob'>,
+  service: Pick<HomeExamples, 'cards' | 'preview' | 'claim' | 'claimJob'>,
   identity: (headers: Headers) => Promise<{ userId: string } | null>,
   allowedOrigins: readonly string[],
 ) {
@@ -27,18 +27,27 @@ export function createHomeExamplesHandler(
       response.writeHead(status, { 'content-type': 'application/json' });
       response.end(JSON.stringify(value));
     };
+    let preview: string | undefined;
     try {
       if (!applyAllowedOrigin(request, response, allowed, fail)) return;
       const url = URL.parse(request.url ?? '/', 'http://mio.invalid');
       if (!url || url.search) return fail(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
       const cards = url.pathname === '/api/v1/home-examples';
+      preview = /^\/api\/v1\/home-examples\/([^/]+)\/preview$/.exec(url.pathname)?.[1];
+      if (preview !== undefined && preview !== 'canvas' && preview !== 'drama')
+        return fail(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
       const slot = /^\/api\/v1\/home-examples\/([^/]+)\/claim$/.exec(url.pathname)?.[1];
       const jobId = /^\/api\/v1\/home-examples\/claims\/([^/]+)$/.exec(url.pathname)?.[1];
-      if (!cards && !slot && !jobId) return fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
+      if (!cards && !preview && !slot && !jobId) return fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
       const methods = [slot ? 'POST' : 'GET'];
       if (request.method === 'OPTIONS') return replyToPreflight(request, response, methods, fail);
       if (!allowRouteMethod(request, response, methods, fail)) return;
       if (cards) return send(HTTP_STATUS.OK, await service.cards());
+      if (preview) {
+        const result = await service.preview(preview);
+        if (!result) return fail(HTTP_STATUS.NOT_FOUND, 'HOME_EXAMPLE_NOT_CONFIGURED');
+        return send(HTTP_STATUS.OK, result);
+      }
 
       const actor = await identity(requestCookieHeaders(request));
       if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
@@ -57,7 +66,7 @@ export function createHomeExamplesHandler(
       const claim = await service.claim(actor.userId, slot);
       return send(claim.status === 'pending' ? HTTP_STATUS.ACCEPTED : HTTP_STATUS.OK, claim);
     } catch (error) {
-      if (error instanceof HttpError)
+      if (!preview && error instanceof HttpError)
         return fail(error.status, error.code === 'BODY_INVALID' ? 'QUERY_INVALID' : error.code);
       return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'HOME_EXAMPLES_UNAVAILABLE');
     }

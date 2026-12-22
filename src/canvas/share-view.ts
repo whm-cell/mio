@@ -154,7 +154,7 @@ function sharedLayout(
   };
 }
 
-function publicSnapshot(row: SharedCanvasRow, includeClone: boolean) {
+export function publicSnapshot(row: SharedCanvasRow, includeClone: boolean) {
   const { records, businessBindings, viewport, engineVersion } = row.document;
   const ids = new Map(records.map((record, index) => [record.id, 'item-' + (index + 1)]));
   const direct = new Map(row.direct.map((input) => [input.node_id, input.asset_id]));

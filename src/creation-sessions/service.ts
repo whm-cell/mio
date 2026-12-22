@@ -100,6 +100,11 @@ export async function createCreationService(
   const activeAudio = async (owner: string) => {
     return (await audio.workbenchJobs(owner, 'active')).map((job) => job.jobId);
   };
+  async function reconcileBeforeDelete(owner: string, id: string, target: 'session' | 'turn') {
+    // Reconcile before taking the session lock. The locked check still blocks any new placeholder.
+    const pending = await store.pendingAudioRequests(owner, id, target);
+    if (pending.length) await store.attachAudio(owner, await audio.workbenchJobs(owner, pending));
+  }
   async function audioFacts(owner: string, rows: TurnRow[]) {
     const turns = rows.filter((row) => row.taskKind === 'audio');
     if (!turns.length) return new Map<string, AudioJob>();
@@ -124,12 +129,16 @@ export async function createCreationService(
   async function project(actor: AssetPrincipal, rows: TurnRow[]) {
     if (!rows.length) return [];
     const owner = actor.userId;
-    const turnIds = rows.map((row) => row.id);
     const audioByTurn = await audioFacts(owner, rows);
-    const { facts, outputs } = await store.facts(owner, turnIds);
+    const { facts, outputs } = await store.facts(
+      owner,
+      rows.map((row) => row.id),
+    );
+    // A delete between page selection and the facts query only removes that turn.
+    let visible = rows.filter((row) => facts.has(row.id));
     const ids = new Set<string>();
     const materialIds = new Set<string>();
-    for (const row of rows) {
+    for (const row of visible) {
       for (const ref of row.input.references ?? []) {
         if ('assetId' in ref) ids.add(ref.assetId);
         else materialIds.add(ref.materialId);
@@ -141,18 +150,23 @@ export async function createCreationService(
     const previews = new Map<string, Preview>();
     const materialsById = new Map<string, Preview>();
     if (ids.size || materialIds.size) {
+      const turnIds = [...facts.keys()];
       const { assets, materials } = await library.resolve(actor, {
         assetIds: [...ids],
         materialIds: [...materialIds],
         context: null,
         turnIds,
       });
+      // Deletion can also revoke access during signing. Keep errors for still-visible outputs.
+      if (assets.some((asset) => !asset.available)) {
+        const current = await store.visibleTurnIds(owner, turnIds);
+        visible = visible.filter((row) => current.has(row.id));
+      }
       for (const asset of assets) previews.set(asset.assetId, asset);
       for (const item of materials) if ('assetId' in item) materialsById.set(item.materialId, item);
     }
-    return rows.map((row) => {
-      const fact = facts.get(row.id);
-      if (!fact) throw new HttpError(404, 'TURN_NOT_FOUND');
+    return visible.map((row) => {
+      const fact = facts.get(row.id)!;
       const job = task(row, fact, audioByTurn.get(row.id));
       const { id, sessionId, sequence, requestId, mediaType, taskId, expectedCount, createdAt } =
         row;
@@ -225,12 +239,18 @@ export async function createCreationService(
     });
   }
 
+  async function projectOne(actor: AssetPrincipal, row: TurnRow) {
+    const [turn] = await project(actor, [row]);
+    if (!turn) throw new HttpError(404, 'TURN_NOT_FOUND');
+    return turn;
+  }
+
   async function byRequest(actor: AssetPrincipal, requestId: string, hash?: string) {
     const key = hash === undefined ? { requestId } : { requestId, hash };
     const row = await store.lookup(actor.userId, key);
     try {
-      const [turn] = await project(actor, [row]);
-      const session = await store.session(actor.userId, row.sessionId);
+      const turn = await projectOne(actor, row);
+      const session = await store.sessionForTurn(actor.userId, row.id);
       return { requestId, session, turn };
     } catch (error) {
       // Deletion can revoke media access or hide the turn after lookup. Recheck visibility only.
@@ -383,10 +403,12 @@ export async function createCreationService(
     sessions: store.sessions,
     rename: store.rename,
     async remove(owner: string, id: string) {
-      // Reconcile before taking the session lock. The locked check still blocks any new placeholder.
-      const pending = await store.pendingAudioRequests(owner, id);
-      if (pending.length) await store.attachAudio(owner, await audio.workbenchJobs(owner, pending));
+      await reconcileBeforeDelete(owner, id, 'session');
       return store.remove(owner, id, () => activeAudio(owner));
+    },
+    async removeTurn(owner: string, id: string) {
+      await reconcileBeforeDelete(owner, id, 'turn');
+      return store.removeTurn(owner, id, () => activeAudio(owner));
     },
     async list(actor: AssetPrincipal, id: string, page: ReturnType<typeof turnPage>) {
       const { rows, nextCursor } = await store.list(actor.userId, id, page);
@@ -394,8 +416,7 @@ export async function createCreationService(
     },
     async get(actor: AssetPrincipal, id: string) {
       const row = await store.lookup(actor.userId, { id });
-      const [turn] = await project(actor, [row]);
-      return turn;
+      return projectOne(actor, row);
     },
     async active(actor: AssetPrincipal, watch: string[]) {
       const rows = await store.active(actor.userId, watch, await activeAudio(actor.userId));

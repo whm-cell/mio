@@ -39,6 +39,7 @@ ALTER TABLE mio_creation_turns ADD COLUMN IF NOT EXISTS task_kind text
   CHECK (task_kind IN ('image','video','audio','compute.media','local'));
 UPDATE mio_creation_turns SET task_kind=media_type WHERE task_kind IS NULL;
 ALTER TABLE mio_creation_turns ALTER COLUMN task_kind SET NOT NULL;
+ALTER TABLE mio_creation_turns ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
 CREATE INDEX IF NOT EXISTS mio_creation_turns_page ON mio_creation_turns(session_id,sequence DESC);
 CREATE INDEX IF NOT EXISTS mio_creation_turns_owner ON mio_creation_turns(owner_id,created_at DESC);
 ${accountClosureSchemaSQL(tables.map((table) => [table, 'owner_id']))}`;
@@ -51,8 +52,8 @@ export async function checkCreationSessionSchema(pool: Pick<Pool, 'query'>): Pro
     ],
     [
       `SELECT id,session_id,owner_id,sequence,request_id,input_hash,media_type,task_id,expected_count,
-        input_snapshot,created_at,task_kind FROM mio_creation_turns LIMIT 0`,
-      [2950, 2950, 25, 23, 2950, 25, 25, 2950, 23, 3802, 1184, 25],
+        input_snapshot,created_at,task_kind,deleted_at FROM mio_creation_turns LIMIT 0`,
+      [2950, 2950, 25, 23, 2950, 25, 25, 2950, 23, 3802, 1184, 25, 1184],
     ],
   ] as const) {
     const result = await pool.query(sql);

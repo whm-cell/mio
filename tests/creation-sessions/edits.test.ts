@@ -71,6 +71,14 @@ it('allocates one Shanghai edit session across concurrent history and personal f
   );
   expect(renamed.session).toMatchObject({ id: a.session.id, title: '今天的作品' });
   expect(renamed.turn.sequence).toBe(3);
+  const removed = await f.call('/turns/' + a.turn.id, {}, 'DELETE');
+  expect(removed.status).toBe(200);
+  expect(await removed.json()).toEqual({
+    deleted: true,
+    turnId: a.turn.id,
+    session: renamed.session,
+  });
+  await rejected(await f.call('/turns', crop), 409, 'IDEMPOTENCY_CONFLICT');
   expect((await f.call(path, {}, 'DELETE')).status).toBe(200);
   await rejected(await f.call('/turns/by-request/' + crop.requestId), 409, 'SESSION_DELETED');
   await rejected(await f.call('/turns', crop), 409, 'SESSION_DELETED');
@@ -393,6 +401,7 @@ it('uses durable media jobs for frame, trim and speed, maps all in-flight states
     if (state === 'failed' || state === 'cancelled') expect(active).toHaveLength(0);
     else {
       expect(active).toMatchObject([{ id: turn.id }]);
+      await rejected(await f.call('/turns/' + turn.id, {}, 'DELETE'), 409, 'TURN_ACTIVE');
       await rejected(await f.call(path, {}, 'DELETE'), 409, 'SESSION_HAS_ACTIVE_TASKS');
     }
   }
@@ -436,6 +445,14 @@ it('uses durable media jobs for frame, trim and speed, maps all in-flight states
     ),
   );
   expect((await f.settled(enlarged.turn.id, 'completed')).cards[0].status).toBe('ready');
+  const removed = await f.call('/turns/' + turn.id, {}, 'DELETE');
+  expect(removed.status).toBe(200);
+  expect(await removed.json()).toEqual({
+    deleted: true,
+    turnId: turn.id,
+    session: enlarged.session,
+  });
+  await rejected(await f.call('/turns', body), 409, 'IDEMPOTENCY_CONFLICT');
   await f.pool.query('UPDATE mio_asset_history SET duration_seconds=601 WHERE id=$1', [
     audio.historyId,
   ]);
@@ -466,11 +483,11 @@ it('uses durable media jobs for frame, trim and speed, maps all in-flight states
     ).rows,
   ).toEqual([]);
   await f.pool.query('DROP TRIGGER reject_media ON mio_media_jobs');
-  for (const req of [
-    fault,
-    edit(video, 'video.trim', { startSeconds: 0, endSeconds: 3 }),
-    edit(audio, 'audio.trim', { startSeconds: 1.1, endSeconds: 2.3 }),
-  ]) {
+  for (const [req, state] of [
+    [fault, 'failed'],
+    [edit(video, 'video.trim', { startSeconds: 0, endSeconds: 3 }), 'cancelled'],
+    [edit(audio, 'audio.trim', { startSeconds: 1.1, endSeconds: 2.3 }), undefined],
+  ] as const) {
     const submitted = await accepted(await f.call('/turns', req));
     expect(submitted.turn).toMatchObject({
       sessionId: session.id,
@@ -478,6 +495,13 @@ it('uses durable media jobs for frame, trim and speed, maps all in-flight states
       mediaType: req.input.operation.split('.')[0],
       input: req.input,
     });
+    if (state) {
+      await f.pool.query('UPDATE mio_media_jobs SET state=$2 WHERE id=$1', [
+        submitted.turn.taskId,
+        state,
+      ]);
+      expect((await f.call('/turns/' + submitted.turn.id, {}, 'DELETE')).status).toBe(200);
+    }
   }
   expect((await f.pool.query('SELECT id FROM mio_media_jobs')).rows).toHaveLength(4);
   expect(f.submitAudio).not.toHaveBeenCalled();

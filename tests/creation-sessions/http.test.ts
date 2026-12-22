@@ -130,6 +130,35 @@ it('authenticates the owner, requires JSON and exact Origin, and rejects unknown
   expect(f.transport).not.toHaveBeenCalled();
 });
 
+it('allows only authenticated, same-origin empty JSON deletes at a v4 turn URL without query keys', async () => {
+  const f = await creationFixture();
+  const path = '/turns/' + randomUUID();
+  const options = await f.call(path, undefined, 'OPTIONS');
+  expect(options.headers.get('access-control-allow-methods')).toBe('GET, DELETE, OPTIONS');
+  const disallowed = await f.call(path, {}, 'PATCH');
+  expect(disallowed.headers.get('allow')).toBe('GET, DELETE, OPTIONS');
+  await rejected(disallowed, 405, 'METHOD_NOT_ALLOWED');
+  const remove = (headers: Record<string, string>) =>
+    fetch(f.base + path, {
+      method: 'DELETE',
+      body: '{}',
+      headers: { cookie: 'owner', ...headers },
+    });
+  await rejected(await remove({}), 403, 'ORIGIN_REQUIRED');
+  await rejected(await remove({ origin: 'https://other.invalid' }), 403, 'ORIGIN_DENIED');
+  await rejected(await remove({ origin: 'https://workbench.invalid' }), 415, 'JSON_REQUIRED');
+  await rejected(await f.call(path, {}, 'DELETE', 'missing'), 401, 'UNAUTHORIZED');
+  await rejected(
+    await f.call('/turns/123e4567-e89b-12d3-a456-426614174000', {}, 'DELETE'),
+    404,
+    'NOT_FOUND',
+  );
+  await rejected(await f.call(path + '?force=true', {}, 'DELETE'), 400, 'QUERY_INVALID');
+  for (const body of [undefined, [], { force: false }])
+    await rejected(await f.call(path, body, 'DELETE'), 400, 'BODY_INVALID');
+  await rejected(await f.call(path, {}, 'DELETE'), 404, 'TURN_NOT_FOUND');
+});
+
 it('serializes concurrent first turns at 100 sessions and preserves microsecond keyset order and total', async () => {
   const f = await creationFixture();
   await f.pool.query(

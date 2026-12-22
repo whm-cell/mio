@@ -39,7 +39,7 @@ function match(path: string) {
     if (id === undefined) return { name: 'submit', methods: ['POST'] } as const;
     if (action === undefined) {
       if (id === 'active') return { name: 'active', methods: ['GET'] } as const;
-      if (isUuidV4(id)) return { name: 'turn', id, methods: ['GET'] } as const;
+      if (isUuidV4(id)) return { name: 'turn', id, methods: ['GET', 'DELETE'] } as const;
     } else if (id === 'by-request' && isUuidV4(action))
       return { name: 'request', id: action, methods: ['GET'] } as const;
   }
@@ -77,7 +77,8 @@ export function createCreationHandler(
       if (route.name === 'active')
         return send(await service.active(actor, watchedTurns(searchParams)));
       queryKeys(searchParams, []);
-      if (route.name === 'turn') return send(await service.get(actor, route.id));
+      if (route.name === 'turn' && request.method === 'GET')
+        return send(await service.get(actor, route.id));
       if (route.name === 'request') return send(await service.byRequest(actor, route.id));
       const body = await readJsonBody(request, VIDEO_MAX_HTTP_BODY_BYTES, true);
       if (route.name === 'submit')
@@ -85,6 +86,7 @@ export function createCreationHandler(
       if (request.method === 'PATCH')
         return send(await service.rename(owner, route.id, parseTitle(body)));
       if (Object.keys(body).length) return fail(400, 'BODY_INVALID');
+      if (route.name === 'turn') return send(await service.removeTurn(owner, route.id));
       return send(await service.remove(owner, route.id));
     } catch (error) {
       if (error instanceof HttpError) {

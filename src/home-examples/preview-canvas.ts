@@ -2,7 +2,7 @@ import type { AssetObjectStore } from '../assets/contracts.ts';
 import type { NodeKind } from '../canvas/contracts.ts';
 import { publicSnapshot } from '../canvas/share-view.ts';
 import { HOME_EXAMPLE_OWNER_ID as system, type AssetTransaction } from './contracts.ts';
-import { previewMedia, previewText } from './preview-media.ts';
+import { previewMedia } from './preview-media.ts';
 
 type SharedCanvas = Parameters<typeof publicSnapshot>[0];
 type Result = SharedCanvas['selected'][number] & { transcript: string | null; node_type: NodeKind };
@@ -17,6 +17,7 @@ export async function previewCanvas(
   projectId: string,
   objects: AssetObjectStore,
   revision: number,
+  previewText: (value: string) => string,
 ) {
   const { rows } = await client.query<Canvas>(
     `SELECT c.id,c.owner_id,c.title,c.document,
@@ -75,6 +76,13 @@ export async function previewCanvas(
     const results = new Map(row.selected.map((r) => [r.result_id, r]));
     let ordinal = 0;
     const nodeStates = snapshot.nodeStates.map((state) => {
+      // Like a canvas share, the batch is public only if its selection is visible.
+      const selected = state.currentResultId && results.get(state.currentResultId);
+      if (
+        !selected ||
+        (selected.node_type !== 'text' && !reference(selected.asset_id, selected.node_type))
+      )
+        return { nodeId: state.nodeId, currentResultId: null, outputs: [] };
       let currentResultId: string | null = null;
       const outputs = [];
       for (const output of state.outputs) {

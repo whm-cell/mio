@@ -4,7 +4,7 @@ import type { ShotRow } from '../drama/storyboard-contracts.ts';
 import { replaceSubjectMentions } from '../drama/storyboard-references.ts';
 import type { SubjectRow } from '../drama/subject-contracts.ts';
 import { HOME_EXAMPLE_OWNER_ID as system, type AssetTransaction } from './contracts.ts';
-import { previewMedia, previewText } from './preview-media.ts';
+import { previewMedia } from './preview-media.ts';
 
 type Episode = Pick<EpisodeRow, 'id' | 'episodeNumber' | 'title' | 'summary' | 'text'>;
 type Subject = Pick<SubjectRow, 'id' | 'kind' | 'name' | 'description' | 'attributes'> & {
@@ -29,7 +29,10 @@ type Shot = Pick<
 > & { imageId: string | null; videoId: string | null };
 
 // Subject attributes accept arbitrary labels, including names of private metadata fields.
-function publicAttributes(attributes: Subject['attributes']) {
+function publicAttributes(
+  attributes: Subject['attributes'],
+  previewText: (value: string) => string,
+) {
   return Object.fromEntries(
     Object.entries(attributes)
       .filter(([key, value]) => {
@@ -94,6 +97,7 @@ export async function previewDrama(
   projectId: string,
   objects: AssetObjectStore,
   revision: number,
+  previewText: (value: string) => string,
 ) {
   const { text, episodes, subjects, shots } = await readStoryboard(client, projectId);
   const episodeIds = new Map(episodes.map(({ id }, i) => [id, 'ep-' + (i + 1)]));
@@ -127,7 +131,7 @@ export async function previewDrama(
       kind: s.kind,
       name: previewText(s.name),
       description: previewText(s.description),
-      attributes: publicAttributes(s.attributes),
+      attributes: publicAttributes(s.attributes, previewText),
       episodeIds: s.episodeIds.map((id) => episodeIds.get(id)!),
       imageId: reference(s.imageId, 'image'),
     })),

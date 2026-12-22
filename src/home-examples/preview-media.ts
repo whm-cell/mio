@@ -12,18 +12,13 @@ interface PreviewAsset {
   poster_type: string | null;
 }
 
-interface PreviewMedia {
+export interface PreviewMedia {
   id: string;
   type: MediaType;
   url: string;
   thumbnailUrl: string | null;
   posterUrl: string | null;
   expiresIn: 600;
-}
-
-// Publication rewrites structured media references, but preserves literal IDs in author text.
-export function previewText(value: string) {
-  return value.replaceAll(system, '…').replace(/[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}/gi, '…');
 }
 
 // Canvas clients require v4-shaped references even when a renewal must reproduce the same ID.
@@ -70,7 +65,7 @@ export async function previewMedia(
   const references = new Map<string, string>();
   const media: PreviewMedia[] = [];
 
-  // Sign once, in projection order, only for references actually emitted in this response.
+  // Sign once, only for references actually emitted in this response.
   const reference = (asset: string | null | undefined, type: MediaType) => {
     if (!asset) return null;
     const row = available.get(asset);

@@ -402,6 +402,21 @@ it('projects only active canvases, direct inputs and the current batch with stab
   const removed = (await api.read('canvas')).data.canvases[1];
   expect(removed.nodeStates).toHaveLength(2);
   expect(removed.document.businessBindings).toEqual([]);
+  // An unavailable selection also hides its otherwise eligible sibling, as in a shared canvas.
+  await f.pool.query(
+    "INSERT INTO mio_asset_gc_objects(owner_id,object_key,state) VALUES($1,$2,'pending')",
+    [system, key(seed.chosen)],
+  );
+  const signing = vi.fn(sign);
+  f.objects.originalUrl = signing;
+  const unavailable = await api.read('canvas');
+  expect(unavailable.data.canvases[1].nodeStates[0]).toEqual({
+    nodeId: 'item-2',
+    currentResultId: null,
+    outputs: [],
+  });
+  expect(unavailable.media).toEqual([movie]);
+  expect(signing.mock.calls.map(([key]) => key)).not.toContain(key(seed.direct));
   await api.publish('canvas', seed.projectId, 1);
   const replacement = await api.read('canvas');
   expect(replacement.revision).toBe(2);
@@ -731,6 +746,25 @@ it('serves only frozen script, ordered episodes, primary subjects and current fi
   });
   checkIds(body, [f.ownerId, frozen, ...Object.values(seed), key(seed.unused), key(seed.upload)]);
   expect(await api.read('drama', { cookie: 'reader' })).toEqual(body);
+  // Better Auth IDs need not be UUIDs. Publication preserves literal text and arbitrary labels.
+  const author = 'author_' + randomUUID().replaceAll('-', '');
+  await f.pool.query(
+    "UPDATE mio_home_examples SET source_owner_id=$1,title='作者 '||$1 WHERE slot='drama'",
+    [author],
+  );
+  await f.pool.query(
+    "UPDATE mio_drama_script_workspaces SET text='剧本 '||$1 WHERE project_id=$2",
+    [author, frozen],
+  );
+  await f.pool.query('UPDATE mio_drama_subjects SET attributes=$1 WHERE project_id=$2', [
+    { [author]: 'private-label', 署名: author },
+    frozen,
+  ]);
+  const redacted = await api.read('drama');
+  expect(redacted.title).toBe('作者 …');
+  expect(redacted.data.script.text).toBe('剧本 …');
+  expect(redacted.data.subjects[0].attributes).toEqual({ 署名: '…' });
+  checkIds(redacted, [author]);
   await f.pool.query(
     `INSERT INTO mio_asset_gc_objects(owner_id,object_key,state) VALUES($1,$2,'pending'),($1,$3,'deleted')`,
     [system, key(seed.audio), key(seed.image)],

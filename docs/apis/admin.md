@@ -1235,6 +1235,29 @@ A 启动时读取一次配置。本实例保存事务提交后立即更新调度
 
 副作用：只读，不检查会话。
 
+## GET /api/v1/home-examples/{slot}/preview
+
+身份：匿名可访问，携带 Cookie 也不读取会话。
+
+输入：仅接受 `canvas`、`drama` 两个槽位，不接受查询参数。允许的来源可用 `OPTIONS` 预检，返回 204 和 `Access-Control-Allow-Methods: GET, OPTIONS`。响应均带 `Cache-Control: no-store`。
+
+成功：200 `{slot,revision,title,data,media}`。一次请求在同一可重复读的只读事务中读取当前发布版本及其系统冻结副本。源项目归档、删除或改稿不影响预览。
+
+- `canvas` 的 `data` 为 `{defaultCanvasId,canvases:[{id,title,document,nodeStates}]}`。仅显示未归档画布，按 `COALESCE(sort_order,list_order)` 排序。默认取第一张的 ID，空列表取 null。
+- `document` 为 `{schemaVersion:1,engine:"xyflow",engineVersion,viewport,records,businessBindings}`。记录仅保留公开 ID、类型、坐标、分组和尺寸、节点类型及没有选中结果时可见的直接输入 `assetId`。连线重映射端点，保留角色、顺序和启用状态。`nodeStates` 每项为 `{nodeId,currentResultId,outputs}`，只含未删除节点的当前选中批次。输出为 `{resultId,index,text}` 或 `{resultId,index,assetId,transcript?}`，保留原输出序号。无可见选中结果时 `currentResultId` 为 null。隐藏提示词、参数、原始结果记录、认证素材和历史批次。
+- `drama` 的 `data` 为 `{script:{text},episodes,subjects,shots}`。没有剧本工作区时 `text` 为空串。分集按集号、ID 排序，返回 `{id,episodeNumber,title,summary,text}`。主体返回 `{id,kind,name,description,attributes,episodeIds,imageId}`，仅引用主图，展示属性剔除内部引用、提示词与凭据字段。
+- 仅显示当前故事板，按分集和镜头顺序返回 `{id,episodeId,order,shotNumber,description,framing,cameraMotion,angle,composition,lighting,ambientSound,durationSeconds,subjectIds,dialogues,imageId,videoId}`。`order` 取 `sort_order`。每句台词为 `{speaker,text,subjectId,audioId}`，无关联主体时 `subjectId` 为 null。仅引用最终图、最终视频和台词已冻结的配音。隐藏其他候选、主体参考素材、音色绑定、生成表单、提示词、提取数据、上传源文件、剪辑和内部任务。
+
+实体使用预览内序号，例如 `canvas-1`、`ep-1`、`sub-1`、`shot-1`。画布内记录、连线和结果分别从 `item-1`、`edge-1`、`res-1` 编号。镜头中的主体提及同步改写为 `@[sub-1]` 等。展示文本中的 UUID 字面量和系统账号标识替换为 `…`。不公开作者、来源项目、冻结项目或业务表主键。
+
+`media` 按引用去重，每项为 `{id,type,url,thumbnailUrl,posterUrl,expiresIn:600}`，类型为 `image`、`video` 或 `audio`。各处的 `assetId`、`imageId`、`videoId`、`audioId` 与 `media[].id` 使用同一预览 UUID，符合 UUID v4 格式。同槽同版本重新请求可续签且引用稳定，版本变化时须整体替换。仅签名 URL 的对象路径可含冻结资产 UUID，客户端将 URL 作为整体使用。
+
+仅为系统冻结副本中已就绪、有原件且未进入回收的媒体签名。图片可带缩略图，视频优先用静态海报，其次用静态缩略图，不用预览视频作封面。衍生图缺失时对应 URL 为 null。单项媒体不可用时保留节点、主体和镜头，省略失效画布引用或输出，漫剧媒体引用置 null。
+
+错误：槽位非法或有查询参数返回 400 `QUERY_INVALID`。来源不允许返回 403 `ORIGIN_DENIED`，预检缺少 Origin 返回 403 `ORIGIN_REQUIRED`。未发布或已撤下返回 404 `HOME_EXAMPLE_NOT_CONFIGURED`，多余路径段返回 404 `NOT_FOUND`。其他方法返回 405 `METHOD_NOT_ALLOWED`。数据库或签名依赖不可用返回 503 `HOME_EXAMPLES_UNAVAILABLE`。
+
+副作用：只读。预览不领用项目，也不新增资产授权。
+
 ## POST /api/v1/home-examples/{slot}/claim
 
 身份：普通用户会话和允许的 Origin。

@@ -1,0 +1,747 @@
+import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import { HttpError } from '@mio/foundation/errors';
+import { sha256Utf8 } from '@mio/foundation/hash';
+import { isUuidV4 } from '@mio/foundation/identifiers';
+import { expect, it, onTestFinished, vi } from 'vitest';
+import { HOME_EXAMPLE_OWNER_ID as system, type Slot } from '../src/home-examples/contracts.ts';
+import { createHomeExamplesHandler } from '../src/home-examples/http.ts';
+import { createHomeExamples } from '../src/home-examples/service.ts';
+import { libraryFixture } from './asset-library/fixture.ts';
+import { canvasFixture, document, node } from './canvas/fixture.ts';
+import { listenLoopback } from './support/http-server.ts';
+
+type Fixture = Awaited<ReturnType<typeof libraryFixture>>;
+type Canvas = Awaited<ReturnType<typeof canvasFixture>>;
+const origin = 'https://app.invalid';
+const request = () => ({ requestId: randomUUID() });
+
+async function serve(f: Pick<Fixture, 'objects' | 'ownerId' | 'otherId' | 'pool'>) {
+  const copies = new Map<string, string>();
+  f.objects.head = async () => ({ size: 42, etag: 'source' });
+  f.objects.copy = async (source, target) => {
+    copies.set(target, source);
+    return { etag: 'frozen' };
+  };
+  const identity = vi.fn(async () => ({ userId: f.otherId }));
+  const home = createHomeExamples(f);
+  const server = createServer(createHomeExamplesHandler(home, identity, [origin]));
+  const { port } = await listenLoopback(server);
+  onTestFinished(async () => {
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
+    await home.close();
+    expect(identity).not.toHaveBeenCalled();
+  });
+  const base = 'http://127.0.0.1:' + port + '/api/v1/home-examples/';
+  const get = (slot: Slot, headers?: Record<string, string>) =>
+    fetch(base + slot + '/preview', { headers: headers ?? {} });
+  async function read(slot: Slot, headers?: Record<string, string>) {
+    const response = await get(slot, headers);
+    expect(response.status).toBe(200);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(response.headers.get('set-cookie')).toBeNull();
+    return response.json();
+  }
+  async function publish(slot: Slot, projectId: string, expectedRevision = 0) {
+    const { jobId } = await home.management.publish('admin', slot, {
+      userId: f.ownerId,
+      projectId,
+      expectedRevision,
+      title: '官方示例',
+    });
+    await expect
+      .poll(() => home.management.job(jobId), { timeout: 8000 })
+      .toMatchObject({
+        status: 'succeeded',
+        errorCode: null,
+      });
+    const { rows } = await f.pool.query<{ example_project_id: string }>(
+      'SELECT example_project_id FROM mio_home_examples WHERE slot=$1',
+      [slot],
+    );
+    return rows[0]!.example_project_id;
+  }
+  return { get, read, publish, clear: home.management.clear, base, copies };
+}
+
+async function expectError(response: Response, status: number, code: string) {
+  expect(response.status).toBe(status);
+  expect(response.headers.get('cache-control')).toBe('no-store');
+  expect(await response.json()).toEqual({
+    error: { code, message: code, requestId: response.headers.get('x-request-id') },
+  });
+}
+
+it('never authenticates previews, including rejected requests and a cleared slot', async () => {
+  const f = await libraryFixture();
+  const api = await serve(f);
+  const url = api.base + 'drama/preview';
+  const preflight = await fetch(url, { method: 'OPTIONS', headers: { origin } });
+  expect(preflight.status).toBe(204);
+  expect(preflight.headers.get('access-control-allow-methods')).toBe('GET, OPTIONS');
+  expect(preflight.headers.get('access-control-allow-origin')).toBe(origin);
+  await expectError(await fetch(url, { method: 'OPTIONS' }), 403, 'ORIGIN_REQUIRED');
+  await expectError(await api.get('drama', { origin: origin + '/' }), 403, 'ORIGIN_DENIED');
+  await expectError(await fetch(url + '?revision=1'), 400, 'QUERY_INVALID');
+  for (const slot of ['other', 'claims', 'CANVAS'])
+    await expectError(await fetch(api.base + slot + '/preview'), 400, 'QUERY_INVALID');
+  await expectError(await fetch(url + '/assets/1'), 404, 'NOT_FOUND');
+  const post = await fetch(url, { method: 'POST' });
+  expect(post.headers.get('allow')).toBe('GET, OPTIONS');
+  await expectError(post, 405, 'METHOD_NOT_ALLOWED');
+  await expectError(await api.get('canvas'), 404, 'HOME_EXAMPLE_NOT_CONFIGURED');
+  await expectError(
+    await api.get('drama', { cookie: 'reader' }),
+    404,
+    'HOME_EXAMPLE_NOT_CONFIGURED',
+  );
+  const { id } = await f.drama();
+  await f.pool.query('INSERT INTO mio_drama_script_workspaces(project_id,owner_id) VALUES($1,$2)', [
+    id,
+    f.ownerId,
+  ]);
+  const frozen = await api.publish('drama', id);
+  await f.pool.query('DELETE FROM mio_drama_script_workspaces WHERE project_id=$1', [frozen]);
+  expect(await api.read('drama')).toEqual({
+    slot: 'drama',
+    revision: 1,
+    title: '官方示例',
+    data: { script: { text: '' }, episodes: [], subjects: [], shots: [] },
+    media: [],
+  });
+  await api.clear('drama', 1);
+  await expectError(await api.get('drama'), 404, 'HOME_EXAMPLE_NOT_CONFIGURED');
+  // This isolated schema has no canvas tables. A configured slot must expose no SQL detail.
+  await f.pool.query(
+    `INSERT INTO mio_home_examples(slot,example_project_id,source_owner_id,source_project_id,title,updated_by)
+     VALUES('canvas',gen_random_uuid(),$1,gen_random_uuid(),'示例','admin')`,
+    [f.ownerId],
+  );
+  await expectError(await api.get('canvas'), 503, 'HOME_EXAMPLES_UNAVAILABLE');
+});
+
+async function save(f: Canvas, canvasId: string, draw: object) {
+  const saved = await f.request('canvases/' + canvasId, 'PATCH', {
+    ...request(),
+    baseRevision: 0,
+    document: draw,
+  });
+  expect(saved.status).toBe(200);
+}
+
+async function seedCanvas(f: Canvas) {
+  const { projectId, firstCanvasId } = await f.project('作者项目');
+  const add = async (title: string) => {
+    const response = await f.request('canvases', 'POST', { ...request(), projectId, title });
+    expect(response.status).toBe(201);
+    return (await response.json()).canvasId as string;
+  };
+  const second = await add('片头');
+  const archived = await add('私有草稿');
+  expect((await f.request('canvases/' + archived, 'DELETE', request())).status).toBe(200);
+  const direct = await f.asset();
+  const nested = await f.asset();
+  const shadowed = await f.asset();
+  const chosen = await f.asset();
+  const movie = await f.asset(f.ownerId, 'video/mp4');
+  const poster = await f.asset(f.ownerId, 'image/webp');
+  const thumb = await f.asset(f.ownerId, 'image/jpeg');
+  const preview = await f.asset(f.ownerId, 'video/mp4');
+  await f.pool.query(
+    `INSERT INTO mio_asset_thumbnails(asset_id,owner_id,thumbnail_key,content_type,size_bytes,width,height)
+      VALUES($1,$2,'mio/thumbnails/source.webp','image/webp',42,240,120)`,
+    [direct, f.ownerId],
+  );
+  await f.pool.query("UPDATE mio_assets SET source_etag='source' WHERE id=ANY($1::uuid[])", [
+    [poster, thumb, preview],
+  ]);
+  await f.pool.query(
+    `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+     VALUES($1,$2,'canvas_video_poster',$5),($1,$3,'canvas_video_thumbnail',$5),($1,$4,'canvas_video_preview',$5)`,
+    [f.ownerId, poster, thumb, preview, movie],
+  );
+  await save(f, second, document([node('private-intro', 'video', { assetId: movie })]));
+  await save(f, firstCanvasId, {
+    ...document([
+      {
+        id: 'private-group',
+        type: 'canvasGroup',
+        x: 8,
+        y: 9,
+        props: { groupWidth: 600, groupHeight: 480, secret: 'private' },
+      },
+      node('direct', 'image', {
+        assetId: direct,
+        params: { assetId: nested },
+        width: 240,
+        height: 120,
+        parentId: 'private-group',
+      }),
+      node('output', 'image', { assetId: shadowed, prompt: 'private-prompt' }),
+      node('caption', 'text', { prompt: 'private-instruction' }),
+    ]),
+    businessBindings: [
+      {
+        id: 'private-edge',
+        fromId: 'direct',
+        toId: 'output',
+        role: 'reference',
+        order: 0,
+        enabled: true,
+      },
+    ],
+  });
+  const append = async (nodeId: string, expectedOutputVersion: number, value: object) => {
+    const response = await f.request(
+      'canvases/' + firstCanvasId + '/nodes/' + nodeId + '/results',
+      'POST',
+      {
+        ...request(),
+        expectedOutputVersion,
+        ...value,
+      },
+    );
+    expect(response.status).toBe(201);
+    return response.json();
+  };
+  await append('output', 0, { assetId: await f.asset() });
+  await append('output', 1, { assetId: chosen });
+  await append('caption', 0, { text: '公开字幕' });
+  return {
+    projectId,
+    firstCanvasId,
+    direct,
+    chosen,
+    movie,
+    poster,
+    thumb,
+    preview,
+    nested,
+    shadowed,
+  };
+}
+
+function mediaEntry(
+  id: string,
+  type: string,
+  url: string,
+  thumbnailUrl: string | null = null,
+  posterUrl: string | null = null,
+) {
+  expect(isUuidV4(id)).toBe(true);
+  return { id, type, url, thumbnailUrl, posterUrl, expiresIn: 600 };
+}
+
+function checkIds(
+  body: {
+    media: { id: string; url: string; thumbnailUrl: string | null; posterUrl: string | null }[];
+  },
+  privateIds: string[],
+) {
+  const serialized = JSON.stringify(body);
+  for (const id of [...privateIds, system, 'private-']) expect(serialized).not.toContain(id);
+  const withoutPaths = JSON.stringify(body, (key, value: unknown) => {
+    if (!['url', 'thumbnailUrl', 'posterUrl'].includes(key) || typeof value !== 'string')
+      return value;
+    const url = new URL(value);
+    expect(url.origin).toBe('https://cos.invalid');
+    expect(url.pathname).toMatch(/^\/mio\/(raw|thumbnails)\//);
+    url.pathname = '/';
+    return url.href;
+  });
+  const exposed = withoutPaths.match(/[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}/gi);
+  expect(new Set(exposed)).toEqual(new Set(body.media.map((item) => item.id)));
+  expect(withoutPaths).not.toMatch(
+    /"(?:prompt|params|nodeResults|resultAssetViews|materialId|liveMaterialAssetId|voiceRef|frozenAudioAssetId|creationForm|extraction|imagePrompt|videoPrompt|displayPrompt)":/i,
+  );
+}
+
+function copiedKey(copies: Map<string, string>, sourceId: string) {
+  const target = [...copies].find(([, source]) =>
+    source.startsWith('mio/raw/' + sourceId + '/'),
+  )?.[0];
+  if (!target) throw new Error('Missing frozen copy');
+  return target;
+}
+
+it('projects only active canvases, direct inputs and the current batch with stable renewable media', async () => {
+  const f = await canvasFixture();
+  const seed = await seedCanvas(f);
+  const api = await serve(f);
+  const frozen = await api.publish('canvas', seed.projectId);
+  const { rows } = await f.pool.query<{ id: string }>(
+    `UPDATE mio_canvases SET sort_order=0 WHERE owner_id=$1 AND project_id=$2 AND title='片头' RETURNING id`,
+    [system, frozen],
+  );
+  expect(rows).toHaveLength(1);
+  await f.pool.query(
+    `INSERT INTO mio_canvases(id,owner_id,project_id,title,document,archived_at)
+     VALUES(gen_random_uuid(),$1,$2,'private-draft',$3,now())`,
+    [system, frozen, document()],
+  );
+  // Publication normally prunes history. Leave a newer, unselected batch on the frozen node.
+  await f.pool.query(
+    `WITH b AS (
+       INSERT INTO mio_canvas_result_batches(id,owner_id,canvas_id,node_id)
+       SELECT gen_random_uuid(),owner_id,canvas_id,node_id FROM mio_canvas_nodes WHERE owner_id=$1 AND node_id='caption'
+       RETURNING *
+     ) INSERT INTO mio_canvas_results(id,owner_id,canvas_id,node_id,batch_id,output_index,text_body)
+       SELECT gen_random_uuid(),owner_id,canvas_id,node_id,id,0,'private-history' FROM b`,
+    [system],
+  );
+  // A sparse batch selects its second result. The other output reuses the visible input.
+  await f.pool.query(
+    `WITH picked AS (
+       UPDATE mio_canvas_results SET output_index=3,transcript=$2 WHERE owner_id=$1 AND node_id='output'
+       RETURNING owner_id,canvas_id,node_id,batch_id
+     ), sibling AS (
+       INSERT INTO mio_canvas_results(id,owner_id,canvas_id,node_id,batch_id,output_index,asset_id)
+       SELECT gen_random_uuid(),p.owner_id,p.canvas_id,p.node_id,p.batch_id,0,a.id
+       FROM picked p JOIN mio_assets a ON a.owner_id=p.owner_id AND a.raw_key=$3
+       RETURNING id,owner_id,canvas_id,asset_id
+     ) INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+       SELECT owner_id,asset_id,'canvas:'||canvas_id::text,'result:'||id::text FROM sibling`,
+    [system, '成品解说 ' + seed.chosen, copiedKey(api.copies, seed.direct)],
+  );
+  const body = await api.read('canvas');
+  const [movie, direct, chosen] = body.media;
+  const key = (id: string) => copiedKey(api.copies, id);
+  const sign = f.objects.originalUrl!;
+  const thumb = [...api.copies].find(([, from]) => from === 'mio/thumbnails/source.webp')![0];
+  expect(body).toEqual({
+    slot: 'canvas',
+    revision: 1,
+    title: '官方示例',
+    data: {
+      defaultCanvasId: 'canvas-1',
+      canvases: [
+        {
+          id: 'canvas-1',
+          title: '片头',
+          document: document([node('item-1', 'video', { assetId: movie.id })]),
+          nodeStates: [{ nodeId: 'item-1', currentResultId: null, outputs: [] }],
+        },
+        {
+          id: 'canvas-2',
+          title: '画布1',
+          document: {
+            ...document([
+              {
+                id: 'item-1',
+                type: 'canvasGroup',
+                x: 8,
+                y: 9,
+                props: { groupWidth: 600, groupHeight: 480 },
+              },
+              node('item-2', 'image', {
+                assetId: direct.id,
+                width: 240,
+                height: 120,
+                parentId: 'item-1',
+              }),
+              node('item-3', 'image'),
+              node('item-4', 'text'),
+            ]),
+            businessBindings: [
+              {
+                id: 'edge-1',
+                fromId: 'item-2',
+                toId: 'item-3',
+                role: 'reference',
+                order: 0,
+                enabled: true,
+              },
+            ],
+          },
+          nodeStates: [
+            { nodeId: 'item-2', currentResultId: null, outputs: [] },
+            {
+              nodeId: 'item-3',
+              currentResultId: 'res-2',
+              outputs: [
+                { resultId: 'res-1', index: 0, assetId: direct.id },
+                { resultId: 'res-2', index: 3, assetId: chosen.id, transcript: '成品解说 …' },
+              ],
+            },
+            {
+              nodeId: 'item-4',
+              currentResultId: 'res-3',
+              outputs: [{ resultId: 'res-3', index: 0, text: '公开字幕' }],
+            },
+          ],
+        },
+      ],
+    },
+    media: [
+      mediaEntry(
+        movie.id,
+        'video',
+        sign(key(seed.movie), 'video/mp4'),
+        null,
+        sign(key(seed.poster), 'image/webp'),
+      ),
+      mediaEntry(
+        direct.id,
+        'image',
+        sign(key(seed.direct), 'image/png'),
+        sign(thumb, 'image/webp'),
+      ),
+      mediaEntry(chosen.id, 'image', sign(key(seed.chosen), 'image/png')),
+    ],
+  });
+  checkIds(body, [f.ownerId, frozen, ...Object.values(seed)]);
+  expect(await api.read('canvas', { cookie: 'valid', origin })).toEqual(body);
+  const before = new Set(body.media.map((item: { id: string }) => item.id));
+  expect(before.size).toBe(3);
+  await f.pool.query(
+    "UPDATE mio_canvas_nodes SET removed=true WHERE owner_id=$1 AND node_id='direct'",
+    [system],
+  );
+  const removed = (await api.read('canvas')).data.canvases[1];
+  expect(removed.nodeStates).toHaveLength(2);
+  expect(removed.document.businessBindings).toEqual([]);
+  await api.publish('canvas', seed.projectId, 1);
+  const replacement = await api.read('canvas');
+  expect(replacement.revision).toBe(2);
+  expect(replacement.media).toHaveLength(3);
+  for (const { id } of replacement.media) {
+    expect(isUuidV4(id)).toBe(true);
+    expect(before.has(id)).toBe(false);
+  }
+  const path = 'canvas-projects/' + seed.projectId;
+  expect((await f.request(path, 'DELETE', request())).status).toBe(200);
+  expect(await api.read('canvas')).toEqual(replacement);
+  expect((await f.request(path + '/purge', 'POST', request())).status).toBe(200);
+  expect(await api.read('canvas')).toEqual(replacement);
+});
+
+it('does not sign missing, expired or GC media and fails closed on signer errors', async () => {
+  const f = await canvasFixture();
+  const seed = await seedCanvas(f);
+  const api = await serve(f);
+  await api.publish('canvas', seed.projectId);
+  const key = (id: string) => copiedKey(api.copies, id);
+  const sign = vi.fn(f.objects.originalUrl!);
+  f.objects.originalUrl = sign;
+  await f.pool.query(
+    `INSERT INTO mio_asset_gc_objects(owner_id,object_key,state)
+     SELECT owner_id,thumbnail_key,'deleting' FROM mio_asset_thumbnails WHERE owner_id=$1`,
+    [system],
+  );
+  expect((await api.read('canvas')).media[0].thumbnailUrl).toBeNull();
+  expect(sign.mock.calls.map(([key]) => key)).not.toContainEqual(
+    expect.stringContaining('thumbnails/'),
+  );
+  sign.mockClear();
+  await f.pool.query(
+    `INSERT INTO mio_asset_gc_objects(owner_id,object_key,state)
+     VALUES($1,$2,'pending'),($1,$3,'deleting')`,
+    [system, key(seed.direct), key(seed.poster)],
+  );
+  await f.pool.query("UPDATE mio_assets SET state='expired' WHERE raw_key=$1", [key(seed.chosen)]);
+  const body = await api.read('canvas');
+  const [still, movie] = body.data.canvases;
+  expect(still.document.records[1].props).not.toHaveProperty('assetId');
+  expect(still.nodeStates[1]).toEqual({ nodeId: 'item-3', currentResultId: null, outputs: [] });
+  expect(still.nodeStates[2].outputs[0].text).toBe('公开字幕');
+  expect(body.media).toHaveLength(1);
+  expect(movie.document.records[0].props.assetId).toBe(body.media[0].id);
+  expect(sign.mock.calls).toEqual([
+    [key(seed.movie), 'video/mp4'],
+    [key(seed.thumb), 'image/jpeg'],
+  ]);
+  await f.pool.query(
+    "INSERT INTO mio_asset_gc_objects(owner_id,object_key,state) VALUES($1,$2,'deleted')",
+    [system, key(seed.thumb)],
+  );
+  sign.mockClear();
+  expect((await api.read('canvas')).media[0].posterUrl).toBeNull();
+  expect(sign.mock.calls).toEqual([[key(seed.movie), 'video/mp4']]);
+  sign.mockImplementation(() => {
+    throw new HttpError(403, 'private-signing-error');
+  });
+  await expectError(await api.get('canvas'), 503, 'HOME_EXAMPLES_UNAVAILABLE');
+  delete f.objects.originalUrl;
+  await expectError(await api.get('canvas'), 503, 'HOME_EXAMPLES_UNAVAILABLE');
+});
+
+it('reads the slot and all children in one snapshot even if a revision changes mid-read', async () => {
+  const f = await canvasFixture();
+  const { projectId, firstCanvasId } = await f.project();
+  const source = await f.asset();
+  await save(f, firstCanvasId, document([node('pic', 'image', { assetId: source })]));
+  const api = await serve(f);
+  const frozen = await api.publish('canvas', projectId);
+  const prior = await api.read('canvas');
+  const asset = copiedKey(api.copies, source).split('/')[2]!;
+  expect(prior.media[0].id.replaceAll('-', '').slice(0, 12)).toBe(
+    sha256Utf8('canvas:1:' + asset).slice(0, 12),
+  );
+  let inFlight: Promise<Response>;
+  await f.transaction(async (client) => {
+    await client.query('LOCK TABLE mio_canvases IN ACCESS EXCLUSIVE MODE');
+    const { rows } = await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid');
+    inFlight = api.get('canvas');
+    await f.waitForBlocked(rows[0]!.pid);
+    await client.query(
+      "UPDATE mio_home_examples SET revision=2,title='下一版' WHERE slot='canvas'",
+    );
+    await client.query("UPDATE mio_canvases SET title='片头' WHERE project_id=$1", [frozen]);
+  });
+  expect(await (await inFlight!).json()).toEqual(prior);
+  const next = await api.read('canvas');
+  expect(next).toMatchObject({
+    revision: 2,
+    title: '下一版',
+    data: { canvases: [{ title: '片头' }] },
+  });
+  expect(next.media[0].id).not.toBe(prior.media[0].id);
+  await f.pool.query('UPDATE mio_canvases SET archived_at=now() WHERE project_id=$1', [frozen]);
+  expect(await api.read('canvas')).toMatchObject({
+    data: { defaultCanvasId: null, canvases: [] },
+    media: [],
+  });
+});
+
+async function seedDrama(f: Fixture) {
+  const { pool, ownerId } = f;
+  const { id: project } = await f.drama();
+  const episode = randomUUID(),
+    second = randomUUID(),
+    subject = randomUUID();
+  const voice = randomUUID(),
+    material = randomUUID(),
+    set = randomUUID(),
+    shot = randomUUID();
+  const portrait = await f.asset(),
+    unused = await f.asset(),
+    image = await f.asset();
+  const video = await f.asset(ownerId, 'video/mp4'),
+    audio = await f.asset(ownerId, 'audio/mpeg');
+  const upload = await f.asset(ownerId, 'text/plain');
+  await pool.query(
+    "INSERT INTO mio_drama_script_workspaces(owner_id,project_id,text) VALUES($1,$2,'海边的灯塔')",
+    [ownerId, project],
+  );
+  await pool.query(
+    `INSERT INTO mio_drama_script_sources(owner_id,project_id,asset_id,kind,summary)
+     VALUES($1,$2,$3,'upload','{"name":"private-script.txt"}')`,
+    [ownerId, project, upload],
+  );
+  await pool.query(
+    `INSERT INTO mio_drama_episodes(owner_id,project_id,id,episode_number,title,summary,text)
+     VALUES($1,$2,$3,2,'归港','重逢','船靠岸了。'),($1,$2,$4,1,'起雾','守望','灯亮了。')`,
+    [ownerId, project, second, episode],
+  );
+  await pool.query(
+    `INSERT INTO mio_drama_subjects(owner_id,project_id,id,kind,name,description,attributes,
+       material_id,voice_ref,display_prompt,art_style,constraint_text)
+     VALUES($1,$2,$3,'character','阿明','守塔人',$4,$5,$6,'private-display','private-art','private-limit')`,
+    [
+      ownerId,
+      project,
+      subject,
+      {
+        衣着: '蓝外套',
+        grid: '格纹',
+        assetId: unused,
+        voiceRef: voice,
+        prompt: 'private-attribute',
+        api_key: 'private-key',
+      },
+      material,
+      voice,
+    ],
+  );
+  await pool.query(
+    `INSERT INTO mio_drama_episode_subjects(owner_id,project_id,episode_id,subject_id)
+     VALUES($1,$2,$3,$5),($1,$2,$4,$5)`,
+    [ownerId, project, second, episode, subject],
+  );
+  await pool.query(
+    `INSERT INTO mio_drama_subject_candidates(owner_id,project_id,subject_id,asset_id,source)
+      VALUES($1,$2,$3,$4,'library_selected'),($1,$2,$3,$5,'edited')`,
+    [ownerId, project, subject, unused, portrait],
+  );
+  await pool.query(
+    `UPDATE mio_drama_subjects SET primary_candidate_id=(SELECT id FROM mio_drama_subject_candidates WHERE asset_id=$2)
+     WHERE id=$1`,
+    [subject, portrait],
+  );
+  await pool.query(
+    `INSERT INTO mio_drama_subject_references(owner_id,project_id,subject_id,asset_id,position)
+     VALUES($1,$2,$3,$4,0)`,
+    [ownerId, project, subject, unused],
+  );
+  await pool.query(
+    `INSERT INTO mio_drama_storyboard_sets(owner_id,project_id,episode_id,version,id)
+     VALUES($1,$2,$3,1,$4),($1,$2,$5,1,gen_random_uuid())`,
+    [ownerId, project, episode, set, second],
+  );
+  const lines = [
+    { speaker: '阿明', text: '看见船了。', subjectId: subject, voiceRef: voice },
+    { speaker: '旁白', text: '雾散了。' },
+  ];
+  await pool.query(
+    `INSERT INTO mio_drama_shots(id,owner_id,project_id,set_id,sort_order,shot_number,description,
+       framing,camera_motion,angle,composition,lighting,ambient_sound,dialogues,duration_seconds,image_prompt,video_prompt)
+     VALUES($1,$2,$3,$4,1,5,$5,'近景','推进','平视','居中','晨光','海风',$6,6,'private-image','private-video')`,
+    [shot, ownerId, project, set, '@[' + subject + ']举起望远镜', JSON.stringify(lines)],
+  );
+  await pool.query(
+    `INSERT INTO mio_drama_shots(owner_id,project_id,set_id,sort_order,shot_number,description,
+       framing,camera_motion,angle,composition,lighting,ambient_sound,dialogues,duration_seconds)
+     SELECT owner_id,project_id,id,0,9,'海面','','','','','','','[]',4
+     FROM mio_drama_storyboard_sets WHERE project_id=$1`,
+    [project],
+  );
+  await pool.query(
+    `INSERT INTO mio_drama_shot_subjects(owner_id,project_id,shot_id,subject_id,position)
+     VALUES($1,$2,$3,$4,0)`,
+    [ownerId, project, shot, subject],
+  );
+  await pool.query(
+    `INSERT INTO mio_drama_shot_candidates(owner_id,project_id,shot_id,asset_id,media_type,source)
+     VALUES($1,$2,$3,$4,'image','edited'),($1,$2,$3,$5,'video','generated'),($1,$2,$3,$6,'image','edited')`,
+    [ownerId, project, shot, image, video, unused],
+  );
+  await pool.query(
+    `UPDATE mio_drama_shots SET
+       final_image_candidate_id=(SELECT id FROM mio_drama_shot_candidates WHERE asset_id=$2),
+       final_video_candidate_id=(SELECT id FROM mio_drama_shot_candidates WHERE asset_id=$3) WHERE id=$1`,
+    [shot, image, video],
+  );
+  await pool.query(
+    `INSERT INTO mio_drama_shot_audio_clips(owner_id,project_id,shot_id,asset_id,dialogue_index,voice_ref,transcript)
+     VALUES($1,$2,$3,$4,0,$5,'看见船了。')`,
+    [ownerId, project, shot, audio, voice],
+  );
+  return {
+    project,
+    episode,
+    second,
+    subject,
+    voice,
+    material,
+    set,
+    shot,
+    portrait,
+    unused,
+    image,
+    video,
+    audio,
+    upload,
+  };
+}
+
+it('serves only frozen script, ordered episodes, primary subjects and current final shot media', async () => {
+  const f = await libraryFixture();
+  const seed = await seedDrama(f);
+  const api = await serve(f);
+  const frozen = await api.publish('drama', seed.project);
+  await f.pool.query(
+    `WITH old AS (
+       INSERT INTO mio_drama_storyboard_sets(owner_id,project_id,episode_id,version,is_current)
+       SELECT owner_id,project_id,episode_id,2,false FROM mio_drama_storyboard_sets WHERE project_id=$1
+       RETURNING id,owner_id,project_id
+     ) INSERT INTO mio_drama_shots(owner_id,project_id,set_id,sort_order,shot_number,description,
+       framing,camera_motion,angle,composition,lighting,ambient_sound,dialogues,duration_seconds)
+       SELECT owner_id,project_id,id,0,1,'private-obsolete','','','','','','','[]',4 FROM old`,
+    [frozen],
+  );
+  const originalUrl = f.objects.originalUrl!;
+  const sign = vi.fn(originalUrl);
+  f.objects.originalUrl = sign;
+  const body = await api.read('drama');
+  expect(sign).toHaveBeenCalledTimes(4);
+  const key = (id: string) => copiedKey(api.copies, id);
+  const url = (id: string, type: string) => originalUrl(key(id), type);
+  const [portrait, audio, image, video] = body.media;
+  const sea = {
+    order: 0,
+    shotNumber: 9,
+    description: '海面',
+    framing: '',
+    cameraMotion: '',
+    angle: '',
+    composition: '',
+    lighting: '',
+    ambientSound: '',
+    durationSeconds: 4,
+    subjectIds: [],
+    dialogues: [],
+    imageId: null,
+    videoId: null,
+  };
+  expect(body).toEqual({
+    slot: 'drama',
+    revision: 1,
+    title: '官方示例',
+    data: {
+      script: { text: '海边的灯塔' },
+      episodes: [
+        { id: 'ep-1', episodeNumber: 1, title: '起雾', summary: '守望', text: '灯亮了。' },
+        { id: 'ep-2', episodeNumber: 2, title: '归港', summary: '重逢', text: '船靠岸了。' },
+      ],
+      subjects: [
+        {
+          id: 'sub-1',
+          kind: 'character',
+          name: '阿明',
+          description: '守塔人',
+          attributes: { 衣着: '蓝外套', grid: '格纹' },
+          episodeIds: ['ep-1', 'ep-2'],
+          imageId: portrait.id,
+        },
+      ],
+      shots: [
+        { id: 'shot-1', episodeId: 'ep-1', ...sea },
+        {
+          id: 'shot-2',
+          episodeId: 'ep-1',
+          order: 1,
+          shotNumber: 5,
+          description: '@[sub-1]举起望远镜',
+          framing: '近景',
+          cameraMotion: '推进',
+          angle: '平视',
+          composition: '居中',
+          lighting: '晨光',
+          ambientSound: '海风',
+          durationSeconds: 6,
+          subjectIds: ['sub-1'],
+          dialogues: [
+            { speaker: '阿明', text: '看见船了。', subjectId: 'sub-1', audioId: audio.id },
+            { speaker: '旁白', text: '雾散了。', subjectId: null, audioId: null },
+          ],
+          imageId: image.id,
+          videoId: video.id,
+        },
+        { id: 'shot-3', episodeId: 'ep-2', ...sea },
+      ],
+    },
+    media: [
+      mediaEntry(portrait.id, 'image', url(seed.portrait, 'image/png')),
+      mediaEntry(audio.id, 'audio', url(seed.audio, 'audio/mpeg')),
+      mediaEntry(image.id, 'image', url(seed.image, 'image/png')),
+      mediaEntry(video.id, 'video', url(seed.video, 'video/mp4')),
+    ],
+  });
+  checkIds(body, [f.ownerId, frozen, ...Object.values(seed), key(seed.unused), key(seed.upload)]);
+  expect(await api.read('drama', { cookie: 'reader' })).toEqual(body);
+  await f.pool.query(
+    `INSERT INTO mio_asset_gc_objects(owner_id,object_key,state) VALUES($1,$2,'pending'),($1,$3,'deleted')`,
+    [system, key(seed.audio), key(seed.image)],
+  );
+  const reduced = await api.read('drama');
+  expect(reduced.media).toEqual([portrait, video]);
+  expect(reduced.data.shots[1].imageId).toBeNull();
+  expect(reduced.data.shots[1].dialogues[0]).toEqual({
+    speaker: '阿明',
+    text: '看见船了。',
+    subjectId: 'sub-1',
+    audioId: null,
+  });
+});

@@ -52,6 +52,7 @@ export async function serveCanvas(
   text?: { ports: CanvasTextPorts; start?: false },
   media?: { ports: CanvasMediaPorts; start?: false },
   providers?: SceneRouteProvider,
+  session?: { identity: (headers: Headers) => Promise<AssetPrincipal | null>; cookie: string },
 ) {
   await migrateCanvasSchema(databaseURL);
   const store = (await openCanvasStore(databaseURL, derivatives))!;
@@ -61,14 +62,16 @@ export async function serveCanvas(
   const mediaExecutions =
     media && media.start !== false ? startCanvasMediaExecutions(store, media.ports) : undefined;
   const localFetch = fetch;
-  const identity = async (headers: Headers) => {
-    const cookie = headers.get('cookie');
-    return cookie === 'alice'
-      ? actor
-      : cookie === 'bob'
-        ? { userId: otherId, sessionId: 'bob' }
-        : null;
-  };
+  const identity =
+    session?.identity ??
+    (async (headers: Headers) => {
+      const cookie = headers.get('cookie');
+      return cookie === 'alice'
+        ? actor
+        : cookie === 'bob'
+          ? { userId: otherId, sessionId: 'bob' }
+          : null;
+    });
   const origin = 'https://app.invalid';
   const canvas = createCanvasHandler(
     createCanvasService(
@@ -115,7 +118,7 @@ export async function serveCanvas(
     path: string,
     method = 'GET',
     body?: unknown,
-    cookie = 'alice',
+    cookie = session?.cookie ?? 'alice',
     requestOrigin = origin,
   ) =>
     localFetch('http://127.0.0.1:' + port + '/api/v1/' + path, {
@@ -127,7 +130,7 @@ export async function serveCanvas(
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
-  async function project(name = '作品', cookie = 'alice') {
+  async function project(name = '作品', cookie = session?.cookie ?? 'alice') {
     const response = await request(
       'canvas-projects',
       'POST',

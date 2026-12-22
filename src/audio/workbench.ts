@@ -85,6 +85,14 @@ export function cloneMetadata(body: Record<string, unknown>): CloneMetadata {
   };
 }
 
+const emotions = ['calm', 'fearful', 'happy', 'sad', 'fluent', 'angry', 'surprised', 'disgusted'];
+
+export function rejectInlineEmotions(text: string): void {
+  for (const match of text.matchAll(/\{\/?([a-z]+)\}/giu)) {
+    if (emotions.includes(match[1]!.toLowerCase())) throw invalidAudioMarker();
+  }
+}
+
 const verifiedInterjections = [
   'laughs',
   'chuckle',
@@ -125,9 +133,7 @@ export function workbenchAudioCapabilities(
             formats: ['mp3'],
           }
         : null,
-    emotions: observed
-      ? ['calm', 'fearful', 'happy', 'sad', 'fluent', 'angry', 'surprised', 'disgusted']
-      : [],
+    emotions: observed ? [...emotions] : [],
     textMarkers: {
       pause: observed,
       interjections: observed ? [...verifiedInterjections] : [],
@@ -142,7 +148,7 @@ export function invalidAudioMarker(): AudioError {
   });
 }
 
-export function checkWorkbenchAudioMarkers(text: string, capabilities: AudioCapabilities): void {
+export function checkAudioMarkers(text: string, capabilities: AudioCapabilities): void {
   const pause = /<#([0-9]{1,2}(?:\.[0-9]{1,2})?)#>/gu;
   let previous = 0;
   for (const match of text.matchAll(pause)) {

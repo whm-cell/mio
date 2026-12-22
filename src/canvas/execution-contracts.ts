@@ -119,6 +119,8 @@ export type PreparedMediaExecution =
     }
   | {
       readonly operation: 'audio.generate';
+      /** Older accepted executions predate model-specific marker validation. */
+      readonly origin?: { readonly source: 'canvas' };
       readonly request: {
         readonly requestId: string;
         readonly modelRef: string;

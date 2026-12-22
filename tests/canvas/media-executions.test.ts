@@ -16,6 +16,7 @@ import type { VideoBusinessCreateRequest } from '../../src/generations/video/bus
 import type { VideoJobView } from '../../src/generations/video/contracts.ts';
 import { MaterialError } from '../../src/materials/contracts.ts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { withAudioWorkbench } from '../creation-sessions/audio-workbench.ts';
 import { libraryFixture } from '../asset-library/fixture.ts';
 import { document, node, serveCanvas } from './fixture.ts';
 
@@ -60,14 +61,6 @@ it('freezes exact narration and ordered typed video inputs, resumes only known a
   const createAudio = vi.fn<AudioPort['create']>(async () => ({ created: true, job: audio }));
   const getAudio = vi.fn<AudioPort['get']>(async () => audio);
   const recoverAudio = vi.fn<AudioPort['recover']>(async () => {
-    await f.history({
-      producerKind: 'audio',
-      businessTaskId: audioJobId,
-      assetId: audioId,
-      mediaType: 'audio',
-      transcript: spoken,
-      displayPrompt: null,
-    });
     audio = {
       ...audio,
       status: 'ready',
@@ -391,10 +384,7 @@ it('freezes exact narration and ordered typed video inputs, resumes only known a
         'SELECT producer_kind,display_prompt,transcript FROM mio_asset_history ORDER BY history_seq',
       )
     ).rows,
-  ).toEqual([
-    { producer_kind: 'audio', display_prompt: null, transcript: spoken },
-    { producer_kind: 'video', display_prompt: spoken, transcript: null },
-  ]);
+  ).toEqual([{ producer_kind: 'video', display_prompt: spoken, transcript: null }]);
 });
 
 it('settles confirmed native media into fresh topology, preserves a late manual selection, and serves canvas HLS privately', async () => {
@@ -852,3 +842,182 @@ it('rejects edit edges that form cycles or exceed the save limit without changin
     recovered.nodeStates.find(({ nodeId }: { nodeId: string }) => nodeId === 'down'),
   ).toMatchObject({ outputVersion: 2, currentResult: { assetId: output } });
 }, 12000);
+
+it('rejects emotion tags in final narration before admission and publishes real audio history for literal braces', async () => {
+  await withAudioWorkbench(async (f, gateway, { login, cookie }) => {
+    const api = await serveCanvas(
+      f.database.url,
+      f.actor,
+      f.otherId,
+      false,
+      f,
+      undefined,
+      undefined,
+      undefined,
+      { ports: { audio: f.audio } },
+      undefined,
+      { identity: login.auth.identity, cookie },
+    );
+    const { firstCanvasId } = await api.project();
+    const canvas = 'canvases/' + firstCanvasId;
+    const root = canvas + '/executions';
+    const { modelRef, voiceRef } = f.audioInput;
+    expect(
+      (await f.call('/api/v1/audio/jobs', { ...f.audioInput, requestId: randomUUID() }, 'POST', ''))
+        .status,
+    ).toBe(401);
+    expect(
+      (await api.request(root, 'GET', undefined, (await login.register()).cookie)).status,
+    ).toBe(404);
+    const save = (baseRevision: number, linked: boolean) =>
+      api.request(canvas, 'PATCH', {
+        requestId: randomUUID(),
+        baseRevision,
+        document: {
+          ...document([
+            node('text', 'text'),
+            node('voice', 'audio', { textSourceIds: linked ? ['text'] : [] }),
+          ]),
+          businessBindings: linked ? [link('text', 'voice', 0, 'prompt')] : [],
+        },
+      });
+    expect((await save(0, true)).status).toBe(200);
+    const select = (text: string, expectedOutputVersion: number) =>
+      api.request(canvas + '/nodes/text/results', 'POST', {
+        text,
+        expectedOutputVersion,
+        requestId: randomUUID(),
+      });
+    const execute = (text: string, baseRevision = 1, expectedOutputVersion = 0) =>
+      api.request(root, 'POST', {
+        requestId: randomUUID(),
+        baseRevision,
+        nodeId: 'voice',
+        operation: 'audio.generate',
+        expectedOutputVersion,
+        modelRef,
+        parameters: { voiceRef, text, parameters: { format: 'mp3', pitch: 0 } },
+      });
+    expect((await select('{happy}你好{/happy}', 0)).status).toBe(201);
+    const blocked = async (text: string) => {
+      const response = await execute(text);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: { code: 'AUDIO_TEXT_MARKER_INVALID' } });
+    };
+    await blocked('来自连线');
+    const line = '你好{变量}';
+    expect((await select(line, 1)).status).toBe(201);
+    for (const text of ['{happy}你好{/happy}{sad}再见{/sad}', '{/SAD}', '{fluent}', '{disgusted}'])
+      await blocked(text);
+    for (const text of ['{变量}', '{happy}你好{/happy}']) {
+      const input = { ...f.audioInput, text };
+      for (const response of [
+        await f.call('/turns', { requestId: randomUUID(), kind: 'audio.generate', input }),
+        await f.call('/api/v1/audio/jobs', { ...input, requestId: randomUUID() }),
+      ]) {
+        expect(response.status).toBe(400);
+        expect(await response.json()).toMatchObject({
+          error: { code: 'AUDIO_TEXT_MARKER_INVALID' },
+        });
+      }
+    }
+    expect((await f.pool.query('SELECT id FROM mio_canvas_executions')).rows).toEqual([]);
+    expect((await f.providerPool.query('SELECT id FROM mio_audio_jobs')).rows).toEqual([]);
+    expect(gateway).not.toHaveBeenCalled();
+    expect((await select('甲(humming)乙', 2)).status).toBe(201);
+    const unsupported = await execute('丙');
+    expect(unsupported.status).toBe(202);
+    const { executionId: rejected } = await unsupported.json();
+    await expect
+      .poll(async () => (await api.request(root + '/' + rejected)).json(), { timeout: 4500 })
+      .toMatchObject({ status: 'failed', errorCode: 'AUDIO_TEXT_MARKER_INVALID' });
+    expect(gateway).not.toHaveBeenCalled();
+    expect((await f.providerPool.query('SELECT id FROM mio_audio_jobs')).rows).toEqual([]);
+    expect((await select(line, 3)).status).toBe(201);
+    const ready = async (response: Response) => {
+      expect(response.status).toBe(202);
+      const { executionId } = await response.json();
+      await expect
+        .poll(
+          async () => {
+            await f.deliver();
+            return (await api.request(root + '/' + executionId)).json();
+          },
+          { timeout: 12000 },
+        )
+        .toMatchObject({ status: 'succeeded' });
+      await f.deliver();
+    };
+    await ready(await execute(line));
+    expect((await save(1, false)).status).toBe(200);
+    expect((await execute(line, 1, 1)).status).toBe(409);
+    await ready(await execute(line, 2, 1));
+    const spoken = line + '\n\n' + line;
+    expect(gateway.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).text)).toEqual([
+      spoken,
+      line,
+    ]);
+    expect(
+      (
+        await f.pool.query(
+          'SELECT producer_kind,display_prompt,transcript FROM mio_asset_history ORDER BY history_seq',
+        )
+      ).rows,
+    ).toEqual(
+      [spoken, line].map((text) => ({
+        producer_kind: 'audio',
+        display_prompt: text,
+        transcript: text,
+      })),
+    );
+    const response = await f.call('/turns', {
+      kind: 'audio.generate',
+      requestId: randomUUID(),
+      input: {
+        ...f.audioInput,
+        text: '你好再见',
+        parameters: { format: 'mp3', pitch: 0, emotion: 'sad' },
+      },
+    });
+    expect(response.status).toBe(202);
+    const { turn } = await response.json();
+    await expect
+      .poll(async () => (await f.audio.get(f.actor, turn.taskId)).status, { timeout: 10000 })
+      .toBe('ready');
+    expect(gateway).toHaveBeenCalledTimes(3);
+    expect(JSON.parse(String(gateway.mock.calls[2]![1]?.body))).toMatchObject({
+      text: '你好再见',
+      voice_setting: { emotion: 'sad', pitch: 0 },
+    });
+
+    // Frozen shape written by b4186ac6 before per-model marker checks on canvas.
+    await api.stopMediaExecutions();
+    const legacy = await execute('甲(humming)乙', 2, 2);
+    expect(legacy.status).toBe(202);
+    const { executionId } = await legacy.clone().json();
+    const prepared = {
+      operation: 'audio.generate',
+      request: {
+        requestId: executionId,
+        modelRef,
+        voiceRef,
+        mode: 'standard',
+        text: '甲(humming)乙',
+        parameters: { format: 'mp3', pitch: 0 },
+      },
+    };
+    const row = await f.pool.query(
+      "UPDATE mio_canvas_executions SET prepared=$2 WHERE id=$1 AND status='queued' RETURNING id",
+      [executionId, prepared],
+    );
+    expect(row.rowCount).toBe(1);
+    const resumed = startCanvasMediaExecutions(api.store, { audio: f.audio });
+    try {
+      await ready(legacy);
+      expect(gateway).toHaveBeenCalledTimes(4);
+      expect(JSON.parse(String(gateway.mock.calls[3]![1]?.body)).text).toBe('甲(humming)乙');
+    } finally {
+      await resumed.close();
+    }
+  });
+}, 90000);

@@ -1,5 +1,6 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { rejectInlineEmotions } from '../audio/workbench.ts';
 import { decodeBusinessVideo } from '../generations/video/business.ts';
 import type {
   VideoBusinessCreateRequest,
@@ -221,6 +222,7 @@ export async function prepareMedia(
   if (input.operation === 'audio.generate') {
     const { voiceRef, text, parameters } = input.parameters;
     const transcript = joinedText(text, sources);
+    rejectInlineEmotions(transcript);
     if (!transcript.trim())
       throw new CanvasError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID', undefined, {
         publicMessage: '请输入配音文案或连接包含文本的上游节点',
@@ -228,6 +230,7 @@ export async function prepareMedia(
     return {
       prepared: {
         operation: 'audio.generate',
+        origin: { source: 'canvas' },
         request: {
           requestId: executionId,
           modelRef: input.modelRef,

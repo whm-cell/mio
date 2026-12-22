@@ -214,7 +214,10 @@ async function runMedia(
   if (prepared.operation === 'audio.generate') {
     const audio = ports.audio!;
     const get = (jobId: string) => audio.get(actor, jobId);
-    const job = id === null ? (await audio.create(actor, prepared.request)).job : await get(id);
+    const job =
+      id === null
+        ? (await audio.create(actor, prepared.request, prepared.origin)).job
+        : await get(id);
     return reconcile(store, row, job, audioOutcome, (jobId) => audio.recover(actor, jobId), get);
   }
   if (prepared.operation === 'video.extract_frame' || prepared.operation === 'video.trim') {

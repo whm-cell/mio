@@ -386,7 +386,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 - `image.smart_upscale` 提交 `parameters: {imageAssetId,size,prompt?,aspectRatio?}`。指定本人图片为唯一参考图，`size` 取 `2K`、`3K` 或 `4K`。提示词由 `prompt` 或已选上游文本提供，图像连线和独立槽省略。传入 `modelRef`（含 null）或其他参数返回 400 `BODY_INVALID`。[智能超清](../providers.md#智能超清)
 - `image.transform` 登记浏览器裁剪或翻转的已确认私有 PNG。输入 `parameters: {sourceAssetId,assetId}`，二者为不同的本人资产。省略 `modelRef`。
 - `video.generate` 在视频节点生成。提供 `modelRef`、`expectedCapabilitiesVersion` 及原生视频模式参数。上游正文可提供 `prompt`，详情见下文。
-- `audio.generate` 在配音节点生成。提供 `modelRef` 和 `parameters: {voiceRef,text?,parameters?}`，其中内层参数为可选 `speed,volume,pitch,format`。上游文本连线可提供台词。
+- `audio.generate` 在配音节点生成。提供 `modelRef` 和 `parameters: {voiceRef,text?,parameters?}`，其中内层参数为可选 `speed,volume,pitch,format`。上游文本连线可提供台词。合并后的台词含已知情绪开闭标签（如 `{happy}`、`{/sad}`，不区分大小写）时返回 400 `AUDIO_TEXT_MARKER_INVALID`，不创建执行。普通 `{变量}` 照常保留。
 - `video.extract_frame` 从已选的源视频提取一帧。顶层 `nodeId` 和 `expectedOutputVersion` 指源，`parameters: {timestampSeconds,targetNodeId,expectedTargetOutputVersion?}` 指时间和图片目标，0 秒有效。
 - `video.trim` 从已选的源视频裁剪时段。顶层字段同抽帧，`parameters: {startSeconds,endSeconds,targetNodeId,expectedTargetOutputVersion?}` 指时间段和视频目标，0 秒可为起点。
 
@@ -468,7 +468,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 上游媒体节点的当前结果可通过本地 `materialId` 引用本人认证素材。视频受理通过共享视频路由和素材服务校验可用模式、归属及远端认证，并在同一事务冻结输入和登记在途引用。本地素材映射缺失或非本人时返回 404 `MATERIAL_NOT_FOUND`。已选素材存在但认证或可用状态已失效时返回 409 `MATERIAL_NOT_ACTIVE`，可引导用户重认证。素材服务未启用时返回 503 `MATERIAL_UNAVAILABLE`。复核遇到网络错误或暂无法核实状态时返回 503 `MATERIAL_VERIFICATION_UNAVAILABLE`。认证图片使用共享的 Seedance `full` 能力。视频模式可用但路由不支持认证图片时返回 400 `VIDEO_MATERIAL_MODE_UNSUPPORTED`。若复核期间上游结果已变化，返回 409 `UPSTREAM_RESULT_CHANGED`，需按当前选择发起。画布响应和文档使用本地 ID。
 
-配音以冻结的选中正文和请求台词提交本人已选音色。已就绪输出以原始台词保存 `transcript`，可再次作为视频的普通音频参考。视频生成服务在首次物化时登记带项目 ID、画布上下文和冻结来源快照的 U1 历史，`displayPrompt` 保存用户可见原文，`video_edit` 固定为 `null`。模型请求使用独立的 `providerPrompt`，有序上游正文转义封装为素材块。重复拉取与恢复沿同一原生任务及冻结身份关联输出。
+配音以冻结的选中正文和请求台词提交本人已选音色。画布不接收整段或选区情绪和效果器参数。停顿和语气词按当前配音型号声明提供。新执行在音频任务准入时校验合并正文中的停顿和语气词。标记不符合型号要求时执行失败，错误码为 `AUDIO_TEXT_MARKER_INVALID`，不调用供应商。已就绪输出以原始台词保存 `transcript`，可再次作为视频的普通音频参考。视频生成服务在首次物化时登记带项目 ID、画布上下文和冻结来源快照的 U1 历史，`displayPrompt` 保存用户可见原文，`video_edit` 固定为 `null`。模型请求使用独立的 `providerPrompt`，有序上游正文转义封装为素材块。重复拉取与恢复沿同一原生任务及冻结身份关联输出。
 
 抽帧和裁剪以源节点当前已选的普通视频提交原生媒体计算。新目标由给定的 `targetNodeId` 原子创建。活动目标须提供与当前一致的 `expectedTargetOutputVersion`，并具备匹配的节点类型。结算在最新保存的文档上添加所需的下游边、节点、结果与媒体持有，源节点及其结果保持原样。目标手选已变更时，只追加新批次。若源或目标的生命周期在执行期间改变，执行以 `CANVAS_MEDIA_TARGET_CHANGED` 收敛。若新增边会形成启用连线环或使文档超出保存规模，执行分别以 `CANVAS_MEDIA_EDGE_CYCLE` 或 `CANVAS_MEDIA_DOCUMENT_LIMIT` 收敛，原文档无增量。媒体计算已确认的产物继续通过原生统一历史查询，编辑历史的 `displayPrompt` 为 null。[媒体计算接口](compute.md#post-apiv1computemedia)
 

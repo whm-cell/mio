@@ -48,6 +48,7 @@ export type AudioBusinessHistory = Pick<HistoryRegistration, 'sourceLabel' | 'so
   readonly context: HistoryContext;
 };
 
+export type TtsSource = 'workbench' | 'tool' | 'canvas';
 export interface AudioInput {
   modelRef: string;
   voiceRef?: string;
@@ -62,7 +63,7 @@ export interface AudioInput {
   sampleAuthorization?: true;
   sample?: AudioSample;
   cloneMetadata?: CloneMetadata;
-  source?: 'workbench' | 'tool';
+  source?: TtsSource;
   creationTurnId?: string;
   history?: AudioBusinessHistory;
 }

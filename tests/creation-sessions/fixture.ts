@@ -9,6 +9,10 @@ import { expect, onTestFinished, vi } from 'vitest';
 import { legacyVideoRouteEntries } from '../../scripts/service/legacy-video-routes.ts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import { AssetStore } from '../../src/assets/store.ts';
+import type { Authentication } from '../../src/auth/service.ts';
+import { createAudioHandler } from '../../src/audio/http.ts';
+import type { AudioInspector } from '../../src/audio/jobs/execution.ts';
+import { submitAudio as sendAudio } from '../../src/integrations/onelink/audio.ts';
 import { createAudioJobService, readWorkbenchJobs } from '../../src/audio/jobs/service.ts';
 import { ComputeBroker } from '../../src/integrations/rabbitmq.ts';
 import { computeSchemaSQL } from '../../src/compute/schema.ts';
@@ -97,9 +101,20 @@ async function providerFixture(actor: { userId: string; sessionId: string }) {
 
 /** Keep the two stores separate. Only the remote object, protocol and media transports are synthetic. */
 export async function creationFixture(
-  mode: 'enabled' | 'read-only' | 'compute' | 'mp3' = 'enabled',
+  mode:
+    | 'enabled'
+    | 'read-only'
+    | 'compute'
+    | 'mp3'
+    | {
+        media: AudioInspector;
+        gateway: typeof fetch;
+        identity: Authentication['identity'];
+        owner: { userId: string; cookie: string };
+      } = 'enabled',
 ) {
-  const f = await libraryFixture();
+  const protocol = typeof mode === 'object' ? mode : undefined;
+  const f = await libraryFixture(false, protocol?.owner.userId);
   await f.pool.query(generationSchemaSQL);
   const p = await providerFixture(f.actor);
   const dataDirectory = await mkdtemp(join(tmpdir(), 'mio-creation-'));
@@ -121,6 +136,11 @@ export async function creationFixture(
       const item = stored.get(key);
       if (!item) throw Object.assign(new Error('missing'), { statusCode: 404 });
       return item;
+    },
+    async readAudio(key, etag, size) {
+      const item = stored.get(key);
+      if (item?.etag !== etag || item.size !== size) throw new Error('INPUT_CHANGED');
+      return content.get(key)!;
     },
     readImage: async (key) => content.get(key)!,
     readMedia: async (key) => content.get(key)!,
@@ -192,7 +212,7 @@ export async function creationFixture(
     p.provider.audioStore,
     p.provider,
     objects,
-    {
+    protocol?.media ?? {
       inspect: async () => ({
         format: mode === 'mp3' ? 'mp3' : 'wav',
         codec: mode === 'mp3' ? 'mp3' : 'pcm_s16le',
@@ -207,7 +227,10 @@ export async function creationFixture(
     },
     assets,
     {
-      submit: submitAudio,
+      submit: protocol
+        ? (admission, key, input, signal) =>
+            sendAudio(admission, key, input, signal, protocol.gateway)
+        : submitAudio,
       download: async () => {
         throw new Error('unexpected audio download');
       },
@@ -247,16 +270,18 @@ export async function creationFixture(
     objects,
     media,
   );
-  const handler = createCreationHandler(
-    service,
-    async (headers) => {
+  const identity =
+    protocol?.identity ??
+    (async (headers: Headers) => {
       if (headers.get('cookie') === 'owner') return f.actor;
       if (headers.get('cookie') === 'other') return { userId: f.otherId, sessionId: 'other' };
       return null;
-    },
-    [origin],
-  );
-  const server = createServer(handler);
+    });
+  const handler = createCreationHandler(service, identity, [origin]);
+  const audioHandler = createAudioHandler(p.provider, identity, [origin], audio, objects);
+  const server = createServer((req, res) => {
+    void (req.url?.startsWith('/api/v1/audio/') ? audioHandler : handler)(req, res);
+  });
   const address = await listenLoopback(server);
   onTestFinished(
     () =>
@@ -269,9 +294,9 @@ export async function creationFixture(
     path: string,
     body?: object,
     method = body === undefined ? 'GET' : 'POST',
-    cookie = 'owner',
+    cookie = protocol?.owner.cookie ?? 'owner',
   ) =>
-    fetch(base + path, {
+    fetch(path.startsWith('/api/') ? new URL(path, base) : base + path, {
       method,
       headers: { origin, cookie, 'content-type': 'application/json' },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -291,6 +316,7 @@ export async function creationFixture(
     ...p,
     ...f,
     objects,
+    content,
     base,
     call,
     libraryCall: f.call,

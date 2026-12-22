@@ -19,10 +19,9 @@ import { registerAssetHistory } from '../../src/asset-library/history.ts';
 import type { HistoryRegistration } from '../../src/asset-library/contracts.ts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 
-export async function libraryFixture(derivatives = false) {
+export async function libraryFixture(derivatives = false, ownerId: string = randomUUID()) {
   const database = await authDatabase();
   const pool = new Pool({ connectionString: database.url });
-  const ownerId = randomUUID();
   const otherId = randomUUID();
   const actor = { userId: ownerId, sessionId: randomUUID() };
   await pool.query(assetSchemaSQL);

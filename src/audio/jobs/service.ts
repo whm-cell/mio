@@ -19,14 +19,14 @@ import { VoiceError } from '../voices/contracts.ts';
 import type { VoiceRow } from '../voices/contracts.ts';
 import type { ProviderService } from '../../providers/service.ts';
 import {
-  checkWorkbenchAudioMarkers,
+  checkAudioMarkers,
   cloneMetadata,
   invalidAudioMarker,
   VOICE_PREVIEW_TEXT,
 } from '../workbench.ts';
 import { AssetError } from '../../assets/contracts.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
-import type { AudioBusinessHistory, AudioStore, AudioJobViewRow } from './store.ts';
+import type { AudioBusinessHistory, AudioStore, AudioJobViewRow, TtsSource } from './store.ts';
 import type { submitAudio, downloadAudio } from '../../integrations/onelink/audio.ts';
 import { createAudioExecution } from './execution.ts';
 import type { AudioAssets, AudioInspector, AudioExecutionProvider } from './execution.ts';
@@ -112,7 +112,7 @@ function parameterInput(value: unknown, workbench = false): Record<string, unkno
   if (workbench) fields.push('emotion', 'voiceModify');
   return closed(value, fields);
 }
-export function decodeAudioCreate(value: unknown, source: 'workbench' | 'tool') {
+export function decodeAudioCreate(value: unknown, source: TtsSource) {
   const body = closed(value, ['requestId', 'modelRef', 'voiceRef', 'text', 'mode', 'parameters']);
   const requestId = uuid(body.requestId);
   const voiceRef = uuid(body.voiceRef);
@@ -308,7 +308,7 @@ export function createAudioJobService(
     params: Record<string, unknown>,
     hash: string,
     history?: AudioBusinessHistory,
-    source?: 'workbench' | 'tool',
+    source?: TtsSource,
   ) {
     const { requestId, modelRef, voiceRef, text } = input;
     const replay = (row: RequestRow) => {
@@ -335,7 +335,8 @@ export function createAudioJobService(
         admission.capabilities.textMaxBytes,
       );
       parameters = audioParameters(params, admission.capabilities);
-      if (source === 'workbench') checkWorkbenchAudioMarkers(text, admission.capabilities);
+      if (source === 'workbench' || source === 'canvas')
+        checkAudioMarkers(text, admission.capabilities);
       voice = history
         ? await providers.resolveAudioVoice(actor.userId, voiceRef, admission, 'admitted-shot')
         : await providers.resolveAudioVoice(actor.userId, voiceRef, admission);
@@ -379,7 +380,7 @@ export function createAudioJobService(
   async function submitTts(
     actor: { userId: string },
     input: ReturnType<typeof decodeAudioCreate> & { creationTurnId?: string },
-    source: 'workbench' | 'tool',
+    source: TtsSource,
   ) {
     const result = await createTts(actor, input, input.params, input.hash, undefined, source);
     return { created: result.created, job: view(result.row) };
@@ -577,7 +578,7 @@ export function createAudioJobService(
           : null;
       });
     },
-    create(actor: { userId: string }, value: unknown, origin?: { source: 'workbench' }) {
+    create(actor: { userId: string }, value: unknown, origin?: { source: 'workbench' | 'canvas' }) {
       const source = origin?.source ?? 'tool';
       return track(async () => submitTts(actor, decodeAudioCreate(value, source), source));
     },

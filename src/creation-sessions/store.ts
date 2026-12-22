@@ -411,6 +411,13 @@ export function creationStore(pool: Pool, hasMedia: boolean) {
       }
       return { facts, outputs };
     },
+    async visibleTurnIds(owner: string, ids: string[]) {
+      const { rows } = await pool.query<{ id: string }>(
+        `SELECT t.id ${visibleTurns} WHERE t.owner_id=$1 AND t.id=ANY($2::uuid[])`,
+        [owner, ids],
+      );
+      return new Set(rows.map((row) => row.id));
+    },
     async sessions(owner: string, { limit, after }: ReturnType<typeof sessionPage>) {
       const { rows } = await pool.query<{ total: number; items: Session[] }>(
         `

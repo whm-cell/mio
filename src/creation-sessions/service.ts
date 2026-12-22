@@ -129,12 +129,16 @@ export async function createCreationService(
   async function project(actor: AssetPrincipal, rows: TurnRow[]) {
     if (!rows.length) return [];
     const owner = actor.userId;
-    const turnIds = rows.map((row) => row.id);
     const audioByTurn = await audioFacts(owner, rows);
-    const { facts, outputs } = await store.facts(owner, turnIds);
+    const { facts, outputs } = await store.facts(
+      owner,
+      rows.map((row) => row.id),
+    );
+    // A delete between page selection and the facts query only removes that turn.
+    let visible = rows.filter((row) => facts.has(row.id));
     const ids = new Set<string>();
     const materialIds = new Set<string>();
-    for (const row of rows) {
+    for (const row of visible) {
       for (const ref of row.input.references ?? []) {
         if ('assetId' in ref) ids.add(ref.assetId);
         else materialIds.add(ref.materialId);
@@ -146,18 +150,23 @@ export async function createCreationService(
     const previews = new Map<string, Preview>();
     const materialsById = new Map<string, Preview>();
     if (ids.size || materialIds.size) {
+      const turnIds = [...facts.keys()];
       const { assets, materials } = await library.resolve(actor, {
         assetIds: [...ids],
         materialIds: [...materialIds],
         context: null,
         turnIds,
       });
+      // Deletion can also revoke access during signing. Keep errors for still-visible outputs.
+      if (assets.some((asset) => !asset.available)) {
+        const current = await store.visibleTurnIds(owner, turnIds);
+        visible = visible.filter((row) => current.has(row.id));
+      }
       for (const asset of assets) previews.set(asset.assetId, asset);
       for (const item of materials) if ('assetId' in item) materialsById.set(item.materialId, item);
     }
-    return rows.map((row) => {
-      const fact = facts.get(row.id);
-      if (!fact) throw new HttpError(404, 'TURN_NOT_FOUND');
+    return visible.map((row) => {
+      const fact = facts.get(row.id)!;
       const job = task(row, fact, audioByTurn.get(row.id));
       const { id, sessionId, sequence, requestId, mediaType, taskId, expectedCount, createdAt } =
         row;
@@ -230,11 +239,17 @@ export async function createCreationService(
     });
   }
 
+  async function projectOne(actor: AssetPrincipal, row: TurnRow) {
+    const [turn] = await project(actor, [row]);
+    if (!turn) throw new HttpError(404, 'TURN_NOT_FOUND');
+    return turn;
+  }
+
   async function byRequest(actor: AssetPrincipal, requestId: string, hash?: string) {
     const key = hash === undefined ? { requestId } : { requestId, hash };
     const row = await store.lookup(actor.userId, key);
     try {
-      const [turn] = await project(actor, [row]);
+      const turn = await projectOne(actor, row);
       const session = await store.sessionForTurn(actor.userId, row.id);
       return { requestId, session, turn };
     } catch (error) {
@@ -401,15 +416,7 @@ export async function createCreationService(
     },
     async get(actor: AssetPrincipal, id: string) {
       const row = await store.lookup(actor.userId, { id });
-      try {
-        const [turn] = await project(actor, [row]);
-        return turn;
-      } catch (error) {
-        // A concurrent delete revokes signing. Preserve the original error if still visible.
-        if (error instanceof HttpError && error.code === 'ASSET_UNAVAILABLE')
-          await store.lookup(actor.userId, { id });
-        throw error;
-      }
+      return projectOne(actor, row);
     },
     async active(actor: AssetPrincipal, watch: string[]) {
       const rows = await store.active(actor.userId, watch, await activeAudio(actor.userId));

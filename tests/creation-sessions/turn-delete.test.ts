@@ -361,3 +361,63 @@ it('reports a turn deleted during a detail read without masking an unrelated sig
   });
   await result(f.call(path), 404, 'TURN_NOT_FOUND');
 });
+
+it.each([
+  ['list', 'facts'],
+  ['list', 'signing'],
+  ['watch', 'facts'],
+  ['watch', 'signing'],
+])('keeps the remaining %s items when a turn is deleted before %s', async (view, timing) => {
+  const f = await creationFixture();
+  const append = async (sessionId?: string) => {
+    const { turn } = await result(
+      f.call('/turns', {
+        kind: 'image.generate',
+        requestId: randomUUID(),
+        input: f.imageInput,
+        sessionId,
+      }),
+      202,
+    );
+    return f.settled(turn.id, 'completed');
+  };
+  const oldest = await append();
+  const victim = await append(oldest.sessionId);
+  const latest = await append(oldest.sessionId);
+  const page = '/sessions/' + oldest.sessionId + '/turns';
+  const path =
+    view === 'list'
+      ? page + '?limit=2'
+      : '/turns/active?watchTurnIds=' + victim.id + ',' + latest.id;
+  const { nextCursor } = await result(f.call(path));
+  const remove = () => result(f.call('/turns/' + victim.id, {}, 'DELETE'));
+  const query = f.pool.query.bind(f.pool);
+  const read = vi.spyOn(f.pool, 'query');
+  try {
+    if (timing === 'facts') {
+      read.mockImplementation(async (sql, values) => {
+        if (typeof sql === 'string' && sql.includes('t.id AS turn_id')) {
+          read.mockRestore();
+          await remove();
+        }
+        return query(sql, values);
+      });
+    } else {
+      const resolve = f.service.resolve;
+      vi.spyOn(f.service, 'resolve').mockImplementationOnce(async (...args) => {
+        await remove();
+        return resolve(...args);
+      });
+    }
+    expect(await result(f.call(path))).toEqual({ items: [latest], nextCursor });
+  } finally {
+    read.mockRestore();
+  }
+  if (view === 'list')
+    expect(await result(f.call(page + '?cursor=' + nextCursor))).toEqual({
+      items: [oldest],
+      nextCursor: null,
+    });
+  vi.spyOn(f.store, 'resolve').mockResolvedValueOnce([]);
+  await result(f.call(path), 503, 'ASSET_UNAVAILABLE');
+});

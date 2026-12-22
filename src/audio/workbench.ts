@@ -1,6 +1,7 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { AudioError } from './contracts.ts';
-import type { AudioCapabilities, AudioOperation } from './contracts.ts';
+import { AUDIO_MAX_SEGMENT_REQUESTS } from '@mio/compute-contracts';
+import { AudioError, audioRuns } from './contracts.ts';
+import type { AudioCapabilities, AudioOperation, AudioSegment } from './contracts.ts';
 
 const RECORDING_SCRIPT_VERSION = 'recording_zh_v1';
 const VOICE_PREVIEW_VERSION = 'voice_preview_zh_v1';
@@ -134,6 +135,9 @@ export function workbenchAudioCapabilities(
           }
         : null,
     emotions: observed ? [...emotions] : [],
+    ...(observed && capabilities.formats.includes('mp3')
+      ? { maxSegmentRequests: AUDIO_MAX_SEGMENT_REQUESTS }
+      : {}),
     textMarkers: {
       pause: observed,
       interjections: observed ? [...verifiedInterjections] : [],
@@ -175,4 +179,29 @@ export function checkAudioMarkers(text: string, capabilities: AudioCapabilities)
     if (interjections.has(tag) && !capabilities.textMarkers?.interjections.includes(tag))
       throw invalidAudioMarker();
   }
+}
+
+export function checkSegmentedAudio(
+  text: string,
+  segments: readonly AudioSegment[],
+  capabilities: AudioCapabilities,
+) {
+  const runs = audioRuns(segments);
+  if (
+    !capabilities.maxSegmentRequests ||
+    runs.length > capabilities.maxSegmentRequests ||
+    runs.some(
+      (part) => part.emotion !== undefined && !capabilities.emotions?.includes(part.emotion),
+    )
+  )
+    throw new AudioError(400, 'AUDIO_PARAMETERS_INVALID');
+  // Even equal-emotion selections may not split an inline token before merging.
+  let index = 0,
+    end = segments[0]!.text.length;
+  for (const match of text.matchAll(/<#[^<>]*?#>|\(([a-z-]{2,20})\)/gu)) {
+    if (match[1] && !interjections.has(match[1])) continue;
+    while (end <= match.index) end += segments[++index]!.text.length;
+    if (end < match.index + match[0].length) throw invalidAudioMarker();
+  }
+  for (const run of runs) checkAudioMarkers(run.text, capabilities);
 }

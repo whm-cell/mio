@@ -12,13 +12,14 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { eligibleOfficialVoices } from '../voices/store.ts';
 import { VoiceError } from '../voices/contracts.ts';
 import { createId } from '@mio/foundation/identifiers';
-import { AudioError } from '../contracts.ts';
+import { AudioError, audioRuns } from '../contracts.ts';
 import type {
   AudioAdmission,
   AudioCapabilities,
   AudioJobStatus,
   AudioOperation,
   AudioParameters,
+  AudioSegment,
 } from '../contracts.ts';
 import type { AudioInspection } from '@mio/compute-contracts';
 import type { CloneMetadata } from '../workbench.ts';
@@ -56,6 +57,7 @@ export interface AudioInput {
   voiceName?: string;
   voiceSource?: string;
   text: string;
+  segments?: readonly AudioSegment[];
   mode?: 'standard';
   parameters?: AudioParameters;
   sampleAssetId?: string;
@@ -90,7 +92,38 @@ export interface AudioRequestRow extends AudioJobViewRow {
   capabilities: AudioCapabilities;
 }
 
+export const AUDIO_LEASE_MS = 30 * 60 * 1000;
+export const SEGMENT_POST_MS = 180_000;
+export const SEGMENT_DOWNLOAD_MS = 90_000;
+export const SEGMENT_PUT_MS = 60_000;
+// Reserve compose, bounded readback, inspection, and publication before each paid request.
+const finishingMs = 180_000 + 60_000 + 180_000 + 180_000;
+const noIntent = "(segment_progress IS NOT NULL AND segment_progress->>'intent' IS NULL)";
+const segmentLease = `id=$1 AND lease_id=$2 AND lease_until>clock_timestamp()
+  AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=mio_audio_jobs.owner_id)`;
+
+export interface SegmentProgress {
+  confirmed: number;
+  intent: number | null;
+  parts: { assetId: string; key: string }[];
+  outputKey: string | null;
+}
+function newProgress(parts: readonly AudioSegment[]): SegmentProgress {
+  const runs = audioRuns(parts);
+  const ref = () => {
+    const assetId = createId();
+    return { assetId, key: `mio/raw/${assetId}/${createId()}` };
+  };
+  return {
+    confirmed: 0,
+    intent: null,
+    parts: runs.map(ref),
+    outputKey: runs.length > 1 ? ref().key : null,
+  };
+}
+
 export interface AudioJobRow {
+  segment_progress: SegmentProgress | null;
   id: string;
   owner_id: string;
   kind: AudioOperation;
@@ -111,7 +144,7 @@ const viewColumns = `id,kind,status,input-'sample'-'upstreamVoiceId' AS input,
   (upstream_voice_id IS NOT NULL) AS upstream_confirmed`;
 const requestColumns = `${viewColumns},digest,admission->'capabilities' AS capabilities`;
 const executionColumns = `id,owner_id,kind,status,input,admission,output_bytes,output_url,
-  output_asset_id,output_key,inspection,lease_id`;
+  output_asset_id,output_key,inspection,lease_id,segment_progress`;
 const recordColumns = `id AS "recordId",job_id AS "jobId",asset_id AS "assetId",kind,text,
   parameters,voice_ref AS "voiceRef",voice_snapshot AS "voiceSnapshot",
   model_ref AS "modelRef",duration_ms AS "durationMs",format,created_at AS "createdAt"`;
@@ -471,8 +504,8 @@ export function createAudioStore(
         const key = `mio/raw/${assetId}/${createId()}`;
         const row = (
           await q<AudioRequestRow>(
-            `INSERT INTO mio_audio_jobs(id,owner_id,request_id,digest,kind,status,input,admission,output_asset_id,output_key,voice_ref)
-             VALUES($1,$2,$3,$4,$5,'queued',$6::jsonb,$7::jsonb,$8,$9,$10) RETURNING ${requestColumns}`,
+            `INSERT INTO mio_audio_jobs(id,owner_id,request_id,digest,kind,status,input,admission,output_asset_id,output_key,voice_ref,segment_progress)
+             VALUES($1,$2,$3,$4,$5,'queued',$6::jsonb,$7::jsonb,$8,$9,$10,$11::jsonb) RETURNING ${requestColumns}`,
             [
               id,
               owner,
@@ -484,6 +517,7 @@ export function createAudioStore(
               assetId,
               key,
               voiceRef,
+              input.segments ? JSON.stringify(newProgress(input.segments)) : null,
             ],
           )
         ).rows[0]!;
@@ -508,23 +542,32 @@ export function createAudioStore(
           `SELECT pg_try_advisory_xact_lock(hashtext(current_schema()), hashtext('mio-audio-execution')) AS acquired`,
         );
         if (!locked.rows[0]?.acquired) return;
-        const expired = await q<{ id: string; owner_id: string; deleted: boolean }>(
+        const expired = await q<{
+          id: string;
+          owner_id: string;
+          deleted: boolean;
+          status: AudioJobStatus;
+        }>(
           `WITH expired AS (
-             UPDATE mio_audio_jobs SET status='unknown',error_code='AUDIO_SUBMIT_UNKNOWN',error_message=NULL,
+             UPDATE mio_audio_jobs SET
+               status=CASE WHEN ${noIntent} THEN CASE WHEN cancel_requested THEN 'cancelled' ELSE 'failed' END ELSE 'unknown' END,
+               error_code=CASE WHEN ${noIntent} THEN CASE WHEN cancel_requested THEN 'AUDIO_CANCELLED' ELSE 'AUDIO_PROCESSING_UNAVAILABLE' END ELSE 'AUDIO_SUBMIT_UNKNOWN' END,
+               error_message=NULL,
                lease_id=NULL,lease_until=NULL,updated_at=now()
              WHERE status='submitted' AND (lease_until IS NULL OR lease_until<=now())
                AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=mio_audio_jobs.owner_id)
-             RETURNING id,owner_id,kind
+             RETURNING id,owner_id,kind,status
            ), updated_voices AS (
              UPDATE mio_provider_voices v SET clone_status='failed',error_code='AUDIO_SUBMIT_UNKNOWN',updated_at=now()
              FROM expired j WHERE j.kind='clone' AND v.local_clone_job_id=j.id
              RETURNING j.id,(v.deleted_at IS NOT NULL) AS deleted
            )
-           SELECT j.id,j.owner_id,COALESCE(v.deleted,false) AS deleted
+           SELECT j.id,j.owner_id,j.status,COALESCE(v.deleted,false) AS deleted
            FROM expired j LEFT JOIN updated_voices v USING (id)`,
         );
         for (const row of expired.rows) {
           expiredIds.push(row.id);
+          if (row.status === 'failed') await enqueueAudioCreationLog(q, row.id, 'failed');
           if (row.deleted)
             await enqueueAudioAssetEvent(q, {
               ownerId: row.owner_id,
@@ -538,7 +581,7 @@ export function createAudioStore(
         if (active.rows.length >= 2) return;
         return (
           await q<AudioJobRow>(
-            `UPDATE mio_audio_jobs SET lease_id=$1,lease_until=now()+interval '30 minutes',
+            `UPDATE mio_audio_jobs SET lease_id=$1,lease_until=now()+$2::integer*interval '1 millisecond',
              updated_at=now() WHERE id=(
                SELECT id FROM mio_audio_jobs WHERE status IN ('queued','materializing')
                AND (lease_until IS NULL OR lease_until<=now())
@@ -548,18 +591,46 @@ export function createAudioStore(
                  WHERE admission.event_id=mio_audio_jobs.id AND admission.delivered_at IS NOT NULL))
                ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED
              ) RETURNING ${executionColumns}`,
-            [createId()],
+            [createId(), AUDIO_LEASE_MS],
           )
         ).rows[0];
       });
       for (const id of expiredIds) void wakeCanvas?.(id).catch(() => {});
       return job;
     },
+    async beginSegment(job: AudioJobRow, index: number) {
+      const count = job.segment_progress!.parts.length;
+      if (index < 0 || index >= count) throw new AudioError(409, 'AUDIO_LEASE_LOST');
+      const remaining =
+        (count - index) * (SEGMENT_POST_MS + SEGMENT_DOWNLOAD_MS + SEGMENT_PUT_MS) + finishingMs;
+      const updated = await query(
+        `UPDATE mio_audio_jobs
+           SET status='submitted',segment_progress=jsonb_set(segment_progress,'{intent}',to_jsonb($3::integer)),updated_at=clock_timestamp()
+         WHERE ${segmentLease} AND NOT cancel_requested AND ${noIntent}
+           AND (segment_progress->>'confirmed')::integer=$3
+           AND status=CASE WHEN $3=0 THEN 'queued' ELSE 'submitted' END
+           AND lease_until>clock_timestamp()+$4::integer*interval '1 millisecond'`,
+        [job.id, job.lease_id, index, remaining],
+      );
+      if (!updated.rowCount) throw new AudioError(409, 'AUDIO_LEASE_LOST');
+    },
+    async confirmSegment(job: AudioJobRow, index: number) {
+      const updated = await query<{ cancel_requested: boolean }>(
+        `UPDATE mio_audio_jobs
+           SET segment_progress=segment_progress||jsonb_build_object('intent',NULL,'confirmed',$3::integer+1),
+               updated_at=clock_timestamp()
+         WHERE ${segmentLease} AND status='submitted' AND (segment_progress->>'intent')::integer=$3
+         RETURNING cancel_requested`,
+        [job.id, job.lease_id, index],
+      );
+      if (!updated.rowCount) throw new AudioError(409, 'AUDIO_LEASE_LOST');
+      return updated.rows[0]!.cancel_requested;
+    },
     async beginSubmission(job: AudioJobRow) {
       const updated = await query(
         `UPDATE mio_audio_jobs SET status='submitted',error_code=NULL,error_message=NULL,updated_at=now()
          WHERE id=$1 AND lease_id=$2 AND lease_until>now()
-         AND status='queued' AND NOT cancel_requested`,
+         AND status='queued' AND segment_progress IS NULL AND NOT cancel_requested`,
         [job.id, job.lease_id],
       );
       if (!updated.rowCount) throw new AudioError(409, 'AUDIO_LEASE_LOST');
@@ -571,7 +642,9 @@ export function createAudioStore(
       const updated = await query(
         `UPDATE mio_audio_jobs SET status='materializing',error_code=NULL,error_message=NULL,output_bytes=$3,output_url=$4,
          upstream_voice_id=COALESCE($5,upstream_voice_id),updated_at=now()
-         WHERE id=$1 AND lease_id=$2 AND lease_until>now() AND status IN ('submitted','materializing')`,
+         WHERE id=$1 AND lease_id=$2 AND lease_until>clock_timestamp() AND status IN ('submitted','materializing')
+           AND (segment_progress IS NULL OR (${noIntent} AND NOT cancel_requested AND $3::bytea IS NOT NULL AND $4::text IS NULL
+             AND (segment_progress->>'confirmed')::integer=jsonb_array_length(segment_progress->'parts')))`,
         [job.id, job.lease_id, value.bytes ?? null, value.url ?? null, value.voiceId ?? null],
       );
       if (!updated.rowCount) throw new AudioError(409, 'AUDIO_LEASE_LOST');
@@ -600,6 +673,32 @@ export function createAudioStore(
       errorMessage: string | null,
     ) {
       const settled = await transaction(async (q) => {
+        // A missing HTTP reply and a local failure after a confirmed POST have different recovery rules.
+        // Read the durable intent, including the case where a checkpoint COMMIT lost its acknowledgement.
+        let outcome: AudioJobStatus = status;
+        if (job.segment_progress && job.status === 'submitted') {
+          const { rows } = await q<{
+            status: AudioJobStatus;
+            cancel_requested: boolean;
+            confirmed: boolean;
+          }>(
+            `SELECT status,cancel_requested,${noIntent} AS confirmed FROM mio_audio_jobs
+              WHERE ${segmentLease} FOR UPDATE`,
+            [job.id, job.lease_id],
+          );
+          const row = rows[0];
+          if (!row) return false;
+          if (row.status === 'materializing') outcome = 'unknown';
+          else if (row.confirmed) {
+            outcome = row.cancel_requested ? 'cancelled' : 'failed';
+            if (row.cancel_requested) code = 'AUDIO_CANCELLED';
+            else if (code === 'AUDIO_SUBMIT_UNKNOWN' || code === 'AUDIO_LEASE_LOST')
+              code = 'AUDIO_PROCESSING_UNAVAILABLE';
+          } else if (code !== 'AUDIO_UPSTREAM_REJECTED') {
+            outcome = 'unknown';
+            code = 'AUDIO_SUBMIT_UNKNOWN';
+          }
+        }
         const changed = await q<{
           kind: AudioOperation;
           status: string;
@@ -612,12 +711,14 @@ export function createAudioStore(
              THEN 'AUDIO_CHECKPOINT_UNAVAILABLE' ELSE $4 END,error_message=$5,
            output_bytes=CASE WHEN $3='failed' THEN NULL ELSE output_bytes END,
             output_url=CASE WHEN $3='failed' THEN NULL ELSE output_url END,
+            segment_progress=CASE WHEN segment_progress IS NOT NULL AND $3='failed'
+              THEN jsonb_set(segment_progress,'{intent}','null') ELSE segment_progress END,
             lease_id=NULL,lease_until=NULL,updated_at=now()
-           WHERE id=$1 AND lease_id=$2 AND status NOT IN ('ready','failed','cancelled','unknown')
+           WHERE id=$1 AND lease_id=$2 AND (segment_progress IS NULL OR lease_until>clock_timestamp()) AND status NOT IN ('ready','failed','cancelled','unknown')
            RETURNING kind,status,upstream_voice_id,
              (status='materializing' AND error_code IS NOT NULL AND
               (output_bytes IS NOT NULL OR output_url IS NOT NULL)) AS recoverable`,
-          [job.id, job.lease_id, status, code, errorMessage],
+          [job.id, job.lease_id, outcome, code, errorMessage],
         );
         const final = changed.rows[0];
         if (final?.kind === 'clone' && (final.status === 'failed' || final.status === 'unknown')) {
@@ -901,6 +1002,7 @@ async function publish(q: AudioQuery, job: AudioJobRow, inspection: AudioInspect
             modelRef: job.input.modelRef,
             voiceRef,
             text: job.input.text,
+            ...(job.input.segments && { segments: job.input.segments }),
             mode: job.input.mode,
             parameters: job.input.parameters,
           }

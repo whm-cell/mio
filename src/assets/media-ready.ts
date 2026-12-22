@@ -35,6 +35,7 @@ export async function retireUnpublishedObjects(
   client: AssetTransaction,
   ownerId: string,
   keys: readonly string[],
+  temporaryForMs = 0,
 ) {
   // Caller holds the exact-key locks (also acquired by rememberAssetObjects).
   await client.query(
@@ -42,7 +43,7 @@ export async function retireUnpublishedObjects(
       next_attempt_at=clock_timestamp()+$3::integer*interval '1 millisecond'
       WHERE g.object_key=ANY($1::text[]) AND g.owner_id=$2 AND g.state='held'
         AND NOT EXISTS(SELECT 1 FROM mio_assets a WHERE a.raw_key=g.object_key)`,
-    [keys, ownerId, accountWriteWindowMs],
+    [keys, ownerId, temporaryForMs + accountWriteWindowMs],
   );
 }
 

@@ -95,7 +95,7 @@
 
 输入：路径中的客户端提交请求号，无查询参数。
 
-成功：200 `{requestId,session,turn}`。还没有供应商库受理记录的配音占位返回 `taskId:null`、`state:"unknown"`，卡片为 `recoverable:false`。`input` 保留已解析的模型、音色、文本、标准模式和参数。找到同一轮次的受理记录后，按任务回填标识与生效参数。
+成功：200 `{requestId,session,turn}`。还没有供应商库受理记录的配音占位返回 `taskId:null`、`state:"unknown"`，卡片为 `recoverable:false`。`input` 保留已解析的模型、音色、文本、标准模式和参数。找到同一轮次的受理记录后，按任务回填标识与生效参数。分段配音占位、查回和回填都保留原始有序 `segments` 及直接连接的 `text`。
 
 错误：本人已受理请求所属会话已删除时返回 `409 SESSION_DELETED`，应终止待确认流程。未受理或其他账号的请求号返回 `404 TURN_NOT_FOUND`。
 
@@ -111,7 +111,7 @@
 | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `image.generate` | `{modelRef,parameters}` 或 `{sceneKey,parameters}`。普通生图采用 `prompt` 及可选的 `aspectRatio`、`size`、`n`、`imageAssetIds`。多机位以模型、源图和视角提示词提交。仅支持 `image.smart_upscale` 和 `image.outpaint` 两种场景，遵循[图片准入规则](compute.md#post-apiv1computeimages)，比例字段统一为 `aspectRatio`。 |
 | `video.generate` | `{modelRef,expectedCapabilitiesVersion,parameters}`，模式、首尾帧、参考资产、认证素材等见[视频准入规则](compute.md#post-apiv1computevideos)。                                                                                                                                                                         |
-| `audio.generate` | `{modelRef,voiceRef,text,mode:"standard",parameters?}`。语速、音调、音量、格式及音色效果见[配音准入规则](audio.md#post-apiv1audiojobs)。                                                                                                                                                                              |
+| `audio.generate` | `{modelRef,voiceRef,text,mode:"standard",parameters?}`。分段时用 `segments` 替换 `text`，同一音色、MP3，禁止全局 emotion。语速、音调、音量、格式及音色效果见[配音准入规则](audio.md#post-apiv1audiojobs)。                                                                                                            |
 | `media.edit`     | 仅 `{operation,source,parameters}`，每次编辑一件，详见下表。                                                                                                                                                                                                                                                          |
 
 成功：202 `{requestId,session,turn}`。同一账号及请求号、相同提交内容回放原会话和轮次，标题、状态和媒体按读取时更新。
@@ -122,7 +122,7 @@
 
 错误：非法正文返回 400。异参复用请求号，或同号直连图像、视频任务已受理且没有对应会话轮次时，返回 `409 IDEMPOTENCY_CONFLICT`。显式指定不可见的会话或提交查回时会话已删除，返回 `409 SESSION_DELETED`。本人未删除会话已满 100 个时新建返回 `409 SESSION_LIMIT_REACHED`。模型、资产、音色、认证素材和并发限额沿用各生成服务的业务错误。
 
-副作用：图像和视频在资产库同一事务内锁定会话、分配序号、写入任务与轮次，接管直接引用的本人输入资产。配音先在资产库占位，再以原请求号在供应商库受理，最后关联轮次。前置 4xx 拒绝时清除占位及因此产生的空会话。中断后以原请求号查回，不重复派发。三类任务均按工作台来源登记已有生成历史。
+副作用：图像和视频在资产库同一事务内锁定会话、分配序号、写入任务与轮次，接管直接引用的本人输入资产。配音先在资产库占位，再以原请求号在供应商库受理，最后关联轮次。前置 4xx 拒绝时清除占位及因此产生的空会话。中断后以原请求号查回，不重复派发。分段配音占用一个任务，按相邻同情绪合并后的请求数计费，最多三笔，发布一张卡片。同号改变分段顺序、边界、情绪或参数返回 409 IDEMPOTENCY_CONFLICT。三类任务均按工作台来源登记已有生成历史。
 
 ### 二次编辑的来源和归属
 

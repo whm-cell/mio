@@ -4,6 +4,7 @@ import type { IncomingHttpHeaders, IncomingMessage } from 'node:http';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type {
   AudioInspectCommandV1,
+  AudioPrivateObject,
   ComputeCommandV1,
   MediaInputSnapshot,
   VideoProbeCommandV1,
@@ -18,7 +19,7 @@ import {
   fileDigest,
   paths,
   readOutput,
-  readVoiceReference,
+  readPrivateAudio,
 } from './media.ts';
 import type { MediaFiles } from './media-files.ts';
 import type { MediaDigest, MediaOutputDigest } from './media-journal.ts';
@@ -155,7 +156,7 @@ export class ObjectStore {
   }
 
   async downloadAudio(
-    input: AudioInspectCommandV1['input'],
+    input: AudioInspectCommandV1['input'] | AudioPrivateObject,
     directory: string,
     inspectionId: string,
     signal: AbortSignal,
@@ -316,7 +317,7 @@ export class ObjectStore {
     await this.#put(key, readOutput(directory, attemptId), actual, 'video/mp4', signal);
   }
 
-  async publishVoiceReference(
+  async publishPrivateAudio(
     key: string,
     directory: string,
     executionId: string,
@@ -330,7 +331,7 @@ export class ObjectStore {
       try {
         await this.#put(
           key,
-          readVoiceReference(directory, executionId),
+          readPrivateAudio(directory, executionId),
           digest,
           'audio/mpeg',
           signal,

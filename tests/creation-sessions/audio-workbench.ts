@@ -1,9 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, onTestFinished, vi } from 'vitest';
-import { paths, prepareAudioDirectory } from '../../compute/src/adapters/media.ts';
+import {
+  paths,
+  prepareAudioDirectory,
+  privateAudioPath,
+} from '../../compute/src/adapters/media.ts';
 import { Broker } from '../../compute/src/adapters/rabbitmq.ts';
 import { AudioWorker } from '../../compute/src/audio-worker.ts';
 import { createAudioMediaClient } from '../../src/audio/media.ts';
@@ -36,11 +40,17 @@ export async function withAudioWorkbench(
   ) => Promise<void>,
 ) {
   await withLocalTestBroker(async ({ appBrokerUrl, workerBrokerUrl, userA, userB }) => {
-    const bytes = tone(440);
-    const gateway = vi.fn<typeof fetch>(async () =>
+    const base = tone(440),
+      high = tone(880);
+    const gateway = vi.fn<typeof fetch>(async (_url, init) =>
       Response.json({
         base_resp: { status_code: 0 },
-        data: { audio: bytes.toString('hex') },
+        data: {
+          audio: (JSON.parse(String(init?.body)).voice_setting.emotion === 'sad'
+            ? high
+            : base
+          ).toString('hex'),
+        },
       }),
     );
     const media = createAudioMediaClient({
@@ -63,8 +73,11 @@ export async function withAudioWorkbench(
           await writeFile(paths(root, id).input, data, { flag: 'wx' });
           return (await f.objects.head(input.key)).sha256 ?? null;
         },
-        async publishVoiceReference() {
-          throw new Error('unexpected voice reference');
+        async publishPrivateAudio(key, root, id, digest, expiresAt, signal) {
+          const bytes = await readFile(privateAudioPath(root, id));
+          if (Date.now() >= expiresAt) throw new Error('EXECUTION_TIMEOUT');
+          const result = await f.objects.putAudio!(key, bytes, 'mp3', digest.sha256, signal);
+          return result.etag;
         },
       },
       broker,

@@ -6,14 +6,21 @@ import { tmpdir } from 'node:os';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { Pool } from 'pg';
 import { authDatabase } from '../support/auth-database.ts';
+import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
+import { createOwnerWork } from '../../src/account-deletion/owner-work.ts';
 import { audioSchemaSQL, checkAudioSchema } from '../../src/audio/jobs/schema.ts';
-import { providerSchemaSQL } from '../../src/providers/schema.ts';
+import { checkProviderSchema, providerSchemaSQL } from '../../src/providers/schema.ts';
+import {
+  deleteProviderAccount,
+  revokeDeletedAccount,
+} from '../../src/providers/account-deletion.ts';
+import { createAssetGc } from '../../src/assets/gc.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
 import { createProviderService } from '../../src/providers/service.ts';
 import * as execution from '../../src/audio/jobs/execution.ts';
-import { createAudioJobService } from '../../src/audio/jobs/service.ts';
+import { createAudioJobService, decodeAudioCreate } from '../../src/audio/jobs/service.ts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import { submitAudio } from '../../src/integrations/onelink/audio.ts';
 import type { downloadAudio } from '../../src/integrations/onelink/audio.ts';
@@ -23,12 +30,13 @@ import { VoiceError } from '../../src/audio/voices/contracts.ts';
 import { ProviderError } from '../../src/providers/contracts.ts';
 import { AUDIO_INSPECT_PROFILE } from '@mio/compute-contracts';
 import type { AudioInspectionInput, AudioInspection } from '@mio/compute-contracts';
-import { AudioMediaError } from '../../src/audio/media.ts';
+import { AudioMediaError, createAudioMediaClient } from '../../src/audio/media.ts';
 import { enqueueAudioAssetEvent } from '../../src/audio/jobs/asset-outbox.ts';
 import { createAudioHandler } from '../../src/audio/http.ts';
 import { VOICE_PREVIEW_TEXT } from '../../src/audio/workbench.ts';
 import { inspectAudio, paths } from '../../compute/src/adapters/media.ts';
 import { listenLoopback } from '../support/http-server.ts';
+import { withLocalTestBroker } from '../support/local-broker-fixture.ts';
 
 const parameters = { speed: 1, volume: 1, pitch: 0, format: 'wav' as const };
 const capabilities = {
@@ -77,8 +85,8 @@ it('requires the audio error column and its text OID before accepting the provid
   await checkAudioSchema(pool);
 });
 
-async function fixture(
-  modelId = 'audio-job-' + randomUUID(),
+async function providerFixture(
+  modelId: string,
   allowedSampleTypes = ['audio/mpeg', 'audio/wav', 'audio/mp4'],
 ) {
   const otherModelId = 'audio-other-' + randomUUID(),
@@ -140,6 +148,501 @@ async function fixture(
   );
   const voiceRef = (await providers.voices.list(actor.userId, new URLSearchParams())).items[0]!
     .voiceRef;
+  return { actor, providers, modelRef, otherModelRef, voiceRef, config };
+}
+
+async function expireAudioLease(job: AudioJobRow) {
+  const expired = await pool.query(
+    "UPDATE mio_audio_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1 AND lease_id=$2",
+    [job.id, job.lease_id],
+  );
+  expect(expired.rowCount).toBe(1);
+}
+
+it('migrates a queued d0e344b0 workbench job twice without rewriting it or authorizing segments', async () => {
+  const { actor, providers, modelRef, voiceRef, config } = await providerFixture(
+    'audio-legacy-' + randomUUID(),
+  );
+  cleanup.push(() => providers.close());
+  const store = providers.audioStore;
+  const admission = await providers.snapshotAudio(actor, modelRef, 'tts');
+  expect(admission.capabilities).toEqual({
+    ...capabilities,
+    voiceModify: null,
+    emotions: [],
+    textMarkers: { pause: false, interjections: [], segmentedEmotion: false },
+  });
+  const id = randomUUID(),
+    requestId = randomUUID(),
+    assetId = randomUUID(),
+    text = '旧版整段。';
+  // d0e344b0 createTts froze the defaults but hashed the caller's sorted, parameterless body.
+  const digest = createHash('sha256')
+    .update(JSON.stringify(['tts', { mode: 'standard', modelRef, requestId, text, voiceRef }]))
+    .digest('hex');
+  const input = {
+    modelRef,
+    voiceRef,
+    upstreamVoiceId: 'fixture-voice',
+    voiceName: '测试音色',
+    voiceSource: 'system',
+    text,
+    mode: 'standard',
+    parameters,
+    source: 'workbench',
+  };
+  await pool.query('ALTER TABLE mio_audio_jobs DROP COLUMN segment_progress');
+  const {
+    rows: [old],
+  } = await pool.query<{ version: string }>(
+    `INSERT INTO mio_audio_jobs(id,owner_id,request_id,digest,kind,status,input,admission,output_asset_id,output_key,voice_ref)
+     VALUES($1,$2,$3,$4,'tts','queued',$5,$6,$7,$8,NULL) RETURNING xmin::text AS version`,
+    [
+      id,
+      actor.userId,
+      requestId,
+      digest,
+      input,
+      admission,
+      assetId,
+      `mio/raw/${assetId}/${randomUUID()}`,
+    ],
+  );
+  await expect(createProviderStore(config).then((candidate) => candidate.close())).rejects.toThrow(
+    'PROVIDER_SCHEMA: run providers:migrate',
+  );
+  await expect(checkProviderSchema(pool)).rejects.toThrow('segment_progress');
+  for (let pass = 0; pass < 2; pass++) {
+    await pool.query(providerSchemaSQL);
+    await checkProviderSchema(pool);
+    expect(
+      (
+        await pool.query(
+          'SELECT xmin::text AS version,segment_progress IS NULL AS untouched FROM mio_audio_jobs WHERE id=$1',
+          [id],
+        )
+      ).rows,
+    ).toEqual([{ version: old!.version, untouched: true }]);
+  }
+  expect(
+    (
+      await pool.query(
+        `SELECT data_type,is_nullable,column_default FROM information_schema.columns
+       WHERE table_schema=current_schema() AND table_name='mio_audio_jobs' AND column_name='segment_progress'`,
+      )
+    ).rows,
+  ).toEqual([{ data_type: 'jsonb', is_nullable: 'YES', column_default: null }]);
+  const receipt = await store.request(actor.userId, requestId);
+  expect(receipt).toMatchObject({ id, digest, status: 'queued', input: { text, parameters } });
+  expect(receipt!.capabilities).not.toHaveProperty('maxSegmentRequests');
+  const job = (await store.claim())!;
+  expect(job.id).toBe(id);
+  expect(job.input).toEqual(input);
+  expect(job.segment_progress).toBeNull();
+  await store.beginSubmission(job);
+  await expireAudioLease(job);
+  expect(await store.claim()).toBeUndefined();
+  expect(await store.owned(actor.userId, id)).toMatchObject({
+    status: 'unknown',
+    error_code: 'AUDIO_SUBMIT_UNKNOWN',
+    has_output: false,
+  });
+});
+
+it('rejects a segment progress column with the wrong JSON OID', async () => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(
+      'ALTER TABLE mio_audio_jobs ALTER COLUMN segment_progress TYPE json USING segment_progress::json',
+    );
+    await expect(checkProviderSchema(client)).rejects.toThrow('incompatible audio task columns');
+  } finally {
+    await client.query('ROLLBACK');
+    client.release();
+  }
+});
+
+function segmentedInput(modelRef: string, voiceRef: string) {
+  return {
+    requestId: randomUUID(),
+    modelRef,
+    voiceRef,
+    mode: 'standard' as const,
+    segments: [
+      { text: '你好', emotion: 'happy' },
+      { text: '再见', emotion: 'sad' },
+    ],
+    parameters: { ...parameters, format: 'mp3' as const },
+  };
+}
+
+it('rejects segments from the legacy tool and an unsupported workbench model before admission', async () => {
+  await withLocalTestBroker(async ({ appBrokerUrl, userA, userB }) => {
+    for (const [modelId, origin, code] of [
+      ['speech-2.8-turbo', undefined, 'BODY_INVALID'],
+      ['audio-basic-' + randomUUID(), { source: 'workbench' }, 'AUDIO_PARAMETERS_INVALID'],
+    ] as const) {
+      const { actor, providers, modelRef, voiceRef } = await providerFixture(modelId);
+      cleanup.push(() => providers.close());
+      const gateway = vi.fn<typeof fetch>(async () => new Response(null, { status: 400 }));
+      const unexpected = () => {
+        throw new Error('Unexpected storage I/O before admission');
+      };
+      const jobs = createAudioJobService(
+        providers.audioStore,
+        providers,
+        {
+          uploadUrl: unexpected,
+          downloadUrl: unexpected,
+          copy: unexpected,
+          delete: unexpected,
+          head: unexpected,
+          readAudio: unexpected,
+          putAudio: unexpected,
+        },
+        createAudioMediaClient({
+          brokerURL: appBrokerUrl,
+          brokerUser: userA,
+          expectedResultUser: userB,
+        }),
+        new AssetStore(assetPool),
+        {
+          submit: (admission, key, input, signal) =>
+            submitAudio(admission, key, input, signal, gateway),
+        },
+      );
+      try {
+        const body = segmentedInput(modelRef, voiceRef);
+        await expect(jobs.create(actor, body, origin)).rejects.toMatchObject({ status: 400, code });
+        expect(
+          (await pool.query('SELECT 1 FROM mio_audio_jobs WHERE owner_id=$1', [actor.userId]))
+            .rowCount,
+        ).toBe(0);
+        expect(gateway).not.toHaveBeenCalled();
+      } finally {
+        await jobs.close();
+      }
+    }
+  });
+}, 90_000);
+
+async function claimSegmentedJob(confirmed = 0) {
+  const { actor, providers, modelRef, voiceRef } = await providerFixture('speech-2.8-turbo');
+  cleanup.push(() => providers.close());
+  const store = providers.audioStore;
+  const admission = await providers.snapshotAudio(actor, modelRef, 'tts');
+  expect(admission.capabilities.maxSegmentRequests).toBe(3);
+  const voice = await providers.resolveAudioVoice(actor.userId, voiceRef, admission);
+  const body = segmentedInput(modelRef, voiceRef);
+  const { requestId, ...input } = body;
+  const { hash, text } = decodeAudioCreate(body, 'workbench');
+  const receipt = await store.create(
+    actor.userId,
+    requestId,
+    hash,
+    'tts',
+    {
+      ...input,
+      source: 'workbench',
+      text,
+      upstreamVoiceId: voice.upstream_id!,
+      voiceName: voice.name,
+      voiceSource: voice.source,
+    },
+    admission,
+  );
+  expect(receipt.created).toBe(true);
+  expect(receipt.job).not.toHaveProperty('segment_progress');
+  const job = (await store.claim())!;
+  expect(job.id).toBe(receipt.job.id);
+  expect(job.input).toMatchObject({ ...input, text: '你好再见' });
+  expect(job.segment_progress).toEqual({
+    intent: null,
+    confirmed: 0,
+    parts: [
+      { assetId: expect.any(String), key: expect.any(String) },
+      { assetId: expect.any(String), key: expect.any(String) },
+    ],
+    outputKey: expect.any(String),
+  });
+  const keys = [
+    ...job.segment_progress!.parts.map((part) => part.key),
+    job.segment_progress!.outputKey!,
+  ];
+  expect(new Set([...keys, job.output_key]).size).toBe(4);
+  for (let index = 0; index < confirmed; index++) {
+    await store.beginSegment(job, index);
+    expect(await store.confirmSegment(job, index)).toBe(false);
+  }
+  return { store, job, keys };
+}
+
+async function segmentState(job: AudioJobRow) {
+  return (
+    await pool.query(
+      `SELECT status,segment_progress,cancel_requested,lease_id,error_code,record_id,
+       output_bytes IS NULL AND output_url IS NULL AS no_output FROM mio_audio_jobs WHERE id=$1`,
+      [job.id],
+    )
+  ).rows[0];
+}
+
+const leaseLost = { status: 409, code: 'AUDIO_LEASE_LOST' };
+it.each([0, 1])('blocks intent %i when cancellation commits first', async (index) => {
+  const { store, job } = await claimSegmentedJob(index);
+  await store.cancel(job.owner_id, job.id);
+  await expect(store.beginSegment(job, index)).rejects.toMatchObject(leaseLost);
+  if (index === 1) await expireAudioLease(job);
+  expect(await store.claim()).toBeUndefined();
+  expect(await segmentState(job)).toMatchObject({
+    status: 'cancelled',
+    cancel_requested: true,
+    lease_id: null,
+    no_output: true,
+    record_id: null,
+    segment_progress: { ...job.segment_progress, confirmed: index, intent: null },
+  });
+});
+
+it('accounts for a late success after cancellation without granting another intent', async () => {
+  const { store, job } = await claimSegmentedJob();
+  await store.beginSegment(job, 0);
+  await store.cancel(job.owner_id, job.id);
+  expect(await store.confirmSegment(job, 0)).toBe(true);
+  await expect(store.beginSegment(job, 1)).rejects.toMatchObject(leaseLost);
+  await store.defer({ ...job, status: 'submitted' }, 'failed', 'AUDIO_CANCELLED', null);
+  expect(await segmentState(job)).toMatchObject({
+    status: 'cancelled',
+    no_output: true,
+    lease_id: null,
+    segment_progress: { confirmed: 1, intent: null },
+  });
+  expect(await store.claim()).toBeUndefined();
+});
+
+it('grants one concurrent intent, requires its matching acknowledgement and stops at the plan boundary', async () => {
+  const { store, job } = await claimSegmentedJob();
+  await expect(store.beginSubmission(job)).rejects.toMatchObject(leaseLost);
+  await expect(store.beginSegment(job, 1)).rejects.toMatchObject(leaseLost);
+  await expect(store.confirmSegment(job, 0)).rejects.toMatchObject(leaseLost);
+  const race = async (index: number) => {
+    const attempts = await Promise.allSettled([
+      store.beginSegment(job, index),
+      store.beginSegment(job, index),
+    ]);
+    expect(attempts.filter((attempt) => attempt.status === 'fulfilled')).toHaveLength(1);
+    expect(attempts).toContainEqual({
+      status: 'rejected',
+      reason: expect.objectContaining(leaseLost),
+    });
+  };
+  await race(0);
+  await expect(store.confirmSegment(job, 1)).rejects.toMatchObject(leaseLost);
+  await expect(store.beginSegment(job, 1)).rejects.toMatchObject(leaseLost);
+  expect(await segmentState(job)).toMatchObject({
+    status: 'submitted',
+    segment_progress: { intent: 0, confirmed: 0 },
+    no_output: true,
+  });
+  await store.confirmSegment(job, 0);
+  await expect(store.confirmSegment(job, 0)).rejects.toMatchObject(leaseLost);
+  await expect(store.beginSegment(job, 0)).rejects.toMatchObject(leaseLost);
+  await expect(store.checkpoint(job, { bytes: Buffer.from('partial') })).rejects.toMatchObject(
+    leaseLost,
+  );
+  await race(1);
+  await store.confirmSegment(job, 1);
+  await expect(store.beginSegment(job, 2)).rejects.toMatchObject(leaseLost);
+  await store.defer(
+    { ...job, status: 'submitted' },
+    'failed',
+    'AUDIO_COMPOSITION_UNAVAILABLE',
+    null,
+  );
+  expect(await segmentState(job)).toMatchObject({
+    status: 'failed',
+    error_code: 'AUDIO_COMPOSITION_UNAVAILABLE',
+    segment_progress: { ...job.segment_progress, confirmed: 2, intent: null },
+    no_output: true,
+  });
+  expect(await store.claim()).toBeUndefined();
+});
+
+it('rejects a late checkpoint even with every segment confirmed', async () => {
+  const { store, job } = await claimSegmentedJob(2);
+  await expireAudioLease(job);
+  await expect(store.checkpoint(job, { bytes: Buffer.from('late') })).rejects.toMatchObject(
+    leaseLost,
+  );
+  expect(await store.claim()).toBeUndefined();
+  expect(await segmentState(job)).toMatchObject({
+    status: 'failed',
+    no_output: true,
+    record_id: null,
+    lease_id: null,
+    segment_progress: { confirmed: 2, intent: null },
+  });
+});
+
+it.each([0, 1])(
+  'keeps unacknowledged intent %i unknown after lease expiry and repeated recovery',
+  async (index) => {
+    const { store, job } = await claimSegmentedJob(index);
+    await store.beginSegment(job, index);
+    if (index === 1) await store.cancel(job.owner_id, job.id);
+    await expireAudioLease(job);
+    await expect(store.confirmSegment(job, index)).rejects.toMatchObject(leaseLost);
+    expect(await store.claim()).toBeUndefined();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(store.recover(job.owner_id, job.id)).rejects.toMatchObject({
+        status: 409,
+        code: 'AUDIO_SUBMIT_UNKNOWN',
+      });
+      await expect(store.beginSegment(job, index)).rejects.toMatchObject(leaseLost);
+      expect(await store.claim()).toBeUndefined();
+    }
+    expect(await segmentState(job)).toMatchObject({
+      status: 'unknown',
+      error_code: 'AUDIO_SUBMIT_UNKNOWN',
+      record_id: null,
+      no_output: true,
+      lease_id: null,
+      segment_progress: { ...job.segment_progress, confirmed: index, intent: index },
+    });
+    expect(
+      (await pool.query('SELECT 1 FROM mio_audio_creation_outbox WHERE job_id=$1', [job.id]))
+        .rowCount,
+    ).toBe(0);
+  },
+);
+
+it('fences a replaced lease, then expires a confirmed segment without retrying or publishing it', async () => {
+  const { store, job: old } = await claimSegmentedJob();
+  await expireAudioLease(old);
+  const job = (await store.claim())!;
+  expect(job.id).toBe(old.id);
+  expect(job.lease_id).not.toBe(old.lease_id);
+  await expect(store.beginSegment(old, 0)).rejects.toMatchObject(leaseLost);
+  await store.beginSegment(job, 0);
+  await expect(store.confirmSegment(old, 0)).rejects.toMatchObject(leaseLost);
+  await store.confirmSegment(job, 0);
+  await expireAudioLease(job);
+  await expect(store.beginSegment(job, 1)).rejects.toMatchObject(leaseLost);
+  await store.defer({ ...job, status: 'submitted' }, 'unknown', 'AUDIO_SUBMIT_UNKNOWN', null);
+  expect(await segmentState(job)).toMatchObject({
+    status: 'submitted',
+    lease_id: job.lease_id,
+    segment_progress: { intent: null, confirmed: 1 },
+  });
+  expect(await store.claim()).toBeUndefined();
+  expect(await segmentState(job)).toMatchObject({
+    status: 'failed',
+    error_code: 'AUDIO_PROCESSING_UNAVAILABLE',
+    lease_id: null,
+    no_output: true,
+    segment_progress: { ...job.segment_progress, confirmed: 1, intent: null },
+  });
+  expect((await store.recover(job.owner_id, job.id)).status).toBe('failed');
+  expect(await store.claim()).toBeUndefined();
+});
+
+it.each([0, 1])(
+  'does not authorize segment %i with too little time left on a live lease',
+  async (index) => {
+    const { store, job } = await claimSegmentedJob(index);
+    await pool.query(
+      "UPDATE mio_audio_jobs SET lease_until=clock_timestamp()+interval '1 minute' WHERE id=$1",
+      [job.id],
+    );
+    await expect(store.beginSegment(job, index)).rejects.toMatchObject(leaseLost);
+    await store.defer({ ...job, status: 'submitted' }, 'failed', 'AUDIO_LEASE_LOST', null);
+    expect(await segmentState(job)).toMatchObject({
+      status: 'failed',
+      error_code: 'AUDIO_PROCESSING_UNAVAILABLE',
+      no_output: true,
+      segment_progress: { confirmed: index, intent: null },
+    });
+    expect(await store.claim()).toBeUndefined();
+  },
+);
+
+it('stops a closed account between segments and reclaims an in-flight private write by exact key', async () => {
+  const { store, job, keys } = await claimSegmentedJob(1);
+  const owner = job.owner_id;
+  const providerDomain = new AccountDomainStore(pool);
+  const mediaDomain = new AccountDomainStore(assetPool);
+  const assets = new AssetStore(assetPool);
+  const work = createOwnerWork(store.accountClosed);
+  const unrelated = `mio/raw/${job.output_asset_id}/${randomUUID()}`;
+  const objects = new Set([unrelated]);
+  const deleted: string[] = [];
+  const gc = createAssetGc(
+    mediaDomain,
+    {
+      uploadUrl: () => '',
+      downloadUrl: () => '',
+      copy: async () => {},
+      hasPendingWrites: () => false,
+      head: async (key) => {
+        if (!objects.has(key)) throw Object.assign(new Error('NOT_FOUND'), { statusCode: 404 });
+        return { size: 1, etag: 'tiny' };
+      },
+      delete: async (key) => {
+        deleted.push(key);
+        objects.delete(key);
+      },
+    },
+    true,
+  );
+  const first = keys[0]!;
+  const before = (await assetPool.query('SELECT clock_timestamp() AS started')).rows[0].started;
+  await work.run(owner, () => assets.rememberObject(owner, first, { temporaryForMs: 1_800_000 }));
+  const finalizedAt = new Date();
+  await revokeDeletedAccount(providerDomain, owner, finalizedAt);
+  await mediaDomain.closeAccount(owner, finalizedAt);
+  await expect(store.beginSegment(job, 1)).rejects.toMatchObject(leaseLost);
+  expect(await segmentState(job)).toMatchObject({
+    segment_progress: { confirmed: 1, intent: null },
+  });
+  await deleteProviderAccount(providerDomain, owner, gc, () => work.drain(owner));
+  expect(await segmentState(job)).toBeUndefined();
+  const expected = [...keys, job.output_key].sort();
+  const queued = await assetPool.query<{ object_key: string }>(
+    'SELECT object_key FROM mio_asset_gc_requests WHERE owner_id=$1 ORDER BY object_key',
+    [owner],
+  );
+  expect(queued.rows.map((row) => row.object_key)).toEqual(expected);
+  expect(
+    (
+      await assetPool.query(
+        `SELECT state,next_attempt_at >= $2::timestamptz + interval '35 minutes' AS protected
+       FROM mio_asset_gc_objects WHERE object_key=$1`,
+        [first, before],
+      )
+    ).rows,
+  ).toEqual([{ state: 'pending', protected: true }]);
+
+  await gc.collect(owner, AbortSignal.timeout(5000));
+  expect(deleted).not.toContain(first);
+  objects.add(first); // The remote PUT completes after the provider row has already gone.
+  await assetPool.query(
+    "UPDATE mio_asset_gc_objects SET next_attempt_at=clock_timestamp() WHERE owner_id=$1 AND state='pending'",
+    [owner],
+  );
+  await expect(gc.collect(owner, AbortSignal.timeout(5000))).resolves.toEqual({
+    done: true,
+    remaining: 0,
+  });
+  expect(deleted.sort()).toEqual(expected);
+  expect(objects).toEqual(new Set([unrelated]));
+});
+
+async function fixture(modelId = 'audio-job-' + randomUUID(), allowedSampleTypes?: string[]) {
+  const { actor, providers, modelRef, otherModelRef, voiceRef } = await providerFixture(
+    modelId,
+    allowedSampleTypes,
+  );
   const output = Buffer.from('checkpoint-audio-fixture');
   const objects = new Map<string, { bytes: Buffer; etag: string; sha256: string }>();
   let failUpload = false,
@@ -1388,6 +1891,17 @@ it('clones an authorized ready sample then reuses its stable voice reference for
   );
   const tts = await f.jobs.create(f.actor, { ...f.body, voiceRef: ready.voiceRef });
   await f.settled(tts.job.jobId, 'ready');
+  expect(
+    (
+      await pool.query(
+        'SELECT kind,segment_progress IS NULL AS untouched FROM mio_audio_jobs WHERE id=ANY($1::uuid[]) ORDER BY kind',
+        [[job.jobId, tts.job.jobId]],
+      )
+    ).rows,
+  ).toEqual([
+    { kind: 'clone', untouched: true },
+    { kind: 'tts', untouched: true },
+  ]);
   expect(f.submit).toHaveBeenCalledTimes(2);
 });
 

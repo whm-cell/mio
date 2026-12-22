@@ -118,11 +118,14 @@ export class AssetStore {
         .rowCount,
     );
   }
-  async rememberObject(owner: string, key: string) {
+  async rememberObject(owner: string, key: string, temporary?: { temporaryForMs: number }) {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
       await rememberAssetObjects(client, owner, [key]);
+      // Private scratch objects never become assets. Record their deletion before allowing
+      // a writer to run, so a crash or an unacknowledged PUT cannot strand an object.
+      if (temporary) await retireUnpublishedObjects(client, owner, [key], temporary.temporaryForMs);
       await client.query('COMMIT');
     } catch (error) {
       await client.query('ROLLBACK');

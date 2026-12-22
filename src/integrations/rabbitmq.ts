@@ -26,7 +26,7 @@ import {
   parseWorkerLimitsResult,
   workerControlRoutingKey,
   mediaResourceClass,
-  parseAudioInspectResultV1,
+  parseAudioResultV1,
   parseComputeResultV1,
   parseMediaResult,
   parseVideoProbeResultV1,
@@ -34,8 +34,8 @@ import {
   VIDEO_PROBE_COMMAND_ROUTING_KEY,
 } from '@mio/compute-contracts';
 import type {
-  AudioInspectCommandV1,
-  AudioInspectResultV1,
+  AudioCommandV1,
+  AudioResultV1,
   ComputeCommandV1,
   ComputeResultV1,
   MediaCommand,
@@ -53,6 +53,21 @@ export class MediaPublishRejected extends Error {}
 export class WorkerControlPublishRejected extends Error {}
 /** A video probe was dispatched but its acceptance could not be confirmed. */
 export class VideoProbePublishUnconfirmed extends Error {}
+
+/** Translate only known startup, transport and confirm failures at the broker boundary. */
+export function isBrokerUnavailable(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (('errno' in error && 'syscall' in error) ||
+      [
+        'BROKER_CHANNEL_CLOSED',
+        'BROKER_STARTUP_TIMEOUT',
+        'CONFIRM_TIMEOUT',
+        'MESSAGE_RETURNED',
+        'message nacked',
+      ].includes(error.message))
+  );
+}
 
 async function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   signal.throwIfAborted();
@@ -252,7 +267,7 @@ export class ComputeBroker {
     );
   }
 
-  publishAudio(message: AudioInspectCommandV1): Promise<void> {
+  publishAudio(message: AudioCommandV1): Promise<void> {
     return this.publishCommand(AUDIO_COMMAND_ROUTING_KEY, message);
   }
 
@@ -289,7 +304,7 @@ export class ComputeBroker {
     message:
       | ComputeCommandV1
       | VideoProbeCommandV1
-      | AudioInspectCommandV1
+      | AudioCommandV1
       | MediaCommand
       | MediaControl
       | WorkerLimitsCommand,
@@ -386,7 +401,7 @@ export class ComputeBroker {
   }
 
   consumeAudio(
-    handle: (result: AudioInspectResultV1) => Promise<void>,
+    handle: (result: AudioResultV1) => Promise<void>,
     failed: () => void,
     stop: AbortSignal,
   ): Promise<void> {
@@ -394,7 +409,7 @@ export class ComputeBroker {
       {
         queue: AUDIO_RESULT_QUEUE,
         maxBytes: AUDIO_MAX_MESSAGE_BYTES,
-        parse: parseAudioInspectResultV1,
+        parse: parseAudioResultV1,
       },
       handle,
       failed,

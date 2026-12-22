@@ -1,3 +1,4 @@
+import { withAudioWorkbench } from './audio-workbench.ts';
 import { createCreationService } from '../../src/creation-sessions/service.ts';
 import { randomUUID } from 'node:crypto';
 import sharp from 'sharp';
@@ -505,3 +506,84 @@ it('preserves supported whole-text dubbing parameters through the public creatio
     (await (await f.call('/turns/by-request/' + request.requestId)).json()).turn.input,
   ).toMatchObject(input);
 });
+
+it('T07 refuses malformed segments before fees on either public endpoint and removes provisional turns', async () => {
+  await withAudioWorkbench(async (f, gateway) => {
+    const { voiceRef, modelRef } = f.audioInput;
+    const input = {
+      voiceRef,
+      modelRef,
+      mode: 'standard',
+      parameters: { format: 'mp3' },
+      segments: [{ text: '你', emotion: 'happy' }],
+    };
+    const cases: [object, string][] = [
+      [{ segments: [] }, 'BODY_INVALID'],
+      [{ modelRef: 'bad\0' }, 'BODY_INVALID'],
+      [{ parameters: { format: 'mp3\0' } }, 'AUDIO_FORMAT_INVALID'],
+      [{ parameters: { voiceModify: { soundEffects: 'bad\ud800' } } }, 'AUDIO_PARAMETERS_INVALID'],
+      [{ parameters: { pitch: { bad: '\0' } } }, 'AUDIO_PARAMETERS_INVALID'],
+      [{ segments: [{ text: '\ud83d' }, { text: '\ude00' }] }, 'AUDIO_TEXT_INVALID'],
+      [{ segments: null }, 'BODY_INVALID'],
+      [{ text: '你' }, 'BODY_INVALID'],
+      [{ source: 'workbench' }, 'BODY_INVALID'],
+      [{ segments: [{ text: '你', voiceRef }] }, 'BODY_INVALID'],
+      [{ parameters: { format: 'mp3', unknown: true } }, 'BODY_INVALID'],
+      [{ parameters: { format: 'mp3', emotion: 'sad' } }, 'AUDIO_PARAMETERS_INVALID'],
+      [{ parameters: { format: 'wav' } }, 'AUDIO_FORMAT_INVALID'],
+      [{ parameters: { format: 'mp3', pitch: 1.5 } }, 'AUDIO_PARAMETERS_INVALID'],
+      [{ segments: [{ text: '你', emotion: 'other' }] }, 'AUDIO_PARAMETERS_INVALID'],
+      [{ segments: [{ text: '你', emotion: null }] }, 'AUDIO_PARAMETERS_INVALID'],
+      [{ segments: [{ text: '你', emotion: 'happy\u0000' }] }, 'AUDIO_PARAMETERS_INVALID'],
+      [{ segments: [{ text: '你', emotion: '\ud800' }] }, 'AUDIO_PARAMETERS_INVALID'],
+      [
+        {
+          segments: [
+            { text: '你好<#0.20#>', emotion: 'happy' },
+            { text: '再见', emotion: 'sad' },
+          ],
+        },
+        'AUDIO_TEXT_MARKER_INVALID',
+      ],
+      [{ segments: [{ text: 'a' }, { text: '  \n' }, { text: 'b' }] }, 'AUDIO_TEXT_INVALID'],
+      [
+        { segments: [{ text: 'a'.repeat(5000) }, { text: '🍎'.repeat(5001) }] },
+        'AUDIO_TEXT_INVALID',
+      ],
+      [
+        { segments: ['happy', 'sad', 'happy', 'sad'].map((emotion) => ({ emotion, text: '好' })) },
+        'AUDIO_PARAMETERS_INVALID',
+      ],
+      ...[
+        ['甲(lau', 'ghs)乙'],
+        ['甲<#', '0.5#>乙'],
+        ['甲{happy', '}乙'],
+        ['甲(humming)', '乙'],
+        ['甲<#0#>', '乙'],
+      ].map(
+        (parts) =>
+          [
+            { segments: parts.map((text) => ({ text, emotion: 'sad' })) },
+            'AUDIO_TEXT_MARKER_INVALID',
+          ] as [object, string],
+      ),
+    ];
+    for (const [change, code] of cases) {
+      const body = { ...input, ...change };
+      await rejected(
+        await f.call('/turns', { requestId: randomUUID(), kind: 'audio.generate', input: body }),
+        400,
+        code,
+      );
+      await rejected(
+        await f.call('/api/v1/audio/jobs', { requestId: randomUUID(), ...body }),
+        400,
+        code,
+      );
+    }
+    expect(gateway).not.toHaveBeenCalled();
+    expect((await f.pool.query('SELECT id FROM mio_creation_turns')).rows).toEqual([]);
+    expect((await f.pool.query('SELECT id FROM mio_creation_sessions')).rows).toEqual([]);
+    expect((await f.providerPool.query('SELECT id FROM mio_audio_jobs')).rows).toEqual([]);
+  });
+}, 90_000);

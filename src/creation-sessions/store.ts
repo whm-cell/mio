@@ -688,10 +688,17 @@ export function creationStore(pool: Pool, hasMedia: boolean) {
       return transaction(pool, async (client) => {
         const position = await beginTurn(client, owner, request, 'audio', request.input.text);
         if (position.replay) return null;
-        const { modelRef, voiceRef, text, params } = request.input;
+        const { modelRef, voiceRef, text, segments, params } = request.input;
         await insertTurn(client, owner, request, position, 'audio', {
           taskId: null,
-          input: { modelRef, voiceRef, text, mode: 'standard', parameters: params },
+          input: {
+            modelRef,
+            voiceRef,
+            text,
+            ...(segments && { segments }),
+            mode: 'standard',
+            parameters: params,
+          },
           expectedCount: 1,
           references: [],
         });

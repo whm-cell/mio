@@ -46,6 +46,7 @@ it.each(['tts', 'clone'] as const)(
                 soundEffects: ['spacious_echo', 'auditorium_echo', 'lofi_telephone', 'robotic'],
                 formats: ['mp3'],
               },
+              maxSegmentRequests: 3,
               emotions: [
                 'calm',
                 'fearful',

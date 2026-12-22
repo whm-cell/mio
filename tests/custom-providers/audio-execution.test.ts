@@ -773,3 +773,25 @@ it('admits exactly one distinct custom request for the last owner slot while One
   await Promise.all([f.wait(legacyId!, 'ready'), f.wait(customId!, 'ready')]);
   expect(f.generations).toHaveLength(2);
 });
+
+it('does not advertise or dispatch workbench segments through a custom TTS route', async () => {
+  const f = await fixture();
+  const { modelRef, requestId, voiceRef, mode } = f.body;
+  const models = await (await f.request('/api/v1/audio/models?operation=tts')).json();
+  const item = models.items.find((entry: { modelRef: string }) => entry.modelRef === modelRef);
+  expect(item.parameters).not.toHaveProperty('maxSegmentRequests');
+  const response = await f.request('/api/v1/audio/jobs', 'POST', {
+    modelRef,
+    requestId,
+    voiceRef,
+    mode,
+    parameters: { format: 'mp3' },
+    segments: [
+      { text: '你好', emotion: 'happy' },
+      { text: '再见', emotion: 'sad' },
+    ],
+  });
+  expect(response.status).toBe(400);
+  expect(await response.json()).toMatchObject({ error: { code: 'AUDIO_PARAMETERS_INVALID' } });
+  expect(f.generations).toEqual([]);
+});

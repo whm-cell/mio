@@ -852,6 +852,9 @@ it('runs real audio tools and public TTS through the full plugin, then isolates 
         downloadUrl: () => 'https://cos.fixture/synthetic-preview',
       } as unknown as ReturnType<typeof Cos.createCosStorage>);
       vi.spyOn(AudioMedia, 'createAudioMediaClient').mockReturnValue({
+        async compose() {
+          throw new Error('conversation audio must not compose segments');
+        },
         inspect: async ({ key, etag, purpose }) => {
           const object = objects.get(key)!;
           expect(object.etag).toBe(etag);

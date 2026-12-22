@@ -7,12 +7,15 @@ export const AUDIO_RESULT_ROUTING_KEY = 'audio.inspect.result.v1';
 export const AUDIO_MAX_MESSAGE_BYTES = 8192;
 export const AUDIO_MAX_SAMPLE_BYTES = 20 * 1024 * 1024;
 export const AUDIO_MAX_OUTPUT_BYTES = 100 * 1024 * 1024;
+// Count requests after adjacent equal emotions have been merged.
+export const AUDIO_MAX_SEGMENT_REQUESTS = 3;
+export const AUDIO_PRIVATE_WRITE_WINDOW_MS = 120_000;
 export const AUDIO_VIDEO_REFERENCE = {
   filename: 'voice-reference.mp3',
   minDurationMs: 2000,
   targetDurationMs: 4000,
   maxDurationMs: 5000,
-  writeWindowMs: 120_000,
+  writeWindowMs: AUDIO_PRIVATE_WRITE_WINDOW_MS,
 } as const;
 
 export function audioVideoReferenceKey(assetId: string) {
@@ -89,12 +92,17 @@ interface AudioInspectEnvelopeV1 {
   jobId: string;
 }
 
-const failures = [
+const objectFailures = [
   'AUDIO_INPUT_INVALID',
   'AUDIO_INPUT_CHANGED',
   'AUDIO_DURATION_INVALID',
   'AUDIO_STORAGE_UNAVAILABLE',
-  'AUDIO_INSPECTION_TIMEOUT',
+] as const;
+const failures = [...objectFailures, 'AUDIO_INSPECTION_TIMEOUT'] as const;
+const composeFailures = [
+  ...objectFailures,
+  'AUDIO_COMPOSITION_TIMEOUT',
+  'AUDIO_COMPOSITION_UNAVAILABLE',
 ] as const;
 
 export type AudioInspectFailure = (typeof failures)[number];
@@ -104,6 +112,40 @@ export type AudioInspectResultV1 = AudioInspectEnvelopeV1 &
     | { state: 'succeeded'; inspection: AudioInspection }
     | { state: 'failed'; errorCode: AudioInspectFailure }
   );
+
+export interface AudioPrivateObject {
+  key: string;
+  etag: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
+export interface AudioComposeInput {
+  jobId: string;
+  inputs: readonly AudioPrivateObject[];
+  outputKey: string;
+}
+
+export interface AudioComposeCommandV1 extends AudioComposeInput {
+  version: 1;
+  type: 'audio.compose.request';
+  messageId: string;
+  expiresAt: number;
+}
+
+/** Both success and failure echo the ordered sources and exact destination. */
+export type AudioComposeResultV1 = AudioComposeInput & {
+  version: 1;
+  type: 'audio.compose.result';
+  messageId: string;
+  commandId: string;
+} & (
+    | { state: 'succeeded'; output: Omit<AudioPrivateObject, 'key'> }
+    | { state: 'failed'; errorCode: (typeof composeFailures)[number] }
+  );
+
+export type AudioCommandV1 = AudioInspectCommandV1 | AudioComposeCommandV1;
+export type AudioResultV1 = AudioInspectResultV1 | AudioComposeResultV1;
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const digest = /^[a-f0-9]{64}$/;
@@ -146,6 +188,89 @@ function validEtag(value: unknown): value is string {
   );
 }
 
+function privateKey(value: unknown): value is string {
+  if (typeof value !== 'string' || !value.startsWith('mio/raw/')) return false;
+  const parts = value.slice('mio/raw/'.length).split('/');
+  return parts.length === 2 && id(parts[0]) && id(parts[1]);
+}
+
+function integrity(value: Record<string, unknown>): Omit<AudioPrivateObject, 'key'> {
+  const { sizeBytes, sha256, etag } = value;
+  if (
+    !boundedInteger(sizeBytes, 1, AUDIO_MAX_OUTPUT_BYTES) ||
+    !isDigest(sha256) ||
+    !validEtag(etag) ||
+    /[^\x21-\x7e]/.test(etag)
+  )
+    return invalid();
+  return { sizeBytes, sha256, etag };
+}
+
+function composition(message: Record<string, unknown>) {
+  const { jobId, messageId, outputKey, inputs } = message;
+  if (
+    message.version !== 1 ||
+    !id(jobId) ||
+    !id(messageId) ||
+    !privateKey(outputKey) ||
+    !Array.isArray(inputs) ||
+    inputs.length < 2 ||
+    inputs.length > AUDIO_MAX_SEGMENT_REQUESTS
+  )
+    return invalid();
+  const keys = new Set([outputKey]);
+  const sources: AudioPrivateObject[] = [];
+  for (const entry of inputs) {
+    const source = object(entry);
+    fields(source, ['key', 'sizeBytes', 'sha256', 'etag']);
+    if (!privateKey(source.key) || keys.has(source.key)) return invalid();
+    keys.add(source.key);
+    sources.push({ key: source.key, ...integrity(source) });
+  }
+  return { version: 1 as const, messageId, jobId, outputKey, inputs: sources };
+}
+
+const composeFields = ['version', 'type', 'messageId', 'jobId', 'outputKey', 'inputs'];
+
+export function parseAudioCommandV1(value: unknown): AudioCommandV1 {
+  return (value as { type?: unknown } | null)?.type === 'audio.compose.request'
+    ? parseAudioComposeCommandV1(value)
+    : parseAudioInspectCommandV1(value);
+}
+
+export function parseAudioComposeCommandV1(value: unknown): AudioComposeCommandV1 {
+  const message = object(value);
+  fields(message, [...composeFields, 'expiresAt']);
+  if (
+    message.type !== 'audio.compose.request' ||
+    !boundedInteger(message.expiresAt, 1, Number.MAX_SAFE_INTEGER)
+  )
+    return invalid();
+  return { ...composition(message), type: message.type, expiresAt: message.expiresAt };
+}
+
+export function parseAudioResultV1(value: unknown): AudioResultV1 {
+  const message = object(value);
+  if (message.type !== 'audio.compose.result') return parseAudioInspectResultV1(message);
+  if (!id(message.commandId)) return invalid();
+  const base = {
+    ...composition(message),
+    type: 'audio.compose.result' as const,
+    commandId: message.commandId,
+  };
+  const envelope = [...composeFields, 'commandId', 'state'];
+  if (message.state === 'succeeded') {
+    fields(message, [...envelope, 'output']);
+    const output = object(message.output);
+    fields(output, ['etag', 'sizeBytes', 'sha256']);
+    return { ...base, state: message.state, output: integrity(output) };
+  }
+  fields(message, [...envelope, 'errorCode']);
+  const errorCode = composeFailures.find((code) => code === message.errorCode);
+  if (message.state !== 'failed' || !errorCode) return invalid();
+  return { ...base, state: message.state, errorCode };
+}
+
 export function parseAudioInspectCommandV1(value: unknown): AudioInspectCommandV1 {
   const message = object(value);
   fields(message, [
@@ -173,7 +298,7 @@ export function parseAudioInspectCommandV1(value: unknown): AudioInspectCommandV
     !id(message.jobId) ||
     (message.purpose !== 'sample' && message.purpose !== 'output') ||
     !id(input.assetId) ||
-    typeof input.key !== 'string' ||
+    !privateKey(input.key) ||
     !boundedInteger(input.sizeBytes, 1, AUDIO_INSPECTION_LIMITS[message.purpose].maxBytes) ||
     !validEtag(input.etag) ||
     (Object.hasOwn(input, 'sha256') && !isDigest(input.sha256)) ||
@@ -184,8 +309,7 @@ export function parseAudioInspectCommandV1(value: unknown): AudioInspectCommandV
         !boundedInteger(input.videoReferenceExpiresAt, 1, Number.MAX_SAFE_INTEGER)))
   )
     return invalid();
-  const rawPrefix = `mio/raw/${input.assetId}/`;
-  if (!input.key.startsWith(rawPrefix) || !id(input.key.slice(rawPrefix.length))) return invalid();
+  if (!input.key.startsWith(`mio/raw/${input.assetId}/`)) return invalid();
   return {
     version: 1,
     type: 'audio.inspect.request',

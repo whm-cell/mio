@@ -128,6 +128,7 @@ async function job(kind: 'tts' | 'clone' = 'tts', owner = randomUUID(), uploaded
     ],
   );
   const row: AudioJobRow = {
+    segment_progress: null,
     id,
     owner_id: owner,
     kind,

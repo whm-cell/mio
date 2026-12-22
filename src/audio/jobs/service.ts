@@ -13,6 +13,7 @@ import type {
   AudioJobView,
   AudioOperation,
   AudioParameters,
+  AudioSegment,
 } from '../contracts.ts';
 import { ProviderError } from '../../providers/contracts.ts';
 import { VoiceError } from '../voices/contracts.ts';
@@ -20,6 +21,7 @@ import type { VoiceRow } from '../voices/contracts.ts';
 import type { ProviderService } from '../../providers/service.ts';
 import {
   checkAudioMarkers,
+  checkSegmentedAudio,
   cloneMetadata,
   invalidAudioMarker,
   VOICE_PREVIEW_TEXT,
@@ -106,23 +108,68 @@ function uuid(value: unknown): string {
   if (typeof value !== 'string' || !isUuidV4(value)) throw new AudioError(400, 'AUDIO_ID_INVALID');
   return value;
 }
+// A creation turn persists these fields in JSONB before capability and range checks.
+function storableString(value: unknown): value is string {
+  return typeof value === 'string' && value.isWellFormed() && !value.includes('\0');
+}
 function parameterInput(value: unknown, workbench = false): Record<string, unknown> {
   if (value === undefined) return {};
   const fields = ['speed', 'volume', 'pitch', 'format'];
   if (workbench) fields.push('emotion', 'voiceModify');
-  return closed(value, fields);
+  const params = closed(value, fields);
+  if (workbench) {
+    for (const [key, setting] of Object.entries(params)) {
+      if (key === 'format' && !storableString(setting))
+        throw new AudioError(400, 'AUDIO_FORMAT_INVALID');
+      const values =
+        key === 'voiceModify' && setting && typeof setting === 'object' && !Array.isArray(setting)
+          ? Object.values(setting)
+          : [setting];
+      if (values.some((item) => typeof item !== 'number' && !storableString(item)))
+        throw new AudioError(400, 'AUDIO_PARAMETERS_INVALID');
+    }
+  }
+  return params;
 }
 export function decodeAudioCreate(value: unknown, source: TtsSource) {
-  const body = closed(value, ['requestId', 'modelRef', 'voiceRef', 'text', 'mode', 'parameters']);
+  const fields = ['requestId', 'modelRef', 'voiceRef', 'text', 'mode', 'parameters'];
+  if (source === 'workbench') fields.push('segments');
+  const body = closed(value, fields);
   const requestId = uuid(body.requestId);
   const voiceRef = uuid(body.voiceRef);
   const modelRef = body.modelRef;
-  if (typeof modelRef !== 'string' || body.mode !== 'standard')
+  if (!storableString(modelRef) || body.mode !== 'standard')
     throw new AudioError(400, 'BODY_INVALID');
-  const text = audioText(body.text);
-  if (source === 'workbench' && /\{[^{}]*\}/u.test(text)) throw invalidAudioMarker();
   const params = parameterInput(body.parameters, source === 'workbench');
-  return { requestId, modelRef, voiceRef, text, params, hash: digest('tts', body, params) };
+  let segments: AudioSegment[] | undefined;
+  if (Object.hasOwn(body, 'segments')) {
+    if (Object.hasOwn(body, 'text') || !Array.isArray(body.segments) || !body.segments.length)
+      throw new AudioError(400, 'BODY_INVALID');
+    if (Object.hasOwn(params, 'emotion')) throw new AudioError(400, 'AUDIO_PARAMETERS_INVALID');
+    segments = body.segments.map((part) => {
+      const { text, emotion } = closed(part, ['text', 'emotion']);
+      if (emotion !== undefined && !storableString(emotion))
+        throw new AudioError(400, 'AUDIO_PARAMETERS_INVALID');
+      if (!storableString(text) || !text.trim()) throw new AudioError(400, 'AUDIO_TEXT_INVALID');
+      return emotion === undefined ? { text } : { text, emotion };
+    });
+  }
+  const text = audioText(segments ? segments.map((part) => part.text).join('') : body.text);
+  if (source === 'workbench' && /\{[^{}]*\}/u.test(text)) throw invalidAudioMarker();
+  const settings = params.voiceModify;
+  const hashParams =
+    segments && settings && typeof settings === 'object' && !Array.isArray(settings)
+      ? { ...params, voiceModify: sorted(settings as Record<string, unknown>) }
+      : params;
+  return {
+    requestId,
+    modelRef,
+    voiceRef,
+    text,
+    ...(segments && { segments }),
+    params,
+    hash: digest('tts', segments ? { ...body, segments } : body, hashParams),
+  };
 }
 
 function sorted(input: Record<string, unknown>): Record<string, unknown> {
@@ -151,6 +198,7 @@ function sameTts(
 ): boolean {
   if (
     row.kind !== 'tts' ||
+    row.input.segments !== undefined ||
     row.input.modelRef !== modelRef ||
     row.input.voiceRef !== voiceRef ||
     row.input.text !== text
@@ -159,8 +207,9 @@ function sameTts(
   try {
     // Equivalent requests may omit parameters or spell out the original defaults.
     return isDeepStrictEqual(audioParameters(params, row.capabilities), row.input.parameters);
-  } catch {
-    return false;
+  } catch (error) {
+    if (error instanceof AudioError) return false;
+    throw error;
   }
 }
 
@@ -175,6 +224,7 @@ function view(job: AudioJobViewRow): AudioJobView {
     recordId: job.record_id,
     voiceRef: job.voice_ref ?? job.input.voiceRef ?? null,
     text: job.input.text,
+    ...(job.input.segments && { segments: job.input.segments }),
     parameters: job.input.parameters ?? null,
     recoverable:
       job.status === 'materializing' && !!job.error_code && job.has_output && !job.lease_id,
@@ -202,7 +252,7 @@ export async function readWorkbenchJobs(
 ) {
   const rows = await store.workbenchJobs(owner, requestIds);
   return rows.map((row) => {
-    const { modelRef, voiceRef, text, mode, parameters, creationTurnId } = row.input;
+    const { modelRef, voiceRef, text, segments, mode, parameters, creationTurnId } = row.input;
     const { jobId, status, errorCode, errorMessage, recoverable } = view(row);
     return {
       requestId: row.request_id,
@@ -212,7 +262,7 @@ export async function readWorkbenchJobs(
       errorCode,
       errorMessage,
       recoverable,
-      input: { modelRef, voiceRef, text, mode, parameters },
+      input: { modelRef, voiceRef, text, ...(segments && { segments }), mode, parameters },
     };
   });
 }
@@ -304,19 +354,23 @@ export function createAudioJobService(
 
   async function createTts(
     actor: { userId: string },
-    input: Omit<BusinessAudioInput, 'parameters'> & { creationTurnId?: string },
+    input: Omit<BusinessAudioInput, 'parameters'> & {
+      creationTurnId?: string;
+      segments?: readonly AudioSegment[];
+    },
     params: Record<string, unknown>,
     hash: string,
     history?: AudioBusinessHistory,
     source?: TtsSource,
   ) {
-    const { requestId, modelRef, voiceRef, text } = input;
+    const { requestId, modelRef, voiceRef, text, segments } = input;
+    if (segments && source !== 'workbench') throw new AudioError(400, 'BODY_INVALID');
     const replay = (row: RequestRow) => {
       if (
         (input.creationTurnId !== undefined && input.creationTurnId !== row.input.creationTurnId) ||
         !isDeepStrictEqual(row.input.history, history) ||
         (row.input.source !== undefined && row.input.source !== source) ||
-        (row.digest !== hash && !sameTts(row, modelRef, voiceRef, text, params))
+        (row.digest !== hash && (segments || !sameTts(row, modelRef, voiceRef, text, params)))
       )
         throw new AudioError(409, 'REQUEST_CONFLICT');
       return { created: false, row };
@@ -335,7 +389,10 @@ export function createAudioJobService(
         admission.capabilities.textMaxBytes,
       );
       parameters = audioParameters(params, admission.capabilities);
-      if (source === 'workbench' || source === 'canvas')
+      if (segments) {
+        if (parameters.format !== 'mp3') throw new AudioError(400, 'AUDIO_FORMAT_INVALID');
+        checkSegmentedAudio(text, segments, admission.capabilities);
+      } else if (source === 'workbench' || source === 'canvas')
         checkAudioMarkers(text, admission.capabilities);
       voice = history
         ? await providers.resolveAudioVoice(actor.userId, voiceRef, admission, 'admitted-shot')
@@ -364,6 +421,7 @@ export function createAudioJobService(
         voiceName: voice.name,
         voiceSource: voice.source,
         text,
+        ...(segments && { segments }),
         mode: 'standard',
         parameters,
         ...(input.creationTurnId === undefined ? {} : { creationTurnId: input.creationTurnId }),

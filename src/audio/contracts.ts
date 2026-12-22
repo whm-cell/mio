@@ -5,6 +5,22 @@ import type { AccountCredentialSnapshot, CustomProviderEndpoint } from '../provi
 export class AudioError extends HttpError {}
 export type AudioOperation = 'tts' | 'clone';
 export type AudioFormat = 'mp3' | 'wav' | 'flac';
+export interface AudioSegment {
+  readonly text: string;
+  readonly emotion?: string;
+}
+
+/** Billing follows adjacent runs. Original boundaries belong to the immutable request. */
+export function audioRuns(segments: readonly AudioSegment[]): AudioSegment[] {
+  const runs: AudioSegment[] = [];
+  for (const part of segments) {
+    const last = runs.at(-1);
+    if (last && last.emotion === part.emotion)
+      runs[runs.length - 1] = { ...last, text: last.text + part.text };
+    else runs.push(part);
+  }
+  return runs;
+}
 export interface AudioParameters {
   speed: number;
   volume: number;
@@ -39,6 +55,7 @@ export interface AudioCapabilities {
       })
     | null;
   emotions?: string[];
+  maxSegmentRequests?: number;
   textMarkers?: { pause: boolean; interjections: string[]; segmentedEmotion: false };
 }
 export interface AudioAdmission extends AccountCredentialSnapshot {
@@ -71,6 +88,7 @@ export interface AudioJobView {
   recordId: string | null;
   voiceRef: string | null;
   text: string;
+  segments?: readonly AudioSegment[];
   parameters: AudioParameters | null;
   recoverable: boolean;
   upstreamConfirmed?: boolean;

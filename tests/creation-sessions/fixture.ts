@@ -132,6 +132,11 @@ export async function creationFixture(
   };
   const objects: AssetObjectStore = {
     ...f.objects,
+    hasPendingWrites: () => false,
+    async delete(key) {
+      stored.delete(key);
+      content.delete(key);
+    },
     head: async (key) => {
       const item = stored.get(key);
       if (!item) throw Object.assign(new Error('missing'), { statusCode: 404 });

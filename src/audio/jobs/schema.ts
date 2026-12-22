@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS mio_audio_jobs (
  UNIQUE(owner_id,request_id), CHECK(octet_length(output_bytes)<=104857600)
 );
 ALTER TABLE mio_audio_jobs ADD COLUMN IF NOT EXISTS error_message text;
+ALTER TABLE mio_audio_jobs ADD COLUMN IF NOT EXISTS segment_progress jsonb;
 CREATE INDEX IF NOT EXISTS mio_audio_jobs_pending ON mio_audio_jobs(created_at) WHERE status IN ('queued','submitted','materializing');
 CREATE INDEX IF NOT EXISTS mio_audio_jobs_owner ON mio_audio_jobs(owner_id,created_at DESC,id DESC);
 CREATE TABLE IF NOT EXISTS mio_audio_records (
@@ -94,10 +95,10 @@ INSERT INTO mio_audio_asset_outbox(event_id,owner_id,payload)
 export async function checkAudioSchema(database: Pick<Pool, 'query'>): Promise<void> {
   for (const [sql, types] of [
     [
-      'SELECT id,owner_id,request_id,digest,kind,status,input,admission,upstream_voice_id,voice_ref,output_bytes,output_url,output_asset_id,output_key,output_etag,output_sha256,inspection,record_id,error_code,error_message,cancel_requested,lease_id,lease_until,created_at,updated_at FROM mio_audio_jobs LIMIT 0',
+      'SELECT id,owner_id,request_id,digest,kind,status,input,admission,upstream_voice_id,voice_ref,output_bytes,output_url,output_asset_id,output_key,output_etag,output_sha256,inspection,record_id,error_code,error_message,cancel_requested,lease_id,lease_until,created_at,updated_at,segment_progress FROM mio_audio_jobs LIMIT 0',
       [
         2950, 25, 2950, 25, 25, 25, 3802, 3802, 25, 2950, 17, 25, 2950, 25, 25, 25, 3802, 2950, 25,
-        25, 16, 2950, 1184, 1184, 1184,
+        25, 16, 2950, 1184, 1184, 1184, 3802,
       ],
     ],
     [

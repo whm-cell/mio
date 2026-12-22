@@ -725,6 +725,84 @@ it('T06 T08 T11 T12 sends two ordered requests from a turn, reads back one compl
   });
 }, 90_000);
 
+it('soft-deletes a segmented turn only after delivery and keeps the audio and request identity', async () => {
+  await withAudioWorkbench(async (f, gateway) => {
+    const body = { requestId: randomUUID(), kind: 'audio.generate', input: segmented(f) };
+    const created = await f.call('/turns', body);
+    expect(created.status).toBe(202);
+    const { session, turn } = await created.json();
+    expect(session).toMatchObject({
+      title: '你好再见',
+      titleCustomized: false,
+      lastAcceptedAt: expect.any(String),
+    });
+    expect(turn.input).toEqual({ ...body.input, text: session.title });
+    const path = '/turns/' + turn.id;
+    const job = await waitAudio(f, turn.taskId, 'ready');
+    expect(gateway).toHaveBeenCalledTimes(2);
+    const delivery = () =>
+      f.providerPool.query(
+        'SELECT delivered_at FROM mio_audio_asset_outbox WHERE owner_id=$1 AND event_id=$2',
+        [f.ownerId, turn.taskId],
+      );
+    expect((await delivery()).rows).toEqual([{ delivered_at: null }]);
+    const blocked = await f.call(path, {}, 'DELETE');
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toMatchObject({ error: { code: 'TURN_ACTIVE' } });
+
+    await f.deliver();
+    expect((await delivery()).rows).toEqual([{ delivered_at: expect.any(Date) }]);
+    const watch = '/turns/active?watchTurnIds=' + turn.id;
+    const visible = await f.call(watch);
+    expect(visible.status).toBe(200);
+    const { items } = await visible.json();
+    expect(items).toMatchObject([
+      {
+        id: turn.id,
+        state: 'ready',
+        input: { segments: pair },
+        cards: [{ assetId: job.assetIds[0], historyId: expect.any(String) }],
+      },
+    ]);
+
+    const removed = await f.call(path, {}, 'DELETE');
+    expect(removed.status).toBe(200);
+    expect(await removed.json()).toEqual({ deleted: true, turnId: turn.id, session });
+    for (const url of ['/sessions/' + session.id + '/turns?limit=1', '/turns/active', watch]) {
+      const page = await f.call(url);
+      expect(page.status).toBe(200);
+      expect(await page.json()).toEqual({ items: [], nextCursor: null });
+    }
+    for (const url of [path, '/turns/by-request/' + body.requestId]) {
+      const missing = await f.call(url);
+      expect(missing.status).toBe(404);
+      expect(await missing.json()).toMatchObject({ error: { code: 'TURN_NOT_FOUND' } });
+    }
+
+    const history = await f.libraryCall('/api/v1/asset-history?source=workbench');
+    expect(history.status).toBe(200);
+    expect((await history.json()).items).toMatchObject([
+      {
+        historyId: items[0].cards[0].historyId,
+        assetId: job.assetIds[0],
+        sourceSnapshot: turn.input,
+      },
+    ]);
+    const record = await f.call('/api/v1/audio/records/' + job.recordId);
+    expect(record.status).toBe(200);
+    expect(await record.json()).toMatchObject({
+      jobId: turn.taskId,
+      assetId: job.assetIds[0],
+      format: 'mp3',
+      text: '你好再见',
+    });
+    const replay = await f.call('/turns', body);
+    expect(replay.status).toBe(409);
+    expect(await replay.json()).toMatchObject({ error: { code: 'IDEMPOTENCY_CONFLICT' } });
+    expect(gateway).toHaveBeenCalledTimes(2);
+  });
+}, 90_000);
+
 it('T06 T07 T08 keeps segment identity for concurrent direct jobs, merges only adjacent equal runs and preserves punctuation', async () => {
   await withAudioWorkbench(async (f, gateway) => {
     const input = segmented(f),

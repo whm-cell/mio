@@ -26,6 +26,7 @@ import type {
   StructureSubject,
 } from './script-contracts.ts';
 import {
+  blueprintSubjectCount,
   parseBlueprint,
   parseBlueprintCharacterAudit,
   parseScriptPartFacts,
@@ -135,11 +136,11 @@ export const structureBlueprintSpec = scriptSpec<
   'drama.script_confirm@v1',
   LONG_STRUCTURED_OUTPUT_BUDGET,
   0.2,
-  ({ sharedContext, verifiedSubjects }) => ({
+  ({ sharedContext, verifiedSubjects, referencedSubjects }) => ({
     system:
       verifiedSubjects === undefined
         ? scriptBlueprintSystem
-        : longScriptDesignSystem(verifiedSubjects.length),
+        : longScriptDesignSystem(blueprintSubjectCount(verifiedSubjects, referencedSubjects)),
     sharedContext,
     prompt:
       verifiedSubjects === undefined

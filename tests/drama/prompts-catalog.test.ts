@@ -426,6 +426,23 @@ it('keeps the design-only path through 54 subjects and requires unique exact pai
       verifiedSubjects,
     }),
   ).toEqual({ ok: true, value: { scriptDesign, subjects: verifiedSubjects } });
+  const overlap = {
+    sharedContext,
+    verifiedSubjects,
+    referencedSubjects: verifiedSubjects.slice(0, 1),
+  };
+  expect(structureBlueprintSpec.buildInput(overlap).system).not.toContain('精选');
+  expect(
+    structureBlueprintSpec.parseAndValidate(JSON.stringify({ scriptDesign }), overlap).ok,
+  ).toBe(true);
+  const distinct = {
+    ...overlap,
+    referencedSubjects: [{ ...verifiedSubjects[0]!, kind: 'prop' as const, displayRole: '' }],
+  };
+  expect(structureBlueprintSpec.buildInput(distinct).system).toContain('精选');
+  expect(
+    structureBlueprintSpec.parseAndValidate(JSON.stringify({ scriptDesign }), distinct).ok,
+  ).toBe(false);
   const first = { kind: 'character', name: '旅客0' };
   for (const subjects of [
     [{ ...first, kind: 'prop' }],

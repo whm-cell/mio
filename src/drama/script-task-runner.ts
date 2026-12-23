@@ -22,6 +22,7 @@ import type {
 } from './script-contracts.ts';
 import type { EpisodeDraft } from './structure-spec-episode.ts';
 import { episodeSubjectNames } from './structure-spec-episode.ts';
+import { blueprintSubjectCount } from './structure-spec-blueprint.ts';
 import {
   episodeRegenerateSpec,
   formalEpisodeScriptSpec,
@@ -199,16 +200,16 @@ async function extractLongBlueprint(
 
   if (existingBlueprint) return { state: 'succeeded', facts, blueprint: existingBlueprint };
   const verifiedSubjects = [...subjects.values()];
-  const referencedSubjects =
-    plan.structure && verifiedSubjects.length > MAX_STRUCTURE_SUBJECTS
-      ? retainReferencedSubjects(plan.structure, [])
-      : [];
+  const referencedSubjects = plan.structure ? retainReferencedSubjects(plan.structure, []) : [];
+  const subjectCount = blueprintSubjectCount(verifiedSubjects, referencedSubjects);
   const names = (list: readonly StructureSubject[]) =>
     JSON.stringify(list.map(({ kind, name }) => ({ kind, name })));
   const knownNames =
     '\n已识别主体：' +
     names(verifiedSubjects) +
-    (referencedSubjects.length ? '\n分集已引用主体：' + names(referencedSubjects) : '');
+    (subjectCount > MAX_STRUCTURE_SUBJECTS && referencedSubjects.length
+      ? '\n分集已引用主体：' + names(referencedSubjects)
+      : '');
   const instruction = plan.instruction
     ? '\n' + formatDataBlock('instruction', plan.instruction)
     : '';

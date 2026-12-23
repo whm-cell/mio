@@ -141,6 +141,17 @@ function parseSubjects(raw: unknown, source?: string): ParseResult<readonly Stru
   return { ok: true, value: subjects };
 }
 
+export function blueprintSubjectCount(
+  subjects: readonly StructureSubject[],
+  referenced: readonly StructureSubject[] = [],
+): number {
+  if (!referenced.length) return subjects.length;
+  // Both the verified roster and the selected subset are already unique.
+  const remaining = new Set(referenced.map(({ kind, name }) => JSON.stringify([kind, name])));
+  for (const { kind, name } of subjects) remaining.delete(JSON.stringify([kind, name]));
+  return subjects.length + remaining.size;
+}
+
 export function parseBlueprint(
   raw: string,
   verifiedSubjects?: readonly StructureSubject[],
@@ -152,7 +163,8 @@ export function parseBlueprint(
   if (!parsed.ok) return parsed;
   const value = parsed.value;
   const designOnly =
-    verifiedSubjects !== undefined && verifiedSubjects.length <= MAX_STRUCTURE_SUBJECTS;
+    verifiedSubjects !== undefined &&
+    blueprintSubjectCount(verifiedSubjects, referencedSubjects) <= MAX_STRUCTURE_SUBJECTS;
   const fields = designOnly ? ['scriptDesign'] : ['scriptDesign', 'subjects'];
   if (!exactFields(value, fields)) return invalidStructure([], `请仅提供 ${fields.join(' 和 ')}。`);
   const design = parseDesign(value.scriptDesign);
@@ -169,9 +181,6 @@ export function parseBlueprint(
     const available = new Map(
       verifiedSubjects.map((subject) => [JSON.stringify([subject.kind, subject.name]), subject]),
     );
-    const retained = new Set(
-      referencedSubjects.map(({ kind, name }) => JSON.stringify([kind, name])),
-    );
     const subjects: StructureSubject[] = [];
     for (const [index, entry] of selection.entries()) {
       if (!exactFields(entry, ['kind', 'name']))
@@ -184,10 +193,9 @@ export function parseBlueprint(
           '请逐字匹配已识别主体的 kind 和 name，且不可重复选择。',
         );
       available.delete(key);
-      retained.delete(key);
       subjects.push(subject);
     }
-    if (subjects.length + retained.size > MAX_STRUCTURE_SUBJECTS)
+    if (blueprintSubjectCount(subjects, referencedSubjects) > MAX_STRUCTURE_SUBJECTS)
       return invalidStructure(
         ['subjects'],
         `精选主体与分集已引用主体合计去重后最多 ${MAX_STRUCTURE_SUBJECTS} 项。`,

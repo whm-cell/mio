@@ -2708,6 +2708,75 @@ it('edits blueprint fields and propagates roster changes, then refreshes only th
   expect(removed.structure.subjects.map(({ name }) => name)).toEqual(['山上的教室', '青禾']);
 });
 
+it('selects from 54 verified subjects when a long blueprint refresh must retain one more character', async () => {
+  const p = await project();
+  const path = base(p.id) + '/script/structure';
+  await confirm(p.id, 2, 2);
+  const { data } = await json<ActiveStructure>(await call(path));
+  const passengers = Array.from({ length: 54 }, (_, index) => ({
+    kind: 'character',
+    name: '旅客' + (index + 1),
+    displayRole: '乘客',
+    description: '乘车前往山城。',
+  }));
+  const parts = [passengers.slice(0, 27), passengers.slice(27)].map((group) =>
+    group.map((subject) => ({ ...subject, evidence: subject.name + '上车。' })),
+  );
+  const saved = await json<ScriptWorkspaceRow & { structure: ScriptStructure }>(
+    await call(
+      path,
+      {
+        requestId: randomUUID(),
+        baseRevision: 3,
+        operations: data.items.map(({ itemId }, index) => ({
+          op: 'update',
+          itemId,
+          changes: {
+            text: parts[index]!.map(({ evidence }) => evidence)
+              .join('')
+              .padEnd(18_000, '雨'),
+          },
+        })),
+      },
+      'PATCH',
+    ),
+  );
+  expect(saved.structure.items.map(({ characters }) => characters)).toEqual([['阿青'], ['阿青']]);
+  for (const subjects of parts) f.respond(JSON.stringify({ facts: '旅客在雨中上车。', subjects }));
+  const selected = passengers.slice(0, 53);
+  f.modelResponses.push(async (request) => {
+    const [system] = promptMessages(await request.json());
+    const { scriptDesign } = scriptBlueprint;
+    const subjects = selected.map(({ kind, name }) => ({ kind, name }));
+    return protocolResponse(
+      request,
+      JSON.stringify(system!.includes('精选') ? { scriptDesign, subjects } : { scriptDesign }),
+    );
+  });
+  const before = f.modelRequests.length;
+  const job = await json<TaskRow>(
+    await call(path + '/blueprint/extractions', {
+      requestId: randomUUID(),
+      baseRevision: saved.revision,
+      modelRef: chat.modelRef,
+    }),
+    202,
+  );
+  expect(await task(p.id, job.id)).toMatchObject({
+    action: 'script_blueprint_refresh',
+    state: 'succeeded',
+    errorCode: null,
+    settledRevision: 5,
+  });
+  expect(f.modelRequests).toHaveLength(before + 3);
+  const [system, context] = promptMessages(f.modelRequests.at(-1)!.body);
+  expect(system).toContain('精选');
+  expect(context).toContain('分集已引用主体：[{"kind":"character","name":"阿青"}]');
+  const { data: refreshed } = await json<ActiveStructure>(await call(path));
+  expect(refreshed.subjects).toEqual([...selected, ...scriptBlueprint.subjects]);
+  expect(refreshed.items).toEqual(saved.structure.items);
+});
+
 it('checks the structure, budget and revision before a published refresh and protects a concurrent edit', async () => {
   const p = await project('');
   const path = base(p.id) + '/script';

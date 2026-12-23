@@ -6,11 +6,15 @@
 
 ## 本域共同约定
 
-完整启用认证与 providers 后注册。身份来自登录 Cookie 的 Authentication.identity，服务 Bearer 不替代用户。所有响应带 no-store、nosniff 和服务端请求 ID。错误为 {error:{code,message,requestId}}，不透传供应商原始响应、异常、Key 或数据库信息。
+完整启用认证与 providers 后注册。身份来自登录 Cookie 的 Authentication.identity，服务 Bearer 不替代用户。所有响应带 no-store、nosniff 和服务端请求 ID。错误为 `{error:{code,message,requestId}}`。鉴权后有可公开的校验或拒绝原因时，`message` 返回具体说明，否则等于 `code`。不透传供应商原始响应、异常、Key 或数据库信息。
 
 写入要求精确允许 Origin。带正文的写入使用 application/json，读取正文前完成单次会话鉴权。删除音色使用无正文请求，单次鉴权即放行。GET 若提供 Origin 也须允许。OPTIONS 无需登录但须允许 Origin，返回 204 和实际支持的方法。JSON 上限 160 KiB、期限 10 秒，拒绝额外字段。未知路径 404 NOT_FOUND、错误方法 405 METHOD_NOT_ALLOWED、错误媒体类型 415 JSON_REQUIRED。未登录 401 UNAUTHORIZED，Origin 缺失/不允许分别 403 ORIGIN_REQUIRED/ORIGIN_DENIED，正文/查询错误 400 BODY_INVALID/QUERY_INVALID。正文读取错误沿[请求原语](index.md#运行时公共能力)。
 
-voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是不同引用。来源是 system、voice_cloning、voice_generation。 声音列表和详情提供可空的 registrationModelRef。受控登记绑定某一型号时，客户端可用它与所选 TTS modelRef 筛选。资源归属不绑定 Key 指纹。轮换保留引用、收藏和历史元数据，当前可用性另行判断。列表、详情及收藏响应的 generationAvailable 同时要求音色当前可用、具有 TTS 路由资格且当前服务已装配配音任务。仅启用 providers 时，音色仍可查，generationAvailable 为 false。previewAssetId 仅引用已验证试听。 供漫剧视频使用的 2–5 秒短音色样本由服务端持有，独立样本按内部衍生资产登记且不计入个人存储配额。未知语言、口音、性别、年龄为 null，标签取自本地元数据。
+每个 `voiceRef` 是本人配置下的稳定 UUID，按来源和上游 ID 区分。来源可为 system、voice_cloning、voice_generation。轮换 Key 保留引用、收藏和历史元数据。列表、详情及收藏返回相同的选声信息。只有当前可用、具备 TTS 资格且已装配配音任务时，`generationAvailable` 才为 true。仅启用 providers 时仍可查音色。
+
+- [平台官方音色](admin.md#get-apiv1adminvoice-library)的 `modelRefs` 包含本人当前可用的所有已启用 MiniMax TTS 型号（`vendor=minimax`、`operation=audio.tts`），`registrationModelRef` 为 null。每个账号使用自己的模型引用。同一音色只占一张卡，选定型号须在数组内。空数组表示不可用于新配音。详情仍可回显下架引用。未接管的 OneLink 旧记录保留单值或空值 `registrationModelRef` 与原资格。
+- `language`、`accent`、`gender`、`age`、官方音色的 `style` 可为空，`tags` 为标签数组。有官方试听时按 `previewUrl` 登录播放，`previewAssetId` 置空。其余音色仍可通过本人已验证的试听资产播放。缺试听不影响配音资格。
+- 漫剧的 2–5 秒短样本由服务端按生成授权持有。独立样本为账号私有的内部衍生资产，不计个人存储配额，不返回给选声端。
 
 自定义音色的列表项、详情、收藏和[手动补充](providers.md#post-apiv1providerscustomvoices)响应均含 `providerId`，值为本人卡片的 UUID。切换模型或恢复草稿时，可用它核对音色与自定义 TTS 模型是否属于同一张卡。服务端仍按登录身份、`modelRef` 和 `voiceRef` 校验归属。OneLink 音色不返回该字段。
 
@@ -20,7 +24,7 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 
 输入：无正文。省略查询参数时返回音色目录模型。也可仅传 operation=tts 或 operation=clone 获取对应执行模型及参数约束。operation 为其他值、重复键或与其他查询参数混用时返回 400 QUERY_INVALID。
 
-成功：200 {items}。目录查询的 items 为 {modelRef,modelId,name,voice}，返回 OneLink 当前有效音色目录模型与有效的自定义 MiniMax TTS 模型。voice 包含适配来源、版本、验证状态和当前 generationAvailable。operation 查询的 items 为 {modelRef,modelId,name,parameters,verification}，只返回本人当前启用、已实现且已装配依赖的执行模型；tts 合并 OneLink 与自定义模型，clone 仅返回 OneLink。verification 表示实际验证状态，parameters 提供 speed、volume、pitch 的 min/max/default，formats/defaultFormat，textMaxCodePoints/textMaxBytes 和 sampleMaxBytes/sampleMinSeconds/sampleMaxSeconds。无有效模型返回空数组。TTS 能力还声明 `voiceModify`、`emotions` 与 `textMarkers`。当前已启用、已装配的 `speech-2.8-turbo` 路由支持本轮核对的效果和语气。音效限 MP3，`pitch`、`intensity`、`timbre` 为 -100 至 100 的整数，`soundEffects` 可选 `lofi_telephone`。整段情绪可选 `happy`，文字标记支持停顿和 `(laughs)`。其他路由的 `voiceModify` 为 null，情绪和语气词集合为空，停顿关闭。分段情绪关闭。
+成功：200 {items}。目录查询的 items 为 {modelRef,modelId,name,voice}，返回 OneLink 当前有效音色目录模型与有效的自定义 MiniMax TTS 模型。voice 包含适配来源、版本、验证状态和当前 generationAvailable。operation 查询的 items 为 {modelRef,modelId,name,parameters,verification}，只返回本人当前启用、已实现且已装配依赖的执行模型；tts 合并 OneLink 与自定义模型，clone 仅返回 OneLink。verification 表示实际验证状态，parameters 提供 speed、volume、pitch 的 min/max/default，formats/defaultFormat，textMaxCodePoints/textMaxBytes 和 sampleMaxBytes/sampleMinSeconds/sampleMaxSeconds。仅 clone 通过 `parameters.allowedSampleTypes` 下发接受的样本 MIME。无有效模型返回空数组。TTS 能力还声明 `voiceModify`、`emotions` 与 `textMarkers`。本轮实测的 OneLink 型号仅有 `speech-2.8-turbo`。整段 `parameters.emotion` 可选 `calm`、`fearful`、`happy`、`sad`、`fluent`、`angry`、`surprised`、`disgusted`。音色调节限 MP3，`pitch`、`intensity`、`timbre` 为 -100 至 100 的整数，`voiceModify.soundEffects` 可选 `spacious_echo`、`auditorium_echo`、`lofi_telephone`、`robotic`。文字支持停顿及以下括号标记 `(laughs)`、`(chuckle)`、`(coughs)`、`(clear-throat)`、`(groans)`、`(breath)`、`(pant)`、`(inhale)`、`(exhale)`、`(gasps)`、`(sniffs)`、`(sighs)`、`(snorts)`、`(burps)`、`(lip-smacking)`、`(hissing)`。以上枚举由网关接受并返回可解码的 MP3，实际听感须另外验收。此次未通过的 `(humming)`、`(emm)`、`(sneezes)` 不开放。停顿和滑块沿用原有单项能力，本轮两者组合请求被拒，未确认原因。其他路由的 `voiceModify` 为 null，情绪和语气词集合为空，停顿关闭。OneLink `speech-2.8-turbo` TTS 路由提供 MP3 格式时，才在 `parameters.maxSegmentRequests` 声明合并后的付费请求上限 3。缺少该字段时关闭选区情绪。`textMarkers.segmentedEmotion` 仍为 false，正文不接受花括号标记。
 
 `operation=tts` 的每项另含 `providerName`。OneLink 固定为 `OneLinkAI`，自定义模型使用所属卡片的显示名称。跨卡同名模型按 `modelRef` 区分。自定义模型项另含 `providerId`，值为模型所属的本人卡片 UUID。OneLink 模型项不返回该字段。
 
@@ -48,13 +52,13 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 
 身份：本人登录会话。
 
-输入：可选 search（最多 100 Unicode 码点）、source（三种封闭来源）、favorite（true/false）、limit（1..100，默认 30）、cursor 及可选 modelRef。拒绝未知、重复查询键、非法引用和游标。搜索将百分号、下划线、反斜线视为字面字符。
+输入：可选 search（最多 100 Unicode 码点）、source（三种封闭来源）、favorite（true/false）、limit（1..100，默认 30）、cursor、modelRef，以及精确筛选 language、accent、gender、age（每项 1 至 100 个 Unicode 码点，拒绝全空白和控制字符）。拒绝未知、重复查询键、非法引用和游标。搜索将百分号、下划线、反斜线视为字面字符。
 
-成功：200 `{catalog,total,items,nextCursor}`。传自定义 modelRef 时只读对应卡，传 OneLink modelRef 时只读 OneLink；省略时聚合 OneLink 与当前允许且有有效语音模型的自定义卡。total 为当前筛选条件下的完整匹配数，不受分页和 cursor 影响。catalog 为 {status,errorCode,succeededAt,current,stale}，按未筛选的本地 present 音色计算：有记录则 connected/current=true，否则 empty/current=false。errorCode=null、stale=false，OneLink 的 succeededAt 为本地最新更新时间，自定义聚合不伪造刷新时间。items 提供共同音色字段及 favorite、available、createdAt，自定义行另含 manual。克隆音色还返回 `cloneStatus`（`pending`、`ready`、`failed`）、`tags`、可空的 `notes` 与脱敏 `errorCode`。处理中和失败音色保留在列表内，`generationAvailable=false`。墓碑在筛选、计数和分页前排除。按不可变 created_at DESC/id DESC 分页，游标保留微秒。改变过滤条件须丢弃游标。分页表达当前集合，不是并发收藏变化的历史快照。无配置/无音色为 empty 和空列表。
+成功：200 `{catalog,total,items,nextCursor,filterOptions?}`。含 OneLink 结果的首页可附 `filterOptions`，按来源和型号给出 `languages`、`accents`、`genders`、`ages` 去重数组。先按型号和维度筛选，再计算完整匹配数和分页。下架的官方音色从列表移除。传自定义 modelRef 时只读对应卡，传 OneLink modelRef 时只读 OneLink；省略时聚合 OneLink 与当前允许且有有效语音模型的自定义卡。total 为当前筛选条件下的完整匹配数，不受分页和 cursor 影响。catalog 为 {status,errorCode,succeededAt,current,stale}，按未筛选的本地 present 音色计算：有记录则 connected/current=true，否则 empty/current=false。errorCode=null、stale=false，OneLink 的 succeededAt 为本地最新更新时间，自定义聚合不伪造刷新时间。items 提供共同音色字段及 favorite、available、createdAt，自定义行另含 manual。克隆音色还返回 `cloneStatus`（`pending`、`ready`、`failed`）、`tags`、可空的 `notes`、脱敏 `errorCode` 和 `errorMessage: string | null`。仅失败的本人克隆音色从对应失败任务读取公开说明，其他情况为 `null`，模型工具不返回该字段。处理中和失败音色保留在列表内，`generationAvailable=false`。墓碑在筛选、计数和分页前排除。按不可变 created_at DESC/id DESC 分页，游标保留微秒。改变过滤条件须丢弃游标。分页表达当前集合，不是并发收藏变化的历史快照。无配置/无音色为 empty 和空列表。
 
 错误：共同错误。503 VOICE_UNAVAILABLE。显式 modelRef 的模型不存在、用途不支持、模型或卡片停用分别保留对应的 409 错误；策略封禁为 403 CUSTOM_PROVIDER_DISABLED / CUSTOM_PROVIDER_LOOPBACK_DISABLED。
 
-副作用：只读本地。旧供应商查询错误或刷新租期不影响本地目录状态。系统音色 available 由 present、本人配置、音色对应型号和当前 MiniMax TTS 路由资格判断。凭据轮换后，重新发现有效 TTS 模型即可恢复系统音色使用资格。账户私有音色仍保留凭据版本及归属校验。
+副作用：在 OneLink 目录首页按需补齐该账号于发布和发现并发时遗漏的系统引用，保留原有收藏和身份。旧供应商查询错误或刷新租期不影响本地目录状态。系统音色 available 由 present、本人配置、音色对应型号和当前 MiniMax TTS 路由资格判断。凭据轮换后，重新发现有效 TTS 模型即可恢复系统音色使用资格。账户私有音色仍保留凭据版本及归属校验。
 
 ## GET /api/v1/audio/voices/{voiceRef}
 
@@ -67,6 +71,18 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 错误：共同错误。非法、不存在与越权引用统一 404 VOICE_NOT_FOUND。503 VOICE_UNAVAILABLE。
 
 副作用：只读本地，无供应商查询。
+
+## GET /api/v1/audio/voices/{voiceRef}/preview
+
+身份：本人登录会话。
+
+输入：`previewUrl` 中的 UUID `voiceRef`，不接受查询参数。
+
+成功：200 `audio/mpeg`，指定 `Cache-Control: private, no-store`。
+
+错误：引用越权、未上架、当前无适配资格或无官方试听统一返回 404 `VOICE_NOT_FOUND`。
+
+副作用：鉴权后由服务端从项目私有 COS 读取当前完整 MP3，校验长度和 SHA-256，不公开对象键或签名链接，不提交生成任务。
 
 ## PATCH /api/v1/audio/voices/{voiceRef}
 
@@ -98,13 +114,17 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 
 身份：本人登录会话及允许 Origin。
 
-输入：仅 {requestId,modelRef,voiceRef,text,mode:"standard",parameters?}，拒绝额外字段。requestId 为小写 UUIDv4，模型和音色为本人当前可用资源。parameters 接受 speed、volume、pitch、format，省略项采用路由声明默认。可显式提供已声明的 `emotion` 和 `voiceModify`。voiceModify 中只接受路由声明的字段和格式，数值 0 按原值保存。正文最多 10000 Unicode 码点和 80 KiB，取模型更严格限制，拒绝空白、非法代理项和控制字符。停顿 `<#秒数#>` 取 0.01 至 99.99 秒且最多两位小数，位于有声片段之间。任意 `{...}` 分段标记在模型检查和回执查询前返回 400 AUDIO_TEXT_MARKER_INVALID。模型未声明的语气词和非法停顿返回相同错误。允许的标记保留在原正文中。
+输入：整段为 `{requestId,modelRef,voiceRef,text,mode:"standard",parameters?}`。分段将 `text` 换为 `segments`，两者恰有一个，拒绝额外字段。requestId 为小写 UUIDv4，模型和音色为本人当前可用资源。parameters 接受 speed、volume、pitch、format，省略项采用路由声明默认。可显式提供已声明的 `emotion` 和 `voiceModify`。voiceModify 中只接受路由声明的字段和格式，数值 0 按原值保存。正文最多 10000 Unicode 码点和 80 KiB，取模型更严格限制，拒绝空白、非法代理项和控制字符。停顿 `<#秒数#>` 取 0.01 至 99.99 秒且最多两位小数，位于有声片段之间。任意 `{...}` 分段标记在模型检查和回执查询前返回 400 AUDIO_TEXT_MARKER_INVALID。模型未声明的语气词和非法停顿返回相同错误。允许的标记保留在原正文中。
 
-成功：新任务返回 202，相同 owner/requestId 及相同输入语义复用并返回 200。省略参数和提供该任务冻结的默认值等价。统一任务视图为 {jobId,kind,status,errorCode,recordId,voiceRef,text,parameters,recoverable,cancelRequested,assetIds,outputs}。克隆另含 upstreamConfirmed，表示已持久化确切的上游创建事实。kind 为 tts/clone，status 为 queued/submitted/materializing/unknown/ready/failed/cancelled。outputs 仅在 ready 时提供 {index,assetId,durationMs,format}，时长来自完整解码。三个 ID 各自独立，不返回凭据、对象键或永久下载地址。
+分段输入为非空有序数组，例如 `[{"text":"你好","emotion":"happy"},{"text":"再见","emotion":"sad"}]`。每项只接受非空白 `text` 和可选的已声明 `emotion`。公共参数的生效格式必须为 `mp3`，禁止提供全局 `emotion`。正文长度按所有文字直接连接计算，保留空格、换行与重复。禁止切开停顿和语气词。相邻相同情绪合并，连续未标情绪的文字也合并，上游省略对应情绪。每笔文字分别满足标记规则。超过声明笔数返回 400 AUDIO_PARAMETERS_INVALID，不发起合成。
+
+成功：新任务返回 202，相同 owner/requestId 及相同输入语义复用并返回 200。仅整段允许省略参数与显式冻结默认值等价。分段按原始顺序、边界、情绪和公共参数区分。分段任务增加原始 `segments`，`text` 为派生全文。统一任务视图为 {jobId,kind,status,errorCode,errorMessage,recordId,voiceRef,text,parameters,recoverable,cancelRequested,assetIds,outputs}。克隆另含 upstreamConfirmed，表示已持久化确切的上游创建事实。kind 为 tts/clone，status 为 queued/submitted/materializing/unknown/ready/failed/cancelled。outputs 仅在 ready 时提供 {index,assetId,durationMs,format}，时长来自完整解码。三个 ID 各自独立，不返回凭据、对象键或永久下载地址。
+
+本人音频任务视图增加 `errorMessage: string | null`。任务结算为 `failed` 时，可返回样本校验的公开原因或经过清洗的上游拒绝说明。无可用说明、提交结果未知、可恢复的物化失败、取消、恢复及成功均返回 `null`。DSH 对话工具和会话历史保持原有字段。
 
 错误：共同错误。异输入 409 REQUEST_CONFLICT，超额 429 AUDIO_CONCURRENCY_LIMIT，模型、音色或参数资格不满足时沿具体错误。非 ready 的本人克隆音色返回 409 VOICE_UNAVAILABLE。原回执查询先于模型、Key 等可变化检查。两次同键请求均进入预检时，预检失败会重新查同键回执；存在相同语义的回执则复用，无回执保留原错误。
 
-副作用：持久保存幂等身份和冻结正文、模型、音色、参数。预检完成后原子保存提交意图，随即执行供应商请求。每用户最多两个 queued/submitted/materializing 任务，全局执行并发为二。已受理任务关闭页面后继续运行。公开配音的已确认结果通过现有 outbox 登记工作台历史，`sourceSnapshot` 来自落库任务的 `modelRef`、`voiceRef`、`text`、`mode` 与规整 `parameters`。正文保留标记，参数包含默认生效值。会话工具和克隆试听沿原来源保存。
+副作用：持久保存幂等身份和冻结正文、模型、音色、参数。预检完成后原子保存提交意图，随即执行供应商请求。每用户最多两个 queued/submitted/materializing 任务，全局执行并发为二。已受理任务关闭页面后继续运行。公开配音的已确认结果通过现有 outbox 登记工作台历史，`sourceSnapshot` 来自落库任务的 `modelRef`、`voiceRef`、`text`、`mode` 与规整 `parameters`。分段任务的历史快照还包含原始 `segments`。正文保留合法标记，参数包含默认生效值。会话工具和克隆试听沿原来源保存。
 
 ## POST /api/v1/audio/voices/clone
 
@@ -112,7 +132,7 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 
 输入：仅 `{requestId, modelRef, sampleAssetId, name, sampleAuthorization:true, previewTextVersion, scriptId, scriptVersion, tags, notes?}`。requestId、sampleAssetId 为 UUID v4，`scriptId` 为 S01 至 S10，`scriptVersion` 为 `recording_zh_v1`，`previewTextVersion` 为 `voice_preview_zh_v1`。试听使用该版本服务端固定文案。额外的 `recordingText` 和 `auditionText` 返回 400。
 
-样本使用既有 Asset 上传，必须本人 ready。准入验证完整 MP3、WAV 或 M4A，最多 20 MiB，实测 10–300 秒，取模型更严边界。后缀、MIME 与实际格式须一致。name 最多 100 码点。tags 为去重后的非空标签字符串数组，每项最多 12 码点，最多 8 个自定义标签。预置标签为影视配音、电台播音、广告营销、沉稳独白、智能客服，合计最多 13 个标签。notes 可选，最多 200 码点。授权声明来自本轮用户。
+样本使用既有 Asset 上传，必须本人 ready。准入验证完整 MP3、WAV 或 M4A，最多 20 MiB，实测 10–300 秒，取模型更严边界。后缀、MIME 与实际格式须一致。直接复刻和对话选样均按模型 `allowedSampleTypes` 核对原件，超出范围返回 400 `AUDIO_SAMPLE_FORMAT_INVALID`。name 最多 100 码点。tags 为去重后的非空标签字符串数组，每项最多 12 码点，最多 8 个自定义标签。预置标签为影视配音、电台播音、广告营销、沉稳独白、智能客服，合计最多 13 个标签。notes 可选，最多 200 码点。授权声明来自本轮用户。
 
 脚本标识及试听版本随任务落库供审计。当前 OneLink 复刻网关的 ASR 文本校验尚无实证，复刻提交使用音频样本和服务端固定试听文案。
 
@@ -156,7 +176,7 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 
 输入：路径 UUID jobId，正文必须为 {}。
 
-成功：200 返回统一任务视图。queued 包括样本预检，取消可结束为 cancelled。materializing 已停滞且无处理租约（lease_id 为空）、有错误码时，取消结束为 cancelled 并清除 PG 内输出字节或临时地址；此前已标 cancelRequested 的同类任务也可完成取消。仍有租约的 materializing、submitted 和 unknown 仅标 cancelRequested，不把租约到期视为已释放。其余已收到的结果仍可继续发布和恢复；ready、failed、cancelled 保持原终态。
+成功：200 返回统一任务视图。queued 包括样本预检，取消可结束为 cancelled。materializing 已停滞且无处理租约（lease_id 为空）、有错误码时，取消结束为 cancelled 并清除 PG 内输出字节或临时地址；此前已标 cancelRequested 的同类任务也可完成取消。仍有租约的 materializing、submitted 和 unknown 仅标 cancelRequested，不把租约到期视为已释放。分段提交中，取消先于下一次意图登记生效时停止后续发送。已登记的请求按实际返回结算，费用不能撤回。其余已收到的结果仍可继续发布和恢复；ready、failed、cancelled 保持原终态。
 
 错误：不存在与越权均 404 AUDIO_JOB_NOT_FOUND。其余见本域共同约定。
 
@@ -190,7 +210,11 @@ voiceRef 是本人配置下的稳定 UUID。上游同 ID 的不同来源仍是�
 
 克隆短音色样本由媒体 Worker 复用已下载的试听派生。实测 2–5 秒且编解码器为 MP3 的试听可直接双用，其他合规试听转为目标约 4 秒的私有 MP3。恢复使用已物化检查点和固定资产身份。派生写入从下发起两分钟内开始，注销沿既有五分钟窗口等待后回收该固定键。取消或失败后有序释放已登记锚点的临时持有，并将确认仅作预约的孤立键交给精确键回收。
 
-供应商截止 180 秒，处理租期 30 分钟。输出最多 100 MiB，实测最多 3600 秒。 上传样本随签发响应发送 private ACL 头。新成品和试听显式写入 private ACL。恢复时仅对任务生成的固定对象键，以及归属、内容、大小和 ETag 均匹配的同一文件补齐私有权限。成功发布后清除 PG 内的输出字节或临时地址。检查点短暂失败时可重试本地保存，提交意图始终对应一次供应商 POST。submitted 过期转 unknown，queued 和 materializing 可以收回过期租期并按原身份继续。关闭时等待准入、调度和执行收束，再关闭媒体与数据库连接。
+供应商截止 180 秒，处理租期 30 分钟。输出最多 100 MiB，实测最多 3600 秒。 上传样本随签发响应发送 private ACL 头。新成品和试听显式写入 private ACL。恢复时仅对任务生成的固定对象键，以及归属、内容、大小和 ETag 均匹配的同一文件补齐私有权限。成功发布后清除 PG 内的输出字节或临时地址。检查点短暂失败时可重试本地保存，提交意图始终对应一次供应商 POST。整段与克隆的 submitted 过期转 unknown，queued 和 materializing 可以收回过期租期并按原身份继续。关闭时等待准入、调度和执行收束，再关闭媒体与数据库连接。
+
+分段工作台在同一任务内按顺序、同一冻结音色发送。每笔前在有效租约内持久登记独占意图。单笔预留 180 秒请求、90 秒下载及 60 秒私有写入，另留 180 秒合成、60 秒回读、180 秒检查和 180 秒发布。三笔为 1590 秒，四笔超出 1800 秒租期。提交中失租或丢响应且意图未决时转 unknown，禁止重发。已确认后的本地处理失败以失败或已取消结算。合并后只有一笔也须通过私有音频解码和 MP3 编解码器检查。多笔通过内部 Worker 解码、按序拼接、编码为一份 MP3。校验完整性后只对成品建立检查点。恢复仅重用成品，不重新生成片段。一个任务发布一条记录、一个资产、一条索引为 0 的历史。记录接口不含分段，详情经本人的原任务读取。
+
+临时输入和私有合成输出在写入前已按精确键登记回收，保留 30 分钟租期和 5 分钟迟到写窗口。物理删除依赖既有媒体 GC 删除身份及开关，销户由既有账号清理流程接管。上线前先运行供应商库增量迁移，确认 `mio_audio_jobs.segment_progress` 为可空 JSONB，旧任务保持 NULL。先升级全部 Compute 消费者，再隔离请求、排空并升级共享任务池的全部 Mio 执行器，然后开放入口。回滚前关闭分段准入并处理完已受理的分段任务，保留该列。
 
 materializing 中明确的 400 AUDIO_OUTPUT_INVALID、409 AUDIO_OUTPUT_MISMATCH 或 409 AUDIO_VOICE_CONFLICT 结束为 failed，保留原错误、上游确认事实及固定输出身份，清除 PG 内输出字节或临时地址。其他错误不按全部 400/409 一概终结；暂时性 503、提交结果未知及检查点丢确认仍沿原恢复边界。failed 不再占用任务并发名额，也不触发再次生成。清理 PG 输出不撤销供应商副作用，不删除已登记的音色或对象。
 

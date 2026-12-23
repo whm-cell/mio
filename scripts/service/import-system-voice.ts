@@ -5,7 +5,7 @@ import { createProviderStore } from '../../src/providers/store.ts';
 import { VoiceError } from '../../src/audio/voices/contracts.ts';
 
 const usage =
-  'Usage: audio:voices:import --owner-id <id> --model-ref <ref> --voice-id <id> --name <label> --evidence <reference> [--apply]';
+  'Usage: audio:voices:import --owner-id <id> --model-ref <ref> --voice-id <id> --name <label> [--evidence <reference>] [--apply]';
 try {
   const { values } = parseArgs({
     options: {
@@ -25,14 +25,14 @@ try {
     evidence,
     apply,
   } = values;
-  if (!ownerId || !modelRef || !upstreamId || !name || !evidence)
+  if (!ownerId || !modelRef || !upstreamId || !name)
     throw new VoiceError(400, 'VOICE_REGISTRATION_INPUT_REQUIRED');
   const config = readProviderConfig();
   if (!config) throw new ProviderError(400, 'PROVIDER_CONFIG_REQUIRED');
   const store = await createProviderStore(config);
   try {
     const result = await store.registerSystemVoice(
-      { ownerId, modelRef, upstreamId, name, evidence },
+      { ownerId, modelRef, upstreamId, name, ...(evidence ? { evidence } : {}) },
       apply === true,
     );
     console.log(JSON.stringify({ mode: apply ? 'apply' : 'preview', ...result }));

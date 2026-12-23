@@ -1,6 +1,7 @@
 import { HttpError } from '@mio/foundation/errors';
 import type { AuthRuntimePolicy, AuthSmsMode } from '../auth/config.ts';
 import type { OneLinkModelSpecItem } from '../integrations/onelink/model-specs.ts';
+import type { AutofillItem } from '../integrations/model-autofill.ts';
 import type {
   Category,
   PlatformCatalogModelRecord,
@@ -12,6 +13,16 @@ import type {
 import type { DynamicSceneConsumerStatus, DynamicSceneDomain } from '../providers/scene-routing.ts';
 
 export class AdminError extends HttpError {}
+
+export function adminErrorFromProvider(error: HttpError): AdminError {
+  const { status, code, publicMessage } = error;
+  return new AdminError(
+    status,
+    code,
+    code,
+    publicMessage === undefined ? undefined : { publicMessage },
+  );
+}
 
 export interface AdminSettingsQuery {
   query<Row extends object>(sql: string, values?: unknown[]): Promise<{ rows: Row[] }>;
@@ -77,6 +88,11 @@ export interface AdminOneLinkModelSpecsResult {
   readonly items: readonly OneLinkModelSpecItem[];
 }
 
+export interface AdminModelAutofillResult {
+  readonly fetchedAt: string;
+  readonly items: readonly AutofillItem[];
+}
+
 export interface AdminModelSceneBindingRef {
   readonly sceneKey: string;
   readonly label: string;
@@ -115,7 +131,6 @@ export interface AdminDynamicSceneView {
   readonly revision: number;
   readonly primaryModelId: string | null;
   readonly fallbackModelIds: readonly string[];
-  readonly eligibleModelIds: readonly string[];
   readonly modelStates: readonly AdminDynamicSceneModelState[];
   readonly updatedBy: string | null;
   readonly updatedAt: string | null;
@@ -401,4 +416,13 @@ export interface AdminOneLinkSsoRegisterView extends AdminOneLinkSsoView {
   readonly upstreamCode: number | null;
   readonly errorCode: string | null;
   readonly traceId: string | null;
+}
+
+export function isValidRawModelId(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    Buffer.byteLength(value, 'utf8') <= 256 &&
+    !/[\u0000-\u001f\u007f]/.test(value)
+  );
 }

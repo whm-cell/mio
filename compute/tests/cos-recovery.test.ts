@@ -277,6 +277,61 @@ it('verifies video and audio through the actual conditional COS response before 
   }
 });
 
+it.each([
+  { statusCode: 201, ETag: '"value"' },
+  { statusCode: 200 },
+  { statusCode: 200, ETag: '' },
+  { statusCode: 200, ETag: 'bad\nvalue' },
+  { statusCode: 200, ETag: 'x'.repeat(257) },
+])('rejects an unconfirmed media PUT receipt %j', async (receipt) => {
+  const root = mkdtempSync(join(tmpdir(), 'mio-media-put-'));
+  directories.push(root);
+  const { MediaFiles } = await import('../src/adapters/media-files.ts');
+  const files = new MediaFiles(root, randomUUID());
+  const signal = AbortSignal.timeout(5000);
+  await files.write('out', 'bytes');
+  const store = await createObjectStore(
+    async (options) => {
+      for await (const chunk of options.Body as Readable)
+        expect(chunk).toEqual(Buffer.from('bytes'));
+      return receipt;
+    },
+    async () => ({}),
+    () => Readable.from([]),
+  );
+  await expect(
+    store.uploadMedia('test', files, 'out', await files.digest('out', signal), 'video/mp4', signal),
+  ).rejects.toThrow('UPLOAD_UNKNOWN');
+});
+
+it('distinguishes a forbidden overwrite from an unknown PUT without a retry', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'mio-media-conflict-'));
+  directories.push(root);
+  const { MediaFiles } = await import('../src/adapters/media-files.ts');
+  const files = new MediaFiles(root, randomUUID());
+  const signal = AbortSignal.timeout(5000);
+  await files.write('output', 'bytes');
+  const put = vi.fn(async () => {
+    throw Object.assign(new Error('conflict'), { statusCode: 409 });
+  });
+  const store = await createObjectStore(
+    put,
+    async () => ({}),
+    () => Readable.from([]),
+  );
+  await expect(
+    store.uploadMedia(
+      'existing',
+      files,
+      'output',
+      await files.digest('output', signal),
+      'video/mp4',
+      signal,
+    ),
+  ).rejects.toThrow('STORAGE_OBJECT_EXISTS');
+  expect(put).toHaveBeenCalledOnce();
+});
+
 it('sets private ACL and immutable checksums on both media outputs and the manifest PUT', async () => {
   const root = mkdtempSync(join(tmpdir(), 'mio-media-put-'));
   directories.push(root);
@@ -287,7 +342,7 @@ it('sets private ACL and immutable checksums on both media outputs and the manif
     let length = 0;
     for await (const chunk of options.Body as Readable) length += (chunk as Buffer).length;
     expect(length).toBe(options.ContentLength);
-    return {};
+    return { statusCode: 200, ETag: '"object"' };
   });
   const store = await createObjectStore(
     putObject,
@@ -303,7 +358,10 @@ it('sets private ACL and immutable checksums on both media outputs and the manif
     await files.write(name!, body);
     const hash = createHash('sha256').update(body).digest('hex');
     const key = `mio/media/${randomUUID()}/${attemptId}/${name}`;
-    await store.uploadMedia(key, files, name!, { size: body.length, sha256: hash }, mime!, signal);
+    const digest = await files.digest(name!, signal);
+    await expect(store.uploadMedia(key, files, name!, digest, mime!, signal)).resolves.toEqual({
+      etag: '"object"',
+    });
     expect(putObject).toHaveBeenLastCalledWith(
       expect.objectContaining({
         Key: key,

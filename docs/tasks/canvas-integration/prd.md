@@ -37,7 +37,7 @@
 - **幂等与乐观锁**：所有创建、保存、结果登记、执行、复制、排序均携带客户端 UUIDv4 `requestId`（先执行同键幂等重放核对，异参返 `409 REQUEST_CONFLICT`，再执行 `baseRevision` / `expectedOutputVersion` 乐观锁校验，冲突返 `409`）。
 - **严格去 URL 文档与批次历史**：画布文档仅持久化节点布局、参数、分组、有序连线及引用 ID，**服务端严格拒绝任何包含媒体 URL / `blob:` / `data:` 的字段，且同一节点位置 `assetId` 与认证素材 `materialId` 严格二选一互斥**。每个节点维护单调递增 `outputVersion`、`currentResultId` 与有序批次 `batches`；单纯追加后台生成历史不强改用户已切换的 `currentResultId`。新建画布直接采用原生节点结果模型，存量旧节点由[旧后端数据迁移 PRD](../legacy-migration/prd.md) M6 离线转换，**运行时不提供 `migrate-legacy` 兼容接口**。
 - **上游冻结与 `upstreamUpdated` 只读投影**：执行受理时在短事务内冻结直接上游节点的 `usedInputs: [{ nodeId, resultId, outputVersion }]`；`GET /canvases/{id}` 的节点摘要与 `GET /canvases/{id}/nodes/{nodeId}/results` 的批次记录直接返回 `usedInputs` 与节点当前 `outputVersion`，供前端本地精确计算“上游已更新”提示，无需额外轮询子接口。
-- **双层提示词分离与统一资产库单点委派**：画布多模态生成与编辑统一将用户可见 `displayPrompt`（二次编辑固定为 `null`，配音保留 `transcript`）传给统一资产库 U1 登记生成历史（一次四图对应四条同源历史与一个含四输出的节点批次；删单条历史仅隐藏历史，节点四输出保留），将服务端转义组装后的 `providerPrompt` 严格限制在下游模型请求内。画布项目与画布的 `DELETE` 固定只做**封存归档**（停止新执行、继续持有全部有效媒体引用）；仅删除媒体节点或清空独立输入槽并成功 `PATCH` 保存才逐位置释放对应画布引用。[删除与引用矩阵](../unified-asset-library/prd.md#6-删除与引用矩阵) · [回收站与物理清理](../unified-asset-library/prd.md#7-回收站与物理媒体清理)
+- **双层提示词分离与统一资产库单点委派**：画布多模态生成与编辑统一将用户可见 `displayPrompt`（二次编辑固定为 `null`，配音保留 `transcript`）传给统一资产库 U1 登记生成历史（一次四图对应四条同源历史与一个含四输出的节点批次；删单条历史仅隐藏历史，节点四输出保留），将服务端转义组装后的 `providerPrompt` 严格限制在下游模型请求内。画布项目与画布的 `DELETE` 固定只做**封存归档**（停止新执行、继续持有全部有效媒体引用）；删除媒体节点或清空独立输入槽并成功 `PATCH` 保存后逐位置释放对应引用。单独确认永久删除后解除该范围内全部画布引用。[删除与引用矩阵](../unified-asset-library/prd.md#6-删除与引用矩阵) · [回收站与物理清理](../unified-asset-library/prd.md#7-回收站与物理媒体清理)
 
 - **统一状态码与单一契约**：状态码复用 `@mio/foundation/http-status`（不引入 `422`）——入参格式非法、包含禁用 URL 字段或扁平数组含重复 ID 返 `400`；非本人或已入 GC 认领态资产返 `404`；`requestId` 异参、`baseRevision` 过期、`expectedOutputVersion` 不符或归档最后一张活动画布返 `409`。请求字段统一 `camelCase`，不兼容旧后端 `creation_session_id` 或 `snake_case` 别名，不为未立项能力预埋 `501` 空壳路由。
 
@@ -45,13 +45,14 @@
 
 **C0**　保留前端“活动画布项目至少保留一张活动画布”的不变量；画布项目表与漫剧项目表物理分离，**不包含 `visualStyle` 字段**（对齐前端画布项目无视觉风格校验）。按实测复杂节点图上限（如最多 2,400 个记录、4,800 条连线、单文档 `2 MiB`）为 `PATCH /canvases/{id}` 单独配置请求体读取上限（超限返回 `413`）。[文档序列化](https://github.com/miioo-aigc/miioo/blob/1c1b36339afb1f0db026d0809a3c688d285200c2/frontend/src/components/canvas/CanvasDocument.js#L253) · [请求读取器](../../../src/http-request.ts)
 
-| 接口                                                                                            | 输入、返回与副作用                                                                                                                    |
-| ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| 新增 `POST /canvas-projects`、`GET /canvas-projects`                                            | 传 `requestId` 与名称，单事务建立画布项目与首张画布（`画布1`），返回 `projectId, firstCanvasId`；列表按本人、搜索词与游标分页         |
-| 新增 `GET /canvas-projects/{id}`、`PATCH /canvas-projects/{id}`、`DELETE /canvas-projects/{id}` | 查询元信息与默认入口画布；改名或整体封存归档（归档后已受理执行仍可按原身份查询）                                                      |
-| 新增 `POST /canvases`、`GET /canvases?projectId=…`                                              | 在本人画布项目下新建画布或按顺序/分页列出画布摘要                                                                                     |
-| 新增 `GET /canvases/{id}`、`PATCH /canvases/{id}`、`DELETE /canvases/{id}`                      | 详情返回 `id, projectId, title, revision, document, nodeStates`；`PATCH` 带 `requestId, baseRevision`；拒绝归档项目内最后一张活动画布 |
-| 复用 Mio 登录、`GET /api/auth/get-session`、`GET /me`                                           | 基于登录 Cookie 识别身份与会话刷新                                                                                                    |
+| 接口                                                                                            | 输入、返回与副作用                                                                                                                                            |
+| ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 新增 `POST /canvas-projects`、`GET /canvas-projects`                                            | 传 `requestId` 与名称，单事务建立画布项目与首张画布（`画布1`），返回 `projectId, firstCanvasId`；列表按本人、搜索词与游标分页                                 |
+| 新增 `GET /canvas-projects/{id}`、`PATCH /canvas-projects/{id}`、`DELETE /canvas-projects/{id}` | 查询元信息与默认入口画布；改名或整体封存归档（归档后已受理执行仍可按原身份查询）                                                                              |
+| 新增 `POST /canvases`、`GET /canvases?projectId=…`                                              | 在本人画布项目下新建画布或按顺序/分页列出画布摘要                                                                                                             |
+| 新增 `GET /canvases/{id}`、`PATCH /canvases/{id}`、`DELETE /canvases/{id}`                      | 详情返回 `id, projectId, title, revision, document, nodeStates`；`PATCH` 带 `requestId, baseRevision`；活动项目需保留一张活动画布                             |
+| 新增 `POST /canvas-projects/{id}/purge`、`POST /canvases/{id}/purge`                            | 本人独立确认后永久删除，含已归档目标。项目覆盖全部画布。已有分享失效，接收方独立授权及历史快照保留。两种列表按 `status=active` 或 `archived` 分页，默认活动。 |
+| 复用 Mio 登录、`GET /api/auth/get-session`、`GET /me`                                           | 基于登录 Cookie 识别身份与会话刷新                                                                                                                            |
 
 **C1 与前端**　对接 `CanvasProjects.js`、`api/canvas.js` 与 `CanvasSaveSession.js` 保存队列（将 `client_save_id / base_revision` 收敛为 `requestId / baseRevision`）。服务端在入口单次校验节点 ID 唯一、父分组存在且无环、连线端点属于本画布且与节点槽位一致、全树无非法 URL 字段。
 

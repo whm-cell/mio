@@ -1,5 +1,8 @@
 import { expect, it, vi } from 'vitest';
-import { fetchModelSpecs } from '../../src/integrations/onelink/model-specs.ts';
+import {
+  fetchModelSpecs,
+  fetchOneLinkAutofillSpecs,
+} from '../../src/integrations/onelink/model-specs.ts';
 import { ONELINK_ORIGIN } from '../../src/integrations/onelink/models.ts';
 import type { ModelTransport } from '../../src/integrations/onelink/models.ts';
 
@@ -18,6 +21,71 @@ function paddedResponse(value: unknown, size: number, cancel?: () => void): Resp
     }),
   );
 }
+
+it('ignores malformed pricing without changing valid specs or extending the batch response', async () => {
+  const broken = [
+    { status: 1 },
+    { status: 1, priceSetting: null },
+    { status: 1, priceSetting: { rules: 'invalid' } },
+    {
+      status: 1,
+      priceSetting: {
+        rules: [
+          null,
+          { conditions: {} },
+          {
+            conditions: [
+              null,
+              { key: 'resolution', values: '720p' },
+              { key: 'size', values: ['4k'] },
+              {
+                key: 'quality',
+                values: [null, 720, ['720p'], 'HD', '72p', '10800p', '2.5k', ' 4k'],
+              },
+            ],
+          },
+        ],
+      },
+    },
+  ];
+  const transport = vi.fn<ModelTransport>(async (url) => {
+    const modelId = url.endsWith('/mixed') ? 'mixed' : 'missing';
+    const valid = {
+      status: 1,
+      priceSetting: { rules: [{ conditions: [{ key: 'quality', values: ['1080P'] }] }] },
+    };
+    return Response.json({
+      code: 0,
+      data: {
+        modelId,
+        contextWindow: 128,
+        contextWindowUnit: 'k',
+        resources: modelId === 'mixed' ? [...broken, valid] : broken,
+      },
+    });
+  });
+  const ids = ['mixed', 'missing'];
+  const signal = new AbortController().signal;
+  const batch = await fetchModelSpecs(ids, signal, transport);
+  expect(batch).toEqual(
+    ids.map((rawModelId) => ({
+      rawModelId,
+      status: 'ok',
+      contextWindow: 128_000,
+      maxOutputTokens: null,
+      supportsVision: null,
+      contextRange: null,
+      maxOutputRange: null,
+      activeChannelCount: rawModelId === 'mixed' ? 5 : 4,
+      warnings: ['MAX_OUTPUT_MISSING'],
+    })),
+  );
+  expect(await fetchOneLinkAutofillSpecs(ids, new Set(), signal, transport)).toEqual([
+    { ...batch[0], resolutions: ['1080p'] },
+    batch[1],
+  ]);
+  expect(transport).toHaveBeenCalledTimes(4);
+});
 
 it('counts streamed UTF-8 bytes, accepts the exact detail ceiling and cancels an overflow', async () => {
   const limit = 512 * 1024;

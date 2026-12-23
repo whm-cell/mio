@@ -8,6 +8,17 @@ export function releaseDeletedAccountHolds(store: AccountDomainStore, owner: str
     const canvasRows = await releaseCanvasAccountRows(client, owner);
     // Children first; deleting a batch must not cascade beyond the per-table batch bound.
     await client.query(
+      `DELETE FROM mio_creation_turns WHERE id IN
+        (SELECT id FROM mio_creation_turns WHERE owner_id=$1 LIMIT 100)`,
+      [owner],
+    );
+    await client.query(
+      `DELETE FROM mio_creation_sessions WHERE id IN
+        (SELECT s.id FROM mio_creation_sessions s WHERE s.owner_id=$1
+          AND NOT EXISTS(SELECT 1 FROM mio_creation_turns t WHERE t.session_id=s.id) LIMIT 100)`,
+      [owner],
+    );
+    await client.query(
       `DELETE FROM mio_personal_uploads WHERE ctid IN
         (SELECT ctid FROM mio_personal_uploads WHERE owner_id=$1 LIMIT 100)`,
       [owner],
@@ -75,6 +86,8 @@ export function releaseDeletedAccountHolds(store: AccountDomainStore, owner: str
         (
           await client.query<{ count: string }>(
             `SELECT (SELECT count(*) FROM mio_asset_holders WHERE owner_id=$1)
+            +(SELECT count(*) FROM mio_creation_turns WHERE owner_id=$1)
+            +(SELECT count(*) FROM mio_creation_sessions WHERE owner_id=$1)
             +(SELECT count(*) FROM mio_asset_history WHERE owner_id=$1)
             +(SELECT count(*) FROM mio_personal_uploads WHERE owner_id=$1)
             +(SELECT count(*) FROM mio_personal_items WHERE owner_id=$1)
@@ -136,6 +149,10 @@ export async function collectDeletedAccountAssets(
     `(SELECT raw_key AS key FROM mio_assets a WHERE owner_id=$1 AND raw_key IS NOT NULL
         AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_requests r WHERE r.owner_id=$1 AND r.object_key=a.raw_key) LIMIT 100)
      UNION ALL
+     (SELECT t.thumbnail_key FROM mio_asset_thumbnails t WHERE t.owner_id=$1
+        AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_requests r WHERE r.owner_id=$1 AND r.object_key=t.thumbnail_key)
+        LIMIT 100)
+     UNION ALL
      (SELECT object_key FROM mio_asset_gc_objects WHERE owner_id=$1 AND state='held' LIMIT 100)`,
     [owner],
   );
@@ -161,6 +178,8 @@ export async function collectDeletedAccountAssets(
     `SELECT
       (SELECT count(*) FROM mio_assets a WHERE owner_id=$1 AND raw_key IS NOT NULL
         AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_requests r WHERE r.owner_id=$1 AND r.object_key=a.raw_key))
+      + (SELECT count(*) FROM mio_asset_thumbnails t WHERE t.owner_id=$1
+        AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_requests r WHERE r.owner_id=$1 AND r.object_key=t.thumbnail_key))
       + (SELECT count(*) FROM mio_asset_gc_objects g WHERE owner_id=$1
         AND (state='held' OR (state IN ('pending','deleting')
           AND NOT EXISTS(SELECT 1 FROM mio_assets a WHERE a.raw_key=g.object_key)
@@ -181,7 +200,8 @@ export const remainingAccountAssets = `SELECT (
     AND NOT (a.staging_key IS NOT DISTINCT FROM a.raw_key AND a.filename='media' AND a.source_etag IS NULL
       AND a.lease_id IS NULL AND a.lease_until IS NULL AND a.staging_deleted_at IS NOT NULL
       AND ${retainedCanvasSource})
-  ) + (SELECT count(*) FROM mio_asset_derivative_intents WHERE owner_id=$1) AS count`;
+  ) + (SELECT count(*) FROM mio_asset_derivative_intents WHERE owner_id=$1)
+    + (SELECT count(*) FROM mio_asset_thumbnails WHERE owner_id=$1) AS count`;
 
 export function deleteAssetAccountRows(store: AccountDomainStore, owner: string) {
   return store.batch(owner, 'assets', async (client) => {
@@ -194,9 +214,17 @@ export function deleteAssetAccountRows(store: AccountDomainStore, owner: string)
       [owner],
     );
     await client.query(
+      `DELETE FROM mio_asset_thumbnails WHERE asset_id IN
+        (SELECT t.asset_id FROM mio_asset_thumbnails t JOIN mio_asset_gc_objects g
+          ON g.object_key=t.thumbnail_key AND g.state='deleted'
+        WHERE t.owner_id=$1 ORDER BY t.asset_id LIMIT 100)`,
+      [owner],
+    );
+    await client.query(
       `DELETE FROM mio_assets WHERE id IN (SELECT a.id FROM mio_assets a WHERE a.owner_id=$1
       AND NOT EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.asset_id=a.id)
       AND NOT EXISTS(SELECT 1 FROM mio_asset_derivative_intents i WHERE i.asset_id=a.id)
+      AND NOT EXISTS(SELECT 1 FROM mio_asset_thumbnails t WHERE t.asset_id=a.id)
       AND (a.staging_key IS NULL OR a.staging_key=a.raw_key OR a.staging_deleted_at IS NOT NULL)
       AND (a.raw_key IS NULL OR EXISTS(SELECT 1 FROM mio_asset_gc_objects g WHERE g.object_key=a.raw_key AND g.state='deleted'))
       ORDER BY a.id LIMIT 100)`,

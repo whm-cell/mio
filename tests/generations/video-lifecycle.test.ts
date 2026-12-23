@@ -12,6 +12,7 @@ import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
+import { createGenerationStore } from '../../src/generations/image/store.ts';
 import { createVideoExecutor } from '../../src/generations/video/executor.ts';
 import { createVideoInputResolver } from '../../src/generations/video/inputs.ts';
 import { VideoSubmissionReceipts } from '../../src/generations/video/submission-receipts.ts';
@@ -29,6 +30,7 @@ import type {
 } from '../../src/generations/video/execution.ts';
 import {
   VIDEO_EXECUTOR_QUERY_INTERVAL_MS,
+  VideoInputRejected,
   VideoResultUrlExpired,
 } from '../../src/generations/video/execution.ts';
 import type { VideoCreateRequest } from '../../src/generations/video/contracts.ts';
@@ -217,7 +219,7 @@ async function fixture(reference?: 'frozen' | 'legacy', family: keyof typeof que
   const durableState = async () =>
     (
       await pool.query(
-        `SELECT j.state,j.error_code,j.completed_at,e.phase,e.claim_id,e.upstream_task_id,
+        `SELECT j.state,j.error_code,j.error_message,j.completed_at,e.phase,e.claim_id,e.upstream_task_id,
        e.async_deadline,e.async_max_queries,e.query_attempt,e.next_query_at,e.checkpoint
        FROM mio_video_jobs j JOIN mio_video_executions e ON e.job_id=j.id WHERE j.id=$1`,
         [job.jobId],
@@ -418,6 +420,9 @@ describe('durable video execution', () => {
     );
     await f.run(await f.next());
     expect((await f.store.get(f.actor.userId, f.job.jobId)).state).toBe('materialization_failed');
+    await f.pool.query(`UPDATE mio_video_jobs SET error_message='stale' WHERE id=$1`, [
+      f.job.jobId,
+    ]);
     await f.pool.query(
       `UPDATE mio_video_executions SET checkpoint=checkpoint-'refreshAt',
       updated_at=clock_timestamp()-interval '1 minute' WHERE job_id=$1`,
@@ -430,6 +435,11 @@ describe('durable video execution', () => {
       f.store.recover(f.actor.userId, f.job.jobId),
       f.store.recover(f.actor.userId, f.job.jobId),
     ]);
+    expect(await f.durableState()).toMatchObject({
+      state: 'materializing',
+      error_code: null,
+      error_message: null,
+    });
     await f.run(await f.next());
     expect((await f.store.get(f.actor.userId, f.job.jobId)).state).toBe('completed');
     expect(f.protocol.submit).toHaveBeenCalledTimes(1);
@@ -448,6 +458,7 @@ describe('durable video execution', () => {
         await f.next(),
         'materialization_failed',
         'VIDEO_MATERIALIZATION_FAILED',
+        null,
       );
       const before = await f.durableState();
       const legacy = { videos: before.checkpoint.videos, materializationAttempts: 3 };
@@ -519,10 +530,61 @@ describe('durable video execution', () => {
       content_type: 'video/mp4',
       asset_kind: 'derived',
     });
+    expect((await f.pool.query('SELECT 1 FROM mio_asset_derivative_intents')).rowCount).toBe(0);
     await expect(f.store.get(randomUUID(), f.job.jobId)).rejects.toMatchObject({
       code: 'JOB_NOT_FOUND',
     });
     expect(await f.execution.claim()).toBeUndefined();
+  });
+
+  it('wakes poster and ordinary derivatives only after the first committed video registration', async () => {
+    const f = await fixture();
+    await f.run(await f.next());
+    const claim = await f.next();
+    expect(await f.execution.returned(claim, [{ url: 'https://media.fixture/video.mp4' }])).toBe(
+      true,
+    );
+    await f.execution.close();
+
+    const onVideoReady = vi.fn();
+    const generations = await createGenerationStore(
+      f.databaseURL,
+      undefined,
+      undefined,
+      true,
+      onVideoReady,
+    );
+    cleanups.push(() => generations.close());
+    const execution = generations.videoStore().executorStore();
+    cleanups.push(() => execution.close());
+    await execution.startExecutor(() => {});
+    const row = await f.next(execution);
+    const signal = new AbortController().signal;
+    await f.pool.query(`
+      CREATE FUNCTION reject_intent() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'reject intent at commit'; END $$;
+      CREATE CONSTRAINT TRIGGER reject_intent AFTER INSERT ON mio_asset_derivative_intents
+      DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_intent()`);
+    await expect(execution.writeOutput(row, 0, f.output, signal)).rejects.toThrow(
+      'reject intent at commit',
+    );
+    expect(onVideoReady).not.toHaveBeenCalled();
+    expect(
+      (await f.pool.query('SELECT 1 FROM mio_assets WHERE id=$1', [f.output.assetId])).rowCount,
+    ).toBe(0);
+    await f.pool.query('DROP TRIGGER reject_intent ON mio_asset_derivative_intents');
+
+    expect(await execution.writeOutput(row, 0, f.output, signal)).toBe('registered');
+    expect(onVideoReady).toHaveBeenCalledOnce();
+    expect(await execution.writeOutput(row, 0, f.output, signal)).toBe('registered');
+    expect(onVideoReady).toHaveBeenCalledOnce();
+    const intents = await f.pool.query(
+      'SELECT asset_id,owner_id,profile FROM mio_asset_derivative_intents ORDER BY profile',
+    );
+    expect(intents.rows).toEqual([
+      { asset_id: f.output.assetId, owner_id: f.actor.userId, profile: 'ordinary' },
+      { asset_id: f.output.assetId, owner_id: f.actor.userId, profile: 'poster' },
+    ]);
   });
 
   it('preserves the original slots and later outputs when one asset transaction rolls back', async () => {
@@ -1210,16 +1272,66 @@ it.each(['rotated', 'disabled', 'asset-changed', 'unchanged', 'legacy', 'legacy-
         async_max_queries: null,
         upstream_task_id: null,
       });
+      if (scenario === 'asset-changed')
+        expect(await f.durableState()).toMatchObject({
+          error_message: '参考素材不可用，请重新选择或上传素材后重试',
+        });
+      if (scenario === 'rotated' || scenario === 'disabled')
+        expect(await f.durableState()).toMatchObject({ error_message: null });
       if (scenario === 'legacy-invalid') {
         expect(row.command.inputObjects).toBeUndefined();
         expect(await f.store.get(f.actor.userId, f.job.jobId)).toMatchObject({
           state: 'rejected',
-          error: { code: 'VIDEO_INPUT_OR_CREDENTIAL_UNAVAILABLE' },
+          error: {
+            code: 'VIDEO_INPUT_OR_CREDENTIAL_UNAVAILABLE',
+            message: expect.stringContaining('文件内容与格式不匹配'),
+          },
         });
       }
     }
   },
 );
+
+it('exposes only an explicit media rejection before opening credentials or submitting', async () => {
+  const f = await fixture('frozen');
+  const message = '万相参考视频和生成视频的总时长不能超过 30 秒';
+  const run = f.runner({
+    references: async () => {
+      throw new VideoInputRejected(message);
+    },
+  });
+  await run(await f.next());
+  expect(await f.store.get(f.actor.userId, f.job.jobId)).toMatchObject({
+    state: 'rejected',
+    error: { code: 'VIDEO_INPUT_INVALID', message },
+  });
+  expect(f.provider.snapshotVideo).not.toHaveBeenCalled();
+  expect(f.provider.openImageSnapshot).not.toHaveBeenCalled();
+  expect(f.protocol.submit).not.toHaveBeenCalled();
+});
+
+it('preserves a frozen command validation reason on the rejected job without posting', async () => {
+  const f = await fixture();
+  const transport = vi.fn<typeof fetch>();
+  const run = f.runner({ protocol: createVideoProtocol, transport });
+  // Simulate a previously admitted command incompatible with its frozen four-second route.
+  await f.pool.query(
+    "UPDATE mio_video_jobs SET command=jsonb_set(command,'{request,parameters,durationSeconds}','8') WHERE id=$1",
+    [f.job.jobId],
+  );
+  await run(await f.next());
+  const message = '当前模型不支持 8 秒时长（可选：4 秒）';
+  expect(await f.durableState()).toMatchObject({
+    state: 'rejected',
+    error_code: 'VIDEO_INPUT_INVALID',
+    error_message: message,
+  });
+  expect(await f.store.get(f.actor.userId, f.job.jobId)).toMatchObject({
+    state: 'rejected',
+    error: { code: 'VIDEO_INPUT_INVALID', message },
+  });
+  expect(transport).not.toHaveBeenCalled();
+});
 
 it('rejects before submission when its receipt directory is already unusable', async () => {
   const f = await fixture();
@@ -1237,12 +1349,14 @@ it('rejects before submission when its receipt directory is already unusable', a
 
 async function reopen(f: Awaited<ReturnType<typeof fixture>>) {
   await f.execution.close();
-  const execution = new VideoGenerationStore(f.pool).executorStore();
+  const store = new VideoGenerationStore(f.pool);
+  const execution = store.executorStore();
   await execution.startExecutor(() => {});
   cleanups.push(() => execution.close());
   const receipts = new VideoSubmissionReceipts(f.directory);
   cleanups.push(() => receipts.close());
   return {
+    store,
     execution,
     receipts,
     replay: () => receipts.replay(execution.receive.bind(execution), new AbortController().signal),
@@ -1501,7 +1615,7 @@ describe('paid video submission receipt', () => {
         });
       } else {
         const occupying = (await restarted.execution.claim())!;
-        await restarted.execution.terminal(occupying, 'failed', 'FIXTURE_SLOT_RELEASED');
+        await restarted.execution.terminal(occupying, 'failed', 'FIXTURE_SLOT_RELEASED', null);
         await restarted.replay();
         if (scenario === 'lost-volume') expect(await f.durableState()).toEqual(unknown);
         else {
@@ -1574,6 +1688,44 @@ function arkQueryTransport() {
 }
 
 describe('durable video query outcomes', () => {
+  it.each([
+    ['rejected', 'VIDEO_REJECTED', '版权限制', '版权限制'],
+    ['rejected', 'VIDEO_REJECTED', '拒绝 frozen-test-key', null],
+    ['failed', 'VIDEO_UPSTREAM_FAILED', '版权限制', '版权限制'],
+    ['failed', 'VIDEO_UPSTREAM_FAILED', '失败 current-test-key', null],
+  ] as const)(
+    'keeps only safe details for %s %s after executor restart (%s)',
+    async (state, code, message, expected) => {
+      const f = await fixture();
+      const transport =
+        state === 'rejected'
+          ? vi
+              .fn<typeof fetch>()
+              .mockResolvedValueOnce(Response.json({ error: { message } }, { status: 422 }))
+          : arkQueryTransport().mockResolvedValueOnce(
+              Response.json({ id: 'safe-task', status: 'failed', error: { message } }),
+            );
+      const run = f.runner({ protocol: createVideoProtocol, transport });
+      await run(await f.next());
+      if (state === 'failed') await run(await f.next());
+      expect(await f.durableState()).toMatchObject({
+        state,
+        error_code: code,
+        error_message: expected,
+        phase: 'done',
+      });
+      const restarted = await reopen(f);
+      expect(await restarted.store.get(f.actor.userId, f.job.jobId)).toMatchObject({
+        state,
+        error: { code, message: expected },
+      });
+      expect(await restarted.execution.claim()).toBeUndefined();
+      expect(transport.mock.calls.map(([, options]) => options?.method)).toEqual(
+        state === 'failed' ? ['POST', 'GET'] : ['POST'],
+      );
+    },
+  );
+
   it('queries an old Kling token using its original endpoint and the frozen Turbo declaration', async () => {
     const f = await fixture('legacy', 'kling');
     const modelId = 'kling-v2-5-turbo';
@@ -1730,7 +1882,7 @@ describe('durable video query outcomes', () => {
     async (status) => {
       const f = await fixture();
       const transport = arkQueryTransport()
-        .mockResolvedValueOnce(new Response('private supplier detail', { status }))
+        .mockResolvedValueOnce(Response.json({ message: 'private supplier detail' }, { status }))
         .mockResolvedValueOnce(Response.json({ id: 'safe-task', status: 'running' }))
         .mockResolvedValueOnce(
           Response.json({
@@ -1752,6 +1904,7 @@ describe('durable video query outcomes', () => {
       expect(blocked).toMatchObject({
         state: 'submitted',
         error_code: 'VIDEO_QUERY_AUTH',
+        error_message: null,
         phase: 'waiting',
         upstream_task_id: 'safe-task',
         query_attempt: 1,
@@ -1764,7 +1917,7 @@ describe('durable video query outcomes', () => {
       );
       expect(await f.store.get(f.actor.userId, f.job.jobId)).toMatchObject({
         state: 'submitted',
-        error: { code: 'VIDEO_QUERY_AUTH' },
+        error: { code: 'VIDEO_QUERY_AUTH', message: null },
         outputs: [],
       });
       expect(await f.execution.claim()).toBeUndefined();
@@ -1772,16 +1925,21 @@ describe('durable video query outcomes', () => {
         f.create({ request: { ...f.request, requestId: randomUUID() }, inputSnapshot: [] });
       for (let slot = 1; slot < VIDEO_USER_QUOTA; slot++) await another();
       await expect(another()).rejects.toMatchObject({ code: 'VIDEO_QUOTA_EXCEEDED' });
+      await f.pool.query(`UPDATE mio_video_jobs SET error_message='stale' WHERE id=$1`, [
+        f.job.jobId,
+      ]);
       await run(await f.next());
       expect(await f.durableState()).toMatchObject({
         state: 'processing',
         error_code: null,
+        error_message: null,
         query_attempt: 2,
       });
       await run(await f.next());
       expect(await f.durableState()).toMatchObject({
         state: 'completed',
         error_code: null,
+        error_message: null,
         query_attempt: 3,
         upstream_task_id: 'safe-task',
       });
@@ -2843,7 +3001,7 @@ describe('video executor ownership and capacity', () => {
     const f = await fixture();
     const original = await f.next();
     expect(await f.execution.submitting(original)).toBe(true);
-    await f.execution.terminal(original, 'unknown', 'VIDEO_SUBMISSION_UNKNOWN');
+    await f.execution.terminal(original, 'unknown', 'VIDEO_SUBMISSION_UNKNOWN', null);
     await f.pool.query(
       "UPDATE mio_video_executions SET async_deadline=now()-interval '1 second' WHERE job_id=$1",
       [original.id],

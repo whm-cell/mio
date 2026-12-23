@@ -1,8 +1,11 @@
 import type { PoolClient } from 'pg';
 import { registerAssetHistory } from '../asset-library/history.ts';
+import { replaceAssetHolders } from '../asset-library/references.ts';
+import { videoRecoverableSQL } from '../generations/video/recovery.ts';
 import type { VideoJobView } from '../generations/video/contracts.ts';
 import type { DramaVideos, ShotVideoResult, ShotVideoTaskRow } from './shot-video-contracts.ts';
-import { releaseShotVideoInputs, videoOutcome } from './shot-videos.ts';
+import { aggregateMedia } from './media-dispatch.ts';
+import { releaseShotVideoInputs } from './shot-videos.ts';
 import { currentMediaShot } from './storyboard-references.ts';
 import type { StoryboardStore } from './storyboard-store.ts';
 
@@ -10,13 +13,13 @@ import type { StoryboardStore } from './storyboard-store.ts';
 export type ShotVideoTaskProgress = ShotVideoTaskRow & { readonly output: ShotVideoResult[] };
 
 function currentShot(client: PoolClient, task: ShotVideoTaskRow, index: number) {
-  const { shotId, revision } = task.input.targets[index]!;
+  const { shotId } = task.input.targets[index]!;
   return currentMediaShot(client, {
     ownerId: task.ownerId,
     projectId: task.projectId,
     setId: task.input.setId,
     shotId,
-    revision: task.output[index]!.recovery?.shotRevision ?? revision,
+    expectedRevision: 'any',
   });
 }
 
@@ -41,8 +44,8 @@ export class ShotVideoResults {
         task,
         index,
         shot === null
-          ? { ...current, status: 'conflicted', errorCode: 'REVISION_CONFLICT' }
-          : { ...current, status: 'processing' },
+          ? { ...current, status: 'conflicted', errorCode: 'REVISION_CONFLICT', errorMessage: null }
+          : { ...current, status: 'processing', errorMessage: null },
         videos,
       );
     });
@@ -79,6 +82,7 @@ export class ShotVideoResults {
       const outputs = job.outputs.flatMap(({ assetId, status, index: outputIndex }) =>
         assetId !== null && status === 'registered' ? [{ assetId, outputIndex }] : [],
       );
+      const { request, generation } = task.input.targets[index]!;
       const { recovery: previous, ...publicResult } = result;
       const observed = new Set(previous?.observedIndexes);
       const fresh = outputs.filter(({ outputIndex }) => !observed.has(outputIndex));
@@ -93,16 +97,13 @@ export class ShotVideoResults {
                 ...output,
                 mediaType: 'video',
                 source: task.input.edit === undefined ? 'generated' : 'edited',
-                displayPrompt:
-                  task.input.edit === undefined
-                    ? task.input.targets[index]!.request!.parameters.prompt
-                    : null,
+                displayPrompt: task.input.edit === undefined ? request!.parameters.prompt : null,
+                generation: generation ? { ...generation, completedAt: job.completedAt } : null,
                 taskId: task.id,
               })),
             );
       if (publishHistory && candidates.length > 0) {
-        const { context, sourceLabel, sourceSnapshot } =
-          task.input.targets[index]!.request!.history;
+        const { context, sourceLabel, sourceSnapshot } = request!.history;
         const { durationSeconds, width, height } = job.outputs[0]!;
         await registerAssetHistory(
           client,
@@ -127,10 +128,7 @@ export class ShotVideoResults {
           { ownerLocked: true },
         );
       }
-      const currentRevision =
-        shot !== null && candidates.length > 0
-          ? await this.storyboard.touchShot(client, shot)
-          : (previous?.shotRevision ?? task.input.targets[index]!.revision);
+      if (shot !== null && candidates.length > 0) await this.storyboard.touchShot(client, shot);
       const attached = [
         ...(previous?.candidates ?? []),
         ...candidates.map(({ id }, position) => ({
@@ -145,12 +143,13 @@ export class ShotVideoResults {
         index,
         {
           ...publicResult,
-          ...(conflict ? { status: 'conflicted', errorCode: 'REVISION_CONFLICT' } : {}),
+          ...(conflict
+            ? { status: 'conflicted', errorCode: 'REVISION_CONFLICT', errorMessage: null }
+            : {}),
           candidateIds: attached.map(({ id }) => id),
           ...(job.state === 'partial' && job.recovery.available
             ? {
                 recovery: {
-                  shotRevision: currentRevision,
                   nativeState: job.state,
                   observedIndexes: outputs.map(({ outputIndex }) => outputIndex),
                   candidates: attached,
@@ -178,6 +177,22 @@ export class ShotVideoResults {
       (result.status !== 'unknown' || (result.jobId !== null && task.input.edit === undefined))
     ) {
       await releaseShotVideoInputs(client, task, target);
+      if (target.request?.history.publish === false && result.jobId && !result.recovery) {
+        // A failed edit can still have a recoverable partial native result.
+        const terminal = await client.query(
+          `SELECT 1 FROM mio_video_jobs j JOIN mio_video_executions e ON e.job_id=j.id
+           WHERE j.owner_id=$1 AND j.id=$2 AND e.phase='done' AND NOT (${videoRecoverableSQL})`,
+          [task.ownerId, result.jobId],
+        );
+        if (terminal.rowCount)
+          await replaceAssetHolders(
+            client,
+            task.ownerId,
+            [{ type: 'video_output', id: result.jobId, assetIds: [] }],
+            undefined,
+            { ownerLocked: true },
+          );
+      }
       if (target.request !== null && result.jobId === null)
         await videos.releaseForBusiness(client, { userId: task.ownerId }, [
           target.request.requestId,
@@ -185,16 +200,14 @@ export class ShotVideoResults {
     }
     const next = Array.from(task.output);
     next[index] = result;
-    const outcome = videoOutcome(next);
+    const outcome = aggregateMedia(next);
     const state =
       outcome.status === 'pending' || outcome.status === 'processing' ? 'running' : outcome.status;
     const errorCode = state === 'running' ? null : outcome.errorCode;
-    await client.query('UPDATE mio_drama_tasks SET state=$2,output=$3,error_code=$4 WHERE id=$1', [
-      task.id,
-      state,
-      JSON.stringify(next),
-      errorCode,
-    ]);
+    await client.query(
+      'UPDATE mio_drama_tasks SET state=$2,output=$3,error_code=$4,error_message=$5 WHERE id=$1',
+      [task.id, state, JSON.stringify(next), errorCode, outcome.errorMessage],
+    );
     return result;
   }
 }

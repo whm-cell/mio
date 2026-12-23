@@ -16,7 +16,11 @@ import { GenerationError } from '../errors.ts';
 import { AssetLibraryError } from '../../asset-library/contracts.ts';
 import { MaterialError } from '../../materials/contracts.ts';
 import type { CertifiedVideoSlot } from './contracts.ts';
-import { decodeVideoCreateRequest, VIDEO_MAX_HTTP_BODY_BYTES } from './contracts.ts';
+import {
+  decodeVideoCreateRequest,
+  decodeVideoUpscaleRequest,
+  VIDEO_MAX_HTTP_BODY_BYTES,
+} from './contracts.ts';
 import type { createVideoGenerationService } from './service.ts';
 
 type Identity = (headers: Headers) => Promise<AssetPrincipal | null>;
@@ -35,8 +39,8 @@ export function createVideoGenerationHandler(
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const requestId = startHttpResponse(response);
     response.setHeader('cache-control', 'no-store');
-    const fail = (status: number, code: string) =>
-      writeApiError(response, status, { code, message: code, requestId }, 'application/json');
+    const fail = (status: number, code: string, message = code) =>
+      writeApiError(response, status, { code, message, requestId }, 'application/json');
     try {
       if (!applyAllowedOrigin(request, response, allowed, fail)) return;
       const url = new URL(request.url ?? '', 'http://mio.invalid');
@@ -99,7 +103,10 @@ export function createVideoGenerationHandler(
           return;
         }
         const certifiedSlots: CertifiedVideoSlot[] = [];
-        const input = decodeVideoCreateRequest(body, certifiedSlots);
+        const input =
+          'sceneKey' in body
+            ? decodeVideoUpscaleRequest(body)
+            : decodeVideoCreateRequest(body, certifiedSlots);
         const result = await service.create(actor, input, undefined, {
           source: 'workbench',
           certifiedSlots,
@@ -135,8 +142,10 @@ export function createVideoGenerationHandler(
         error instanceof MaterialError ||
         error instanceof ProviderError ||
         error instanceof RequestBodyError
-      )
-        return fail(error.status, error.code);
+      ) {
+        const { code, message } = error.toPublicError();
+        return fail(error.status, code, message);
+      }
       return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VIDEO_UNAVAILABLE');
     }
   };

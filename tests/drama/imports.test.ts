@@ -70,11 +70,19 @@ type Source = {
 type Workspace = WorkspaceRow & { sources: Source[] };
 type UploadedScript = WorkspaceRow & { source: Source };
 
-it('imports an ordinary direct upload through HTTP exactly once and scopes source download to its project', async () => {
+it.each([false, true])('claims a project source once (leased %s)', async (leased) => {
   const p = await project();
   const sibling = await project('另一项目');
+  f.objects.readMedia.mockClear();
   const route = p.path + '/script/sources';
-  const assetId = await f.uploadOriginal('序章.txt', 'text/plain', Buffer.from('第一场：雨夜'));
+  const assetId = await f.uploadOriginal(
+    '序章.txt',
+    'text/plain',
+    Buffer.from('第一场：雨夜'),
+    f.owner,
+    true,
+    leased,
+  );
   const input = { requestId: randomUUID(), baseRevision: 1, assetId };
   const resolve = (context: Record<string, string> = {}, cookie = f.owner.cookie) =>
     f.api('/api/v1/assets/resolve', { assetIds: [assetId], ...context }, cookie);
@@ -97,6 +105,14 @@ it('imports an ordinary direct upload through HTTP exactly once and scopes sourc
   });
   expect(f.objects.readMedia).not.toHaveBeenCalled();
   const saved = await json<UploadedScript>(await call(route, input), 201);
+  expect(
+    (
+      await f.pool.query(
+        "SELECT 1 FROM mio_asset_holders WHERE asset_id=$1 AND holder_type='upload_lease'",
+        [assetId],
+      )
+    ).rowCount,
+  ).toBe(0);
   expect(saved).toMatchObject({
     stage: 'draft',
     revision: 2,
@@ -251,7 +267,7 @@ it('writes published structure, matched episodes and ordered versioned shots ato
     ],
     'shared',
   );
-  const assetId = await f.uploadOriginal('分镜.xlsx', xlsx, workbook);
+  const assetId = await f.uploadOriginal('分镜.xlsx', xlsx, workbook, f.owner, true, true);
   const input = { requestId: randomUUID(), baseRevision: 1, assetId };
   const malformedAsset = await f.uploadOriginal(
     '不合格分镜.xlsx',
@@ -589,14 +605,14 @@ it('does not read pending, mislabeled or oversized originals', async () => {
   const checks = [
     [pending, 404, 'ASSET_NOT_FOUND'],
     [wrong, 400, 'IMPORT_INVALID'],
-    [large, 413, 'IMPORT_TOO_LARGE'],
+    [large, 413, 'IMPORT_TOO_LARGE', '导入文件超过 16 MiB'],
   ] as const;
   const heads = f.objects.head.mock.calls.length;
   const reads = f.objects.readMedia.mock.calls.length;
-  for (const [assetId, status, code] of checks)
+  for (const [assetId, status, code, message = code] of checks)
     expect(
       await json(await call(route, { requestId: randomUUID(), baseRevision: 1, assetId }), status),
-    ).toMatchObject({ error: { code, message: code } });
+    ).toMatchObject({ error: { code, message } });
   expect(f.objects.head).toHaveBeenCalledTimes(heads);
   expect(f.objects.readMedia).toHaveBeenCalledTimes(reads);
   expect(await json(await call(p.path + '/script'))).toMatchObject({

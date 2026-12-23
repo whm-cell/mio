@@ -1,5 +1,8 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { markHistorySourcesDeleted } from '../asset-library/history.ts';
+import { ownedCanvas } from './store.ts';
+import { advanceCanvasOrder, ownedProject } from './project-store.ts';
 import { handoffAssetBootstrap } from '../asset-library/references.ts';
 import type { InputPosition, NodeKind, ParsedDocument } from './contracts.ts';
 import { CanvasError } from './contracts.ts';
@@ -129,7 +132,8 @@ export async function saveCanvasPositions(
   const bootstraps = media.flatMap((row) =>
     row.bootstrapAssetId === null ? [] : [row.bootstrapAssetId],
   );
-  if (bootstraps.length > 0) await handoffAssetBootstrap(client, owner, bootstraps);
+  if (bootstraps.length > 0)
+    await handoffAssetBootstrap(client, owner, bootstraps, { ownerLocked: true });
   await enqueueCanvasDerivatives(
     client,
     owner,
@@ -183,4 +187,94 @@ export async function saveCanvasPositions(
     return stopped.map((row) => row.id);
   }
   return [];
+}
+
+export async function purgeCanvasScope(
+  client: PoolClient,
+  owner: string,
+  id: string,
+  wholeProject: boolean,
+) {
+  const projectId = wholeProject ? id : (await ownedCanvas(client, owner, id)).project_id;
+  const project = await ownedProject(client, owner, projectId);
+  const { rows } = await client.query<{ id: string; archived_at: Date | null }>(
+    'SELECT id,archived_at FROM mio_canvases WHERE owner_id=$1 AND project_id=$2 ORDER BY id FOR UPDATE',
+    [owner, projectId],
+  );
+  if (
+    !wholeProject &&
+    !project.archived_at &&
+    !rows.some((row) => row.id !== id && !row.archived_at)
+  )
+    throw new CanvasError(HTTP_STATUS.CONFLICT, 'LAST_ACTIVE_CANVAS');
+  const ids = wholeProject ? rows.map((row) => row.id) : [id];
+  const busy = await client.query(
+    `SELECT 1 FROM mio_canvas_executions WHERE owner_id=$1 AND canvas_id=ANY($2::uuid[])
+        AND (status IN ('queued','running') OR (can_recover AND (recovery_until IS NULL OR recovery_until>statement_timestamp())))
+       UNION ALL SELECT 1 FROM mio_canvas_operations WHERE status='queued' AND (
+         (owner_id=$1 AND ((input->>'kind'='canvasCopy' AND input->>'sourceId'=ANY($2::text[]))
+          OR (input->>'kind'='projectCopy' AND input->>'sourceId'=$3)))
+         OR (input->>'kind'='shareImport' AND input->>'sourceOwnerId'=$1 AND input->>'sourceCanvasId'=ANY($2::text[])))
+       LIMIT 1`,
+    [owner, ids, projectId],
+  );
+  if (busy.rowCount)
+    throw new CanvasError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT', undefined, {
+      publicMessage: '画布仍有未结束或可恢复的任务，请处理后再删除',
+    });
+  // Revoke unadopted ready leases before removing their scope. Pending PUTs retain
+  // their cleanup deadline, but can no longer complete.
+  await client.query(
+    `UPDATE mio_assets a SET state=CASE WHEN a.state='ready' THEN 'ready' ELSE 'expired' END,
+        expires_at=CASE WHEN a.state='ready' THEN LEAST(a.expires_at,statement_timestamp()) ELSE a.expires_at END,
+        lease_id=NULL,lease_until=NULL
+      FROM mio_asset_holders h WHERE h.owner_id=$1 AND h.holder_type='upload_lease' AND h.holder_id=ANY($2::text[])
+        AND a.owner_id=h.owner_id AND a.id=h.asset_id AND a.state IN ('pending','finalizing','ready')`,
+    [owner, ids],
+  );
+  await client.query(
+    "DELETE FROM mio_asset_holders WHERE owner_id=$1 AND holder_type='upload_lease' AND holder_id=ANY($2::text[])",
+    [owner, ids],
+  );
+  await markHistorySourcesDeleted(client, owner, { projectId, contextType: 'canvas' }, ids);
+  for (const canvasId of ids) await purgeCanvasPositions(client, owner, canvasId);
+  await client.query('DELETE FROM mio_canvases WHERE owner_id=$1 AND id=ANY($2::uuid[])', [
+    owner,
+    ids,
+  ]);
+  if (wholeProject)
+    await client.query('DELETE FROM mio_canvas_projects WHERE owner_id=$1 AND id=$2', [owner, id]);
+  else await advanceCanvasOrder(client, owner, projectId);
+  return { id, purged: true };
+}
+
+async function purgeCanvasPositions(client: PoolClient, owner: string, canvasId: string) {
+  const args = [owner, canvasId];
+  const { rows } = await client.query<{ node_id: string }>(
+    'SELECT node_id FROM mio_canvas_nodes WHERE owner_id=$1 AND canvas_id=$2',
+    args,
+  );
+  const results = await removeNodeResults(
+    client,
+    owner,
+    canvasId,
+    rows.map((row) => row.node_id),
+  );
+  const inputs = await client.query<{ position_id: string }>(
+    'DELETE FROM mio_canvas_inputs WHERE owner_id=$1 AND canvas_id=$2 RETURNING position_id',
+    args,
+  );
+  const positions = [...results, ...inputs.rows.map((row) => row.position_id)];
+  if (positions.length) {
+    await replaceCanvasPositionHolders(
+      client,
+      owner,
+      canvasId,
+      positions.map((id) => ({ id, assetIds: [] })),
+    );
+  }
+  await pruneGrantedAssets(client, owner, canvasId);
+  await client.query('DELETE FROM mio_canvas_shares WHERE owner_id=$1 AND canvas_id=$2', args);
+  await client.query('DELETE FROM mio_canvas_executions WHERE owner_id=$1 AND canvas_id=$2', args);
+  await client.query('DELETE FROM mio_canvas_nodes WHERE owner_id=$1 AND canvas_id=$2', args);
 }

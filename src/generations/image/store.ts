@@ -1,10 +1,13 @@
+import { imageRecoverableSQL, queryWindow, queryDeadline } from './recovery.ts';
+import { releaseGenerationInputs } from '../../assets/storage-store.ts';
+import type { AdmissionTransaction } from '../transaction.ts';
 import { recordGenerationCreationLog } from '../creation-log.ts';
 import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
-import { epochMs, utcISOString } from '@mio/foundation/time';
+import { epochMs } from '@mio/foundation/time';
 import {
   IMAGE_GLOBAL_QUOTA,
   IMAGE_USER_QUOTA,
@@ -38,6 +41,12 @@ import {
   replaceAssetHolders,
 } from '../../asset-library/references.ts';
 import { transaction } from '../transaction.ts';
+import { registerThumbnails, uploadThumbnail } from '../../assets/media-ready.ts';
+import type { ImageThumbnail } from '../../assets/media-ready.ts';
+import type { AssetObjectStore } from '../../assets/contracts.ts';
+
+export type MaterializedImage = GeneratedObject & { assetId?: string; thumbnail?: ImageThumbnail };
+export type ImageAdmissionResult = { id: string; created: boolean };
 
 const log = createLogger('app', 'generation-store');
 const QUOTA_LOCK = 672049924;
@@ -93,9 +102,6 @@ async function capacity(client: PoolClient, owner: string): Promise<void> {
     throw new GenerationError(HTTP_STATUS.TOO_MANY_REQUESTS, 'COMPUTE_QUOTA_EXCEEDED');
 }
 
-const commandExpires = "to_timestamp((j.command->>'expiresAt')::double precision/1000)";
-const queryDeadline = `LEAST(j.async_deadline,${commandExpires})`;
-const queryWindow = `j.async_deadline>statement_timestamp() AND ${commandExpires}>statement_timestamp()`;
 const selection = `SELECT j.id,j.owner_id,j.state,j.error_code,j.command,j.admitted,j.active_recovery_seq,
   j.upstream_task_id,j.query_attempt,j.async_max_queries,j.async_deadline,
   e.phase,e.claim_id,e.snapshot,e.checkpoint
@@ -142,7 +148,7 @@ type NotifyImageSettled = (contextType: string | undefined) => void;
 type WakeCanvas = (downstreamId: string) => Promise<void>;
 
 export class GenerationStore {
-  private readonly pool: Pool;
+  readonly pool: Pool;
   private readonly videos: VideoGenerationStore;
   private readonly notifySettled: NotifyImageSettled | undefined;
   private readonly wakeCanvas: WakeCanvas | undefined;
@@ -153,11 +159,18 @@ export class GenerationStore {
     pool: Pool,
     notifySettled?: NotifyImageSettled,
     wakeCanvas?: { image: WakeCanvas; video: WakeCanvas },
+    derivativesEnabled = false,
+    onVideoReady?: () => void,
   ) {
     this.pool = pool;
     this.notifySettled = notifySettled;
     this.wakeCanvas = wakeCanvas?.image;
-    this.videos = new VideoGenerationStore(pool, wakeCanvas?.video);
+    this.videos = new VideoGenerationStore(
+      pool,
+      wakeCanvas?.video,
+      derivativesEnabled,
+      onVideoReady,
+    );
   }
 
   videoStore() {
@@ -243,10 +256,11 @@ export class GenerationStore {
       includeToolDefaults: boolean;
       matches: (previous: ImageRequestRecord) => boolean;
     },
-  ): Promise<string> {
+    persist: AdmissionTransaction<ImageAdmissionResult> = (write) => transaction(this.pool, write),
+  ): Promise<ImageAdmissionResult> {
     if (command.ownerId !== owner || command.profile !== command.route?.driver)
       throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'IMAGE_INPUT_INVALID');
-    return transaction(this.pool, async (client) => {
+    return persist(async (client) => {
       await client.query('SELECT pg_advisory_xact_lock($1)', [QUOTA_LOCK]);
       const existing = await findImageRequest(
         client,
@@ -257,7 +271,7 @@ export class GenerationStore {
       if (existing) {
         const matches = existingRequest?.matches(existing) ?? existing.input_hash === hash;
         if (!matches) throw new GenerationError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
-        return existing.id;
+        return { id: existing.id, created: false };
       }
       await capacity(client, owner);
       const async = command.input.async
@@ -288,11 +302,17 @@ export class GenerationStore {
         ...(command.input.mask ? [command.input.mask] : []),
       ].map((input) => input.assetId);
       if (inputIds.length) {
-        await replaceAssetHolders(client, owner, [
-          { type: 'image_input', id: command.jobId, assetIds: inputIds },
-        ]);
+        await replaceAssetHolders(
+          client,
+          owner,
+          [{ type: 'image_input', id: command.jobId, assetIds: inputIds }],
+          undefined,
+          command.history?.context.contextType === 'canvas'
+            ? { source: `canvas_execution:${requestId}` }
+            : undefined,
+        );
       }
-      return command.jobId;
+      return { id: command.jobId, created: true };
     });
   }
 
@@ -302,17 +322,15 @@ export class GenerationStore {
         id: string;
         state: string;
         error_code: string | null;
+        error_message: string | null;
         requested_count: number;
         recoverable: boolean;
         outputs: { index: number; assetId: string }[];
       }>(
         `SELECT j.id,j.state,CASE WHEN j.state<>'processing' THEN j.error_code END AS error_code,
+          CASE WHEN j.state<>'processing' THEN j.error_message END AS error_message,
           COALESCE((j.command#>>'{input,n}')::integer,1) AS requested_count,
-          (e.job_id IS NOT NULL AND (
-            j.state='materialization_failed' AND j.active_recovery_seq<2147483647
-            OR j.state IN ('failed','unknown') AND j.upstream_task_id IS NOT NULL
-              AND j.query_attempt<j.async_max_queries AND ${queryWindow}
-          )) IS TRUE AS recoverable,
+          ${imageRecoverableSQL} AS recoverable,
           COALESCE((
             SELECT jsonb_agg(jsonb_build_object('index',o.output_index,'assetId',o.asset_id)
               ORDER BY o.output_index)
@@ -329,10 +347,44 @@ export class GenerationStore {
       status: row.state,
       requestedCount: row.requested_count,
       errorCode: row.error_code,
+      errorMessage: row.error_message,
       recoverable: row.recoverable,
       assetIds: row.outputs.map((output) => output.assetId),
       outputs: row.outputs,
     };
+  }
+
+  /** Project only the active admission and the matching per-output receipt. */
+  async getBusinessImage(owner: string, id: string) {
+    const { rows } = await this.pool.query<{
+      jobId: string;
+      status: string;
+      errorCode: string | null;
+      errorMessage: string | null;
+      execution: {
+        modelRef: string;
+        modelName: string;
+        ratio: string | null;
+        resolution: string | null;
+      };
+      outputs: { index: number; assetId: string; completedAt: string }[];
+    }>(
+      `SELECT j.id AS "jobId", j.state AS status,
+        CASE WHEN j.state<>'processing' THEN j.error_code END AS "errorCode",
+        CASE WHEN j.state<>'processing' THEN j.error_message END AS "errorMessage",
+        jsonb_build_object('modelRef',j.admitted->>'modelRef','modelName',j.admitted->>'modelName',
+          'ratio',j.command#>>'{input,aspect_ratio}','resolution',j.command#>>'{input,size}') AS execution,
+        COALESCE((
+          SELECT jsonb_agg(jsonb_build_object('index',o.output_index,'assetId',o.asset_id,
+            'completedAt',to_char(a.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
+            ORDER BY o.output_index)
+          FROM mio_image_outputs o JOIN mio_assets a ON a.id=o.asset_id WHERE o.job_id=j.id
+        ),'[]'::jsonb) AS outputs
+       FROM mio_image_jobs j WHERE j.owner_id=$1 AND j.id=$2`,
+      [owner, id],
+    );
+    if (!rows[0]) throw new GenerationError(HTTP_STATUS.NOT_FOUND, 'JOB_NOT_FOUND');
+    return rows[0];
   }
 
   assetKeyUnavailable(owner: string, key: string): Promise<boolean> {
@@ -344,7 +396,7 @@ export class GenerationStore {
     const { rows } = await this.pool.query<ImageInputAsset>(
       `SELECT id,raw_key,content_type,size_bytes,asset_kind FROM mio_assets
        WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND state='ready'
-       AND content_type IN ('image/png','image/jpeg','image/webp')`,
+       AND raw_key IS NOT NULL`,
       [owner, assetIds],
     );
     return new Map(rows.map((asset) => [asset.id, asset]));
@@ -417,7 +469,7 @@ export class GenerationStore {
       if (!advanced.rowCount) return undefined;
       await client.query(
         `UPDATE mio_image_jobs SET command=$2,admitted=$3,route_snapshot=$4,
-         async_max_queries=$5,async_deadline=$6,state='accepted',error_code=NULL,next_query_at=NULL
+         async_max_queries=$5,async_deadline=$6,state='accepted',error_code=NULL,error_message=NULL,next_query_at=NULL
          WHERE id=$1`,
         projection,
       );
@@ -425,7 +477,12 @@ export class GenerationStore {
     });
   }
 
-  async terminal(row: GenerationExecution, state: string, code: string | null): Promise<void> {
+  async terminal(
+    row: GenerationExecution,
+    state: string,
+    code: string | null,
+    errorMessage: string | null,
+  ): Promise<void> {
     const saved = await transaction(this.pool, async (client) => {
       const changed = await client.query(
         "UPDATE mio_image_executions SET phase='done',claim_id=NULL,snapshot=NULL,updated_at=now() WHERE job_id=$1 AND claim_id=$2 RETURNING job_id",
@@ -433,9 +490,10 @@ export class GenerationStore {
       );
       if (changed.rowCount) {
         await client.query(
-          'UPDATE mio_image_jobs SET state=$2,error_code=$3,next_query_at=NULL WHERE id=$1',
-          [row.id, state, code],
+          'UPDATE mio_image_jobs SET state=$2,error_code=$3,error_message=$4,next_query_at=NULL WHERE id=$1',
+          [row.id, state, code, errorMessage],
         );
+        await releaseGenerationInputs(client, row.owner_id, 'image', row.id);
         await recordGenerationCreationLog(client.query.bind(client), 'image', row.id, state, code);
       }
       return changed.rowCount;
@@ -456,7 +514,7 @@ export class GenerationStore {
         await client.query(
           `UPDATE mio_image_jobs j SET state='submitted',upstream_task_id=$2,query_attempt=0,
           next_query_at=LEAST(${queryDeadline},statement_timestamp()+interval '3 seconds'),
-          error_code=NULL WHERE id=$1`,
+          error_code=NULL,error_message=NULL WHERE id=$1`,
           [row.id, taskId],
         );
     });
@@ -522,16 +580,36 @@ export class GenerationStore {
       );
       if (changed.rowCount)
         await client.query(
-          "UPDATE mio_image_jobs SET state='materializing',error_code=NULL,next_query_at=NULL WHERE id=$1",
+          "UPDATE mio_image_jobs SET state='materializing',error_code=NULL,error_message=NULL,next_query_at=NULL WHERE id=$1",
           [row.id],
         );
       return Boolean(changed.rowCount);
     });
   }
 
+  async prepareImageOutput(
+    owner: string,
+    objects: AssetObjectStore,
+    output: GeneratedObject,
+    bytes: Buffer,
+    signal: AbortSignal,
+  ): Promise<MaterializedImage> {
+    const assetId = createId();
+    const thumbnail = await uploadThumbnail(
+      this.pool,
+      objects,
+      owner,
+      assetId,
+      output.contentType,
+      bytes,
+      signal,
+    );
+    return { ...output, assetId, ...(thumbnail ? { thumbnail } : {}) };
+  }
+
   async acceptOutputs(
     row: GenerationExecution,
-    outputs: GeneratedObject[],
+    outputs: MaterializedImage[],
     state: MaterializationState,
     ref: CheckpointRef,
   ): Promise<boolean> {
@@ -540,7 +618,7 @@ export class GenerationStore {
 
   acceptQueryOutputs(
     row: GenerationExecution,
-    outputs: GeneratedObject[],
+    outputs: MaterializedImage[],
     outcome: ImageQueryOutcome,
   ) {
     return this.settleOutputs(row, outputs, outcome);
@@ -548,7 +626,7 @@ export class GenerationStore {
 
   private async settleOutputs(
     row: GenerationExecution,
-    outputs: GeneratedObject[],
+    outputs: MaterializedImage[],
     outcome: ImageQueryOutcome | { state: MaterializationState; ref: CheckpointRef },
   ): Promise<string | undefined> {
     const settled = await transaction(this.pool, async (client) => {
@@ -581,7 +659,7 @@ export class GenerationStore {
       await recordGenerationCreationLog(client.query.bind(client), 'image', row.id, state, code);
       const phase = state === 'processing' ? 'waiting' : state === 'materializing' ? state : 'done';
       await client.query(
-        `UPDATE mio_image_jobs j SET state=$2,error_code=$3,
+        `UPDATE mio_image_jobs j SET state=$2,error_code=$3,error_message=$5,
           next_query_at=CASE WHEN $2='processing' THEN LEAST(${queryDeadline},statement_timestamp()+
             CASE WHEN $4 OR created_at+interval '60 seconds'>statement_timestamp()
               THEN interval '3 seconds' ELSE interval '5 seconds' END)
@@ -591,12 +669,17 @@ export class GenerationStore {
           state,
           code,
           code === 'IMAGE_DOWNLOAD_FAILED' || code === 'IMAGE_STORAGE_UNAVAILABLE',
+          outcome.state === 'failed' ? (outcome.publicMessage ?? null) : null,
         ],
       );
       await client.query(
         'UPDATE mio_image_executions SET phase=$3,claim_id=NULL,checkpoint=$4,snapshot=NULL WHERE job_id=$1 AND claim_id=$2',
         [row.id, row.claim_id, phase, ref === null ? null : JSON.stringify(ref)],
       );
+      // Keep output holds across batches. At settlement history owns each published image
+      // and a newly installed batch already holds the owner lock.
+      if (phase === 'done')
+        await releaseGenerationInputs(client, row.owner_id, 'image', row.id, addedOutputs);
       return { state, phase, addedOutputs };
     });
     if (settled && (settled.phase === 'done' || settled.addedOutputs))
@@ -608,7 +691,7 @@ export class GenerationStore {
   private async acceptOutputBatch(
     client: PoolClient,
     row: GenerationExecution,
-    outputs: { index: number; output: GeneratedObject }[],
+    outputs: { index: number; output: MaterializedImage }[],
   ) {
     if (!outputs.length) return false;
     const { rows } = await client.query<{
@@ -635,14 +718,15 @@ export class GenerationStore {
       return false;
     });
     if (!pending.length) return false;
-    const ids = pending.map(() => createId());
+    const ids = pending.map(({ output }) => output.assetId ?? createId());
     const indexes = pending.map(({ index }) => index);
     await lockAssetOwner(client, row.owner_id);
-    await client.query(
+    const { rows: assets } = await client.query<{ completedAt: string }>(
       `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,source_etag,state,expires_at,staging_deleted_at,asset_kind)
        SELECT a.id,$1,'image-'||a.output_index,a.content_type,a.size_bytes,NULL,a.raw_key,a.etag,'ready',now(),now(),'derived'
        FROM unnest($2::uuid[],$3::integer[],$4::text[],$5::bigint[],$6::text[],$7::text[])
-       AS a(id,output_index,content_type,size_bytes,raw_key,etag)`,
+       AS a(id,output_index,content_type,size_bytes,raw_key,etag)
+       RETURNING to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "completedAt"`,
       [
         row.owner_id,
         ids,
@@ -652,6 +736,11 @@ export class GenerationStore {
         pending.map(({ output }) => output.key),
         pending.map(({ output }) => output.etag),
       ],
+    );
+    await registerThumbnails(
+      client,
+      row.owner_id,
+      pending.flatMap(({ output }) => output.thumbnail ?? []),
     );
     await client.query(
       `INSERT INTO mio_image_outputs(job_id,output_index,asset_id)
@@ -678,7 +767,7 @@ export class GenerationStore {
         ? {
             sceneKey: scene.sceneKey,
             parameters: {
-              prompt,
+              prompt: scene.editPrompt ?? prompt,
               size: row.command.input.size,
               imageAssetIds,
               ...(scene.requestedAspectRatio === undefined
@@ -722,7 +811,8 @@ export class GenerationStore {
       pending.map(({ index, output }, position) => ({
         outputIndex: index,
         assetId: ids[position]!,
-        completedAt: utcISOString(),
+        // All assets in this batch share the transaction's now().
+        completedAt: assets[0]!.completedAt,
         width: output.width ?? null,
         height: output.height ?? null,
       })),
@@ -778,7 +868,7 @@ export class GenerationStore {
         // Hold the owner's media while the recovery moves across its query deadline.
         await lockAssetOwner(client, owner);
         const allowed = await client.query(
-          `UPDATE mio_image_jobs j SET state='processing',error_code=NULL,next_query_at=statement_timestamp()
+          `UPDATE mio_image_jobs j SET state='processing',error_code=NULL,error_message=NULL,next_query_at=statement_timestamp()
            WHERE id=$1 AND query_attempt<async_max_queries AND ${queryWindow} RETURNING id`,
           [id],
         );
@@ -793,7 +883,7 @@ export class GenerationStore {
         throw new GenerationError(HTTP_STATUS.CONFLICT, 'RESULT_CONFLICT');
       await capacity(client, owner);
       await client.query(
-        "UPDATE mio_image_jobs SET state='materializing',error_code=NULL,active_recovery_seq=active_recovery_seq+1,active_recovery_id=$2 WHERE id=$1",
+        "UPDATE mio_image_jobs SET state='materializing',error_code=NULL,error_message=NULL,active_recovery_seq=active_recovery_seq+1,active_recovery_id=$2 WHERE id=$1",
         [id, createId()],
       );
       await client.query(
@@ -836,12 +926,14 @@ export async function createGenerationStore(
   databaseURL: string,
   notifySettled?: NotifyImageSettled,
   wakeCanvas?: { image: WakeCanvas; video: WakeCanvas },
+  derivativesEnabled = false,
+  onVideoReady?: () => void,
 ): Promise<GenerationStore> {
   const pool = new Pool({ connectionString: databaseURL, max: 10, connectionTimeoutMillis: 5000 });
   pool.on('error', () => log.error('GENERATION_DATABASE_CONNECTION_ERROR'));
   try {
     await checkGenerationSchema(pool);
-    return new GenerationStore(pool, notifySettled, wakeCanvas);
+    return new GenerationStore(pool, notifySettled, wakeCanvas, derivativesEnabled, onVideoReady);
   } catch (error) {
     await pool.end();
     throw error;

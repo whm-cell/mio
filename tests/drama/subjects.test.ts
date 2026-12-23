@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import sharp from 'sharp';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { dramaFixture } from './fixture.ts';
 import type { ProjectRow, EpisodeRow, WorkspaceRow } from '../../src/drama/contracts.ts';
@@ -14,6 +15,7 @@ import {
   combineSubjectContributions,
   prepareSubjectDiscovery,
   subjectMentionIndex,
+  subjectTaskOutput,
 } from '../../src/drama/subject-extraction.ts';
 import { compileSubjectPrompt } from '../../src/drama/subject-compiler.ts';
 import { imagePromptWithinBudget } from '../../src/generations/image/contracts.ts';
@@ -52,6 +54,8 @@ beforeAll(async () => {
 afterAll(async () => {
   await f?.close();
 });
+const lastOriginalImage = () =>
+  f.objects.putImage.mock.calls.findLast(([key]) => !key.startsWith('mio/thumbnails/'))![1];
 const call = (
   path: string,
   body?: unknown,
@@ -464,24 +468,107 @@ it.each([false, true])(
   },
 );
 
-it('settles the unique-subject cap before sending any cards request', async () => {
-  const p = await project();
-  const names = Array.from({ length: 55 }, (_, index) => '角色' + (index + 1));
-  const ep = await episode(p.id, 1, names.map((name) => name + '登船。').join(''));
-  const { modelRef } = await f.chat();
-  const before = f.modelRequests.length;
-  f.respond(JSON.stringify({ added: names.map((name) => addedSubject(name)) }));
-  const settled = await extractEpisodes(p.id, [ep.id], modelRef);
-  expect(settled).toMatchObject({
-    state: 'failed',
-    errorCode: 'SUBJECT_OUTPUT_TOO_LARGE',
-    output: null,
-    observations: [expect.anything()],
-  });
-  expect(f.modelRequests.length - before).toBe(1);
-  expect(await json(await call('/api/v1/drama-projects/' + p.id + '/subjects'))).toEqual({
-    items: [],
-  });
+it.each([
+  [60, 2],
+  [100, 24],
+])(
+  'merges %i subjects over %i episodes and budgets only the receipt',
+  async (count, episodeCount) => {
+    const p = await project();
+    const names = Array.from(
+      { length: count },
+      (_, index) => '角色' + String(index).padStart(3, '0'),
+    );
+    const known = await subject(p.id, { name: names[0], displayPrompt: '保留旧卡' });
+    const episodes: string[] = [];
+    const expected = new Map<string, string>();
+    for (let i = 1; i <= episodeCount; i++) {
+      const lines = Array.from(
+        { length: count / 10 },
+        (_, group) =>
+          names.slice(group * 10, group * 10 + 10).join('、') +
+          '在第' +
+          i +
+          '集登船，' +
+          '甲'.repeat(60) +
+          '。',
+      );
+      const ep = await episode(p.id, i, lines.join('\n'));
+      episodes.push(ep.id);
+      names.forEach((name, index) => expected.set(ep.id + name, lines[Math.floor(index / 10)]!));
+    }
+    const { modelRef } = await f.chat();
+    const before = f.modelRequests.length;
+    for (let i = 0; i < episodeCount; i++)
+      f.respond(JSON.stringify({ added: names.slice(1).map((name) => addedSubject(name)) }));
+    const batches: string[][] = [];
+    const batchCount = Math.ceil((count - 1) / 8);
+    for (let i = 0; i < batchCount; i++) {
+      f.modelResponses.push(async (request) => {
+        const rows = cardRows(promptMessages(await request.json()).at(-1)!);
+        batches.push(rows.map(({ name }) => name));
+        return protocolResponse(
+          request,
+          JSON.stringify({ items: rows.map(({ ref }) => card(ref)) }),
+        );
+      });
+    }
+    const settled = await extractEpisodes(p.id, episodes, modelRef);
+    expect(settled.state).toBe('succeeded');
+    expect(f.modelRequests.length - before).toBe(episodeCount + batchCount);
+    expect(batches.every((batch) => batch.length <= 8)).toBe(true);
+    expect(batches.flat().sort()).toEqual(names.slice(1));
+    const output = settled.output as { name: string; episodeIds: string[]; evidence?: unknown }[];
+    expect(output.map((row) => row.name).sort()).toEqual(names);
+    expect(output.every((row) => row.episodeIds.join() === episodes.join())).toBe(true);
+    expect(output.find((row) => row.name === known.name)).toMatchObject({
+      displayPrompt: '保留旧卡',
+    });
+    expect(Buffer.byteLength(JSON.stringify(output))).toBeLessThan(512 * 1024);
+    const stored = await f.pool.query('SELECT output FROM mio_drama_tasks WHERE id=$1', [
+      settled.id,
+    ]);
+    expect(Buffer.byteLength(JSON.stringify(stored.rows[0].output))).toBeLessThan(512 * 1024);
+    if (episodeCount === 24) {
+      expect(Buffer.byteLength(JSON.stringify([...expected.values()]))).toBeGreaterThan(512 * 1024);
+      expect(output.some((row) => !row.evidence)).toBe(true);
+    }
+    const links = await f.pool.query<{
+      name: string;
+      id: string;
+      episode_id: string;
+      quotes: string[];
+    }>(
+      `SELECT s.name,s.id,e.episode_id,e.extraction->'facts'->0->'evidence' AS quotes
+       FROM mio_drama_subjects s JOIN mio_drama_episode_subjects e ON s.id=e.subject_id
+       WHERE s.project_id=$1`,
+      [p.id],
+    );
+    expect(new Set(links.rows.map((row) => row.id)).size).toBe(count);
+    expect(links.rows.find((row) => row.name === known.name)?.id).toBe(known.id);
+    expect(links.rows).toHaveLength(count * episodeCount);
+    for (const { name, episode_id, quotes } of links.rows) {
+      const key = episode_id + name;
+      expect(quotes).toEqual([expected.get(key)]);
+      expected.delete(key);
+    }
+    expect(expected.size).toBe(0);
+  },
+);
+
+it('keeps complete receipt rows when even the mandatory fields exceed the snapshot budget', () => {
+  const rows = Array.from({ length: 100 }, (_, index) => ({
+    ...extracted('角色' + index),
+    kind: 'character' as const,
+    episodeIds: [randomUUID()],
+    description: '甲'.repeat(3000),
+  }));
+  const snapshot = subjectTaskOutput(rows);
+  expect(snapshot.length).toBeGreaterThan(0);
+  expect(snapshot.length).toBeLessThan(rows.length);
+  expect(Buffer.byteLength(JSON.stringify(snapshot))).toBeLessThan(512 * 1024);
+  expect(snapshot.at(-1)?.description).toBe(rows[0]!.description);
+  expect(rows).toHaveLength(100);
 });
 
 it('executes a pending historical v2 snapshot with the same two stages', async () => {
@@ -765,6 +852,7 @@ it.each([0, 1])(
       output: null,
       observations: [],
       errorCode: null,
+      errorMessage: null,
       settledRevision: null,
       action: 'subject_extract',
       credential: {
@@ -3051,6 +3139,14 @@ it('sends the six-layer three_view compiler upstream while candidates, task view
   expect(candidates.items[0]).toMatchObject({
     displayPrompt: s.displayPrompt,
     source: 'generated',
+    generation: {
+      modelRef,
+      modelName: 'gpt-image-2',
+      ratio: null,
+      resolution: null,
+      generationMode: 'three_view',
+      references: [],
+    },
   });
   const history = await json<{ items: { id: string; displayPrompt: string | null }[] }>(
     await call(`${path(s.id)}/generation-history`),
@@ -3085,9 +3181,12 @@ it('sends the six-layer three_view compiler upstream while candidates, task view
     202,
   );
   expect((await task(p.id, modelEdit.id)).state).toBe('succeeded');
-  expect(
-    (await json<{ items: CandidateRow[] }>(await call(`${path(s.id)}/candidates`))).items,
-  ).toHaveLength(3);
+  const afterEdits = await json<{ items: CandidateRow[] }>(await call(path(s.id) + '/candidates'));
+  expect(afterEdits.items).toHaveLength(3);
+  for (const item of afterEdits.items.slice(1)) {
+    expect(item).toMatchObject({ source: 'edited', generation: null });
+    expect(new Date(item.createdAt).toISOString()).toBe(item.createdAt);
+  }
   const editedHistory = await json<{ items: { displayPrompt: string | null }[] }>(
     await call(`${path(s.id)}/generation-history`),
   );
@@ -3112,7 +3211,7 @@ it('outpaints only the selected subject candidate through the platform scene', a
     202,
   );
   expect(await task(p.id, generated.id)).toMatchObject({ state: 'succeeded' });
-  const original = Buffer.from(f.objects.putImage.mock.calls.at(-1)![1]);
+  const original = Buffer.from(lastOriginalImage());
   const candidates = async () =>
     (await json<{ items: CandidateRow[] }>(await call(`${subjectPath}/candidates`))).items;
   const [source] = await candidates();
@@ -3155,8 +3254,12 @@ it('outpaints only the selected subject candidate through the platform scene', a
   const route = makeKlingExpandRoute('subject-expand-private');
   await bindImageSceneFixture(f.pool, provider, sceneKey, [route]);
   const upstream = 'subject-expand';
+  const release = Promise.withResolvers<void>();
   f.imageTransport
-    .mockResolvedValueOnce(Response.json({ code: 0, data: { task_id: upstream } }))
+    .mockImplementationOnce(async () => {
+      await release.promise;
+      return Response.json({ code: 0, data: { task_id: upstream } });
+    })
     .mockResolvedValueOnce(
       Response.json({
         code: 0,
@@ -3170,7 +3273,17 @@ it('outpaints only the selected subject candidate through the platform scene', a
   try {
     const started = await json<Task>(await edit(input), 202);
     expect(started).toMatchObject({ sceneKey, modelRef: null });
+    const pins = async () =>
+      (
+        await f.pool.query(
+          'SELECT asset_id FROM mio_asset_holders WHERE holder_type=$1 AND holder_id=$2',
+          ['drama_project:' + p.id, `subject/${s.id}/task/${started.id}`],
+        )
+      ).rows;
+    expect(await pins()).toEqual([{ asset_id: source!.assetId }]);
+    release.resolve();
     const finished = await task(p.id, started.id);
+    expect(await pins()).toEqual([]);
     const items = await candidates();
     const edited = items.find((item) => item.taskId === finished.id);
     expect(items).toHaveLength(2);
@@ -3198,6 +3311,7 @@ it('outpaints only the selected subject candidate through the platform scene', a
     expect(await json(await edit(input), 202)).toEqual(started);
     expect(f.imageTransport).toHaveBeenCalledTimes(calls + 2);
   } finally {
+    release.resolve();
     await f.pool.query('DELETE FROM mio_provider_scene_bindings WHERE scene_key=$1', [sceneKey]);
   }
 }, 15000);
@@ -3207,6 +3321,15 @@ it('admits masked subject edits through the platform scene and replays the accep
   const s = await subject(p.id);
   const endpoint = path(s.id) + '/candidate-edits';
   const modelRef = await f.imageModel();
+  // The source doubles as the mask. Only the first pixel is editable.
+  const shared = await sharp(Buffer.from([1, 2, 3, 0, 4, 5, 6, 255]), {
+    raw: { width: 2, height: 1, channels: 4 },
+  })
+    .png()
+    .toBuffer();
+  f.imageTransport.mockResolvedValueOnce(
+    Response.json({ data: [{ b64_json: shared.toString('base64') }] }),
+  );
   const generated = await json<Task>(
     await call(path(s.id) + '/generations', {
       requestId: randomUUID(),
@@ -3216,7 +3339,7 @@ it('admits masked subject edits through the platform scene and replays the accep
     202,
   );
   expect(await task(p.id, generated.id)).toMatchObject({ state: 'succeeded' });
-  const original = Buffer.from(f.objects.putImage.mock.calls.at(-1)![1]);
+  const original = Buffer.from(lastOriginalImage());
   const getCandidates = async () =>
     (await json<{ items: CandidateRow[] }>(await call(path(s.id) + '/candidates'))).items;
   const [source] = await getCandidates();
@@ -3272,9 +3395,20 @@ it('admits masked subject edits through the platform scene and replays the accep
     expect(edited).toMatchObject({ source: 'edited', displayPrompt: null });
     const form = f.imageTransport.mock.calls.at(-1)![1]?.body as FormData;
     expect(form.get('model')).toBe(rawModelId);
+    expect(form.get('prompt')).toBe(
+      request.instruction +
+        '\n\n严格仅在蒙版透明区域内执行上述修改，使修改内容在尺寸、透视、光影与材质上和原图自然协调；蒙版外的所有区域（包括画面的其他人物、视角与背景）必须与原图保持完全一致，不得改动。',
+    );
+    expect(form.get('input_fidelity')).toBe('high');
+    expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(original);
     const mask = form.get('mask') as File;
     expect(mask.type).toBe('image/png');
-    expect(Buffer.from(await mask.arrayBuffer())).toEqual(original);
+    const sent = await sharp(Buffer.from(await mask.arrayBuffer()))
+      .raw()
+      .toBuffer();
+    expect([...sent]).toEqual([255, 255, 255, 0, 0, 0, 0, 255]);
+    const output = await sharp(lastOriginalImage()).raw().toBuffer();
+    expect([...output]).toEqual([119, 153, 187, 255, 4, 5, 6, 255]);
     await f.pool.query(
       "UPDATE mio_provider_scene_bindings SET enabled=false,revision=2 WHERE scene_key='image.inpaint'",
     );
@@ -3298,7 +3432,7 @@ it('upscales a subject candidate through the hosted scene using only its source 
     202,
   );
   expect(await task(p.id, generated.id)).toMatchObject({ state: 'succeeded' });
-  const sourceBytes = Buffer.from(f.objects.putImage.mock.calls.at(-1)![1]);
+  const sourceBytes = Buffer.from(lastOriginalImage());
   const candidates = async () =>
     (await json<{ items: CandidateRow[] }>(await call(path(s.id) + '/candidates'))).items;
   const [source] = await candidates();
@@ -3381,6 +3515,13 @@ it('isolates four deletion kinds and preserves adopted media through history pur
   const history = await f.history(original);
   const selected = await candidate(s.id, original, 'library_selected');
   const upload = await candidate(s.id, await f.asset());
+  const initial = await json<{ items: CandidateRow[] }>(await call(path(s.id) + '/candidates'));
+  expect(initial.items).toMatchObject([
+    { source: 'library_selected', generation: null },
+    { source: 'project_upload', generation: null },
+  ]);
+  for (const item of initial.items)
+    expect(new Date(item.createdAt).toISOString()).toBe(item.createdAt);
   await json(
     await call(
       `${path(s.id)}/primary`,
@@ -3711,6 +3852,136 @@ it('repairs subject fields only once and never resends an unknown structured req
   expect(f.modelRequests.length - before).toBe(1);
 });
 
+it.each(['single', 'batch'])(
+  'appends two Ark candidates for a %s subject request',
+  async (scope) => {
+    const p = await project();
+    const target = await subject(p.id);
+    const modelRef = await f.imageModel(f.owner.userId, 'doubao-seedream-5.0-lite');
+    const endpoint =
+      scope === 'single'
+        ? path(target.id) + '/generations'
+        : '/api/v1/drama-projects/' + p.id + '/subject-generations';
+    const input = {
+      requestId: randomUUID(),
+      baseRevision: scope === 'single' ? target.revision : p.revision,
+      modelRef,
+      parameters: { n: 2 },
+    };
+    const before = f.imageTransport.mock.calls.length;
+    const accepted = await json<Task>(await call(endpoint, input), 202);
+    expect(await task(p.id, accepted.id)).toMatchObject({
+      state: 'succeeded',
+      output: [{ subjectId: target.id, candidateIds: [expect.any(String), expect.any(String)] }],
+    });
+    expect(await json(await call(endpoint, input), 202)).toMatchObject({ id: accepted.id });
+    expect(f.imageTransport).toHaveBeenCalledTimes(before + 2);
+    const { items } = await json<{ items: CandidateRow[] }>(
+      await call(path(target.id) + '/candidates'),
+    );
+    expect(items).toHaveLength(2);
+    expect(new Set(items.map((item) => item.assetId)).size).toBe(2);
+  },
+);
+
+it('checks subject and batch image routes before admitting new work, leaving reference failures to individual batch items', async () => {
+  const p = await project();
+  const good = await subject(p.id);
+  const bad = await subject(p.id, { name: '带参考图的角色' });
+  const assetIds = [await f.asset(), await f.asset()];
+  await json(
+    await call(
+      path(bad.id) + '/references',
+      {
+        baseRevision: bad.revision,
+        assetIds,
+        primaryAssetId: assetIds[0],
+      },
+      'PUT',
+    ),
+  );
+  const provider = vi.mocked(createProviderService).mock.results.at(-1)!.value as ReturnType<
+    typeof createProviderService
+  >;
+  const single = path(good.id) + '/generations';
+  const batch = '/api/v1/drama-projects/' + p.id + '/subject-generations';
+  const ark = await f.imageModel(f.owner.userId, 'doubao-seedream-4.5');
+  const snapshot = vi.spyOn(provider, 'snapshotImage');
+  const before = f.imageTransport.mock.calls.length;
+  try {
+    for (const endpoint of [single, batch]) {
+      const base = { baseRevision: endpoint === batch ? p.revision : good.revision, modelRef: ark };
+      for (const parameters of [
+        { quality: 'high' },
+        { n: -1 },
+        { n: 5 },
+        { aspect_ratio: '1:1' },
+      ]) {
+        expect(
+          await json(await call(endpoint, { ...base, requestId: randomUUID(), parameters }), 400),
+        ).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
+      }
+    }
+    const modelRef = await f.imageModel();
+    const route = findFixtureRoute('gpt-image-2', 'image.generate');
+    await provider.importRoutes([
+      { ...route, paramSpec: { ...route.paramSpec, maxReferenceImages: 1 } },
+    ]);
+    expect(
+      await json(
+        await call(path(bad.id) + '/generations', {
+          requestId: randomUUID(),
+          baseRevision: (await get(bad.id)).revision,
+          modelRef,
+        }),
+        409,
+      ),
+    ).toMatchObject({ error: { code: 'IMAGE_OPERATION_UNSUPPORTED' } });
+    expect(snapshot).toHaveBeenCalledTimes(9);
+    expect(f.imageTransport).toHaveBeenCalledTimes(before);
+    expect(
+      (await f.pool.query('SELECT id FROM mio_drama_tasks WHERE project_id=$1', [p.id])).rows,
+    ).toEqual([]);
+
+    const input = { requestId: randomUUID(), baseRevision: p.revision, modelRef };
+    const admitted = await json<Task>(await call(batch, input), 202);
+    const settled = await task(p.id, admitted.id);
+    const errorMessage = '参考图片数量（2 张）超出当前模型上限（最多 1 张）';
+    expect(settled).toMatchObject({
+      state: 'failed',
+      errorCode: 'SUBJECT_IMAGE_FAILED',
+      errorMessage,
+    });
+    expect(settled.output).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          subjectId: bad.id,
+          errorMessage,
+          status: 'failed',
+          errorCode: 'IMAGE_OPERATION_UNSUPPORTED',
+        }),
+        expect.objectContaining({ subjectId: good.id, status: 'succeeded', errorMessage: null }),
+      ]),
+    );
+    expect(f.imageTransport).toHaveBeenCalledTimes(before + 1);
+    snapshot.mockClear();
+    expect(await json(await call(batch, input), 202)).toMatchObject({ id: admitted.id });
+    const empty = await json<Task>(
+      await call(batch, {
+        ...input,
+        requestId: randomUUID(),
+        subjectIds: [],
+        parameters: { n: 0 },
+      }),
+      202,
+    );
+    expect((await task(p.id, empty.id)).state).toBe('succeeded');
+    expect(snapshot).not.toHaveBeenCalled();
+  } finally {
+    snapshot.mockRestore();
+  }
+});
+
 it('filters finalized subjects at batch admission and keeps other successes when one image admission fails', async () => {
   const p = await project();
   const finalized = await subject(p.id, { name: '已定稿' });
@@ -3767,6 +4038,9 @@ it('filters finalized subjects at batch admission and keeps other successes when
     );
     expect(f.imageTransport.mock.calls.length - before).toBe(1);
     expect((await get(good.id)).primaryCandidateId).toBeNull();
+    expect(await json(await call(path(good.id) + '/candidates'))).toMatchObject({
+      items: [{ generation: { modelRef, generationMode: good.generationMode, references: [] } }],
+    });
     expect(
       await json(await call(`/api/v1/drama-projects/${p.id}/subject-generations`, input), 202),
     ).toMatchObject({ id: admitted.id });

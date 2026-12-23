@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { Client } from 'pg';
+import sharp from 'sharp';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
 import { createAssetLibraryHandler } from '../../src/asset-library/http.ts';
@@ -282,21 +283,6 @@ it.each(['generate', 'edit'] as const)(
       'DELETE FROM mio_provider_scene_binding_models WHERE scene_key=$1 AND priority>0',
       [sceneKey],
     );
-    for (const incompatible of [
-      { size: '3K' },
-      { aspect_ratio: undefined },
-      { aspect_ratio: '9:16' },
-    ]) {
-      const failure = await f.call(imagePath, {
-        ...body,
-        requestId: randomUUID(),
-        parameters: { ...parameters, ...incompatible },
-      });
-      expect(failure.status).toBe(409);
-      expect(await failure.json()).toMatchObject({
-        error: { code: 'IMAGE_OPERATION_UNSUPPORTED' },
-      });
-    }
     await f.pool.query('UPDATE mio_provider_scene_bindings SET enabled=false WHERE scene_key=$1', [
       sceneKey,
     ]);
@@ -330,6 +316,65 @@ it.each(['generate', 'edit'] as const)(
     }
   },
 );
+
+it('passes the requested upscale tier through an ordinary OpenAI edit when the matrix misses', async () => {
+  const f = await fixture();
+  const sceneKey = 'image.smart_upscale';
+  const gpt = findFixtureRoute('gpt-image-2', 'image.generate');
+  const route = {
+    ...gpt,
+    rawModelId: 'ordinary-upscale',
+    editPath: null,
+    requestDefaults: { defaultSize: '4K' },
+    paramSpec: {
+      ...gpt.paramSpec,
+      supportedOperations: ['generate'],
+      maxReferenceImages: 0,
+      allowedInputImageTypes: [],
+      allowMaskPng: false,
+      allowedSizes: ['4K'],
+      allowedAspectRatios: ['1:1', '16:9'],
+      resolutionSizeMap: { '4K': { '1:1': '2880x2880', '16:9': '3840x2160' } },
+    },
+  };
+  await bindImageSceneFixture(f.pool, f.provider, sceneKey, [route]);
+  const source = await f.upload();
+  const cases = [
+    { size: '2K', aspect_ratio: '16:9' },
+    { size: '3K', aspect_ratio: '1:1' },
+    { size: '4K' },
+    { size: '4K', aspect_ratio: '9:16' },
+  ];
+  for (const parameters of cases) {
+    const response = await f.call(imagePath, {
+      sceneKey,
+      requestId: randomUUID(),
+      parameters: { prompt: '保持构图', imageAssetId: source.assetId, ...parameters },
+    });
+    expect(response.status, await response.clone().text()).toBe(202);
+    const job = await f.completed((await response.json()).jobId);
+    const [url, options] = f.transport.mock.calls.at(-1)!;
+    expect(new URL(String(url)).pathname).toBe('/v1/images/edits');
+    const form = options?.body as FormData;
+    expect(form.get('size')).toBe(parameters.size);
+    expect(form.get('aspect_ratio')).toBeNull();
+    expect(form.getAll('image')).toHaveLength(1);
+    const { rows } = await f.pool.query('SELECT command FROM mio_image_jobs WHERE id=$1', [
+      job.jobId,
+    ]);
+    expect(rows[0].command.input).not.toHaveProperty('aspect_ratio');
+    expect(rows[0].command.route.paramSpec.resolutionSizeMap).toBeNull();
+    expect(rows[0].command.route.paramSpec.allowedSizes).toContain(parameters.size);
+    expect(rows[0].command.sceneRouting.requestedAspectRatio).toBe(parameters.aspect_ratio);
+  }
+  expect(f.transport).toHaveBeenCalledTimes(cases.length);
+  const snapshot = await f.provider.snapshotSceneImage(f.actor, sceneKey);
+  expect(snapshot.candidates[0]?.route).toMatchObject({
+    editPath: null,
+    paramSpec: route.paramSpec,
+    requestDefaults: route.requestDefaults,
+  });
+});
 
 it('groups four public edit outputs, excludes a tool task and retains ordered direct-upload references through restore', async () => {
   const f = await fixture();
@@ -496,7 +541,7 @@ it('groups four public edit outputs, excludes a tool task and retains ordered di
 }, 20000);
 
 it.each([
-  { driver: 'Ark', declaredMaxN: 15 },
+  { driver: 'Ark', declaredMaxN: 4 },
   { driver: 'Vidu', declaredMaxN: 1 },
   { driver: 'Vidu', declaredMaxN: 2 },
 ] as const)(
@@ -570,8 +615,9 @@ it.each([
       allowedAspectRatios: [],
       allowedSizes: ark ? ['1024x1024', '2K', '3K', '4K'] : ['1080p', '2K', '4K'],
       defaultSize: ark ? '2K' : null,
-      maxN: ark ? 15 : 1,
+      maxN: ark ? 4 : 1,
       maxReferenceImages: ark ? 14 : 7,
+      allowedInputImageTypes: ['image/jpeg', 'image/png', 'image/webp'],
     });
 
     const replayed = await f.call(imagePath, original);
@@ -656,7 +702,9 @@ it.each([
         parameters: { ...snapshot.parameters, n: 2 },
       });
       expect(tooMany.status).toBe(400);
-      expect(await tooMany.json()).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
+      expect(await tooMany.json()).toMatchObject({
+        error: { code: 'IMAGE_INPUT_INVALID', message: '当前图片模型仅支持单次生成 1 张图片' },
+      });
       if (declaredMaxN === 2) {
         await expect(
           f.generation.createImage(
@@ -673,6 +721,65 @@ it.each([
   },
   20000,
 );
+
+it('rejects incompatible owned references before HEAD but conceals missing and foreign assets', async () => {
+  const f = await fixture();
+  const route = findFixtureRoute('gpt-image-2', 'image.generate');
+  const restrictTo = async (contentType: string) => {
+    await f.provider.importRoutes([
+      { ...route, paramSpec: { ...route.paramSpec, allowedInputImageTypes: [contentType] } },
+    ]);
+    const catalog = (await (await f.call(modelsPath)).json()) as {
+      items: { modelRef: string; image?: { parameters: ImageParameterView } }[];
+    };
+    const model = catalog.items.find((item) => item.modelRef === f.modelRef);
+    expect(model?.image?.parameters.allowedInputImageTypes).toEqual([contentType]);
+  };
+  await restrictTo('image/png');
+  const png = await f.addImageSource();
+  const webp = await f.addImageSource(await sharp(f.bytes).webp().toBuffer(), 'image/webp');
+  const gif = randomUUID(),
+    foreign = randomUUID();
+  for (const [id, owner] of [
+    [gif, f.actor.userId],
+    [foreign, 'other'],
+  ] as const)
+    await f.pool.query(
+      `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at)
+       VALUES($1,$2,'source.gif','image/gif',64,$3,$4,'ready',now())`,
+      [id, owner, 'mio/staging/' + id, `mio/raw/${id}/${randomUUID()}`],
+    );
+  const body = (imageAssetIds: string[]) => ({
+    requestId: randomUUID(),
+    modelRef: f.modelRef,
+    parameters: { prompt: 'keep the source', imageAssetIds },
+  });
+  for (const [ids, status, code] of [
+    [[png.assetId, webp.assetId], 400, 'IMAGE_INPUT_INVALID'],
+    [[gif], 400, 'IMAGE_INPUT_INVALID'],
+    [[foreign], 404, 'ASSET_NOT_FOUND'],
+    [[randomUUID()], 404, 'ASSET_NOT_FOUND'],
+  ] as const) {
+    const response = await f.call(imagePath, body([...ids]));
+    expect(response.status).toBe(status);
+    expect(await response.json()).toMatchObject({
+      error: { code, message: status === 400 ? '参考图片格式不受当前模型支持' : code },
+    });
+  }
+  expect(f.objects.head).not.toHaveBeenCalled();
+  expect(f.transport).not.toHaveBeenCalled();
+  expect((await f.pool.query('SELECT 1 FROM mio_image_jobs')).rowCount).toBe(0);
+
+  const request = body([png.assetId]);
+  const accepted = await f.call(imagePath, request);
+  expect(accepted.status).toBe(202);
+  const job = await f.completed((await accepted.json()).jobId);
+  await restrictTo('image/webp');
+  expect(await (await f.call(imagePath, request)).json()).toEqual(job);
+  expect((await f.call(imagePath, body([png.assetId]))).status).toBe(400);
+  expect(f.transport).toHaveBeenCalledOnce();
+  expect(await f.submit(body([webp.assetId]).parameters)).toMatchObject({ status: 'completed' });
+});
 
 it('keeps protocol fields out of new workbench requests and performs no provider or asset work', async () => {
   const f = await fixture();
@@ -699,7 +806,9 @@ it('keeps protocol fields out of new workbench requests and performs no provider
       parameters: { prompt: 'closed request', ...extra },
     });
     expect(response.status).toBe(400);
-    expect(await response.json()).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
+    expect(await response.json()).toMatchObject({
+      error: { code: 'IMAGE_INPUT_INVALID', message: 'IMAGE_INPUT_INVALID' },
+    });
   }
   expect(provider).not.toHaveBeenCalled();
   expect(imageInputs).not.toHaveBeenCalled();
@@ -762,6 +871,157 @@ it('automatically submits and polls Kling references with the saved query bounds
   });
 }, 15000);
 
+it('explains scene source, tier and geometry problems but keeps bad identifiers and shapes private', async () => {
+  const f = await fixture();
+  const sceneKey = 'image.smart_upscale';
+  const outpaint = 'image.outpaint';
+  const imageAssetId = randomUUID();
+  for (const [scene, extra, message] of [
+    [sceneKey, { size: '2K' }, '当前场景需要选择 1 张原图'],
+    [sceneKey, { imageAssetId, size: '8K' }, '智能超清仅支持指定分辨率档位'],
+    [sceneKey, { imageAssetId: 'bad-id', size: '2K' }, 'IMAGE_INPUT_INVALID'],
+    [outpaint, { geometry: { left: 1, right: 0, top: 0, bottom: 0 } }, '当前场景需要选择 1 张原图'],
+    [
+      outpaint,
+      { imageAssetId, geometry: { left: -1, right: 0, top: 0, bottom: 0 } },
+      '当前图片模型不支持扩图或扩图边距设置无效',
+    ],
+    [
+      outpaint,
+      { imageAssetId, geometry: { left: '1', right: 0, top: 0, bottom: 0 } },
+      'IMAGE_INPUT_INVALID',
+    ],
+  ] as const) {
+    const response = await f.call(imagePath, {
+      requestId: randomUUID(),
+      sceneKey: scene,
+      parameters: { prompt: 'fixture', ...extra },
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      error: { code: 'IMAGE_INPUT_INVALID', message },
+    });
+  }
+  expect(f.objects.head).not.toHaveBeenCalled();
+  expect(f.transport).not.toHaveBeenCalled();
+});
+
+it('rejects unencodable scenes without a job and sends geometry after switching to ordinary OpenAI', async () => {
+  const f = await fixture(undefined, true);
+  const sceneKey = 'image.outpaint';
+  const upscale = 'image.smart_upscale';
+  const { assetId } = await f.upload();
+  const geometry = { left: 1, top: 0, right: 0, bottom: 1 };
+  const parameters = { prompt: '延伸背景', imageAssetId: assetId, geometry };
+  const body = { requestId: randomUUID(), sceneKey, parameters };
+  const routes = ['doubao-seedream-4.5', 'image-vidu-q2'].map((id) => {
+    const route = findFixtureRoute(id, 'image.generate');
+    return {
+      ...route,
+      paramSpec: {
+        ...route.paramSpec,
+        supportedOperations: ['generate', 'outpaint'],
+        allowOutpaintGeometry: true,
+      },
+    };
+  });
+  await bindImageSceneFixture(f.pool, f.provider, sceneKey, routes);
+  await bindImageSceneFixture(f.pool, f.provider, upscale, [makeKlingExpandRoute('expand-only')]);
+  const listing = await f.call(modelsPath);
+  expect((await listing.json()).scenes).toMatchObject({
+    [sceneKey]: { available: true },
+    [upscale]: { available: true, supportedSizes: ['2K', '3K', '4K'] },
+  });
+  for (const request of [
+    body,
+    {
+      requestId: randomUUID(),
+      sceneKey: upscale,
+      parameters: { prompt: '放大', imageAssetId: assetId, size: '2K' },
+    },
+  ]) {
+    const rejected = await f.call(imagePath, request);
+    expect(rejected.status).toBe(409);
+    expect(await rejected.json()).toMatchObject({ error: { code: 'IMAGE_OPERATION_UNSUPPORTED' } });
+  }
+  expect((await f.pool.query('SELECT id FROM mio_image_jobs')).rows).toEqual([]);
+  expect(f.transport).not.toHaveBeenCalled();
+
+  const gpt = findFixtureRoute('gpt-image-2', 'image.generate');
+  const rawModelId = routes[1]!.rawModelId;
+  await f.provider.importRoutes([
+    {
+      ...gpt,
+      rawModelId,
+      editPath: null,
+      paramSpec: {
+        ...gpt.paramSpec,
+        supportedOperations: ['generate'],
+        maxReferenceImages: 0,
+        allowedInputImageTypes: [],
+        allowMaskPng: false,
+      },
+    },
+  ]);
+  const accepted = await f.call(imagePath, body);
+  expect(accepted.status, await accepted.clone().text()).toBe(202);
+  await f.completed((await accepted.json()).jobId);
+  expect(f.transport).toHaveBeenCalledOnce();
+  const [url, options] = f.transport.mock.calls[0]!;
+  expect(new URL(String(url)).pathname).toBe('/v1/images/edits');
+  const form = options?.body as FormData;
+  expect(form.get('model')).toBe(rawModelId);
+  expect(JSON.parse(String(form.get('geometry')))).toEqual(geometry);
+  expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(f.bytes);
+});
+
+it('checks the workbench edit area before admitting outpaint and keeps the internal prompt out of history', async () => {
+  const f = await fixture();
+  const sceneKey = 'image.outpaint';
+  const route = findFixtureRoute('gpt-image-2', 'image.generate');
+  await bindImageSceneFixture(f.pool, f.provider, sceneKey, [
+    { ...route, rawModelId: 'workbench-edit-extend' },
+  ]);
+  const source = await f.upload();
+  const extend = (left: number) =>
+    f.generation.createImage(
+      f.actor,
+      randomUUID(),
+      { kind: 'scene', sceneKey },
+      {
+        prompt: '向画面左侧自然延伸',
+        imageAssetId: source.assetId,
+        geometry: { left, right: 0, top: 0, bottom: 0 },
+      },
+      { editPrompt: '' },
+    );
+  vi.mocked(f.objects.readImage!).mockRejectedValueOnce(
+    Object.assign(new Error('changed'), { statusCode: 412 }),
+  );
+  await expect(extend(6)).rejects.toMatchObject({ status: 409, code: 'ASSET_SOURCE_CHANGED' });
+  await expect(extend(7)).rejects.toMatchObject({
+    status: 400,
+    code: 'IMAGE_INPUT_INVALID',
+    publicMessage: expect.stringContaining('3 倍'),
+  });
+  expect((await f.pool.query('SELECT id FROM mio_image_jobs')).rows).toEqual([]);
+  expect(f.transport).not.toHaveBeenCalled();
+  const { jobId } = await extend(6);
+  await f.completed(jobId);
+  expect((f.transport.mock.calls[0]![1]?.body as FormData).get('prompt')).toBe(
+    '向画面左侧自然延伸',
+  );
+  const history = await (await f.call(imageHistory)).json();
+  expect(history.items).toMatchObject([
+    {
+      taskId: jobId,
+      displayPrompt: null,
+      sourceSnapshot: { sceneKey, parameters: { prompt: '', imageAssetIds: [source.assetId] } },
+    },
+  ]);
+  expect(JSON.stringify(history)).not.toContain('向画面左侧自然延伸');
+});
+
 it('admits one outpaint source, falls back on a definite rejection, and replays the frozen request', async () => {
   const f = await fixture(undefined, true);
   const sceneKey = 'image.outpaint';
@@ -801,7 +1061,10 @@ it('admits one outpaint source, falls back on a definite rejection, and replays 
   expect(f.transport).not.toHaveBeenCalled();
 
   const primary = makeKlingExpandRoute('workbench-expand-primary');
-  const backup = makeKlingExpandRoute('workbench-expand-backup');
+  const backup = {
+    ...findFixtureRoute('image-kling-v3-omni', 'image.generate'),
+    rawModelId: 'workbench-expand-backup',
+  };
   await bindImageSceneFixture(f.pool, f.provider, sceneKey, [primary, backup]);
   const taskId = 'fixture-expand';
   const resultUrl = 'https://fixture.invalid/expand.png';
@@ -849,8 +1112,28 @@ it('admits one outpaint source, falls back on a definite rejection, and replays 
     command: {
       input: { operation: 'outpaint', async: true, geometry },
       sceneRouting: { sceneKey, candidateIndex: 1 },
+      route: {
+        submitPath: primary.submitPath,
+        queryPathTemplate: primary.queryPathTemplate,
+        editPath: null,
+        requestDefaults: { referenceFormat: 'image' },
+        paramSpec: {
+          supportedOperations: ['outpaint'],
+          maxReferenceImages: 1,
+          allowGenerateReferences: false,
+          allowMaskPng: false,
+          allowOutpaintGeometry: true,
+          allowedSizes: null,
+          resolutionSizeMap: null,
+          allowedAspectRatios: [],
+        },
+      },
     },
-    admitted: { modelId: backup.rawModelId, operation: 'image.outpaint' },
+    admitted: {
+      modelId: backup.rawModelId,
+      operation: 'image.outpaint',
+      async: { operations: ['outpaint'], maxQueries: 16, maxAgeSeconds: 3600 },
+    },
   });
 
   f.transport.mockResolvedValueOnce(new Response(null, { status: 503 }));
@@ -914,7 +1197,11 @@ it.each(['purges', 'empty', 'expiry'] as const)(
       END $$;
       CREATE TRIGGER check_purged_reference AFTER UPDATE ON mio_asset_history
       REFERENCING NEW TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION check_purged_reference()`);
-    const exact = { assetId: input.assetId, ownerId: f.actor.userId, exactObjectKeys: [input.key] };
+    const exact = {
+      assetId: input.assetId,
+      ownerId: f.actor.userId,
+      exactObjectKeys: [input.key, `mio/thumbnails/${input.assetId}.webp`],
+    };
     if (purge === 'expiry') {
       await f.pool.query(
         `UPDATE mio_recycle_batches SET deleted_at=statement_timestamp()-interval '31 days',
@@ -940,6 +1227,7 @@ it.each(['purges', 'empty', 'expiry'] as const)(
     expect(f.stored.has(input.key)).toBe(true);
     await f.collector.collect(f.actor.userId, new AbortController().signal);
     expect(f.stored.has(input.key)).toBe(false);
+    expect(f.stored.has(`mio/thumbnails/${input.assetId}.webp`)).toBe(false);
     expect(
       (await f.pool.query('SELECT state FROM mio_assets WHERE id=$1', [input.assetId])).rows,
     ).toEqual([{ state: 'expired' }]);
@@ -981,7 +1269,9 @@ it('defaults an OpenAI tier to square only when its map provides that ratio', as
     parameters: { prompt: 'missing square mapping', size: '4K' },
   });
   expect(missingRatio.status).toBe(400);
-  expect(await missingRatio.json()).toMatchObject({ error: { code: 'IMAGE_INPUT_INVALID' } });
+  expect(await missingRatio.json()).toMatchObject({
+    error: { code: 'IMAGE_INPUT_INVALID', message: '当前图片模型不支持该分辨率与比例组合' },
+  });
   expect(f.transport).not.toHaveBeenCalled();
 
   const parameters = { prompt: 'default square', size: '2K' };
@@ -1041,6 +1331,7 @@ it('resolves OpenAI resolutionSizeMap across edit/defaultSize while preserving s
     defaultSize: '2K',
     maxN: 10,
     maxReferenceImages: 16,
+    allowedInputImageTypes: ['image/jpeg', 'image/png', 'image/webp'],
   });
 
   const ref = await f.upload();

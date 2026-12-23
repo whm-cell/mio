@@ -30,15 +30,15 @@ import {
   parseWorkerLimitsCommand,
   workerControlQueue,
   mediaResourceClass,
-  parseAudioInspectCommandV1,
+  parseAudioCommandV1,
   parseComputeCommandV1,
   parseMediaCommand,
   parseMediaControl,
   parseVideoProbeCommandV1,
 } from '@mio/compute-contracts';
 import type {
-  AudioInspectCommandV1,
-  AudioInspectResultV1,
+  AudioCommandV1,
+  AudioResultV1,
   ComputeCommandV1,
   ComputeResultV1,
   MediaCommand,
@@ -289,7 +289,7 @@ export class Broker {
     return this.publishMessage(message, VIDEO_PROBE_RESULT_ROUTING_KEY);
   }
 
-  publishAudio(message: AudioInspectResultV1): Promise<void> {
+  publishAudio(message: AudioResultV1): Promise<void> {
     return this.publishMessage(message, AUDIO_RESULT_ROUTING_KEY);
   }
 
@@ -309,7 +309,7 @@ export class Broker {
     message:
       | ComputeResultV1
       | VideoProbeResultV1
-      | AudioInspectResultV1
+      | AudioResultV1
       | MediaResult
       | WorkerTelemetry
       | WorkerLimitsResult,
@@ -392,7 +392,7 @@ export class Broker {
   }
 
   consumeAudio(
-    handle: (command: AudioInspectCommandV1, ack: () => void) => Promise<void>,
+    handle: (command: AudioCommandV1, ack: () => void) => Promise<void>,
     failed: (error: unknown) => void,
     canAdmit: () => boolean,
   ): Promise<void> {
@@ -400,7 +400,7 @@ export class Broker {
       {
         queue: AUDIO_COMMAND_QUEUE,
         maxBytes: AUDIO_MAX_MESSAGE_BYTES,
-        parse: parseAudioInspectCommandV1,
+        parse: parseAudioCommandV1,
       },
       handle,
       failed,
@@ -425,15 +425,15 @@ export class Broker {
     );
   }
 
-  consumeAudioInspections(
-    handle: (command: AudioInspectCommandV1, ack: () => void) => Promise<void>,
+  consumeBufferedAudio(
+    handle: (command: AudioCommandV1, ack: () => void) => Promise<void>,
     failed: (error: unknown) => void,
   ): Promise<void> {
     return this.#consumeConcurrentChannel(
       {
         queue: AUDIO_COMMAND_QUEUE,
         maxBytes: AUDIO_MAX_MESSAGE_BYTES,
-        parse: parseAudioInspectCommandV1,
+        parse: parseAudioCommandV1,
       },
       handle,
       failed,

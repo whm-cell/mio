@@ -644,6 +644,12 @@ it('takes one encrypted snapshot of ordered inpaint candidates independent of pe
           isFallback: false,
           route: { editPath: '/v1/images/edits', paramSpec: { allowMaskPng: true } },
         },
+        {
+          modelId: legacyId,
+          priority: 1,
+          isFallback: true,
+          route: { paramSpec: { allowMaskPng: false } },
+        },
         { modelId: fallbackId, modelRef: fallback.modelRef, priority: 2, isFallback: true },
       ],
     });
@@ -668,6 +674,9 @@ it('takes one encrypted snapshot of ordered inpaint candidates independent of pe
     'image.smart_upscale': { available: false, reason: 'SCENE_NOT_ENABLED' },
     'image.inpaint': { available: true },
     'image.outpaint': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'video.smart_upscale_1080p': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'video.smart_upscale_4k': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'video.subtitle_remove': { available: false, reason: 'SCENE_NOT_ENABLED' },
   });
   expect(catalog.items.map((item) => item.modelId)).toEqual([fallbackId]);
   expect(JSON.stringify(catalog)).not.toContain(primary.modelKey);

@@ -70,7 +70,6 @@ export interface PlannedVoicePreview extends StagedVoicePreview {
 interface SystemVoiceRegistration {
   readonly upstreamId: string;
   readonly name: string;
-  readonly sourceVoiceRef: string;
 }
 
 export interface VoicePreviewPlan {
@@ -433,7 +432,7 @@ async function planOwnerVoicePreviews(
       `SELECT v.id AS voice_ref,v.upstream_id,v.preview_asset_id,v.video_reference_asset_id,
         v.video_reference_duration_ms,v.registration_model_key,v.present,v.clone_status,v.deleted_at
        FROM mio_provider_voices v
-       WHERE v.provider_id=$1 AND v.source='system' AND v.upstream_id=ANY($2::text[])`,
+       WHERE v.provider_id=$1 AND v.source='system' AND v.official_voice_id IS NULL AND v.upstream_id=ANY($2::text[])`,
       [target.providerId, manifest.entries.map((entry) => entry.upstreamId)],
     )
   ).rows;
@@ -510,12 +509,15 @@ export async function planAllVoicePreviewMigrations(
      ORDER BY c.owner_id`,
     [options.modelId],
   );
+  // Only propagate explicitly attested legacy identities to a different account.
+  // Published official voices never enter this path.
   const verified = await pool.query<SystemVoiceRegistration>(
-    `SELECT DISTINCT ON(v.upstream_id) v.upstream_id AS "upstreamId",v.name,v.id AS "sourceVoiceRef"
+    `SELECT DISTINCT ON(v.upstream_id) v.upstream_id AS "upstreamId",v.name
      FROM mio_provider_voices v JOIN mio_provider_models m ON m.model_key=v.registration_model_key
       AND m.provider_id=v.provider_id
      JOIN mio_provider_configs p ON p.id=v.provider_id
-     WHERE m.raw_model_id=$1 COLLATE "C" AND v.source='system' AND v.present
+     WHERE m.raw_model_id=$1 COLLATE "C" AND v.source='system' AND v.present AND v.official_voice_id IS NULL
+      AND NOT EXISTS (SELECT 1 FROM mio_official_voices o WHERE o.upstream_id=v.upstream_id)
       AND v.clone_status='ready' AND v.deleted_at IS NULL AND NULLIF(btrim(v.registration_evidence),'') IS NOT NULL
       AND v.upstream_id=ANY($2::text[])
       AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts x WHERE x.user_id=p.owner_id)
@@ -577,7 +579,7 @@ async function plannedVoice(
         v.video_reference_asset_id,v.video_reference_duration_ms
        FROM mio_provider_voices v JOIN mio_provider_configs c ON c.id=v.provider_id
        WHERE c.owner_id=$1 AND v.provider_id=$2 AND v.id=$3 AND v.source='system'
-        AND v.upstream_id=$4 AND v.present AND v.deleted_at IS NULL AND v.clone_status='ready'
+        AND v.upstream_id=$4 AND v.official_voice_id IS NULL AND v.present AND v.deleted_at IS NULL AND v.clone_status='ready'
         AND NOT EXISTS (SELECT 1 FROM mio_closed_accounts x WHERE x.user_id=c.owner_id)
         AND (v.registration_model_key IS NULL OR v.registration_model_key=$5)${locking ? ' FOR UPDATE OF v' : ''}`,
       [plan.ownerId, plan.providerId, entry.voiceRef, entry.upstreamId, plan.modelKey],

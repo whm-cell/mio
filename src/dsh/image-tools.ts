@@ -1,5 +1,6 @@
 import { HttpError } from '@mio/foundation/errors';
 import { isUuidV4 } from '@mio/foundation/identifiers';
+import { IMAGE_INPUT_TYPES } from '../assets/media-formats.ts';
 import { IMAGE_DRIVERS } from '../generations/image/contracts.ts';
 import type { ImageRequestParameters } from '../generations/image/contracts.ts';
 import type { Context } from '@deepseek-ai/cordis';
@@ -118,6 +119,7 @@ const imageModelSummarySchema = {
     allowCustomDimensions: { type: 'boolean', required: true },
     allowedAspectRatios: { type: 'array', items: { type: 'string' }, required: true },
     maxReferenceImages: { type: 'integer', required: true },
+    allowedInputImageTypes: { type: 'array', items: { type: 'string', enum: IMAGE_INPUT_TYPES } },
     allowGenerateReferences: { type: 'boolean', required: true },
     allowMaskPng: { type: 'boolean', required: true },
     allowedQualities: {

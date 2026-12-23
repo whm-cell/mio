@@ -239,7 +239,7 @@ export async function prepareStoryboardMilestone(f: Fixture, episodeNumber: 1 | 
         ambientSound: '雨声',
         dialogues: [],
         imagePrompt:
-          '特写定格在@[R01]弯腰捡纸条时，她穿深色长袖雨衣，前景有湿石台和白纸，背景是雨雾笼罩的石桥和河面，路灯暖光从右后方勾亮她的肩线。',
+          '@[R01]弯腰捡纸条，穿深色长袖雨衣，前景有湿石台和白纸，背景是雨雾笼罩的石桥和河面。',
         videoPrompt:
           '镜头缓慢推向石台，@[R01]抬起折伞，湿石板上的雨点跳动，她弯腰把纸条捡起，最后把纸条放到左手掌心。暖色路灯从右后照进画面，雨声持续。',
         durationSeconds: 5,
@@ -304,6 +304,10 @@ export async function prepareStoryboardMilestone(f: Fixture, episodeNumber: 1 | 
   expect(image.output).toMatchObject([{ shotId: shot.id, status: 'succeeded' }]);
   expect(f.imageTransport.mock.calls.length - requestsBefore).toBe(1);
   const supplierBody = JSON.parse(String(f.imageTransport.mock.calls[requestsBefore]![1]?.body));
+  expect(supplierBody.prompt).toContain('阿青（参考图1）弯腰捡纸条');
+  expect(supplierBody.prompt).toContain('用近景，固定机位，平视拍摄，三分法构图。');
+  expect(supplierBody.prompt).toContain('光影：路灯从桥上右后方');
+  expect(supplierBody.prompt).not.toMatch(/折起伞沿|参考图1用于|@\[/u);
   const { raw_key: rawKey, content_type: contentType } = (
     await f.pool.query<{ raw_key: string; content_type: string }>(
       'SELECT raw_key,content_type FROM mio_assets WHERE id=$1 AND owner_id=$2',

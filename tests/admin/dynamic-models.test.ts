@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import type { Server } from 'node:http';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { legacyVideoRouteEntries } from '../../scripts/service/legacy-video-routes.ts';
 import { readAdminConfig } from '../../src/admin/config.ts';
 import type { AdminDynamicSceneView } from '../../src/admin/contracts.ts';
 import { createAdminHandler } from '../../src/admin/http.ts';
@@ -15,6 +16,7 @@ import { hashAdminPassword } from '../../src/auth/admin-password.ts';
 import { AUTH_BASE_PATH, readAuthConfig } from '../../src/auth/config.ts';
 import { createAuthHandler } from '../../src/auth/http.ts';
 import { createAuthentication } from '../../src/auth/service.ts';
+import { catalogView } from '../../src/providers/catalog.ts';
 import { readProviderConfig } from '../../src/providers/config.ts';
 import { createProviderHandler } from '../../src/providers/http.ts';
 import { validateModelRouteEntry } from '../../src/providers/onelink/router.ts';
@@ -117,7 +119,7 @@ beforeAll(async () => {
       status: 200,
       headers: { 'content-type': 'application/json' },
     });
-  providerService = createProviderService(providerStore, providerConfig, transport);
+  providerService = createProviderService(providerStore, providerConfig, transport, true);
 
   const adminConfig = readAdminConfig(env, authConfig.origins)!;
   adminStore = await createAdminStore(adminConfig);
@@ -178,19 +180,93 @@ afterAll(async () => {
   await database?.close();
 });
 
+it('previews the six exact media models without a write, rejects incompatible templates and protects the preview endpoint', async () => {
+  const templates = (await (await api('/api/v1/admin/templates')).json()) as {
+    items: Array<{ templateKey: string; routeTemplate: Record<string, unknown> }>;
+    mediaProtocols: Array<{
+      templateKey: string;
+      modelIds: string[];
+      supportedModes: string[];
+      driver: string;
+      submitPath: string;
+      queryPathTemplate: string | null;
+    }>;
+  };
+  const snapshot = async () =>
+    (
+      await pool.query(
+        'SELECT raw_model_id,operation,declaration_version FROM mio_provider_model_routes ORDER BY 1,2',
+      )
+    ).rows;
+  const before = await snapshot();
+  const routeFor = (rawModelId: string) => {
+    const protocol = templates.mediaProtocols.find((p) => p.modelIds.includes(rawModelId))!;
+    const item = templates.items.find((t) => t.templateKey === protocol.templateKey)!;
+    return { ...item.routeTemplate, rawModelId };
+  };
+  const url = '/api/v1/admin/routes/preview';
+  for (const rawModelId of [
+    'wan3.0-video',
+    'wan3.0-video-prime',
+    'video-kling-v3-avatar',
+    'gemini-2.5-flash-image',
+    'gemini-3-pro-image-preview',
+    'gemini-3.1-flash-image-preview',
+    'happyhorse-1.0-i2v',
+  ]) {
+    const protocol = templates.mediaProtocols.find((p) => p.modelIds.includes(rawModelId))!;
+    const result = await api(url, 'POST', { route: routeFor(rawModelId) });
+    expect(result.status, rawModelId).toBe(200);
+    expect(await result.json()).toMatchObject({
+      driver: protocol.driver,
+      submitPath: protocol.submitPath,
+      queryPathTemplate: protocol.queryPathTemplate,
+      supportedModes: protocol.supportedModes,
+      runtimeAvailable: true,
+    });
+  }
+  for (const [templateKey, rawModelId] of [
+    ['video-happyhorse', 'wan3.0-video'],
+    ['openai-images', 'wan3.0-video-prime'],
+    ['video-kling-standard', 'gemini-3-pro-image-preview'],
+    ['video-kling-standard', 'video-kling-v3-avatar'],
+    ['openai-images', 'gemini-2.5-flash-image'],
+    ['video-happyhorse', 'happyhorse-1.0-i2v'],
+  ]) {
+    const route = {
+      ...templates.items.find((t) => t.templateKey === templateKey)!.routeTemplate,
+      rawModelId,
+    };
+    const result = await api(url, 'POST', { route });
+    expect(result.status).toBe(400);
+    expect(await result.json()).toMatchObject({ error: { code: 'ROUTE_INVALID' } });
+  }
+  const badBatch = await api('/api/v1/admin/routes', 'POST', {
+    routes: [
+      routeFor('wan3.0-video'),
+      { ...routeFor('video-kling-v3-avatar'), rawModelId: 'gemini-3-pro-image-preview' },
+    ],
+  });
+  expect(badBatch.status).toBe(400);
+  expect(await badBatch.json()).toMatchObject({
+    error: { code: 'ROUTE_INVALID', message: expect.stringContaining('第 2 条') },
+  });
+  expect(await snapshot()).toEqual(before);
+});
+
 it('seeds valid video and voice protocol templates once and never resurrects deleted ones', async () => {
   const res = await api('/api/v1/admin/templates');
   expect(res.status).toBe(200);
   const data = (await res.json()) as {
     items: { id: string; templateKey: string; routeTemplate: Record<string, unknown> }[];
   };
-  expect(data.items).toHaveLength(19);
+  expect(data.items).toHaveLength(27);
   const newModalityTemplates = data.items.filter(
     (item) =>
       item.routeTemplate.operation === 'video.generate' ||
       String(item.routeTemplate.operation).startsWith('audio.'),
   );
-  expect(newModalityTemplates).toHaveLength(10);
+  expect(newModalityTemplates).toHaveLength(15);
   for (const item of newModalityTemplates) {
     expect(
       () =>
@@ -323,7 +399,12 @@ it('manages vertical scene bindings, allows hidden models while keeping C-end bl
   const noReferences = {
     ...imageFixture,
     rawModelId: 'upscale-without-references',
-    paramSpec: { ...imageFixture.paramSpec, maxReferenceImages: 0, allowGenerateReferences: false },
+    paramSpec: {
+      ...imageFixture.paramSpec,
+      maxReferenceImages: 0,
+      allowedInputImageTypes: [],
+      allowGenerateReferences: false,
+    },
   };
   const noTier = {
     ...imageFixture,
@@ -362,20 +443,26 @@ it('manages vertical scene bindings, allows hidden models while keeping C-end bl
     revision: 0,
     primaryModelId: null,
   });
-  expect(body0.items[0]?.eligibleModelIds).toContain('internal-upscale-pro');
-  for (const { rawModelId } of [noReferences, noTier]) {
-    expect(body0.items[0]?.eligibleModelIds).not.toContain(rawModelId);
-    const rejected = await api('/api/v1/admin/dynamic-models/image.smart_upscale', 'PUT', {
-      expectedRevision: 0,
-      enabled: true,
-      primaryModelId: rawModelId,
-      fallbackModelIds: [],
-    });
-    expect(rejected.status).toBe(409);
-    expect(await rejected.json()).toMatchObject({
-      error: { code: 'SCENE_MODEL_CAPABILITY_MISMATCH' },
-    });
+  for (const item of body0.items) expect(item).not.toHaveProperty('eligibleModelIds');
+
+  const path = '/api/v1/admin/dynamic-models/image.smart_upscale';
+  for (const invalid of [
+    { primaryModelId: null, fallbackModelIds: [] },
+    { primaryModelId: noTier.rawModelId, fallbackModelIds: ['a', 'a'] },
+    { primaryModelId: noTier.rawModelId, fallbackModelIds: ['a', 'b', 'c', 'd', 'e', 'f'] },
+  ]) {
+    const rejected = await api(path, 'PUT', { expectedRevision: 0, enabled: true, ...invalid });
+    expect(rejected.status).toBe(400);
+    expect(await rejected.json()).toMatchObject({ error: { code: 'ADMIN_INPUT_INVALID' } });
   }
+  const unknownModel = await api(path, 'PUT', {
+    expectedRevision: 0,
+    enabled: true,
+    primaryModelId: noTier.rawModelId,
+    fallbackModelIds: ['missing-model'],
+  });
+  expect(unknownModel.status).toBe(404);
+  expect(await unknownModel.json()).toMatchObject({ error: { code: 'MODEL_NOT_FOUND' } });
 
   // Unknown sceneKey -> 404 SCENE_NOT_FOUND
   const unknownRes = await api('/api/v1/admin/dynamic-models/nonexistent.scene', 'PUT', {
@@ -401,7 +488,11 @@ it('manages vertical scene bindings, allows hidden models while keeping C-end bl
     expectedRevision: 0,
     enabled: true,
     primaryModelId: 'internal-upscale-pro',
-    fallbackModelIds: ['doubao-seedream-5-0-pro-260628'],
+    fallbackModelIds: [
+      'doubao-seedream-5-0-pro-260628',
+      noReferences.rawModelId,
+      noTier.rawModelId,
+    ],
   });
   expect(saveRes.status).toBe(200);
   const saved = (await saveRes.json()) as {
@@ -426,7 +517,10 @@ it('manages vertical scene bindings, allows hidden models while keeping C-end bl
       status: 'ready',
       userVisible: true,
     }),
+    expect.objectContaining({ rawModelId: noReferences.rawModelId, status: 'ready' }),
+    expect.objectContaining({ rawModelId: noTier.rawModelId, status: 'ready' }),
   ]);
+  expect(saved.item).not.toHaveProperty('eligibleModelIds');
 
   // Stale revision -> 409 SETTINGS_CONFLICT
   const conflictRes = await api('/api/v1/admin/dynamic-models/image.smart_upscale', 'PUT', {
@@ -460,6 +554,8 @@ it('manages vertical scene bindings, allows hidden models while keeping C-end bl
     expect(resolved.candidates.map((c) => [c.rawModelId, c.priority, c.isFallback])).toEqual([
       ['internal-upscale-pro', 0, false],
       ['doubao-seedream-5-0-pro-260628', 1, true],
+      [noReferences.rawModelId, 2, true],
+      [noTier.rawModelId, 3, true],
     ]);
   }
 
@@ -502,12 +598,13 @@ it('manages vertical scene bindings, allows hidden models while keeping C-end bl
   });
   expect(disableRoute.status).toBe(409);
   expect(await disableRoute.json()).toMatchObject({ error: { code: 'SCENE_BINDING_IN_USE' } });
-  for (const incompatible of [noReferences, noTier]) {
+  for (const replacement of [noReferences, noTier]) {
     const modify = await api('/api/v1/admin/routes', 'POST', {
-      route: { ...incompatible, rawModelId: 'internal-upscale-pro' },
+      route: { ...replacement, rawModelId: 'internal-upscale-pro' },
     });
-    expect(modify.status).toBe(409);
-    expect(await modify.json()).toMatchObject({ error: { code: 'SCENE_BINDING_IN_USE' } });
+    expect(modify.status).toBe(200);
+    const snapshot = await providerService.snapshotSceneImage({ userId }, 'image.smart_upscale');
+    expect(snapshot.candidates[0]?.route.paramSpec).toMatchObject(replacement.paramSpec);
   }
 
   // Deleting bound model route while scene enabled -> 409 SCENE_BINDING_IN_USE
@@ -565,16 +662,19 @@ it('classifies retryable vs non-retryable scene execution failures strictly', ()
   expect(isRetryableSceneFailure({ status: 401 })).toBe(false);
   expect(isRetryableSceneFailure({ status: 403 })).toBe(false);
   expect(isRetryableSceneFailure({ status: 400 })).toBe(false);
+  expect(isRetryableSceneFailure({ status: 422 })).toBe(false);
   expect(isRetryableSceneFailure({ code: 'MODEL_AUTH_FAILED' })).toBe(false);
 });
 
-it('lists eligible mask-edit models by C collation and protects enabled inpaint routes', async () => {
+it('binds inpaint by enabled image route alone and reports missing and disabled routes', async () => {
   const path = '/api/v1/admin/dynamic-models/image.inpaint';
   const primaryModelId = 'inpaint-\u{10000}';
   const fallbackModelId = 'inpaint-\uE000';
   const masklessId = 'inpaint-maskless';
   const volcId = 'inpaint-volc';
   const asyncOnlyId = 'inpaint-async-only';
+  const disabledId = 'inpaint-disabled';
+  const noRouteId = 'inpaint-no-route';
   const openai = findFixtureRoute('gpt-image-2', 'image.generate');
   const volc = findFixtureRoute('doubao-seedream-4.5', 'image.generate');
   const maskless = {
@@ -609,9 +709,17 @@ it('lists eligible mask-edit models by C collation and protects enabled inpaint 
       maskless,
       volcWithMaskDeclaration,
       asyncOnly,
+      { ...openai, rawModelId: disabledId, enabled: false },
     ],
   });
   expect(publish.status).toBe(200);
+  const noRoute = await api('/api/v1/admin/models', 'POST', {
+    rawModelId: noRouteId,
+    displayLabel: '未配置路由',
+    vendorLabel: 'openai',
+    category: 'image',
+  });
+  expect(noRoute.status).toBe(201);
   const hide = await api('/api/v1/admin/models', 'PATCH', {
     rawModelId: primaryModelId,
     userVisible: false,
@@ -626,52 +734,51 @@ it('lists eligible mask-edit models by C collation and protects enabled inpaint 
     consumerStatus: 'active',
     description: '带 PNG 遮罩的局部重绘专用模型与降级链',
     revision: 0,
-    eligibleModelIds: [fallbackModelId, primaryModelId],
   });
-  const upscale = items.find((item) => item.sceneKey === 'image.smart_upscale');
-  expect(upscale?.eligibleModelIds).toContain(volcId);
-  for (const incompatible of [masklessId, asyncOnlyId])
-    expect(upscale?.eligibleModelIds).not.toContain(incompatible);
-
-  for (const denied of [masklessId, volcId, asyncOnlyId]) {
+  for (const [rawModelId, code] of [
+    [noRouteId, 'ADAPTER_PENDING'],
+    [disabledId, 'MODEL_ROUTE_DISABLED'],
+  ]) {
     const attempt = await api(path, 'PUT', {
       expectedRevision: 0,
       enabled: true,
-      primaryModelId: denied,
-      fallbackModelIds: [],
+      primaryModelId: masklessId,
+      fallbackModelIds: [rawModelId],
     });
     expect(attempt.status).toBe(409);
-    expect(await attempt.json()).toMatchObject({
-      error: { code: 'SCENE_MODEL_CAPABILITY_MISMATCH' },
-    });
+    expect(await attempt.json()).toMatchObject({ error: { code } });
   }
 
   const draft = await api(path, 'PUT', {
     expectedRevision: 0,
     enabled: false,
-    primaryModelId: volcId,
-    fallbackModelIds: [masklessId, asyncOnlyId],
+    primaryModelId: noRouteId,
+    fallbackModelIds: [disabledId, masklessId],
   });
   expect(draft.status).toBe(200);
   expect(await draft.json()).toMatchObject({
     item: {
       revision: 1,
-      eligibleModelIds: [fallbackModelId, primaryModelId],
-      modelStates: [volcId, masklessId, asyncOnlyId].map((rawModelId) => ({
-        rawModelId,
-        status: 'unavailable',
-        reason: 'SCENE_MODEL_CAPABILITY_MISMATCH',
-      })),
+      modelStates: [
+        { rawModelId: noRouteId, status: 'unavailable', reason: 'ADAPTER_PENDING' },
+        { rawModelId: disabledId, status: 'unavailable', reason: 'MODEL_ROUTE_DISABLED' },
+        { rawModelId: masklessId, status: 'ready' },
+      ],
     },
   });
-  // Simulate an enabled binding persisted before the scene accepts only mask-capable drivers.
+  // A previously saved binding may no longer have a usable image route.
   await pool.query(
     "UPDATE mio_provider_scene_bindings SET enabled=true WHERE scene_key='image.inpaint'",
   );
-  expect(await providerService.resolveSceneRouteCandidates({ userId }, 'image.inpaint')).toEqual({
-    ok: false,
-    code: 'SCENE_MODEL_UNAVAILABLE',
+  expect(
+    await providerService.resolveSceneRouteCandidates({ userId }, 'image.inpaint'),
+  ).toMatchObject({
+    ok: true,
+    candidates: [{ rawModelId: masklessId, priority: 2, isFallback: true }],
   });
+  await pool.query(
+    "DELETE FROM mio_provider_scene_binding_models WHERE scene_key='image.inpaint' AND priority=2",
+  );
   await expect(
     providerService.snapshotSceneImage({ userId }, 'image.inpaint'),
   ).rejects.toMatchObject({
@@ -679,43 +786,43 @@ it('lists eligible mask-edit models by C collation and protects enabled inpaint 
     code: 'SCENE_MODEL_UNAVAILABLE',
   });
 
+  const fallbackModelIds = [fallbackModelId, masklessId, volcId, asyncOnlyId];
   const save = await api(path, 'PUT', {
     expectedRevision: 1,
     enabled: true,
     primaryModelId,
-    fallbackModelIds: [fallbackModelId],
+    fallbackModelIds,
   });
   expect(save.status).toBe(200);
-  expect(await save.json()).toMatchObject({
-    item: {
-      revision: 2,
-      primaryModelId,
-      fallbackModelIds: [fallbackModelId],
-      eligibleModelIds: [fallbackModelId, primaryModelId],
-      modelStates: [
-        { rawModelId: primaryModelId, status: 'ready', userVisible: false },
-        { rawModelId: fallbackModelId, status: 'ready', userVisible: true },
-      ],
-    },
+  const saved = (await save.json()).item;
+  expect(saved).toMatchObject({
+    revision: 2,
+    primaryModelId,
+    fallbackModelIds,
+    modelStates: [
+      { rawModelId: primaryModelId, status: 'ready', userVisible: false },
+      ...fallbackModelIds.map((rawModelId) => ({ rawModelId, status: 'ready', userVisible: true })),
+    ],
   });
+  const after = await api('/api/v1/admin/dynamic-models');
+  expect((await after.json()).items).toContainEqual(saved);
 
   const update = await api('/api/v1/admin/routes', 'POST', {
     route: { ...maskless, rawModelId: primaryModelId, vendor: 'custom-vendor' },
   });
-  expect(update.status).toBe(409);
-  expect(await update.json()).toMatchObject({ error: { code: 'SCENE_BINDING_IN_USE' } });
+  expect(update.status).toBe(200);
   const resolved = await providerService.resolveSceneRouteCandidates({ userId }, 'image.inpaint');
   expect(resolved).toMatchObject({
     ok: true,
     revision: 2,
     candidates: [
-      { rawModelId: primaryModelId, priority: 0 },
-      { rawModelId: fallbackModelId, priority: 1 },
+      { rawModelId: primaryModelId, priority: 0, route: { param_spec: { allowMaskPng: false } } },
+      ...fallbackModelIds.map((rawModelId, index) => ({ rawModelId, priority: index + 1 })),
     ],
   });
 });
 
-it('binds native Kling and declared synchronous OpenAI outpaint while rejecting other drivers', async () => {
+it('binds any image driver for outpaint without changing ordinary image model eligibility', async () => {
   const sceneKey = 'image.outpaint';
   const path = '/api/v1/admin/dynamic-models/image.outpaint';
   const primary = makeKlingExpandRoute('expand-scene-1');
@@ -735,7 +842,7 @@ it('binds native Kling and declared synchronous OpenAI outpaint while rejecting 
     },
   };
   const missing = { ...gpt, rawModelId: 'expand-scene-missing-declaration' };
-  const incompatible = [
+  const otherRoutes = [
     missing,
     ...['doubao-seedream-4.5', 'image-vidu-q2'].map((id) => {
       const route = findFixtureRoute(id, 'image.generate');
@@ -759,7 +866,7 @@ it('binds native Kling and declared synchronous OpenAI outpaint while rejecting 
     }),
   ];
   const publish = await api('/api/v1/admin/routes', 'POST', {
-    routes: [primary, fallback, standard, genericOutpaint, ...incompatible],
+    routes: [primary, fallback, standard, genericOutpaint, ...otherRoutes],
   });
   expect(publish.status).toBe(200);
   const hide = await api('/api/v1/admin/models', 'PATCH', {
@@ -776,25 +883,18 @@ it('binds native Kling and declared synchronous OpenAI outpaint while rejecting 
     consumerStatus: 'active',
     description: '图片智能扩图专用模型与降级链',
     revision: 0,
-    eligibleModelIds: [primary.rawModelId, fallback.rawModelId, genericOutpaint.rawModelId],
   });
-  for (const key of ['image.inpaint', 'image.smart_upscale']) {
-    expect(items.find((item) => item.sceneKey === key)?.eligibleModelIds).not.toContain(
-      primary.rawModelId,
-    );
-  }
-  for (const { rawModelId } of [standard, ...incompatible]) {
-    const rejected = await api(path, 'PUT', {
-      expectedRevision: 0,
-      enabled: true,
-      primaryModelId: rawModelId,
-      fallbackModelIds: [],
-    });
-    expect(rejected.status).toBe(409);
-    expect(await rejected.json()).toMatchObject({
-      error: { code: 'SCENE_MODEL_CAPABILITY_MISMATCH' },
-    });
-  }
+  const firstChain = [standard, ...otherRoutes];
+  const ordinary = await api(path, 'PUT', {
+    expectedRevision: 0,
+    enabled: true,
+    primaryModelId: standard.rawModelId,
+    fallbackModelIds: otherRoutes.map(({ rawModelId }) => rawModelId),
+  });
+  expect(ordinary.status).toBe(200);
+  expect((await ordinary.json()).item.modelStates).toMatchObject(
+    firstChain.map(({ rawModelId }) => ({ rawModelId, status: 'ready' })),
+  );
 
   const actor = { userId, sessionId: 'sess-1' };
   const catalog = await providerService.catalog(actor, 'image');
@@ -827,7 +927,7 @@ it('binds native Kling and declared synchronous OpenAI outpaint while rejecting 
   });
 
   const openAiBound = await api(path, 'PUT', {
-    expectedRevision: 0,
+    expectedRevision: 1,
     enabled: true,
     primaryModelId: genericOutpaint.rawModelId,
     fallbackModelIds: [],
@@ -848,7 +948,7 @@ it('binds native Kling and declared synchronous OpenAI outpaint while rejecting 
     ],
   });
   const bound = await api(path, 'PUT', {
-    expectedRevision: 1,
+    expectedRevision: 2,
     enabled: true,
     primaryModelId: primary.rawModelId,
     fallbackModelIds: [fallback.rawModelId],
@@ -859,7 +959,7 @@ it('binds native Kling and declared synchronous OpenAI outpaint while rejecting 
   });
   expect(await providerService.snapshotSceneImage(actor, sceneKey)).toMatchObject({
     sceneKey,
-    bindingRevision: 2,
+    bindingRevision: 3,
     candidates: [
       { modelId: primary.rawModelId, priority: 0, route: { submitPath: primary.submitPath } },
       { modelId: fallback.rawModelId, priority: 1, route: { submitPath: fallback.submitPath } },
@@ -868,6 +968,208 @@ it('binds native Kling and declared synchronous OpenAI outpaint while rejecting 
   const replace = await api('/api/v1/admin/routes', 'POST', {
     route: { ...standard, rawModelId: primary.rawModelId },
   });
-  expect(replace.status).toBe(409);
-  expect(await replace.json()).toMatchObject({ error: { code: 'SCENE_BINDING_IN_USE' } });
+  expect(replace.status).toBe(200);
+  expect((await providerService.snapshotSceneImage(actor, sceneKey)).candidates[0]).toMatchObject({
+    modelId: primary.rawModelId,
+    route: { submitPath: standard.submitPath },
+  });
+});
+
+it('saves ready video routes and checks the first ready selection on projection and admission', async () => {
+  const hd = 'video.smart_upscale_1080p';
+  const uhd = 'video.smart_upscale_4k';
+  const subtitles = 'video.subtitle_remove';
+  const edit = 'happyhorse-1.0-video-edit';
+  const reference = 'doubao-seedance-2.0';
+  const text = 'happyhorse-1.0-t2v';
+  const routes = legacyVideoRouteEntries([edit, reference, text]);
+  const fallback = {
+    ...routes.find((row) => row.rawModelId === edit)!,
+    rawModelId: 'edit-secondary',
+  };
+  const publish = await api('/api/v1/admin/routes', 'POST', { routes: [...routes, fallback] });
+  expect(publish.status).toBe(200);
+  const hide = await api('/api/v1/admin/models', 'PATCH', { rawModelId: edit, userVisible: false });
+  expect(hide.status).toBe(200);
+  const bind = (key: string, primaryModelId: string, fallbackModelIds: string[] = []) =>
+    api('/api/v1/admin/dynamic-models/' + key, 'PUT', {
+      expectedRevision: 0,
+      enabled: true,
+      primaryModelId,
+      fallbackModelIds,
+    });
+  const saveHD = await bind(hd, edit, [text, fallback.rawModelId]);
+  const saveUHD = await bind(uhd, reference, [edit]);
+  const saveSubtitles = await bind(subtitles, edit, [reference, fallback.rawModelId]);
+  expect(saveSubtitles.status).toBe(200);
+  expect((await saveSubtitles.json()).item).toMatchObject({
+    sceneKey: subtitles,
+    label: '视频去字幕',
+    domain: 'video',
+    requiredOperation: 'video.generate',
+    consumerStatus: 'active',
+    revision: 1,
+  });
+  expect(saveHD.status).toBe(200);
+  expect(saveUHD.status).toBe(200);
+  expect((await saveHD.json()).item).toMatchObject({
+    label: '视频智能超清 1080P',
+    description: '视频 1080P 超清模型与降级链',
+    domain: 'video',
+    requiredOperation: 'video.generate',
+    consumerStatus: 'active',
+    revision: 1,
+    modelStates: [
+      { rawModelId: edit, status: 'ready', userVisible: false },
+      { rawModelId: text, status: 'ready' },
+      { rawModelId: fallback.rawModelId, status: 'ready' },
+    ],
+  });
+  expect((await saveUHD.json()).item).toMatchObject({
+    label: '视频智能超清 4K',
+    description: '视频 4K 超清模型与降级链',
+    domain: 'video',
+    requiredOperation: 'video.generate',
+    consumerStatus: 'active',
+    revision: 1,
+    modelStates: [
+      { rawModelId: reference, status: 'ready' },
+      { rawModelId: edit, status: 'ready' },
+    ],
+  });
+
+  const actor = { userId, sessionId: 'sess-1' };
+  const account = await providerService.settings(
+    actor,
+    (await providerService.get(actor))!.revision,
+    {
+      defaultVideoWatermark: true,
+    },
+  );
+  const response = await api(
+    '/api/v1/providers/onelink/models?category=video',
+    'GET',
+    undefined,
+    userCookie,
+  );
+  expect(response.status).toBe(200);
+  const catalog = (await response.json()) as Awaited<ReturnType<typeof providerService.catalog>>;
+  expect(catalog.items.map(({ modelId }) => modelId)).not.toContain(edit);
+  const offline = catalogView(await providerStore.catalogState(userId), 'video', false, false);
+  for (const key of [hd, uhd, subtitles]) {
+    expect(catalog.scenes[key]).toEqual({ available: true });
+    expect(offline.scenes[key]).toEqual({ available: false, reason: 'SCENE_MODEL_UNAVAILABLE' });
+  }
+
+  const subtitleCandidates = await providerService.snapshotSceneVideo(actor, subtitles);
+  expect(subtitleCandidates.map(({ modelId }) => modelId)).toEqual([edit, fallback.rawModelId]);
+  const snapshots = await providerService.snapshotSceneVideo(actor, hd);
+  expect(snapshots.map(({ modelId }) => modelId)).toEqual([edit, fallback.rawModelId]);
+  for (const snapshot of snapshots) {
+    expect(snapshot).toMatchObject({
+      providerKind: 'onelink',
+      providerConfigId: account.id,
+      providerRevision: account.revision,
+      defaultVideoWatermark: true,
+      profile: 'happyhorse-videos',
+    });
+    expect(snapshot.credential).toEqual(snapshots[0]!.credential);
+    expect(snapshot.capabilitiesVersion).toBeTruthy();
+  }
+  expect(await providerService.snapshotSceneVideo(actor, uhd)).toMatchObject([
+    { modelId: reference, profile: 'volcengine-ark-videos', defaultVideoWatermark: true },
+  ]);
+  await expect(
+    providerService.snapshotSceneVideo(actor, 'image.smart_upscale'),
+  ).rejects.toMatchObject({
+    status: 404,
+    code: 'SCENE_NOT_FOUND',
+  });
+  await expect(providerService.snapshotSceneImage(actor, hd)).rejects.toMatchObject({
+    status: 404,
+    code: 'SCENE_NOT_FOUND',
+  });
+
+  for (const [key, primaryModelId, secondary, label] of [
+    [hd, text, fallback.rawModelId, '1080P'],
+    [uhd, edit, reference, '4K'],
+    [subtitles, reference, edit, '视频去字幕'],
+  ] as const) {
+    const saved = await api('/api/v1/admin/dynamic-models/' + key, 'PUT', {
+      expectedRevision: 1,
+      enabled: true,
+      primaryModelId,
+      fallbackModelIds: [secondary],
+    });
+    expect(saved.status).toBe(200);
+    expect((await saved.json()).item.modelStates).toMatchObject([
+      { rawModelId: primaryModelId, status: 'ready' },
+      { rawModelId: secondary, status: 'ready' },
+    ]);
+    const reason = 'SCENE_MODEL_CAPABILITY_MISMATCH';
+    const catalogResponse = await api(
+      '/api/v1/providers/onelink/models?category=video',
+      'GET',
+      undefined,
+      userCookie,
+    );
+    expect(catalogResponse.status).toBe(200);
+    expect((await catalogResponse.json()).scenes[key]).toEqual({ available: false, reason });
+    expect(await providerService.resolveSceneRouteCandidates(actor, key)).toEqual({
+      ok: false,
+      code: reason,
+    });
+    await expect(providerService.snapshotSceneVideo(actor, key)).rejects.toMatchObject({
+      status: 409,
+      code: reason,
+      publicMessage: expect.stringContaining(label),
+    });
+  }
+
+  // A disabled route is skipped before checking the first ready model.
+  await pool.query(
+    "UPDATE mio_provider_model_routes SET enabled=false WHERE raw_model_id=$1 AND operation='video.generate'",
+    [text],
+  );
+  expect((await providerService.catalog(actor)).scenes[hd]).toEqual({ available: true });
+  expect(await providerService.resolveSceneRouteCandidates(actor, hd)).toMatchObject({
+    ok: true,
+    candidates: [{ rawModelId: fallback.rawModelId, priority: 1, isFallback: true }],
+  });
+  const promoted = await providerService.snapshotSceneVideo(actor, hd);
+  // Saving a new scene revision changes the version even for the same backup route.
+  expect(promoted[0]!.capabilitiesVersion).not.toBe(snapshots[1]!.capabilitiesVersion);
+  expect(promoted).toEqual([{ ...snapshots[1], capabilitiesVersion: expect.any(String) }]);
+  await pool.query(
+    "UPDATE mio_provider_model_routes SET enabled=false WHERE raw_model_id=$1 AND operation='video.generate'",
+    [fallback.rawModelId],
+  );
+  expect((await providerService.catalog(actor)).scenes[hd]).toEqual({
+    available: false,
+    reason: 'SCENE_MODEL_UNAVAILABLE',
+  });
+  await expect(providerService.snapshotSceneVideo(actor, hd)).rejects.toMatchObject({
+    status: 409,
+    code: 'SCENE_MODEL_UNAVAILABLE',
+  });
+
+  // Disabled or missing routes must not prevent switching the scene off.
+  await pool.query(
+    "DELETE FROM mio_provider_model_routes WHERE raw_model_id=$1 AND operation='video.generate'",
+    [edit],
+  );
+  const disabled = await api('/api/v1/admin/dynamic-models/' + hd, 'PUT', {
+    expectedRevision: 2,
+    enabled: false,
+    primaryModelId: edit,
+    fallbackModelIds: [fallback.rawModelId],
+  });
+  expect(disabled.status).toBe(200);
+  expect((await disabled.json()).item).toMatchObject({
+    enabled: false,
+    modelStates: [
+      { rawModelId: edit, status: 'unavailable', reason: 'ADAPTER_PENDING' },
+      { rawModelId: fallback.rawModelId, status: 'unavailable', reason: 'MODEL_ROUTE_DISABLED' },
+    ],
+  });
 });

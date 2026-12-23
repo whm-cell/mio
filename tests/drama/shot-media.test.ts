@@ -2,8 +2,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import sharp from 'sharp';
 import { afterAll, beforeAll, expect, it, onTestFinished, vi } from 'vitest';
-import type { AudioInspectionInput } from '@mio/compute-contracts';
+import { MEDIA_PROFILE, MEDIA_VERSION, mediaObjectPrefix } from '@mio/compute-contracts';
+import type { AudioInspectionInput, MediaManifest } from '@mio/compute-contracts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
+import { StorageAccounting } from '../../src/assets/storage-store.ts';
+import { defaultStoragePolicy } from '../../src/assets/storage.ts';
 import * as AudioOutbox from '../../src/audio/jobs/asset-outbox.ts';
 import * as AudioJobs from '../../src/audio/jobs/service.ts';
 import { VoiceError } from '../../src/audio/voices/contracts.ts';
@@ -147,7 +150,7 @@ async function providers(owner: string, modelIds: string[]) {
   return { service, actor };
 }
 
-it('freezes distinct catalog negatives at the end of character and empty shot prompts', async () => {
+it('uses general negatives on every shot and deduplicates legacy style prefixes', async () => {
   const owner = f.owner.userId;
   const style = resolveVisualStyleSpec('xianxia-3d')!;
   const p = await project(owner, null, style.id);
@@ -164,15 +167,22 @@ it('freezes distinct catalog negatives at the end of character and empty shot pr
     materialId: null,
   });
   const s = await storyboard(owner, p.id, [
-    fields(1, { subjectIds: [landscape.id, person.id] }),
-    fields(2, { subjectIds: [landscape.id] }),
+    fields(1, { subjectIds: [landscape.id, person.id], description: '  ' }),
+    fields(2, {
+      subjectIds: [landscape.id],
+      imagePrompt: '  ',
+      description: '@[' + landscape.id + ']走来一位旅人',
+      lighting: '清晨',
+      emotionalTone: '警惕',
+    }),
+    fields(3, { imagePrompt: style.coreDna.slice(0, 16).toLowerCase() + '，一位旅人' }),
+    fields(4, { creationForm: { ...emptyCreationForm, imagePromptOverride: '纸伞下的行人' } }),
   ]);
   const targets = await s.store.db.read(async (client) =>
     planShotImages(
       client,
       p,
       s.shots,
-      null,
       {
         requestId: randomUUID(),
         baseRevision: s.set.revision,
@@ -184,16 +194,22 @@ it('freezes distinct catalog negatives at the end of character and empty shot pr
     ),
   );
   const prompts = targets.map(({ parameters }) => parameters.prompt);
-  expect(prompts).toHaveLength(2);
-  const [characterPrompt, scenePrompt] = prompts;
-  expect(characterPrompt?.endsWith(`负向规避：${style.negativePrompt}`)).toBe(true);
-  expect(characterPrompt).not.toContain(style.sceneNegativePrompt);
-  expect(scenePrompt?.endsWith(`负向规避：${style.sceneNegativePrompt}`)).toBe(true);
-  expect(scenePrompt).not.toContain(style.negativePrompt);
-  for (const prompt of prompts) expect(prompt).not.toContain('<mio_material');
+  expect(prompts).toHaveLength(4);
+  expect(prompts[0]).not.toContain('分镜画面：');
+  expect(prompts[1]).toContain(
+    '分镜画面：山门走来一位旅人\n用中景，固定机位，平视拍摄，中心构图。\n光影：清晨\n情绪：警惕',
+  );
+  expect(prompts[1]).toContain(style.coreDna);
+  expect(prompts[2]).not.toContain('画面风格：');
+  expect(prompts[3]).not.toContain('固定机位');
+  for (const prompt of prompts) {
+    expect(prompt.endsWith('负向规避：' + style.negativePrompt)).toBe(true);
+    expect(prompt).not.toContain(style.sceneNegativePrompt);
+    expect(prompt).not.toContain('<mio_material');
+  }
 });
 
-it('skips image and video finals in a batch, freezes subject, preceding tail and ordered drafts, and exposes only the saved prompt', async () => {
+it('skips image and video finals in a batch, freezes subject and explicit references without frame slots, and exposes only the saved prompt', async () => {
   const owner = f.owner.userId;
   const p = await project(owner);
   const subject = await character(owner, p.id);
@@ -218,7 +234,12 @@ it('skips image and video finals in a batch, freezes subject, preceding tail and
     fields(2, {
       description: `@[${subject.id}] 走进房间`,
       subjectIds: [subject.id],
-      creationForm: { ...emptyCreationForm, references: [{ assetId: draft, mediaType: 'image' }] },
+      creationForm: {
+        ...emptyCreationForm,
+        firstFrameAssetId: replacement,
+        lastFrameAssetId: tail,
+        references: [{ assetId: draft, mediaType: 'image' }],
+      },
     }),
     fields(3),
   ]);
@@ -275,7 +296,7 @@ it('skips image and video finals in a batch, freezes subject, preceding tail and
   expect(response.status, await response.clone().text()).toBe(202);
   const admitted = (await response.json()) as { id: string };
   expect((await task(admitted.id)).input.targets).toMatchObject([
-    { shotId: second!.id, parameters: { imageAssetIds: [role, tail, draft] } },
+    { shotId: second!.id, parameters: { imageAssetIds: [role, draft] } },
   ]);
   const next = await f.dramaStore.subjectMedia.add(owner, subject.id, {
     requestId: randomUUID(),
@@ -289,6 +310,13 @@ it('skips image and video finals in a batch, freezes subject, preceding tail and
     baseRevision: final.revision,
     fields: { creationForm: emptyCreationForm },
   });
+  const editedDraft = await f.api(
+    '/api/v1/drama-shots/' + second!.id,
+    { requestId: randomUUID(), baseRevision: second!.revision, description: '修改后的画面' },
+    f.owner.cookie,
+    'PATCH',
+  );
+  expect(editedDraft.status, await editedDraft.clone().text()).toBe(200);
   const jpeg = await sharp(png).jpeg().toBuffer();
   f.imageTransport.mockResolvedValueOnce(
     Response.json({ data: [{ b64_json: jpeg.toString('base64') }] }),
@@ -303,10 +331,10 @@ it('skips image and video finals in a batch, freezes subject, preceding tail and
   );
   const providerBody = JSON.parse(String(f.imageTransport.mock.calls.at(-1)![1]?.body));
   expect(providerBody.prompt).toContain('PRIVATE_FROZEN_STYLE');
-  expect(providerBody.prompt).toContain('阿青 走进房间');
+  expect(providerBody.prompt).toContain('阿青（参考图1） 走进房间');
   expect(providerBody.prompt).not.toContain('负向规避：');
   expect(providerBody.image).toEqual(
-    Array(3).fill('data:image/png;base64,' + png.toString('base64')),
+    Array(2).fill('data:image/png;base64,' + png.toString('base64')),
   );
   const frozenJob = (
     await f.pool.query('SELECT command FROM mio_image_jobs WHERE owner_id=$1', [owner])
@@ -314,7 +342,6 @@ it('skips image and video finals in a batch, freezes subject, preceding tail and
   expect(frozenJob.input.operation).toBe('generate');
   expect(frozenJob.input.images.map((item: { assetId: string }) => item.assetId)).toEqual([
     role,
-    tail,
     draft,
   ]);
   expect(
@@ -330,6 +357,34 @@ it('skips image and video finals in a batch, freezes subject, preceding tail and
     ])
   ).rows[0]!;
   expect(candidate.display_prompt).toBe('');
+  const list = async (shotId: string) => {
+    const response = await f.api(
+      '/api/v1/drama-shots/' + shotId + '/candidates',
+      undefined,
+      f.owner.cookie,
+    );
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  expect(await list(third!.id)).toMatchObject({
+    items: [{ mediaType: 'video', source: 'library_selected', generation: null }],
+  });
+  expect(await list(second!.id)).toMatchObject({
+    items: [
+      {
+        generation: {
+          modelRef,
+          modelName: models[0],
+          ratio: null,
+          resolution: '2K',
+          references: [
+            { assetId: role, role: 'character', name: '阿青' },
+            { assetId: draft, role: 'reference_image' },
+          ],
+        },
+      },
+    ],
+  });
   const result = await f.api(
     `/api/v1/drama-shots/${second!.id}/generation-history`,
     undefined,
@@ -341,6 +396,7 @@ it('skips image and video finals in a batch, freezes subject, preceding tail and
   expect(JSON.stringify(publicHistory)).not.toContain('PRIVATE_FROZEN_STYLE');
 
   const loaded = await s.store.findShot(f.pool, owner, second!.id);
+  expect(loaded).toMatchObject({ revision: second!.revision + 2, description: '修改后的画面' });
   await expect(
     s.media.editImage(owner, loaded.id, {
       requestId: randomUUID(),
@@ -378,6 +434,9 @@ it('skips image and video finals in a batch, freezes subject, preceding tail and
     { display_prompt: null, producer_kind: 'image' },
   ]);
 
+  expect(await list(second!.id)).toMatchObject({
+    items: [{ source: 'generated' }, { source: 'edited', generation: null }],
+  });
   const scene = await s.store.findShot(f.pool, owner, first!.id);
   const lost = await s.media.createImages(
     owner,
@@ -400,7 +459,7 @@ it('skips image and video finals in a batch, freezes subject, preceding tail and
   const afterLoss = new ShotMediaRunner(s.media, () => ({
     createBusinessImage: interrupted,
     findImage: lookup,
-    getImage: fromProducer.getImage,
+    getBusinessImage: fromProducer.getBusinessImage,
   }));
   const posts = f.imageTransport.mock.calls.length;
   const sync = vi.spyOn(s.store, 'syncCandidates');
@@ -432,6 +491,33 @@ it('skips image and video finals in a batch, freezes subject, preceding tail and
   });
   expect(sync).toHaveBeenCalledTimes(1);
   sync.mockRestore();
+  const { rows: receipts } = await f.pool.query(
+    `SELECT o.asset_id,o.output_index,a.created_at FROM mio_image_outputs o
+     JOIN mio_assets a ON a.id=o.asset_id
+     JOIN mio_drama_shot_candidates c ON c.asset_id=o.asset_id WHERE c.task_id=$1 ORDER BY o.output_index`,
+    [lost.id],
+  );
+  expect(receipts).toHaveLength(2);
+  expect(receipts[0].created_at).toEqual(receipts[1].created_at);
+  const generated = (await list(scene.id)).items.filter(
+    (item: { taskId: string }) => item.taskId === lost.id,
+  );
+  expect(generated).toHaveLength(2);
+  for (const row of receipts)
+    expect(generated).toContainEqual(
+      expect.objectContaining({
+        outputIndex: row.output_index,
+        assetId: row.asset_id,
+        generation: {
+          modelRef: gpt,
+          modelName: 'gpt-image-2',
+          ratio: null,
+          resolution: null,
+          completedAt: row.created_at.toISOString(),
+          references: [],
+        },
+      }),
+    );
 });
 
 function audioFixture(...args: Parameters<typeof createAudioJobService>) {
@@ -478,18 +564,67 @@ function audioFixture(...args: Parameters<typeof createAudioJobService>) {
 it('sends the one-time image prompt, then the saved manual image prompt, then the dedicated prompt after clearing', async () => {
   const ownerSession = await f.register();
   const owner = ownerSession.userId;
-  const p = await project(owner);
+  const p = await project(owner, null, 'Quiet   Garden style');
+  const prop = (name: string) =>
+    f.dramaStore.subjects.create(owner, p.id, {
+      requestId: randomUUID(),
+      name,
+      kind: 'prop',
+      description: '',
+      attributes: {},
+      displayPrompt: name,
+      generationMode: 'single',
+      voiceRef: null,
+      materialId: null,
+    });
+  const person = await character(owner, p.id);
+  const lamp = await prop('宫灯'),
+    pin = await prop('发簪'),
+    fan = await prop('折扇'),
+    letter = await prop('信笺');
+  async function upload(color: string, subject?: { id: string; revision: number }) {
+    const bytes = await sharp({ create: { width: 3, height: 3, channels: 3, background: color } })
+      .png()
+      .toBuffer();
+    const assetId = await f.uploadOriginal(color + '.png', 'image/png', bytes, ownerSession);
+    if (subject) {
+      const added = await f.dramaStore.subjectMedia.add(owner, subject.id, {
+        requestId: randomUUID(),
+        baseRevision: subject.revision,
+        source: 'project_upload',
+        assetId,
+      });
+      await f.dramaStore.subjectMedia.primary(owner, subject.id, added.id, added.revision);
+    }
+    return { assetId, data: 'data:image/png;base64,' + bytes.toString('base64') };
+  }
+  const portrait = await upload('red', person);
+  const lantern = await upload('green', lamp);
+  const hairpin = await upload('blue', pin);
+  const paper = await upload('yellow', fan);
+  const draft = await upload('black');
+  const previous = await f.asset(owner);
   const s = await storyboard(owner, p.id, [
-    fields(1, {
-      imagePrompt: '专属静帧提示',
+    fields(1, { creationForm: { ...emptyCreationForm, lastFrameAssetId: previous } }),
+    fields(2, {
+      imagePrompt: '专属静帧提示 @[' + lamp.id + ']',
+      subjectIds: [person.id, pin.id, lamp.id],
+      lighting: '旧光影',
+      emotionalTone: '旧情绪',
       creationForm: {
         ...emptyCreationForm,
-        imagePromptOverride: '手写图像总词',
+        firstFrameAssetId: portrait.assetId,
+        lastFrameAssetId: hairpin.assetId,
+        references: [
+          { assetId: draft.assetId, mediaType: 'image', role: '色调' },
+          { assetId: lantern.assetId, mediaType: 'image', role: '光源' },
+        ],
+        imagePromptOverride: '手写图像总词，阿青摇扇',
         videoPromptOverride: '手写视频总词',
       },
     }),
   ]);
-  const shotId = s.shots[0]!.id;
+  const shotId = s.shots[1]!.id;
   const rawModel = 'doubao-seedream-4.5';
   const { service, actor } = await providers(owner, [rawModel]);
   await service.importRoutes([findFixtureRoute(rawModel, 'image.generate')]);
@@ -527,22 +662,53 @@ it('sends the one-time image prompt, then the saved manual image prompt, then th
       },
       { timeout: 7000 },
     );
-    return JSON.parse(String(f.imageTransport.mock.calls.at(-1)![1]?.body)).prompt as string;
+    const body = JSON.parse(String(f.imageTransport.mock.calls.at(-1)![1]?.body)) as {
+      prompt: string;
+      image: string[];
+    };
+    expect(body).not.toHaveProperty('seed');
+    expect(body).not.toHaveProperty('sequential_image_generation');
+    return body;
   }
-  const immediate = await submit('本次图像总词');
-  expect(immediate).toContain('本次图像总词');
-  expect(immediate).not.toContain('手写图像总词');
-  expect(immediate).not.toContain('专属静帧提示');
-  const stored = await submit();
-  expect(stored).toContain('手写图像总词');
-  expect(stored).not.toContain('手写视频总词');
+  const excessive = await f.api(
+    path + '/image-generations',
+    {
+      requestId: randomUUID(),
+      baseRevision: 1,
+      modelRef,
+      parameters: { n: 1 },
+      promptOverride: '图'.repeat(32001),
+    },
+    ownerSession.cookie,
+  );
+  expect(excessive.status).toBe(400);
+  expect(await excessive.json()).toMatchObject({
+    error: { code: 'BODY_INVALID', message: '图片提示词不能超过 32000 字' },
+  });
+  const immediate = await submit(
+    '本次图像总词 @[' + fan.id + ']与@[' + lamp.id + ']，@[' + letter.id + ']在@[' + fan.id + ']旁',
+  );
+  expect(immediate.image).toEqual([paper.data, lantern.data, draft.data]);
+  expect(immediate.prompt).toContain(
+    '本次图像总词 折扇（参考图1）与宫灯（参考图2），信笺在折扇（参考图1）旁',
+  );
+  expect(immediate.prompt).toContain('参考图3用于色调。');
+  expect(immediate.prompt).not.toMatch(
+    /手写图像总词|专属静帧提示|阿青|参考图[12]用于|@\[|固定机位|旧光影|旧情绪/u,
+  );
+  const stored = await submit('   ');
+  expect(stored.image).toEqual([draft.data, lantern.data]);
+  expect(stored.prompt).toContain('手写图像总词，阿青摇扇');
+  expect(stored.prompt).toContain('画面风格：Quiet Garden style');
+  expect(stored.prompt).toContain('参考图1用于色调。\n参考图2用于光源。');
+  expect(stored.prompt).not.toMatch(/手写视频总词|宫灯|折扇|固定机位|旧光影|旧情绪/u);
   const current = await s.store.findShot(f.pool, owner, shotId);
   const cleared = await f.api(
     path,
     {
       requestId: randomUUID(),
       baseRevision: current.revision,
-      creationForm: { ...emptyCreationForm, imagePromptOverride: null },
+      creationForm: { ...current.creationForm, imagePromptOverride: null },
     },
     ownerSession.cookie,
     'PATCH',
@@ -552,8 +718,389 @@ it('sends the one-time image prompt, then the saved manual image prompt, then th
     creationForm: { imagePromptOverride: null, videoPromptOverride: '手写视频总词' },
   });
   const dedicated = await submit();
-  expect(dedicated).toContain('专属静帧提示');
-  expect(dedicated).not.toContain('手写图像总词');
+  expect(dedicated.image).toEqual([lantern.data, portrait.data, hairpin.data, draft.data]);
+  expect(dedicated.prompt).toContain(
+    '专属静帧提示 宫灯（参考图1）\n用中景，固定机位，平视拍摄，中心构图。\n光影：旧光影\n情绪：旧情绪',
+  );
+  expect(dedicated.prompt).toContain(
+    '参考图2用于已定稿角色阿青。\n参考图3用于已定稿道具发簪。\n参考图4用于色调。',
+  );
+  expect(dedicated.prompt).not.toMatch(/手写图像总词|画面 2|参考图1用于|@\[/u);
+  const edited = await f.api(
+    path,
+    {
+      requestId: randomUUID(),
+      baseRevision: (await s.store.findShot(f.pool, owner, shotId)).revision,
+      framing: '近景',
+      lighting: '@[' + pin.id + ']反光',
+      emotionalTone: '@[' + fan.id + ']落下，迟疑',
+    },
+    ownerSession.cookie,
+    'PATCH',
+  );
+  expect(edited.status, await edited.clone().text()).toBe(200);
+  const updated = await submit();
+  expect(updated.image).toEqual([
+    lantern.data,
+    hairpin.data,
+    paper.data,
+    portrait.data,
+    draft.data,
+  ]);
+  expect(updated.prompt).toContain(
+    '专属静帧提示 宫灯（参考图1）\n用近景，固定机位，平视拍摄，中心构图。\n光影：发簪（参考图2）反光\n情绪：折扇（参考图3）落下，迟疑',
+  );
+  expect(updated.prompt).toContain('参考图4用于已定稿角色阿青。\n参考图5用于色调。');
+  expect(updated.prompt).not.toMatch(/中景|旧光影|旧情绪|参考图[123]用于|@\[/u);
+  const legacy = await submit('quiet  garden STYLE，路人在门外');
+  expect(legacy.prompt).not.toContain('画面风格：');
+});
+
+it.each(['shot', 'episode'])(
+  'appends two independent Ark candidates per %s request',
+  async (scope) => {
+    const { userId, cookie } = f.owner;
+    const p = await project(userId);
+    const s = await storyboard(userId, p.id, [fields(1)]);
+    const shot = s.shots[0]!;
+    const modelRef = await f.imageModel(userId, 'doubao-seedream-5.0-lite');
+    const endpoint =
+      scope === 'shot'
+        ? '/api/v1/drama-shots/' + shot.id + '/image-generations'
+        : '/api/v1/drama-episodes/' + s.episode.id + '/image-generations';
+    const input = {
+      requestId: randomUUID(),
+      baseRevision: scope === 'shot' ? shot.revision : s.set.revision,
+      modelRef,
+      parameters: { n: 2 },
+    };
+    const before = f.imageTransport.mock.calls.length;
+    const response = await f.api(endpoint, input, cookie);
+    expect(response.status, await response.clone().text()).toBe(202);
+    const { id } = await response.json();
+    const runner = new ShotMediaRunner(s.media, () => f.images);
+    await vi.waitFor(
+      async () => {
+        await round.call(runner);
+        expect(await task(id)).toMatchObject({
+          state: 'succeeded',
+          output: [{ shotId: shot.id, candidateIds: [expect.any(String), expect.any(String)] }],
+        });
+      },
+      { timeout: 7000 },
+    );
+    expect((await (await f.api(endpoint, input, cookie)).json()).id).toBe(id);
+    expect(f.imageTransport).toHaveBeenCalledTimes(before + 2);
+    const { rows } = await f.pool.query(
+      'SELECT output_index FROM mio_drama_shot_candidates WHERE task_id=$1 ORDER BY output_index',
+      [id],
+    );
+    expect(rows).toEqual([{ output_index: 0 }, { output_index: 1 }]);
+  },
+);
+
+it('preflights shot and episode scalars once, replays before lookup and settles batch reference limits per shot', async () => {
+  const { userId, cookie } = f.owner;
+  const p = await project(userId);
+  const assetIds = [await f.asset(), await f.asset()];
+  const s = await storyboard(userId, p.id, [
+    fields(1, {
+      creationForm: {
+        ...emptyCreationForm,
+        references: assetIds.map((assetId) => ({ assetId, mediaType: 'image' })),
+      },
+    }),
+    fields(2),
+  ]);
+  const [withRefs, plain] = s.shots;
+  const provider = vi.mocked(Providers.createProviderService).mock.results.at(-1)!
+    .value as ReturnType<typeof Providers.createProviderService>;
+  const snapshot = vi.spyOn(provider, 'snapshotImage');
+  onTestFinished(() => {
+    snapshot.mockRestore();
+  });
+  const single = (shot: ShotRow) => '/api/v1/drama-shots/' + shot.id + '/image-generations';
+  const episode = '/api/v1/drama-episodes/' + s.episode.id + '/image-generations';
+  const reject = async (
+    shot: ShotRow | null,
+    modelRef: string,
+    parameters: object,
+    status: number,
+  ) => {
+    const response = await f.api(
+      shot ? single(shot) : episode,
+      {
+        requestId: randomUUID(),
+        baseRevision: shot?.revision ?? s.set.revision,
+        modelRef,
+        parameters,
+      },
+      cookie,
+    );
+    expect(response.status, await response.clone().text()).toBe(status);
+    expect(await response.json()).toMatchObject({
+      error: { code: status === 400 ? 'IMAGE_INPUT_INVALID' : 'IMAGE_OPERATION_UNSUPPORTED' },
+    });
+  };
+  const foreign = await character(userId, (await project(userId)).id);
+  for (const promptOverride of [
+    '@[]',
+    '@[bad]',
+    '@[00000000-0000-1000-8000-000000000000]',
+    '@[' + foreign.id + ']',
+  ]) {
+    const response = await f.api(
+      single(plain!),
+      {
+        requestId: randomUUID(),
+        baseRevision: plain!.revision,
+        modelRef: 'unresolved',
+        promptOverride,
+      },
+      cookie,
+    );
+    const missing = promptOverride.includes(foreign.id);
+    expect(response.status).toBe(missing ? 404 : 400);
+    expect(await response.json()).toMatchObject({
+      error: { code: missing ? 'SUBJECT_NOT_FOUND' : 'SHOT_REFERENCE_INVALID' },
+    });
+  }
+  expect(snapshot).not.toHaveBeenCalled();
+  const ark = await f.imageModel(userId, 'doubao-seedream-4.5');
+  for (const scope of [plain!, null]) {
+    await reject(scope, ark, { n: 5 }, 400);
+    await reject(scope, ark, { n: 16 }, 400);
+    await reject(scope, ark, { size: '3K' }, 400);
+  }
+  const kling = await f.imageModel(userId, 'image-kling-v3');
+  await reject(withRefs!, kling, {}, 409);
+  await reject(plain!, kling, { async: false }, 400);
+  const gpt = await f.imageModel();
+  for (const parameters of [
+    { n: 0 },
+    { n: 1.5 },
+    { n: 11 },
+    { aspect_ratio: '4:3' },
+    { background: 'transparent', output_format: 'jpeg' },
+    { output_compression: 50 },
+    { user: 'x'.repeat(257) },
+  ])
+    await reject(plain!, gpt, parameters, 400);
+  expect(
+    (await f.pool.query('SELECT id FROM mio_drama_tasks WHERE project_id=$1', [p.id])).rows,
+  ).toEqual([]);
+
+  const runner = new ShotMediaRunner(s.media, () => f.images);
+  async function submit(endpoint: string, input: object) {
+    snapshot.mockClear();
+    const accepted = await f.api(endpoint, input, cookie);
+    expect(accepted.status, await accepted.clone().text()).toBe(202);
+    const job = await accepted.json();
+    expect(await (await f.api(endpoint, input, cookie)).json()).toEqual(job);
+    expect(snapshot).toHaveBeenCalledExactlyOnceWith({ userId }, gpt);
+    return job.id as string;
+  }
+  const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'red' } })
+    .png()
+    .toBuffer();
+  const job = await submit(single(plain!), {
+    requestId: randomUUID(),
+    baseRevision: plain!.revision,
+    modelRef: gpt,
+    parameters: { n: 2 },
+  });
+  f.imageTransport.mockResolvedValueOnce(
+    Response.json({
+      data: [png, png].map((bytes) => ({ b64_json: bytes.toString('base64') })),
+    }),
+  );
+  await vi.waitFor(
+    async () => {
+      await round.call(runner);
+      expect((await task(job)).state).toBe('succeeded');
+    },
+    { timeout: 7000 },
+  );
+  expect(JSON.parse(String(f.imageTransport.mock.calls.at(-1)![1]?.body))).toMatchObject({ n: 2 });
+
+  const route = findFixtureRoute('gpt-image-2', 'image.generate');
+  await provider.importRoutes([
+    {
+      ...route,
+      paramSpec: {
+        ...route.paramSpec,
+        allowExplicitN: false,
+        maxReferenceImages: 1,
+        allowedSizes: ['1K', '2K'],
+        allowedAspectRatios: ['1:1', '16:9'],
+        resolutionSizeMap: { '1K': { '1:1': '1024x1024' }, '2K': { '16:9': '2048x1152' } },
+      },
+      requestDefaults: { ...route.requestDefaults, defaultSize: '1K' },
+    },
+  ]);
+  await reject(withRefs!, gpt, {}, 409);
+  await reject(withRefs!, gpt, { n: 2 }, 400);
+  const baseRevision = (await s.store.current(f.pool, s.episode.id))!.revision;
+  const invalid = await f.api(
+    episode,
+    {
+      requestId: randomUUID(),
+      baseRevision,
+      modelRef: gpt,
+      parameters: { size: '1K', aspect_ratio: '16:9' },
+    },
+    cookie,
+  );
+  expect(invalid.status).toBe(400);
+  expect(await invalid.json()).toEqual({
+    error: {
+      code: 'IMAGE_INPUT_INVALID',
+      message: '当前图片模型不支持该分辨率与比例组合',
+      requestId: invalid.headers.get('x-request-id'),
+    },
+  });
+  const batch = await submit(episode, {
+    requestId: randomUUID(),
+    baseRevision,
+    modelRef: gpt,
+    parameters: { n: 1, size: '1K' },
+  });
+  f.imageTransport.mockResolvedValueOnce(
+    Response.json({ data: [{ b64_json: png.toString('base64') }] }),
+  );
+  await vi.waitFor(
+    async () => {
+      await round.call(runner);
+      const errorMessage = '参考图片数量（2 张）超出当前模型上限（最多 1 张）';
+      expect(await f.dramaStore.tasks.get(userId, p.id, batch)).toMatchObject({
+        state: 'failed',
+        errorCode: 'IMAGE_OPERATION_UNSUPPORTED',
+        errorMessage,
+        output: [
+          {
+            shotId: withRefs!.id,
+            status: 'failed',
+            errorCode: 'IMAGE_OPERATION_UNSUPPORTED',
+            errorMessage,
+          },
+          { shotId: plain!.id, status: 'succeeded', errorMessage: null },
+        ],
+      });
+    },
+    { timeout: 7000 },
+  );
+  expect(JSON.parse(String(f.imageTransport.mock.calls.at(-1)![1]?.body))).toMatchObject({
+    size: '1024x1024',
+  });
+  const next = await s.store.findShot(f.pool, userId, plain!.id);
+  const byRatio = await submit(single(next), {
+    requestId: randomUUID(),
+    baseRevision: next.revision,
+    modelRef: gpt,
+    parameters: { aspect_ratio: '1:1' },
+  });
+  f.imageTransport.mockResolvedValueOnce(
+    Response.json({ data: [{ b64_json: png.toString('base64') }] }),
+  );
+  await vi.waitFor(
+    async () => {
+      await round.call(runner);
+      expect((await task(byRatio)).state).toBe('succeeded');
+    },
+    { timeout: 7000 },
+  );
+  const body = JSON.parse(String(f.imageTransport.mock.calls.at(-1)![1]?.body));
+  expect(body.size).toBe('1024x1024');
+  expect(body).not.toHaveProperty('n');
+});
+
+it('keeps Omni slots aligned with the actual ordered images without changing the frozen shot prompt', async () => {
+  const { userId, cookie } = f.owner;
+  const p = await project(userId);
+  const person = await character(userId, p.id);
+  const images = await Promise.all(
+    ['red', 'blue', 'green', 'yellow'].map(async (color) => {
+      const bytes = await sharp({ create: { width: 3, height: 3, channels: 3, background: color } })
+        .png()
+        .toBuffer();
+      const assetId = await f.uploadOriginal(color + '.png', 'image/png', bytes);
+      return { assetId, image: bytes.toString('base64') };
+    }),
+  );
+  const primary = await f.dramaStore.subjectMedia.add(userId, person.id, {
+    requestId: randomUUID(),
+    baseRevision: person.revision,
+    assetId: images[0]!.assetId,
+    source: 'project_upload',
+  });
+  await f.dramaStore.subjectMedia.primary(userId, person.id, primary.id, primary.revision);
+  const s = await storyboard(userId, p.id, [
+    fields(1, {
+      imagePrompt: '@[' + person.id + ']站在门边',
+      subjectIds: [person.id],
+      creationForm: {
+        ...emptyCreationForm,
+        references: images.slice(1).map(({ assetId }) => ({ assetId, mediaType: 'image' })),
+      },
+    }),
+  ]);
+  const shot = s.shots[0]!;
+  const route = findFixtureRoute('image-kling-v3-omni', 'image.generate');
+  const modelRef = await f.imageModel(userId, route.rawModelId);
+  const provider = vi.mocked(Providers.createProviderService).mock.results.at(-1)!
+    .value as ReturnType<typeof Providers.createProviderService>;
+  const request = { requestId: randomUUID(), baseRevision: shot.revision, modelRef };
+  const send = () =>
+    f.api('/api/v1/drama-shots/' + shot.id + '/image-generations', request, cookie);
+  const limited = await send();
+  expect(limited.status).toBe(409);
+  expect(await limited.json()).toMatchObject({ error: { code: 'IMAGE_OPERATION_UNSUPPORTED' } });
+  await provider.importRoutes([
+    { ...route, paramSpec: { ...route.paramSpec, maxReferenceImages: 10 } },
+  ]);
+  const admitted = await send();
+  expect(admitted.status, await admitted.clone().text()).toBe(202);
+  const { id } = await admitted.json();
+  const before = f.imageTransport.mock.calls.length;
+  f.imageTransport
+    .mockResolvedValueOnce(Response.json({ code: 0, data: { task_id: 'omni_shot' } }))
+    .mockResolvedValueOnce(
+      Response.json({
+        code: 0,
+        data: {
+          task_id: 'omni_shot',
+          task_status: 'success',
+          task_result: { images: [{ url: 'https://cdn.kling.example/omni.png' }] },
+        },
+      }),
+    );
+  const runner = new ShotMediaRunner(s.media, () => f.images);
+  await vi.waitFor(
+    async () => {
+      await round.call(runner);
+      expect((await task(id)).state).toBe('succeeded');
+    },
+    { timeout: 7000 },
+  );
+  const [url, options] = f.imageTransport.mock.calls[before]!;
+  expect(new URL(String(url)).pathname).toBe(route.submitPath);
+  const body = JSON.parse(String(options?.body));
+  expect(body.image_list).toEqual(images.map(({ image }) => ({ image })));
+  expect(body.prompt).toContain('阿青（<<<image_1>>>）站在门边');
+  expect(body.prompt.match(/<<<image_\d+>>>/gu)).toEqual([
+    '<<<image_1>>>',
+    '<<<image_2>>>',
+    '<<<image_3>>>',
+    '<<<image_4>>>',
+  ]);
+  expect((await task(id)).input.targets).toMatchObject([
+    {
+      parameters: {
+        prompt: expect.stringContaining('阿青（参考图1）站在门边'),
+        imageAssetIds: images.map(({ assetId }) => assetId),
+      },
+    },
+  ]);
 });
 
 it('outpaints and repaints the selected shot candidate through the respective platform scenes', async () => {
@@ -567,9 +1114,31 @@ it('outpaints and repaints the selected shot candidate through the respective pl
   })
     .png()
     .toBuffer();
-  const mask = await sharp(original).negate().png().toBuffer();
-  const assetId = await f.uploadOriginal('original.png', 'image/png', original, session);
-  const maskAssetId = await f.uploadOriginal('mask.png', 'image/png', mask, session);
+  const mask = await sharp(Buffer.from([10, 20, 30, 0, 40, 50, 60, 255]), {
+    raw: { width: 2, height: 1, channels: 4 },
+  })
+    .png()
+    .toBuffer();
+  const assetId = await f.uploadOriginal(
+    'original.png',
+    'image/png',
+    original,
+    session,
+    true,
+    true,
+  );
+  const maskAssetId = await f.uploadOriginal('mask.png', 'image/png', mask, session, true, true);
+  const leases = async () =>
+    (
+      await f.pool.query(
+        `SELECT h.asset_id,a.expires_at FROM mio_asset_holders h JOIN mio_assets a ON a.id=h.asset_id
+    WHERE h.owner_id=$1 AND h.holder_type='upload_lease' AND h.holder_id='upload' ORDER BY h.asset_id`,
+        [owner],
+      )
+    ).rows;
+  const initial = await leases();
+  expect(initial.map((row) => row.asset_id)).toEqual([assetId, maskAssetId].sort());
+  const maskLease = initial.filter((row) => row.asset_id === maskAssetId);
   const candidate = await s.editor.addCandidate(owner, shot!.id, {
     requestId: randomUUID(),
     baseRevision: shot!.revision,
@@ -577,6 +1146,7 @@ it('outpaints and repaints the selected shot candidate through the respective pl
     mediaType: 'image',
     source: 'library_selected',
   });
+  expect(await leases()).toEqual(maskLease);
   const rawModel = 'gpt-image-2';
   const { service, actor } = await providers(owner, [rawModel]);
   const declaration = findFixtureRoute(rawModel, 'image.generate');
@@ -600,6 +1170,17 @@ it('outpaints and repaints the selected shot candidate through the respective pl
   };
   const path = `/api/v1/drama-shots/${shot!.id}`;
   const call = (body: unknown) => f.api(path + '/candidate-edits', body, session.cookie);
+  for (const [patch, message] of [
+    [{ instruction: '  ' }, 'BODY_INVALID'],
+    [
+      { parameters: { geometry: { ...geometry, left: -1 } } },
+      '当前图片模型不支持扩图或扩图边距设置无效',
+    ],
+    [{ parameters: { geometry: { ...geometry, left: '-1' } } }, 'BODY_INVALID'],
+  ] as const) {
+    const response = await call({ ...input, ...patch });
+    expect(await response.json()).toMatchObject({ error: { code: 'BODY_INVALID', message } });
+  }
   for (const invalid of [
     { ...input, modelRef: await model() },
     { ...input, modelRef: null },
@@ -623,10 +1204,13 @@ it('outpaints and repaints the selected shot candidate through the respective pl
   expect(await wrongShot.json()).toMatchObject({ error: { code: 'CANDIDATE_NOT_FOUND' } });
 
   const runner = new ShotMediaRunner(s.media, () => f.images);
-  const complete = async (payload: unknown) => {
+  const submit = async (payload: unknown) => {
     const response = await call(payload);
     expect(response.status, await response.clone().text()).toBe(202);
     const { id } = (await response.json()) as { id: string };
+    return id;
+  };
+  const complete = async (id: string) => {
     return vi.waitFor(
       async () => {
         await round.call(runner);
@@ -671,7 +1255,7 @@ it('outpaints and repaints the selected shot candidate through the respective pl
       }),
     );
   try {
-    const finished = await complete(input);
+    const finished = await complete(await submit(input));
     expect(finished).toMatchObject({ sceneKey, modelRef: null });
     const [url, options] = f.imageTransport.mock.calls[calls]!;
     expect(new URL(String(url)).pathname).toBe(route.submitPath);
@@ -735,7 +1319,52 @@ it('outpaints and repaints the selected shot candidate through the respective pl
       "INSERT INTO mio_provider_scene_binding_models(scene_key,priority,raw_model_id) VALUES ('image.inpaint',0,$1)",
       [hidden],
     );
-    const sceneResult = await complete(maskedEdit);
+    const taskId = await submit(maskedEdit);
+    const taskPosition = `episode/${s.episode.id}/shot-candidate/${shot!.id}/task/${taskId}`;
+    const held = async (type: string, id: string) =>
+      (
+        await f.pool.query(
+          'SELECT asset_id FROM mio_asset_holders WHERE owner_id=$1 AND holder_type=$2 AND holder_id=$3 ORDER BY asset_id',
+          [owner, type, id],
+        )
+      ).rows.map((row) => row.asset_id);
+    const temporary = () => held('drama_project:' + p.id, taskPosition);
+    expect(await temporary()).toEqual([assetId, maskAssetId].sort());
+    expect(await leases()).toEqual(maskLease);
+    expect(await submit(maskedEdit)).toBe(taskId);
+    expect(
+      (
+        await f.pool.query(
+          "SELECT 1 FROM mio_asset_holders WHERE holder_type='image_input' AND asset_id=$1",
+          [maskAssetId],
+        )
+      ).rows,
+    ).toEqual([]);
+    const release = Promise.withResolvers<void>();
+    const respond = f.imageTransport.getMockImplementation()!;
+    f.imageTransport.mockImplementationOnce(async (...args) => {
+      await release.promise;
+      return respond(...args);
+    });
+    let jobId: string;
+    try {
+      await round.call(runner);
+      await expect.poll(() => f.imageTransport.mock.calls.length).toBe(calls + 3);
+      const jobs = await f.pool.query(
+        "SELECT holder_id FROM mio_asset_holders WHERE holder_type='image_input' AND asset_id=$1",
+        [maskAssetId],
+      );
+      expect(jobs.rowCount).toBe(1);
+      jobId = jobs.rows[0].holder_id;
+      expect(await held('image_input', jobId)).toEqual([assetId, maskAssetId].sort());
+      expect(await leases()).toEqual(maskLease);
+    } finally {
+      release.resolve();
+    }
+    const sceneResult = await complete(taskId);
+    expect(await temporary()).toEqual([]);
+    expect(await held('image_input', jobId)).toEqual([]);
+    expect(await leases()).toEqual(maskLease);
     expect(sceneResult).toMatchObject({
       sceneKey: 'image.inpaint',
       modelRef: null,
@@ -743,10 +1372,68 @@ it('outpaints and repaints the selected shot candidate through the respective pl
     });
     const sceneForm = f.imageTransport.mock.calls.at(-1)![1]?.body as FormData;
     expect(sceneForm.get('model')).toBe(hidden);
+    expect(sceneForm.get('input_fidelity')).toBe('high');
+    expect(sceneForm.get('prompt')).toBe(
+      maskedEdit.instruction +
+        '\n\n严格仅在蒙版透明区域内执行上述修改，使修改内容在尺寸、透视、光影与材质上和原图自然协调；蒙版外的所有区域（包括画面的其他人物、视角与背景）必须与原图保持完全一致，不得改动。',
+    );
     const sentMask = sceneForm.get('mask') as File;
     expect(sentMask.type).toBe('image/png');
-    expect(Buffer.from(await sentMask.arrayBuffer())).toEqual(mask);
+    const normalized = await sharp(Buffer.from(await sentMask.arrayBuffer()))
+      .raw()
+      .toBuffer();
+    const output = await sharp(
+      f.objects.putImage.mock.calls.findLast(([key]) => !key.startsWith('mio/thumbnails/'))![1],
+    )
+      .raw()
+      .toBuffer();
+    const source = await sharp(original).raw().toBuffer();
+    for (let i = 0; i < 16 * 16; i++) {
+      const x = i % 16;
+      expect(normalized.readUInt32BE(i * 4)).toBe(x < 8 ? 0xffffff00 : 0x000000ff);
+      if (x >= 8) expect(output.readUInt32BE(i * 4)).toBe(source.readUInt32BE(i * 4));
+      if (x < 6) expect(output.readUInt32BE(i * 4)).toBe(0x7799bbff);
+    }
     expect(f.imageTransport).toHaveBeenCalledTimes(calls + 3);
+
+    const failed = await submit({
+      ...maskedEdit,
+      requestId: randomUUID(),
+      baseRevision: (await s.store.findShot(f.pool, owner, shot!.id)).revision,
+    });
+    const pending = () =>
+      held(
+        'drama_project:' + p.id,
+        `episode/${s.episode.id}/shot-candidate/${shot!.id}/task/${failed}`,
+      );
+    expect(await leases()).toEqual(maskLease);
+    await f.pool.query(
+      "UPDATE mio_assets SET created_at=now()-interval '25 hours',expires_at=statement_timestamp() WHERE id=$1",
+      [maskAssetId],
+    );
+    await new StorageAccounting(f.pool, () => defaultStoragePolicy).reconcileOwner(owner);
+    expect(await leases()).toEqual([]);
+    expect(await pending()).toEqual([assetId, maskAssetId].sort());
+    f.imageTransport.mockResolvedValueOnce(
+      Response.json({ error: { message: 'invalid' } }, { status: 400 }),
+    );
+    await vi.waitFor(
+      async () => {
+        await round.call(runner);
+        const res = await f.api(
+          `/api/v1/drama-projects/${p.id}/tasks/${failed}`,
+          undefined,
+          session.cookie,
+        );
+        expect(await res.json()).toMatchObject({ state: 'failed' });
+      },
+      { timeout: 7000 },
+    );
+    expect(await pending()).toEqual([]);
+    expect(
+      (await f.pool.query('SELECT 1 FROM mio_asset_holders WHERE asset_id=$1', [maskAssetId])).rows,
+    ).toEqual([]);
+    expect(f.imageTransport).toHaveBeenCalledTimes(calls + 4);
   } finally {
     await f.pool.query("DELETE FROM mio_provider_scene_bindings WHERE scene_key='image.inpaint'");
   }
@@ -797,6 +1484,18 @@ it('upscales a shot candidate through the native runner with no explicit edit op
     const response = await f.api(endpoint, body, session.cookie);
     expect(response.status, await response.clone().text()).toBe(202);
     const accepted = await response.json();
+    const picked = await f.api(
+      '/api/v1/drama-shots/' + shot!.id + '/final',
+      {
+        requestId: randomUUID(),
+        baseRevision: candidate.revision,
+        mediaType: 'image',
+        candidateId: candidate.id,
+      },
+      session.cookie,
+      'PUT',
+    );
+    expect(picked.status, await picked.clone().text()).toBe(200);
     expect(accepted).toMatchObject({ sceneKey, modelRef: null });
     const runner = new ShotMediaRunner(s.media, () => f.images);
     await vi.waitFor(
@@ -809,6 +1508,10 @@ it('upscales a shot candidate through the native runner with no explicit edit op
       },
       { timeout: 7000 },
     );
+    expect(await s.store.findShot(f.pool, owner, shot!.id)).toMatchObject({
+      revision: candidate.revision + 2,
+      finalImageCandidateId: candidate.id,
+    });
     const [target] = (await task(accepted.id)).input.targets;
     expect(target).toMatchObject({
       parameters: { size: '4K', prompt: body.instruction, imageAssetId: assetId },
@@ -825,6 +1528,119 @@ it('upscales a shot candidate through the native runner with no explicit edit op
     await f.pool.query('DELETE FROM mio_provider_scene_bindings WHERE scene_key=$1', [sceneKey]);
   }
 });
+
+it('appends a frame and a queued trim accepted on the same revision across a draft edit', async () => {
+  const session = f.owner;
+  const p = await project(session.userId);
+  const s = await storyboard(session.userId, p.id, [fields(1)]);
+  const shot = s.shots[0]!;
+  const path = '/api/v1/drama-shots/' + shot.id;
+  const call = async (suffix: string, body?: object, method?: string) => {
+    const response = await f.api(path + suffix, body, session.cookie, method);
+    expect(response.ok, await response.clone().text()).toBe(true);
+    return response.json();
+  };
+  const assetId = await f.uploadOriginal(
+    '原片.mp4',
+    'video/mp4',
+    Buffer.from('fixture video'),
+    session,
+  );
+  const candidate = await call('/candidates', {
+    requestId: randomUUID(),
+    baseRevision: shot.revision,
+    assetId,
+    mediaType: 'video',
+    source: 'project_upload',
+  });
+  const input = { baseRevision: candidate.revision, candidateId: candidate.id };
+  const frame = await call('/frames', {
+    ...input,
+    requestId: randomUUID(),
+    target: { position: 'first' },
+  });
+  const trim = await call('/candidate-edits', {
+    ...input,
+    requestId: randomUUID(),
+    mode: 'trim',
+    startSeconds: 0,
+    endSeconds: 1,
+  });
+  await call(
+    '',
+    { requestId: randomUUID(), baseRevision: candidate.revision, description: '新稿' },
+    'PATCH',
+  );
+
+  for (const operation of ['frames.extract', 'video.trim'] as const) {
+    const command = await vi.waitFor(
+      () => {
+        const found = f.mediaCommands.find(
+          (c) => c.operation === operation && c.inputs[0]?.assetId === assetId,
+        );
+        expect(found).toBeDefined();
+        return found!;
+      },
+      { timeout: 8000 },
+    );
+    const { jobId, attemptId, attempt, messageId } = command;
+    const prefix = mediaObjectPrefix(jobId, attemptId);
+    const store = (name: string, bytes: Buffer) => {
+      const sha256 = createHash('sha256').update(bytes).digest('hex');
+      const key = prefix + name;
+      const etag = 'fixture-' + sha256;
+      f.stored.set(key, { bytes, etag, sha256 });
+      return { key, sha256, etag, sizeBytes: bytes.length };
+    };
+    const isFrame = operation === 'frames.extract';
+    const name = isFrame ? 'frame-0.jpg' : 'result.mp4';
+    const bytes = isFrame
+      ? await sharp({ create: { width: 16, height: 16, channels: 3, background: 'blue' } })
+          .jpeg()
+          .toBuffer()
+      : Buffer.from('trim result');
+    const manifest: MediaManifest = {
+      version: MEDIA_VERSION,
+      profile: MEDIA_PROFILE,
+      jobId,
+      attemptId,
+      operation,
+      data: {},
+      files: [
+        {
+          ...store(name, bytes),
+          name,
+          role: isFrame ? 'frame' : 'primary',
+          contentType: isFrame ? 'image/jpeg' : 'video/mp4',
+        },
+      ],
+    };
+    await f.receiveMedia({
+      version: MEDIA_VERSION,
+      type: 'media.result',
+      messageId: randomUUID(),
+      commandId: messageId,
+      jobId,
+      attemptId,
+      attempt,
+      state: 'succeeded',
+      manifest: store('manifest.json', Buffer.from(JSON.stringify(manifest))),
+    });
+  }
+  await vi.waitFor(
+    async () => {
+      expect(await call('/candidates')).toMatchObject({
+        revision: candidate.revision + 3,
+        items: [
+          { id: candidate.id },
+          { taskId: frame.jobId, mediaType: 'image' },
+          { taskId: trim.id, mediaType: 'video' },
+        ],
+      });
+    },
+    { timeout: 8000 },
+  );
+}, 30_000);
 
 it('freezes TTS lines and both voices, preserves one native history per clip, and marks a deleted shot on late delivery', async () => {
   const { userId: owner } = f.other;
@@ -844,6 +1660,14 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
   const roleVoice = voices.get('character-voice')!,
     narrator = voices.get('narrator-voice')!,
     explicit = voices.get('explicit-voice')!;
+  await f.pool.query(
+    `WITH catalog AS (
+       INSERT INTO mio_official_voices(upstream_id,name,published)
+       VALUES('narrator-voice','旁白',true) RETURNING id
+     ) UPDATE mio_provider_voices SET official_voice_id=(SELECT id FROM catalog)
+       WHERE id=$1`,
+    [narrator],
+  );
   const p = await project(owner, narrator);
   const subject = await character(owner, p.id, roleVoice);
   const s = await storyboard(owner, p.id, [
@@ -869,6 +1693,20 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
   };
   const { jobs, deliver, submit } = audio;
   const job = await s.media.createAudios(owner, { episodeId: s.episode.id }, input, jobs);
+  // No sentence has reached the provider yet. A new batch must fail while every
+  // sentence of the accepted batch can still use its frozen voice and receipt.
+  await f.pool.query(
+    "UPDATE mio_official_voices SET published=false WHERE upstream_id='narrator-voice'",
+  );
+  await expect(
+    s.media.createAudios(
+      owner,
+      { episodeId: s.episode.id },
+      { ...input, requestId: randomUUID() },
+      jobs,
+    ),
+  ).rejects.toMatchObject({ code: 'SHOT_VOICE_MODEL_MISMATCH' });
+  expect(submit).not.toHaveBeenCalled();
   await f.dramaStore.subjects.patch(owner, subject.id, {
     baseRevision: subject.revision,
     voiceRef: null,
@@ -899,6 +1737,11 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
         historyPublished: false,
       });
     });
+    expect(await jobs.findBusinessAudio(actor, firstInput.lines[1]!.requestId)).toBeNull();
+    expect((await task(job.id)).output).toMatchObject([
+      { status: 'processing', lines: [{ status: 'processing' }, { status: 'pending' }] },
+      { status: 'pending' },
+    ]);
     expect(
       (await f.pool.query('SELECT id FROM mio_drama_shot_audio_clips WHERE project_id=$1', [p.id]))
         .rows,
@@ -991,6 +1834,9 @@ it('freezes TTS lines and both voices, preserves one native history per clip, an
         source_deleted: true,
       },
     ]);
+    await f.pool.query(
+      "UPDATE mio_official_voices SET published=true WHERE upstream_id='narrator-voice'",
+    );
     await f.dramaStore.projects.patch(owner, p.id, {
       baseRevision: cleared.revision,
       narratorVoiceRef: narrator,
@@ -1163,7 +2009,12 @@ it('submits one custom OpenAI model with references from workbench, canvas, subj
     operation: 'image.generate',
     baseRevision: 1,
     expectedOutputVersion: 0,
-    parameters: { prompt: '画布', size: parameters.size, aspectRatio: parameters.aspect_ratio },
+    parameters: {
+      prompt: '画布',
+      imageAssetIds: [assetId],
+      size: parameters.size,
+      aspectRatio: parameters.aspect_ratio,
+    },
   };
   const p = await project(owner);
   const subject = await character(owner, p.id);
@@ -1178,7 +2029,7 @@ it('submits one custom OpenAI model with references from workbench, canvas, subj
   const board = await storyboard(owner, p.id, [
     fields(1, {
       imagePrompt: '镜头',
-      creationForm: { ...emptyCreationForm, firstFrameAssetId: assetId },
+      creationForm: { ...emptyCreationForm, references: [{ assetId, mediaType: 'image' }] },
     }),
   ]);
   const shot = board.shots[0]!;
@@ -1275,7 +2126,7 @@ async function customSpeech(actor: typeof f.owner) {
       requests.push({ method: request.method, path: request.url, body });
       const result =
         body.text === '这一句失败。'
-          ? { base_resp: { status_code: 1001, status_msg: 'private supplier error' } }
+          ? { base_resp: { status_code: 1001, status_msg: '当前音色不支持所选语言' } }
           : { base_resp: { status_code: 0 }, data: { audio: '494433' } };
       response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(result));
     })();
@@ -1413,6 +2264,68 @@ it('rejects the final line of a shot and the last shot of an episode before acce
   expect(requests).toEqual([]);
 });
 
+it.each(['before dispatch', 'before settlement'] as const)(
+  'rejects stale audio after the dialogue changes %s',
+  async (timing) => {
+    const session = f.owner;
+    const { owner, a, post, requests } = await customSpeech(session);
+    const p = await project(owner, a.voiceRef);
+    const s = await storyboard(owner, p.id, [
+      fields(1, { dialogues: [{ speaker: '旁白', text: '原来的对白。' }] }),
+    ]);
+    const shot = s.shots[0]!;
+    const path = 'drama-shots/' + shot.id;
+    const accepted = await post(
+      path + '/audio-generations',
+      {
+        requestId: randomUUID(),
+        baseRevision: shot.revision,
+        modelRef: a.modelRef,
+        parameters: { format: 'wav' },
+      },
+      202,
+    );
+    const runner = new ShotMediaRunner(s.media, undefined, () => audio.jobs);
+    if (timing === 'before settlement') {
+      await round.call(runner);
+      await vi.waitFor(() => expect(requests).toHaveLength(1), { timeout: 7000 });
+    }
+    const edit = await f.api(
+      '/api/v1/' + path,
+      {
+        requestId: randomUUID(),
+        baseRevision: shot.revision,
+        dialogues: [{ speaker: '旁白', text: '新的对白。' }],
+      },
+      session.cookie,
+      'PATCH',
+    );
+    expect(edit.status, await edit.clone().text()).toBe(200);
+    await vi.waitFor(
+      async () => {
+        await audio.deliver();
+        await round.call(runner);
+        const receipt = await f.api(
+          '/api/v1/drama-projects/' + p.id + '/tasks/' + accepted.id,
+          undefined,
+          session.cookie,
+        );
+        expect(await receipt.json()).toMatchObject({
+          state: 'conflicted',
+          errorCode: 'REVISION_CONFLICT',
+          output: [{ status: 'conflicted', errorCode: 'REVISION_CONFLICT' }],
+        });
+      },
+      { timeout: 7000 },
+    );
+    expect(requests).toHaveLength(timing === 'before dispatch' ? 0 : 1);
+    expect((await s.store.get(owner, s.episode.id)).shots[0]).toMatchObject({
+      revision: shot.revision + 1,
+      audioClips: [],
+    });
+  },
+);
+
 it('preflights one shared voice once, keeps runtime partial receipts and replays before policy checks', async () => {
   const { owner, post, a, requests, policy, snapshot, resolve } = await customSpeech(f.other);
   const p = await project(owner, a.voiceRef);
@@ -1457,17 +2370,32 @@ it('preflights one shared voice once, keeps runtime partial receipts and replays
   };
   const ok = await accept(s.shots[0]!, 'succeeded');
   const partial = await accept(s.shots[1]!, 'failed');
-  expect((await task(partial.accepted.id)).output).toMatchObject([
+  const errorMessage = '当前音色不支持所选语言';
+  const failed = await f.dramaStore.tasks.get(owner, p.id, partial.accepted.id);
+  expect(failed).toMatchObject({
+    state: 'failed',
+    errorCode: 'AUDIO_UPSTREAM_REJECTED',
+    errorMessage,
+  });
+  expect(failed.output).toMatchObject([
     {
       status: 'failed',
+      errorMessage,
       lines: [
         {
           dialogueIndex: 0,
           status: 'succeeded',
+          errorMessage: null,
           clipId: expect.any(String),
           assetId: expect.any(String),
         },
-        { dialogueIndex: 1, status: 'failed', clipId: null, errorCode: 'AUDIO_UPSTREAM_REJECTED' },
+        {
+          dialogueIndex: 1,
+          status: 'failed',
+          clipId: null,
+          errorCode: 'AUDIO_UPSTREAM_REJECTED',
+          errorMessage,
+        },
       ],
     },
   ]);

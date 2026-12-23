@@ -1,7 +1,48 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
+import { HttpError } from '@mio/foundation/errors';
+import * as share from '../../src/canvas/share-view.ts';
 import { libraryFixture } from '../asset-library/fixture.ts';
-import { document, node, serveCanvas } from './fixture.ts';
+import { canvasFixture, document, node, serveCanvas } from './fixture.ts';
+
+it('never returns a private diagnostic on either public share route even with an owner cookie', async () => {
+  const f = await canvasFixture();
+  const { firstCanvasId } = await f.project();
+  const { token } = await (
+    await f.request('canvases/' + firstCanvasId + '/share', 'PUT', {
+      requestId: randomUUID(),
+      enabled: true,
+    })
+  ).json();
+  const error = new HttpError(409, 'SHARE_CONFLICT', 'private diagnostic', {
+    publicMessage: '仅本人可见',
+  });
+  const snapshot = vi.spyOn(share, 'readShareSnapshot').mockRejectedValue(error);
+  const asset = vi.spyOn(share, 'signShareAsset').mockRejectedValue(error);
+  try {
+    for (const suffix of ['', '/assets/' + randomUUID()]) {
+      for (const cookie of ['', 'alice']) {
+        const response = await f.request(
+          'canvas-shares/' + token + suffix,
+          'GET',
+          undefined,
+          cookie,
+        );
+        expect(response.status).toBe(409);
+        expect(await response.json()).toEqual({
+          error: {
+            code: 'SHARE_CONFLICT',
+            message: 'SHARE_CONFLICT',
+            requestId: expect.any(String),
+          },
+        });
+      }
+    }
+  } finally {
+    snapshot.mockRestore();
+    asset.mockRestore();
+  }
+});
 
 it('rejects granted media consumption before admission and keeps recipient-owned inputs usable', async () => {
   const f = await libraryFixture();
@@ -38,7 +79,7 @@ it('rejects granted media consumption before admission and keeps recipient-owned
     },
   );
   await api.stopExecutions();
-  const { firstCanvasId } = await api.project();
+  const { projectId, firstCanvasId } = await api.project();
   const root = 'canvases/' + firstCanvasId;
   const directId = await f.asset();
   const linkedId = await f.asset();
@@ -89,6 +130,7 @@ it('rejects granted media consumption before admission and keeps recipient-owned
   const { canvasId } = (await operation()).result;
   const recipient = 'canvases/' + canvasId;
   const draft = await (await bob(recipient)).json();
+  expect(draft.document.records[0]).toMatchObject({ id: 'item-1', props: { assetId: directId } });
   const binds = [
     {
       id: 'image-link',
@@ -117,6 +159,7 @@ it('rejects granted media consumption before admission and keeps recipient-owned
           records: [
             ...draft.document.records,
             node('image-target', 'image'),
+            node('image-saved', 'image', { attached: { assetId: directId } }),
             node('video-linked', 'video'),
             node('video-saved', 'video', { attached: { assetId: directId } }),
             node('video-explicit', 'video'),
@@ -145,8 +188,9 @@ it('rejects granted media consumption before admission and keeps recipient-owned
     });
 
   for (const response of [
-    await execute('item-1', image),
     await execute('image-target', image),
+    await execute('image-saved', { ...image, operation: 'image.edit' }),
+    await execute('item-1', { ...image, parameters: { prompt, imageAssetIds: [directId] } }),
     await execute('owned', {
       ...image,
       operation: 'image.edit',
@@ -198,15 +242,43 @@ it('rejects granted media consumption before admission and keeps recipient-owned
     ).rowCount,
   ).toBe(0);
 
-  const submitted = await execute('owned', image);
-  expect(submitted.status).toBe(202);
   expect(
     (
-      await f.pool.query('SELECT prepared FROM mio_canvas_executions WHERE owner_id=$1', [
-        f.otherId,
-      ])
-    ).rows,
-  ).toMatchObject([
-    { prepared: { inputAssetIds: [ownedId], parameters: { imageAssetIds: [ownedId] } } },
-  ]);
+      await api.request('canvas-projects/' + projectId + '/purge', 'POST', {
+        requestId: randomUUID(),
+      })
+    ).status,
+  ).toBe(200);
+  const signed = await bob('assets/resolve', 'POST', { canvasId, assetIds: [directId] });
+  expect((await signed.json()).assets[0]).toMatchObject({ available: true, assetId: directId });
+  const readOnly = await execute('image-saved', { ...image, operation: 'image.edit' });
+  expect(readOnly.status).toBe(409);
+  expect(await readOnly.json()).toMatchObject({
+    error: { code: 'CANVAS_GRANTED_MEDIA_READ_ONLY' },
+  });
+
+  const admitted = async (nodeId: string, input: object) => {
+    const response = await execute(nodeId, input);
+    expect(response.status, await response.clone().text()).toBe(202);
+    const { executionId } = await response.json();
+    const { rows } = await f.pool.query(
+      'SELECT prepared FROM mio_canvas_executions WHERE owner_id=$1 AND id=$2',
+      [f.otherId, executionId],
+    );
+    return rows[0].prepared;
+  };
+  for (const nodeId of ['item-1', 'owned', 'image-saved']) {
+    const prepared = await admitted(nodeId, image);
+    expect(prepared.operation).toBe('image.generate');
+    expect(prepared.inputAssetIds).toEqual([]);
+    expect(prepared.selectedSlots).toEqual([]);
+    expect(prepared.parameters).toEqual({ operation: 'generate' });
+  }
+  const explicit = await admitted('owned', {
+    ...image,
+    parameters: { prompt, imageAssetId: ownedId },
+  });
+  expect(explicit.inputAssetIds).toEqual([ownedId]);
+  expect(explicit.parameters).toEqual({ operation: 'generate', imageAssetIds: [ownedId] });
+  expect(provider).not.toHaveBeenCalled();
 });

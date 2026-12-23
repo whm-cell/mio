@@ -1,15 +1,25 @@
-import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Readable, type Writable } from 'node:stream';
 import {
   AUDIO_COMMAND_QUEUE,
   AUDIO_RESULT_QUEUE,
   RESULT_QUEUE,
+  type AudioComposeCommandV1,
+  type AudioComposeResultV1,
   type AudioInspectCommandV1,
   type AudioInspectResultV1,
   type AudioInspectionInput,
 } from '@mio/compute-contracts';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import { prepareAudioDirectory } from '../../compute/src/adapters/media.ts';
 import { Broker } from '../../compute/src/adapters/rabbitmq.ts';
+import { AudioWorker } from '../../compute/src/audio-worker.ts';
 import { createAudioMediaClient } from '../../src/audio/media.ts';
+import { ComputeBroker } from '../../src/integrations/rabbitmq.ts';
 import { withLocalTestBroker } from '../support/local-broker-fixture.ts';
 
 function input(): AudioInspectionInput {
@@ -101,6 +111,7 @@ it('routes out-of-order results to independent stream cursors', async () => {
       const consume = async (worker: Broker) =>
         worker.consumeAudio(
           async (command, ack) => {
+            if (command.type !== 'audio.inspect.request') throw new Error('EXPECTED_INSPECTION');
             seen.add(command.jobId);
             if (seen.size === 2) bothArrived.resolve();
             await bothArrived.promise;
@@ -176,6 +187,7 @@ it('redelivers the interrupted inspection command and cancels a pending inspecti
     try {
       await interruptedWorker.consumeAudio(
         async (command) => {
+          if (command.type !== 'audio.inspect.request') throw new Error('EXPECTED_INSPECTION');
           expect(command).toMatchObject({ jobId, purpose, input: object });
           interrupted.resolve(command);
           throw confirmationFailure;
@@ -195,6 +207,7 @@ it('redelivers the interrupted inspection command and cancels a pending inspecti
       const command = await interrupted.promise;
       await replacement.consumeAudio(
         async (value, ack) => {
+          if (value.type !== 'audio.inspect.request') throw new Error('EXPECTED_INSPECTION');
           expect(value).toEqual(command);
           await replacement.publishAudio(result(value, 13_000));
           ack();
@@ -216,6 +229,246 @@ it('redelivers the interrupted inspection command and cancels a pending inspecti
       await assertion;
     } finally {
       await Promise.allSettled([client.close(), interruptedWorker.close(), replacement.close()]);
+    }
+  });
+}, 90_000);
+
+async function privateAudioStore() {
+  const objects = new Map<string, { body: Buffer; sha256: string; etag: string }>();
+  const inputs = [
+    [330, 16000, 1],
+    [660, 44100, 2],
+  ].map(([hz, rate, channels]) => {
+    const body = execFileSync('ffmpeg', [
+      '-v',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      `sine=frequency=${hz}:sample_rate=${rate}:duration=1`,
+      '-ac',
+      String(channels),
+      '-b:a',
+      '128k',
+      '-f',
+      'mp3',
+      'pipe:1',
+    ]);
+    const key = input().key;
+    const sha256 = createHash('sha256').update(body).digest('hex');
+    const etag = `"tone-${hz}"`;
+    objects.set(key, { body, sha256, etag });
+    return { key, etag, sha256, sizeBytes: body.length };
+  });
+  const putObject = vi.fn(async (request: Record<string, unknown>) => {
+    const key = String(request.Key);
+    if (objects.has(key)) throw Object.assign(new Error('CONFLICT'), { statusCode: 409 });
+    const chunks: Buffer[] = [];
+    for await (const chunk of request.Body as Readable) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    const sha256 = createHash('sha256').update(body).digest('hex');
+    const etag = '"composed"';
+    expect(request).toMatchObject({
+      ACL: 'private',
+      ContentLength: body.length,
+      ContentType: 'audio/mpeg',
+      'x-cos-meta-sha256': sha256,
+      Headers: {
+        'x-cos-forbid-overwrite': 'true',
+        'Content-MD5': createHash('md5').update(body).digest('base64'),
+      },
+    });
+    objects.set(key, { body, sha256, etag });
+    return { statusCode: 200, ETag: etag };
+  });
+  const reads: string[] = [];
+  vi.doMock('cos-nodejs-sdk-v5', () => ({
+    default: class {
+      putObject = putObject;
+      async headObject({ Key }: { Key: string }) {
+        const item = objects.get(Key);
+        if (!item) throw Object.assign(new Error('NOT_FOUND'), { statusCode: 404 });
+        return {
+          ETag: item.etag,
+          headers: { 'content-length': String(item.body.length), 'x-cos-meta-sha256': item.sha256 },
+        };
+      }
+      getObject(
+        { Key, IfMatch, Output }: { Key: string; IfMatch: string; Output: Writable },
+        done: (error: null, response: { statusCode: number }) => void,
+      ) {
+        const item = objects.get(Key)!;
+        expect(IfMatch).toBe(item.etag);
+        reads.push(Key);
+        const sender = Readable.from([item.body]);
+        sender.pipe(Output);
+        sender.emit('response', {
+          statusCode: 200,
+          headers: {
+            etag: item.etag,
+            'content-length': String(item.body.length),
+            'x-cos-meta-sha256': item.sha256,
+          },
+        });
+        done(null, { statusCode: 200 });
+      }
+    },
+  }));
+  try {
+    const { ObjectStore } = await import('../../compute/src/adapters/cos.ts');
+    const store = new ObjectStore({
+      bucket: 'fixture',
+      region: 'fixture',
+      secretId: 'fixture',
+      secretKey: 'fixture',
+    });
+    return { store, inputs, objects, reads, putObject };
+  } finally {
+    vi.doUnmock('cos-nodejs-sdk-v5');
+  }
+}
+
+it('binds a composition to ordered inputs and one private MP3 across RabbitMQ redelivery', async () => {
+  await withLocalTestBroker(async ({ appBrokerUrl, workerBrokerUrl, userA, userB }) => {
+    const { store, inputs, objects, reads, putObject } = await privateAudioStore();
+    const client = createAudioMediaClient({
+      brokerURL: appBrokerUrl,
+      brokerUser: userA,
+      expectedResultUser: userB,
+    });
+    const first = await Broker.connect(workerBrokerUrl, userB, userA);
+    const second = await Broker.connect(workerBrokerUrl, userB, userA);
+    const observer = await ComputeBroker.connect(appBrokerUrl, userA, userB);
+    const root = await mkdtemp(join(tmpdir(), 'mio-compose-'));
+    const scratch = prepareAudioDirectory(root);
+    const stop = new AbortController();
+    const worker = new AudioWorker(store, first, root, scratch, stop.signal);
+    const replacement = new AudioWorker(store, second, root, scratch, stop.signal);
+    const request = { jobId: randomUUID(), inputs, outputKey: input().key };
+    const droppedAck = Promise.withResolvers<AudioComposeCommandV1>();
+    const redelivered = Promise.withResolvers<void>();
+    const failure = Promise.withResolvers<never>();
+    const sentAt = Date.now();
+    try {
+      await first.consumeBufferedAudio(async (command) => {
+        if (command.type !== 'audio.compose.request') throw new Error('EXPECTED_COMPOSITION');
+        expect(command).toMatchObject(request);
+        expect(command.expiresAt).toBeGreaterThanOrEqual(sentAt + 120_000);
+        expect(command.expiresAt).toBeLessThanOrEqual(Date.now() + 120_000);
+        const rejected: AudioComposeResultV1 = {
+          ...request,
+          version: 1,
+          type: 'audio.compose.result',
+          state: 'failed',
+          errorCode: 'AUDIO_INPUT_INVALID',
+          messageId: randomUUID(),
+          commandId: command.messageId,
+        };
+        await first.publishAudio({
+          version: 1,
+          type: 'audio.inspect.result',
+          jobId: command.jobId,
+          messageId: randomUUID(),
+          commandId: command.messageId,
+          inspectionId: randomUUID(),
+          state: 'failed',
+          errorCode: 'AUDIO_INPUT_INVALID',
+        });
+        // Any of these settling the waiter would reject the pending composition.
+        for (const wrong of [
+          { jobId: randomUUID() },
+          { commandId: randomUUID() },
+          { outputKey: input().key },
+          { inputs: inputs.toReversed() },
+          ...[
+            { key: input().key },
+            { sha256: '1'.repeat(64) },
+            { sizeBytes: 5 },
+            { etag: '"wrong"' },
+          ].map((difference) => ({ inputs: [{ ...inputs[0]!, ...difference }, inputs[1]!] })),
+        ])
+          await first.publishAudio({ ...rejected, ...wrong, messageId: randomUUID() });
+        // Drop the first delivery's ACK after the actual success publication.
+        await worker.handle(command, () => droppedAck.resolve(command));
+      }, failure.reject);
+      const [result, original] = await Promise.race([
+        Promise.all([client.compose(request, AbortSignal.timeout(15_000)), droppedAck.promise]),
+        failure.promise,
+      ]);
+      const completed = objects.get(request.outputKey)!;
+      expect(result).toEqual({
+        key: request.outputKey,
+        sha256: completed.sha256,
+        etag: completed.etag,
+        sizeBytes: completed.body.length,
+      });
+      // Subscribe after the first result, so this cursor can see only the replay.
+      const replay = Promise.withResolvers<AudioComposeResultV1>();
+      await observer.consumeAudio(
+        async (message) => {
+          if (message.type === 'audio.compose.result' && message.commandId === original.messageId)
+            replay.resolve(message);
+        },
+        () => failure.reject(new Error('REPLAY_DISCONNECTED')),
+        AbortSignal.timeout(5_000),
+      );
+      await second.consumeAudio(
+        async (command, ack) => {
+          expect(command).toEqual(original);
+          await replacement.handle(command, ack);
+          redelivered.resolve();
+        },
+        failure.reject,
+        () => true,
+      );
+      await first.close();
+      const [response] = await Promise.race([
+        Promise.all([replay.promise, redelivered.promise]),
+        failure.promise,
+      ]);
+      expect(response).toMatchObject({
+        ...request,
+        state: 'succeeded',
+        output: { sha256: result.sha256, etag: result.etag, sizeBytes: result.sizeBytes },
+      });
+      expect(reads).toEqual([...inputs, ...inputs].map((item) => item.key));
+      expect(putObject).toHaveBeenCalledOnce();
+      expect(await readdir(scratch)).toEqual([]);
+      const pcm = execFileSync(
+        'ffmpeg',
+        [
+          '-v',
+          'error',
+          '-xerror',
+          '-f',
+          'mp3',
+          '-i',
+          'pipe:0',
+          '-ac',
+          '1',
+          '-ar',
+          '8000',
+          '-f',
+          's16le',
+          'pipe:1',
+        ],
+        { input: completed.body },
+      );
+      expect(pcm.length / 16_000).toBeGreaterThanOrEqual(2);
+      expect(pcm.length / 16_000).toBeLessThan(2.25);
+      for (const [start, hz] of [
+        [0.25, 330],
+        [1.35, 660],
+      ] as const) {
+        let upward = 0;
+        for (let n = start * 8000; n < start * 8000 + 4000; n++)
+          if (pcm.readInt16LE(n * 2 - 2) < 0 && pcm.readInt16LE(n * 2) >= 0) upward++;
+        expect(Math.abs(2 * upward - hz)).toBeLessThan(5);
+      }
+    } finally {
+      stop.abort();
+      await Promise.all([client.close(), observer.close(), first.close(), second.close()]);
+      await rm(root, { recursive: true, force: true });
     }
   });
 }, 90_000);

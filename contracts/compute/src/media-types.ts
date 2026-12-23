@@ -68,18 +68,22 @@ export interface TimelineItem {
 export interface MediaParameters {
   'media.probe': { sourceRanges?: true };
   'video.reference_prepare': Record<string, never>;
-  'video.derivatives': { profile: 'ordinary' | 'canvas' };
+  'video.derivatives': { profile: 'ordinary' | 'canvas' | 'poster' };
   'video.trim': { startSeconds: number; endSeconds: number };
-  'frames.extract': {
-    mode: 'first_last' | 'timestamps' | 'interval' | 'scene';
-    timestamps?: number[];
-    intervalSeconds?: number;
-    threshold?: number;
-    maxFrames?: number;
-    width?: number;
-  };
+  'frames.extract':
+    | { mode: 'single'; timestamp: number; maxFrames?: never }
+    | {
+        mode: 'first_last' | 'timestamps' | 'interval' | 'scene';
+        timestamps?: number[];
+        intervalSeconds?: number;
+        threshold?: number;
+        maxFrames?: number;
+        width?: number;
+      };
   'scenes.detect': { threshold?: number; minSceneSeconds?: number };
   'video.split': { boundaries: number[] };
+  'audio.trim': { startSeconds: number; endSeconds: number };
+  'audio.speed': { speed: number; preservePitch?: true };
   'audio.extract': { profile: 'original' | 'asr'; format?: 'wav' | 'mp3' | 'm4a' };
   'audio.waveform': { points?: number };
   'audio.remux': { sourceDurationSeconds?: number };
@@ -123,6 +127,8 @@ export const MEDIA_OPERATIONS: readonly MediaOperation[] = [
   'scenes.detect',
   'video.split',
   'media.probe',
+  'audio.trim',
+  'audio.speed',
   'audio.extract',
   'audio.waveform',
   'audio.remux',
@@ -137,6 +143,8 @@ export const MEDIA_CORE_OPERATIONS: readonly MediaOperation[] = [
   'scenes.detect',
   'video.split',
   'media.export',
+  'audio.trim',
+  'audio.speed',
   'audio.extract',
   'audio.waveform',
   'audio.remux',
@@ -208,6 +216,9 @@ export function sourceEndDuration(range: MediaStreamRange, sourceStartSeconds = 
   return (range.end - sourceStartSeconds) / speed;
 }
 
+const MEDIA_WINDOW_EPSILON_SECONDS = 0.000002;
+const VIDEO_AUDIO_TAIL_MAX_SECONDS = 0.15;
+
 /** Windows use seconds relative to the container start, including lead-in before a stream starts. */
 export function mediaWindowFits(
   start: number,
@@ -216,7 +227,33 @@ export function mediaWindowFits(
 ): range is MediaStreamRange {
   const end = start + duration;
   return (
-    range !== null && !(start >= range.end || end <= range.start || end > range.end + 0.000002)
+    range !== null &&
+    !(start >= range.end || end <= range.start || end > range.end + MEDIA_WINDOW_EPSILON_SECONDS)
+  );
+}
+
+/** A composition may hold its last picture through a short audio tail, in source seconds. */
+export function compositionVideoWindowFits(
+  start: number,
+  duration: number,
+  videoRange: MediaStreamRange | null,
+  audioRange: MediaStreamRange | null,
+  containerDurationSeconds: number,
+): boolean {
+  if (!videoRange) return false;
+  const { start: videoStart, end: videoEnd } = videoRange;
+  if (mediaWindowFits(start, duration, videoRange)) return true;
+  const end = start + duration;
+  return (
+    duration > 0 &&
+    start < videoEnd &&
+    end > videoStart &&
+    end > videoEnd &&
+    end <= videoEnd + (VIDEO_AUDIO_TAIL_MAX_SECONDS + MEDIA_WINDOW_EPSILON_SECONDS) &&
+    audioRange !== null &&
+    end <= audioRange.end + MEDIA_WINDOW_EPSILON_SECONDS &&
+    containerDurationSeconds > 0 &&
+    end <= containerDurationSeconds + MEDIA_WINDOW_EPSILON_SECONDS
   );
 }
 

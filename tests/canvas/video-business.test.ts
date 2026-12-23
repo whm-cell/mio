@@ -225,6 +225,7 @@ async function nativeCanvasFixture(materialType: 'image' | 'video' = 'image') {
                 { sourceId: 'voice', slot: 2 },
               ],
             }),
+            node('textOnly', 'video', { textSourceIds: ['words'] }),
             node('edit', 'video'),
             node('legacy', 'video'),
             node('mismatch', 'video'),
@@ -234,6 +235,7 @@ async function nativeCanvasFixture(materialType: 'image' | 'video' = 'image') {
             link('cert', 'video', 1),
             link('words', 'video', 0, 'prompt'),
             link('ordinary', 'video'),
+            link('words', 'textOnly', 0, 'prompt'),
             link('video', 'edit'),
             link('words', 'edit', 0, 'prompt'),
           ],
@@ -299,6 +301,244 @@ async function nativeCanvasFixture(materialType: 'image' | 'video' = 'image') {
     },
   };
 }
+
+it.each([
+  ['  作品涉及版权，\n请更换素材  ', '作品涉及版权， 请更换素材'],
+  ['拒绝 fixture-key', null],
+])(
+  'persists a safe video failure on both private canvas reads after reopening %#',
+  async (raw, expected) => {
+    const f = await nativeCanvasFixture();
+    f.transport.mockResolvedValueOnce(Response.json({ error: { message: raw } }, { status: 400 }));
+    const response = await f.api.request(f.executionURL, 'POST', {
+      requestId: randomUUID(),
+      nodeId: 'textOnly',
+      operation: 'video.generate',
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      modelRef,
+      expectedCapabilitiesVersion: capabilities,
+      parameters: { mode: 'full' },
+    });
+    expect(response.status).toBe(202);
+    const { executionId } = await response.json();
+    const worker = startCanvasMediaExecutions(f.api.store, f.ports);
+    const expectedFailure = {
+      executionId,
+      status: 'failed',
+      errorCode: 'VIDEO_REJECTED',
+      errorMessage: expected,
+    };
+    const detail = f.executionURL + '/' + executionId;
+    try {
+      await expect
+        .poll(async () => (await f.native.findByRequest(f.actor, executionId))?.state, {
+          timeout: 6000,
+        })
+        .toBe('accepted');
+      await f.advanceVideo();
+      await expect
+        .poll(async () => (await f.api.request(detail)).json(), { timeout: 6000 })
+        .toMatchObject(expectedFailure);
+    } finally {
+      await worker.close();
+    }
+    const reopened = await serveCanvas(f.database.url, f.actor, f.otherId, false);
+    expect(await (await reopened.request(detail)).json()).toMatchObject(expectedFailure);
+    expect((await (await reopened.request(f.executionURL)).json()).items).toMatchObject([
+      expectedFailure,
+    ]);
+    expect((await reopened.request(detail, 'GET', undefined, 'bob')).status).toBe(404);
+    expect(f.transport).toHaveBeenCalledOnce();
+  },
+);
+
+it.each([{}, { references: [] }])(
+  'admits full mode with only linked text and sends a text-only Ark payload for %j',
+  async (parameters) => {
+    const f = await nativeCanvasFixture();
+    const response = await f.api.request(f.executionURL, 'POST', {
+      requestId: randomUUID(),
+      nodeId: 'textOnly',
+      operation: 'video.generate',
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      modelRef,
+      expectedCapabilitiesVersion: capabilities,
+      parameters: { mode: 'full', ...parameters },
+    });
+    expect(response.status).toBe(202);
+    const queued = await response.json();
+    expect(queued).toMatchObject({
+      status: 'queued',
+      displayPrompt: linkedText,
+      usedInputs: [f.words],
+    });
+    const worker = startCanvasMediaExecutions(f.api.store, f.ports);
+    onTestFinished(() => worker.close());
+    await expect
+      .poll(async () => (await f.native.findByRequest(f.actor, queued.executionId))?.state, {
+        timeout: 6000,
+      })
+      .toBe('accepted');
+    await f.advanceVideo();
+    expect(f.read).not.toHaveBeenCalled();
+    expect(f.transport).toHaveBeenCalledOnce();
+    const [url, options] = f.transport.mock.calls[0]!;
+    expect(new URL(String(url)).pathname).toBe('/volc/api/v3/contents/generations/tasks');
+    expect(options?.method).toBe('POST');
+    expect(JSON.parse(String(options?.body))).toEqual({
+      model: modelId,
+      content: [{ type: 'text', text: modelText }],
+      watermark: false,
+    });
+  },
+);
+
+it('excludes the displayed video from full mode and keeps explicit, linked and nested inputs', async () => {
+  const f = await nativeCanvasFixture();
+  const displayed = await f.asset(f.ownerId, 'video/mp4');
+  const nested = await f.asset();
+  const explicit = await f.asset();
+  const saved = await f.api.request(f.path, 'PATCH', {
+    requestId: randomUUID(),
+    baseRevision: 1,
+    document: {
+      ...document([
+        node('ordinary', 'image'),
+        node('plain', 'video', { assetId: displayed }),
+        node('mixed', 'video', { assetId: displayed, attached: { assetId: nested } }),
+      ]),
+      businessBindings: [
+        {
+          id: 'link',
+          fromId: 'ordinary',
+          toId: 'mixed',
+          role: 'reference',
+          order: 0,
+          enabled: true,
+        },
+      ],
+    },
+  });
+  expect(saved.status, await saved.clone().text()).toBe(200);
+  const prompt = '海面上的月光';
+  const generate = async (nodeId: string, parameters: object) => {
+    const response = await f.api.request(f.executionURL, 'POST', {
+      requestId: randomUUID(),
+      nodeId,
+      operation: 'video.generate',
+      baseRevision: 2,
+      expectedOutputVersion: 0,
+      modelRef,
+      expectedCapabilitiesVersion: capabilities,
+      parameters: { mode: 'full', prompt, ...parameters },
+    });
+    expect(response.status, await response.clone().text()).toBe(202);
+    const { executionId } = await response.json();
+    const { rows } = await f.pool.query('SELECT prepared FROM mio_canvas_executions WHERE id=$1', [
+      executionId,
+    ]);
+    const { prepared } = rows[0];
+    expect(prepared.operation).toBe('video.generate');
+    return prepared;
+  };
+  const plain = await generate('plain', {});
+  expect(plain.inputAssetIds).toEqual([]);
+  expect(plain.request.parameters).toEqual({ mode: 'full', prompt });
+
+  const mixed = await generate('mixed', {
+    references: [{ assetId: explicit, mediaType: 'image' }],
+  });
+  expect(mixed.inputAssetIds).toEqual([explicit, f.ordinaryId, nested]);
+  expect(mixed.request.parameters.references).toEqual([
+    { assetId: explicit, mediaType: 'image' },
+    { assetId: f.ordinaryId, mediaType: 'image' },
+    { assetId: nested, mediaType: 'image' },
+  ]);
+});
+
+it('explains a blank video prompt without a linked text node while retaining BODY_INVALID', async () => {
+  const f = await nativeCanvasFixture();
+  const response = await f.api.request(f.executionURL, 'POST', {
+    requestId: randomUUID(),
+    nodeId: 'legacy',
+    operation: 'video.generate',
+    baseRevision: 1,
+    expectedOutputVersion: 0,
+    modelRef,
+    expectedCapabilitiesVersion: capabilities,
+    parameters: { mode: 'text_to_video', prompt: '   ' },
+  });
+  expect(response.status).toBe(400);
+  expect(await response.json()).toMatchObject({
+    error: { code: 'BODY_INVALID', message: '请填写视频提示词或连接包含文本的上游节点' },
+  });
+  expect(f.transport).not.toHaveBeenCalled();
+});
+
+it('reports the wrapped prompt length at synchronous admission and at Seedance dispatch', async () => {
+  const f = await nativeCanvasFixture();
+  const submit = async (length: number, prompt?: string) => {
+    // Generated text can be larger than the 8 KiB manual result request body.
+    await f.pool.query("UPDATE mio_canvas_results SET text_body=repeat('字',$2) WHERE id=$1", [
+      f.words.resultId,
+      length,
+    ]);
+    return f.api.request(f.executionURL, 'POST', {
+      requestId: randomUUID(),
+      nodeId: 'textOnly',
+      operation: 'video.generate',
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      modelRef,
+      expectedCapabilitiesVersion: capabilities,
+      parameters: { mode: 'text_to_video', prompt },
+    });
+  };
+  // The 25 authored characters, two newlines and the words envelope add 69 code points.
+  for (const [source, total] of [
+    [5393, 5462],
+    [6668, 6737],
+  ] as const) {
+    const response = await submit(source, '景'.repeat(25));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      error: {
+        code: 'VIDEO_INPUT_INVALID',
+        message: `视频提示词共 ${total} 字，超出单次最高 5000 字上限（当前所选模型上限可能更低，请精简后重试）`,
+        requestId: response.headers.get('x-request-id'),
+      },
+    });
+  }
+  const tooLarge = await submit(700000);
+  expect(tooLarge.status).toBe(413);
+  expect(await tooLarge.json()).toMatchObject({
+    error: {
+      code: 'CANVAS_EXECUTION_SNAPSHOT_TOO_LARGE',
+      message: '关联的上游文本总大小超出 2MB 上限，请减少连线或精简文本',
+    },
+  });
+  expect((await f.pool.query('SELECT id FROM mio_canvas_executions')).rows).toEqual([]);
+  const accepted = await submit(3500);
+  expect(accepted.status).toBe(202);
+  const { executionId } = await accepted.json();
+  const worker = startCanvasMediaExecutions(f.api.store, f.ports);
+  try {
+    await expect
+      .poll(async () => (await f.api.request(f.executionURL + '/' + executionId)).json(), {
+        timeout: 6000,
+      })
+      .toMatchObject({
+        status: 'failed',
+        errorCode: 'VIDEO_INPUT_INVALID',
+        errorMessage: '视频提示词共 3542 字，超出当前模型 3000 字上限，请精简后重试',
+      });
+  } finally {
+    await worker.close();
+  }
+  expect(f.transport).not.toHaveBeenCalled();
+});
 
 it('omits immutable video source text during admission and rechecks source identity, presence, size and grants', async () => {
   const f = await nativeCanvasFixture();

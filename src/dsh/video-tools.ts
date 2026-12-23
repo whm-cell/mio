@@ -350,7 +350,7 @@ export function registerConversationVideoTools(
             (args.durationSeconds !== undefined &&
               (typeof args.durationSeconds !== 'number' ||
                 !Number.isFinite(args.durationSeconds) ||
-                args.durationSeconds <= 0)) ||
+                (args.durationSeconds !== -1 && args.durationSeconds <= 0))) ||
             (args.generateAudio !== undefined && typeof args.generateAudio !== 'boolean') ||
             (args.watermark !== undefined && typeof args.watermark !== 'boolean')
           )

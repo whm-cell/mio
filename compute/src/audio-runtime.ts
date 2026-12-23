@@ -31,7 +31,7 @@ export async function runAudioRuntime(
       const fail = (error: unknown) => disconnected.abort(error);
       await Promise.race([
         buffered
-          ? broker.consumeAudioInspections(handle, fail)
+          ? broker.consumeBufferedAudio(handle, fail)
           : broker.consumeAudio(handle, fail, () => !round.aborted),
         stopped,
       ]);

@@ -37,6 +37,14 @@ it('DELETE enforces exact Origin/JSON, removes both devices, releases login iden
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('FIXTURE_ADDRESS');
     const endpoint = `http://127.0.0.1:${address.port}/api/v1/me`;
+    await f.pool.query('UPDATE "user" SET "trialReminderDismissed"=true WHERE id=$1', [
+      actor.userId,
+    ]);
+    await f.pool.query(
+      `INSERT INTO "mioNewUserTrialClaim" ("userId","claimedPhoneNumber","claimedByAdminId","claimedByAdminName","claimedAt")
+       VALUES ($1,'+8613800138191','admin','support',now())`,
+      [actor.userId],
+    );
     const call = (origin?: string, body = '{}', json = true) =>
       fetch(endpoint, {
         method: 'DELETE',
@@ -57,6 +65,32 @@ it('DELETE enforces exact Origin/JSON, removes both devices, releases login iden
     expect(value).toMatchObject({ status: true, finalizedAt: expect.any(String) });
     expect(await f.auth.identity(new Headers({ cookie: actor.cookie }))).toBeNull();
     expect(await f.auth.identity(new Headers({ cookie: second }))).toBeNull();
+    for (const path of ['/trial', '/trial/dismiss-reminder']) {
+      const result = await fetch(endpoint + path, {
+        method: path === '/trial' ? 'GET' : 'POST',
+        headers: {
+          origin: f.config.baseURL,
+          cookie: actor.cookie,
+          'content-type': 'application/json',
+        },
+        ...(path === '/trial' ? {} : { body: '{}' }),
+      });
+      expect(result.status).toBe(401);
+      expect(await result.json()).toMatchObject({ error: { code: 'UNAUTHORIZED' } });
+    }
+    expect(await f.auth.readAdminUser(actor.userId)).toMatchObject({
+      status: 'deleted',
+      trial: { status: 'claimed', isNewUser: false, reminderDismissed: false },
+    });
+    await f.auth.cleanupDeletedAccount(actor.userId);
+    expect(
+      (await f.pool.query('SELECT * FROM "mioNewUserTrialClaim" WHERE "userId"=$1', [actor.userId]))
+        .rowCount,
+    ).toBe(0);
+    expect(await f.auth.readAdminUser(actor.userId)).toMatchObject({
+      status: 'deleted',
+      trial: { status: 'ineligible', isNewUser: false, reminderDismissed: false, claim: null },
+    });
     expect(await f.auth.setUserDisabled(actor.userId, false)).toBeNull();
     await expect(
       f.pool.query('UPDATE "user" SET disabled=false WHERE id=$1', [actor.userId]),
@@ -70,6 +104,18 @@ it('DELETE enforces exact Origin/JSON, removes both devices, releases login iden
     ).rejects.toThrow('ACCOUNT_DELETED');
     const fresh = await f.register(actor.email);
     expect(fresh.userId).not.toBe(actor.userId);
+    const absent = randomUUID();
+    for (const userId of [actor.userId, absent]) {
+      await replayAccountDeletion(f.pool, { userId, finalizedAt: value.finalizedAt }, [
+        'auth',
+        'archive',
+      ]);
+      expect(await f.auth.readAdminUser(userId)).toMatchObject({
+        status: 'deleted',
+        trial: { status: 'ineligible', isNewUser: false, reminderDismissed: false, claim: null },
+      });
+    }
+    expect(await f.auth.trialStatus(fresh.userId)).toBe('eligible');
     expect(
       (
         await f.pool.query(

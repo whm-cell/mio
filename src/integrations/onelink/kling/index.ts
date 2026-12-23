@@ -4,6 +4,7 @@ import type { ImageGeometry, ImageRouteConfig } from '../../../generations/image
 import { ASYNC_TASK_ID, createImageRequestTarget } from '../../outbound/image.ts';
 import { ONELINK_ORIGIN } from '../models.ts';
 import { withPublicHttps } from '../../outbound/http.ts';
+import { sanitizePublicMessage } from '../../outbound/public-error.ts';
 import {
   ASYNC_QUERY_FAILED,
   ASYNC_QUERY_RETRY,
@@ -110,7 +111,12 @@ export function createRoutedKlingImageProtocol(
           const bytes = await readImage!(refs[0]!, signal);
           const image = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
           const ratios = await klingExpansionRatios(image, input.geometry!);
-          if (!ratios) return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
+          if (!ratios)
+            return {
+              state: 'rejected',
+              code: 'IMAGE_INPUT_INVALID',
+              publicMessage: '扩图尺寸或比例超出当前模型允许范围，请调整扩图边距',
+            };
           Object.assign(body, { image: image.toString('base64') }, ratios);
         } else {
           const encodedRefs: string[] = [];
@@ -125,6 +131,9 @@ export function createRoutedKlingImageProtocol(
           if (encodedRefs.length > 0) {
             if (refFormat === 'image_list') {
               body.image_list = encodedRefs.map((image) => ({ image }));
+              body.prompt = input.prompt.replace(/参考图([1-9]\d*)/gu, (match, index: string) =>
+                Number(index) <= encodedRefs.length ? `<<<image_${index}>>>` : match,
+              );
             } else {
               body.image = encodedRefs[0];
             }
@@ -137,9 +146,9 @@ export function createRoutedKlingImageProtocol(
           headers: target.headers(apiKey, 'application/json'),
           body: JSON.stringify(body),
         });
-        const parsed = await readAsyncJson(response);
+        const parsed = await readAsyncJson(response, signal);
         const payload = parsed.payload;
-        if (!response.ok) return rejectAsyncSubmissionHttp(response, payload);
+        if (!response.ok) return rejectAsyncSubmissionHttp(response, payload, apiKey);
         const data = payload ? jsonObject(payload.data) : null;
         const rawTaskId = data?.task_id;
         const validTaskId = typeof rawTaskId === 'string' && ASYNC_TASK_ID.test(rawTaskId);
@@ -189,8 +198,13 @@ export function createRoutedKlingImageProtocol(
         const status = normalizeKlingTaskStatus(data.task_status);
         if (KLING_IN_FLIGHT_STATUSES.has(status))
           return observeAsyncImageQuery({ state: 'processing', upstreamTaskId }, diagnostics);
-        if (KLING_FAILED_STATUSES.has(status))
-          return observeAsyncImageQuery(ASYNC_QUERY_FAILED, diagnostics);
+        if (KLING_FAILED_STATUSES.has(status)) {
+          const publicMessage = sanitizePublicMessage(data.task_status_msg, [apiKey]);
+          return observeAsyncImageQuery(
+            { ...ASYNC_QUERY_FAILED, ...(publicMessage && { publicMessage }) },
+            diagnostics,
+          );
+        }
         if (!KLING_COMPLETED_STATUSES.has(status))
           return observeAsyncImageQuery(ASYNC_QUERY_UNKNOWN, diagnostics);
         const outcome = await readAsyncQueryImages(

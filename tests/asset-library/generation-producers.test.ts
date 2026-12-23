@@ -6,6 +6,8 @@ import { Pool } from 'pg';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { AssetLibraryStore } from '../../src/asset-library/store.ts';
 import { createAssetLibraryService } from '../../src/asset-library/service.ts';
+import { StorageAccounting } from '../../src/assets/storage-store.ts';
+import { defaultStoragePolicy } from '../../src/assets/storage.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
 import { GenerationStore } from '../../src/generations/image/store.ts';
 import { imageOutputKey } from '../../src/generations/image/contracts.ts';
@@ -104,7 +106,7 @@ it('H02-H04: real image service registers each valid partial output after verifi
           [history.asset_id],
         )
       ).rows,
-    ).toEqual([{ holder_type: 'history' }, { holder_type: 'image_output' }]);
+    ).toEqual([{ holder_type: 'history' }]);
   }
   const page = await f.library.history(f.actor, historyQuery);
   expect(page.items).toHaveLength(2);
@@ -112,7 +114,7 @@ it('H02-H04: real image service registers each valid partial output after verifi
   expect(f.transport).toHaveBeenCalledOnce();
 });
 
-it('H03: image edits hide the prompt and keep references, masks, and results independently held', async () => {
+it('H03: image edits hide the prompt and retire task inputs while retaining independent originals and results', async () => {
   const f = await imageFixture();
   const source = await f.addImageSource();
   const service = await f.start();
@@ -137,10 +139,7 @@ it('H03: image edits hide the prompt and keep references, masks, and results ind
         [source.assetId],
       )
     ).rows,
-  ).toEqual([
-    { holder_type: 'asset', holder_id: source.assetId },
-    { holder_type: 'image_input', holder_id: job.jobId },
-  ]);
+  ).toEqual([{ holder_type: 'asset', holder_id: source.assetId }]);
   await f.library.deleteHistory(f.actor, {
     requestId: randomUUID(),
     historyIds: [history.historyId],
@@ -154,7 +153,7 @@ it('H03: image edits hide the prompt and keep references, masks, and results ind
         [history.assetId],
       )
     ).rows,
-  ).toEqual([{ holder_id: job.jobId }]);
+  ).toEqual([]);
 });
 
 it('H04-H05/H09: image recovery preserves first confirmation time and never revives purged output identity', async () => {
@@ -192,6 +191,12 @@ it('H04-H05/H09: image recovery preserves first confirmation time and never revi
   await f.pool.query("DELETE FROM mio_asset_holders WHERE holder_type='history' AND holder_id=$1", [
     first.id,
   ]);
+  const storage = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+  await storage.reconcileOwner(f.actor.userId);
+  expect(await storage.usage(f.actor.userId)).toMatchObject({
+    usedBytes: f.bytes.length,
+    objectCount: 1,
+  });
   blocked = false;
   const resumed = await f.next();
   await confirm(resumed);
@@ -213,6 +218,14 @@ it('H04-H05/H09: image recovery preserves first confirmation time and never revi
   const result = await f.store.imageGet(f.actor.userId, job.jobId);
   expect(result.status).toBe('completed');
   expect(result.outputs[0]!.assetId).toBe(first.asset_id);
+  expect(
+    (await f.pool.query("SELECT asset_id FROM mio_asset_holders WHERE holder_type='image_output'"))
+      .rows,
+  ).toEqual([]);
+  expect(await storage.usage(f.actor.userId)).toMatchObject({
+    usedBytes: f.bytes.length,
+    objectCount: 1,
+  });
   const saved = await f.files.save(checkpoint);
   await f.pool.query(
     "UPDATE mio_image_executions SET claim_id=$2,phase='materializing' WHERE job_id=$1",
@@ -454,7 +467,16 @@ it('H04-H05: real video materialization registers successful outputs independent
   });
   expect(history.completed_at.getUTCFullYear()).not.toBe(2001);
   expect(await f.execution.writeOutput(row, 1, 'VIDEO_MEDIA_INVALID', signal)).toBe('failed');
-  expect(await f.execution.terminal(row, 'partial', null, signal)).toBe(true);
+  expect(await f.execution.terminal(row, 'partial', null, null, signal)).toBe(true);
+  await new StorageAccounting(f.pool, () => defaultStoragePolicy).reconcileOwner(f.ownerId);
+  expect(
+    (
+      await f.pool.query(
+        "SELECT asset_id FROM mio_asset_holders WHERE holder_type='video_input' AND holder_id=$1",
+        [job.jobId],
+      )
+    ).rows,
+  ).toEqual([{ asset_id: input }]);
   expect((await f.service.history(f.actor, historyQuery)).items).toHaveLength(1);
   const deletion = await f.service.deleteHistory(f.actor, {
     requestId: randomUUID(),
@@ -491,6 +513,46 @@ it('H04-H05: real video materialization registers successful outputs independent
   expect((await f.service.history(f.actor, historyQuery)).items).toEqual([]);
 });
 
+it('protects a materializing video and hands the completed output to history until final purge', async () => {
+  const f = await videoFixture();
+  const storage = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+  const { jobId } = await f.create();
+  const row = await f.prepare(jobId);
+  const signal = new AbortController().signal;
+  const output = await f.materialize(
+    row,
+    { url: 'https://provider.invalid/fixture.mp4' },
+    0,
+    signal,
+  );
+  expect(await f.execution.writeOutput(row, 0, output, signal)).toBe('registered');
+  const holders = async () =>
+    (
+      await f.pool.query(
+        'SELECT holder_type FROM mio_asset_holders WHERE asset_id=$1 ORDER BY holder_type',
+        [output.assetId],
+      )
+    ).rows;
+  await storage.reconcileOwner(f.ownerId);
+  expect(await holders()).toEqual([{ holder_type: 'history' }, { holder_type: 'video_output' }]);
+  expect(await f.execution.terminal(row, 'completed', null, null)).toBe(true);
+  expect(await holders()).toEqual([{ holder_type: 'history' }]);
+  const { items } = await f.service.history(f.actor, historyQuery);
+  const deleted = await f.service.deleteHistory(f.actor, {
+    requestId: randomUUID(),
+    historyIds: [items[0]!.historyId],
+  });
+  expect(await storage.usage(f.ownerId)).toMatchObject({
+    usedBytes: output.sizeBytes,
+    objectCount: 1,
+  });
+  await f.service.recycle.purge(f.ownerId, {
+    requestId: randomUUID(),
+    batchIds: [deleted.items[0]!.recycleBatchId],
+  });
+  expect(await storage.usage(f.ownerId)).toMatchObject({ usedBytes: 0, objectCount: 0 });
+});
+
 it('registers video_edit as an edit without a prompt and preserves ordinary video generation prompts', async () => {
   const f = await videoFixture();
   const source = await f.asset(f.ownerId, 'video/mp4');
@@ -519,6 +581,14 @@ it('registers video_edit as an edit without a prompt and preserves ordinary vide
       .rows,
   ).toEqual([history]);
 
+  expect(await f.execution.terminal(row, 'completed', null, null, signal)).toBe(true);
+  expect(await f.execution.terminal(row, 'failed', 'VIDEO_MEDIA_INVALID', null, signal)).toBe(
+    false,
+  );
+  expect(
+    (await f.pool.query('SELECT holder_type FROM mio_asset_holders WHERE asset_id=$1', [source]))
+      .rows,
+  ).toEqual([{ holder_type: 'asset' }]);
   const generated = await f.create();
   const generationRow = await f.prepare(generated.jobId);
   const generatedOutput = await f.materialize(
@@ -573,9 +643,9 @@ it('video confirmation rolls back with history and rejects unverified COS; failu
   expect((await f.pool.query('SELECT id FROM mio_asset_history')).rows).toEqual([]);
   await f.pool.query('DROP TRIGGER reject_video_history ON mio_asset_history');
   await f.execution.writeOutput(row, 0, 'VIDEO_MEDIA_INVALID', signal);
-  await f.execution.terminal(row, 'failed', 'VIDEO_MEDIA_INVALID', signal);
+  await f.execution.terminal(row, 'failed', 'VIDEO_MEDIA_INVALID', null, signal);
   const cancelled = await f.create();
-  await f.execution.terminal(await f.next(cancelled.jobId), 'cancelled', null, signal);
+  await f.execution.terminal(await f.next(cancelled.jobId), 'cancelled', null, null, signal);
   expect((await f.pool.query('SELECT id FROM mio_asset_history')).rows).toEqual([]);
   expect((await f.pool.query('SELECT id FROM mio_assets')).rows).toEqual([]);
 });
@@ -597,4 +667,162 @@ it('generation input pins reject foreign or GC-claimed assets without admitting 
       .rows,
   ).toEqual([]);
   expect((await f.pool.query('SELECT id FROM mio_asset_history')).rows).toEqual([]);
+});
+
+it('retains an image input through materialization recovery and drops it on final failure', async () => {
+  const f = await imageFixture();
+  const source = await f.addImageSource();
+  const job = await f.admit(randomUUID(), 'edit', {
+    operation: 'edit',
+    imageAssetId: source.assetId,
+  });
+  const input = async () =>
+    (
+      await f.pool.query(
+        "SELECT asset_id FROM mio_asset_holders WHERE holder_type='image_input' AND holder_id=$1",
+        [job.jobId],
+      )
+    ).rows;
+  const row = await f.next();
+  await f.checkpoint(row, 1);
+  await f.store.terminal(row, 'materialization_failed', 'IMAGE_STORAGE_UNAVAILABLE', null);
+  expect((await f.store.imageGet(f.actor.userId, job.jobId)).recoverable).toBe(true);
+  expect(await input()).toEqual([{ asset_id: source.assetId }]);
+  await f.store.imageRecover(f.actor.userId, job.jobId);
+  await f.store.terminal(row, 'failed', 'IMAGE_OUTPUT_INVALID', null);
+  expect(await input()).toHaveLength(1);
+  const retry = await f.next();
+  await f.store.terminal(retry, 'failed', 'IMAGE_OUTPUT_INVALID', null);
+  expect(await input()).toEqual([]);
+});
+
+it('retains late video submission inputs through the receipt window, then reconciles only the expired job', async () => {
+  const f = await videoFixture();
+  const source = await f.asset();
+  const accounting = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+  const active = await f.create([source]);
+  const row = await f.next(active.jobId);
+  expect(await f.execution.submitting(row)).toBe(true);
+  await accounting.replaceHolder(f.ownerId, {
+    type: 'video_output',
+    id: active.jobId,
+    assetIds: [await f.asset(f.ownerId, 'video/mp4')],
+  });
+  expect(await f.execution.terminal(row, 'unknown', 'VIDEO_SUBMISSION_UNKNOWN', null)).toBe(true);
+  const outputs = async () =>
+    (
+      await f.pool.query(
+        "SELECT awaiting_recovery FROM mio_asset_holders WHERE holder_type='video_output' AND holder_id=$1",
+        [active.jobId],
+      )
+    ).rows;
+  const other = await f.create([source]);
+  const inputs = async () =>
+    (
+      await f.pool.query(
+        "SELECT holder_id FROM mio_asset_holders WHERE holder_type='video_input' AND asset_id=$1",
+        [source],
+      )
+    ).rows
+      .map((r) => r.holder_id)
+      .sort();
+  await accounting.reconcileOwner(f.ownerId);
+  expect(await inputs()).toEqual([active.jobId, other.jobId].sort());
+  expect(await outputs()).toEqual([{ awaiting_recovery: true }]);
+  await f.pool.query(
+    'UPDATE mio_video_executions SET async_deadline=statement_timestamp() WHERE job_id=$1',
+    [active.jobId],
+  );
+  await accounting.reconcileOwner(f.ownerId);
+  expect(await inputs()).toEqual([other.jobId]);
+  expect(await outputs()).toEqual([]);
+  expect(await f.execution.terminal(await f.next(other.jobId), 'cancelled', null, null)).toBe(true);
+  expect(await inputs()).toEqual([]);
+  expect(
+    (await f.pool.query('SELECT holder_type FROM mio_asset_holders WHERE asset_id=$1', [source]))
+      .rows,
+  ).toEqual([{ holder_type: 'asset' }]);
+});
+
+it.each([false, true])('expires image recovery holds (legacy %s)', async (legacy) => {
+  const f = await imageFixture();
+  const source = await f.addImageSource();
+  const owner = f.actor.userId;
+  const job = await f.admit(
+    randomUUID(),
+    'edit',
+    { async: true, imageAssetIds: [source.assetId] },
+    true,
+  );
+  const accounting = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+  const first = await f.next();
+  await f.store.submitting(first);
+  await f.store.submitted(first, 'known-upstream');
+  await f.pool.query('UPDATE mio_image_jobs SET next_query_at=now() WHERE id=$1', [job.jobId]);
+  const row = await f.next();
+  const output = await f.objects.putImage!(
+    imageOutputKey(job.jobId, 0, randomUUID(), 'png'),
+    f.bytes,
+    'png',
+    createHash('sha256').update(f.bytes).digest('hex'),
+    AbortSignal.timeout(1000),
+  );
+  const outputs = async () =>
+    (
+      await f.pool.query(
+        "SELECT awaiting_recovery FROM mio_asset_holders WHERE holder_type='image_output' AND holder_id=$1",
+        [job.jobId],
+      )
+    ).rows;
+  if (legacy) {
+    await f.store.acceptQueryOutputs(row, [output], { state: 'processing' });
+    await accounting.reconcileOwner(owner);
+    expect(await outputs()).toEqual([{ awaiting_recovery: null }]);
+    await f.pool.query('UPDATE mio_image_jobs SET next_query_at=now() WHERE id=$1', [job.jobId]);
+    await f.store.terminal(await f.next(), 'unknown', 'IMAGE_QUERY_FAILED', null);
+  } else {
+    await f.store.acceptQueryOutputs(row, [output], {
+      state: 'unknown',
+      code: 'IMAGE_QUERY_UNKNOWN',
+    });
+  }
+  expect(await outputs()).toEqual([{ awaiting_recovery: true }]);
+  const held = async () =>
+    (
+      await f.pool.query(
+        "SELECT asset_id FROM mio_asset_holders WHERE holder_type='image_input' AND holder_id=$1",
+        [job.jobId],
+      )
+    ).rows;
+  expect((await f.store.imageGet(owner, job.jobId)).recoverable).toBe(true);
+  expect(
+    (
+      await f.pool.query(
+        "SELECT awaiting_recovery FROM mio_asset_holders WHERE holder_id=$1 AND holder_type='image_input'",
+        [job.jobId],
+      )
+    ).rows,
+  ).toEqual([{ awaiting_recovery: true }]);
+  if (legacy) {
+    await f.pool.query(
+      "UPDATE mio_asset_holders SET awaiting_recovery=NULL WHERE holder_id=$1 AND holder_type='image_input'",
+      [job.jobId],
+    );
+    await f.pool.query(
+      "UPDATE mio_image_jobs SET state='failed',query_attempt=async_max_queries WHERE id=$1",
+      [job.jobId],
+    );
+  }
+  await accounting.reconcileOwner(owner);
+  expect(await held()).toEqual([{ asset_id: source.assetId }]);
+  expect(await outputs()).toEqual(legacy ? [] : [{ awaiting_recovery: true }]);
+  await f.pool.query('UPDATE mio_image_jobs SET async_deadline=statement_timestamp() WHERE id=$1', [
+    job.jobId,
+  ]);
+  await accounting.reconcileOwner(owner);
+  expect(await held()).toEqual(legacy ? [{ asset_id: source.assetId }] : []);
+  expect(await outputs()).toEqual([]);
+  await expect(f.store.imageRecover(owner, job.jobId)).rejects.toMatchObject({
+    code: 'RESULT_CONFLICT',
+  });
 });

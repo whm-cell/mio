@@ -14,6 +14,7 @@ import {
   MEDIA_ENCODE_QUEUE,
   MEDIA_PROBE_QUEUE,
   parseMediaManifest,
+  parseMediaRequest,
 } from '@mio/compute-contracts';
 import { connect } from 'amqplib';
 import type { MediaData, MediaOperation, MediaRequest } from '@mio/compute-contracts';
@@ -80,15 +81,20 @@ function storage() {
       const object = get(input.key);
       if (object.etag !== input.etag || object.size !== input.sizeBytes)
         throw new Error('INPUT_CHANGED');
-      await files.receive(name, Readable.from(object.bytes), input.sizeBytes, signal);
+      return files.receive(name, Readable.from(object.bytes), input.sizeBytes, signal);
     },
     async uploadMedia(key, files, name, expected, _contentType, signal) {
       signal.throwIfAborted();
       const bytes = await readFile(files.path(name));
       expect(blobs.has(key)).toBe(false);
-      expect({ size: bytes.length, sha256: digest(bytes) }).toEqual(expected);
+      expect({
+        size: bytes.length,
+        sha256: digest(bytes),
+        md5: createHash('md5').update(bytes).digest('base64'),
+      }).toEqual(expected);
       blobs.set(key, bytes);
       puts.push(key);
+      return { etag: get(key).etag };
     },
     async headMedia(key, signal) {
       signal.throwIfAborted();
@@ -312,12 +318,57 @@ it('publishes core and render operations through real HTTP, PostgreSQL, RabbitMQ
         inputs: string[],
         parameters: MediaRequest['parameters'],
       ) => {
-        const request = {
+        const request = parseMediaRequest({
           requestId: randomUUID(),
           operation,
           inputs: inputs.map((assetId) => ({ assetId })),
           parameters,
-        };
+        });
+        if (
+          request.operation === 'audio.trim' ||
+          request.operation === 'audio.speed' ||
+          (request.operation === 'frames.extract' && request.parameters.mode === 'single')
+        ) {
+          const denied = await call('', request);
+          expect(denied.status).toBe(400);
+          expect(await denied.json()).toMatchObject({ error: { code: 'MEDIA_INPUT_INVALID' } });
+          const {
+            job: { jobId },
+          } = await admitted.createForBusiness(actor, request, {
+            context: { contextType: 'workbench' },
+            output:
+              request.operation === 'frames.extract'
+                ? { role: 'frame', name: 'frame-0.jpg' }
+                : { role: 'audio' },
+            sourceLabel: '二次编辑',
+            sourceSnapshot: { operation },
+          });
+          const job: Job = await vi.waitFor(
+            async () => {
+              const result = await admitted.getForBusiness(actor, jobId);
+              expect(result.status).toBe('succeeded');
+              return result;
+            },
+            { timeout: 8000, interval: 25 },
+          );
+          expect((await call('/' + jobId)).status).toBe(404);
+          expect(
+            (
+              await pool.query(
+                "SELECT asset_id,output_index,context_type,display_prompt FROM mio_asset_history WHERE producer_kind='compute.media' AND owner_id=$1 AND business_task_id=$2",
+                [actor.userId, jobId],
+              )
+            ).rows,
+          ).toEqual([
+            {
+              asset_id: job.outputs[0]!.assetId,
+              output_index: 0,
+              context_type: 'workbench',
+              display_prompt: null,
+            },
+          ]);
+          return { job, request };
+        }
         const saved = await call('', request);
         expect(saved.status, await saved.clone().text()).toBe(202);
         const { jobId } = (await saved.json()) as Job;
@@ -348,6 +399,8 @@ it('publishes core and render operations through real HTTP, PostgreSQL, RabbitMQ
         ['scenes.detect', [video.assetId], { threshold: 0.1 }, 0],
         ['video.split', [video.assetId], { boundaries: [1, 2] }, 3],
         ['media.export', [video.assetId], { format: 'webm', height: 72, fps: 8 }, 1],
+        ['audio.trim', [tone.assetId], { startSeconds: 0.1, endSeconds: 0.6 }, 1],
+        ['audio.speed', [tone.assetId], { speed: 1.5, preservePitch: true }, 1],
         ['audio.extract', [video.assetId], { profile: 'asr' }, 1],
         ['audio.waveform', [tone.assetId], { points: 16 }, 0],
         ['audio.remux', [silent.assetId, tone.assetId], { sourceDurationSeconds: 2.1 }, 1],
@@ -378,7 +431,7 @@ it('publishes core and render operations through real HTTP, PostgreSQL, RabbitMQ
               { kind: 'subtitle', track: 0, startSeconds: 0, durationSeconds: 0.4, text: '时间线' },
             ],
           },
-          1,
+          2,
         ],
         [
           'video.mix',
@@ -456,6 +509,10 @@ it('publishes core and render operations through real HTTP, PostgreSQL, RabbitMQ
           ).rows[0];
           expect(persisted).toEqual({ raw_key: file.key, state: 'ready', asset_kind: 'derived' });
         }
+        if (operation === 'composition.render') {
+          expect(manifest.files.map((file) => file.role)).toEqual(['primary', 'poster']);
+          expect(attempt.planRevision).toBe('composition-v2');
+        }
         if (operation === 'media.probe')
           expect(job.data.probe).toMatchObject({
             width: 160,
@@ -478,10 +535,20 @@ it('publishes core and render operations through real HTTP, PostgreSQL, RabbitMQ
           expect(job.data.waveform).toHaveLength(16);
           expect(job.data.waveform!.every((value) => value > 0 && value <= 1)).toBe(true);
         }
+        if (operation === 'audio.trim' || operation === 'audio.speed')
+          expect(manifest.files).toMatchObject([
+            { role: 'audio', name: 'audio.mp3', contentType: 'audio/mpeg' },
+          ]);
         if (operation === 'audio.concat')
           expect(job.data.subtitles?.[0]?.startSeconds).toBeCloseTo(3, 1);
         console.info('COMPUTE_MEDIA', operation, job.status, outputs);
       }
+
+      const frame = await submit('frames.extract', [video.assetId], {
+        mode: 'single',
+        timestamp: 1.5,
+      });
+      expect(frame.job.outputs).toMatchObject([{ name: 'frame-0.jpg', contentType: 'image/jpeg' }]);
 
       for (const [operation, input, parameters] of [
         ['media.probe', invalid, {}],

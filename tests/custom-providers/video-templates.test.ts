@@ -101,7 +101,11 @@ it.each([3, 9])(
         'fixture-key',
         new AbortController().signal,
       ),
-    ).toEqual({ state: 'rejected', code: 'VIDEO_INPUT_INVALID' });
+    ).toEqual({
+      state: 'rejected',
+      code: 'VIDEO_INPUT_INVALID',
+      publicMessage: `当前模型不支持 ${durationSeconds} 秒时长（可选：4、5、6、7、8 秒）`,
+    });
     expect(transport).not.toHaveBeenCalled();
   },
 );

@@ -122,6 +122,7 @@ export const callPromptModel: PromptModelCaller = async (request) => {
     return {
       status: 'failed',
       error: publicFailures[failureCode!] ?? 'MODEL_UPSTREAM_ERROR',
+      ...(facts.publicErrorMessage ? { errorMessage: facts.publicErrorMessage } : {}),
       observation,
     };
   const text = assembler

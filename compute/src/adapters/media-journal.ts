@@ -20,6 +20,7 @@ export interface MediaDigest {
   size: number;
   sha256: string;
 }
+export type MediaOutputDigest = MediaDigest & { md5: string };
 export interface MediaStepCheckpoint {
   identity: string;
   step: MediaStep;
@@ -28,7 +29,7 @@ export interface MediaStepCheckpoint {
   processIdentity: string | null;
   exitCode: number | null;
   signal: string | null;
-  outputs: Record<string, MediaDigest>;
+  outputs: Record<string, MediaDigest | MediaOutputDigest>;
   result: MediaProcessResult | null;
   reusedFromAttemptId?: string;
 }
@@ -65,10 +66,10 @@ function canonical(value: unknown): string {
 export function mediaIdentity(value: unknown): string {
   return sha256Utf8(canonical(value));
 }
-export function mediaPlanRevision(command: MediaCommand): string | undefined {
-  if (command.operation === 'video.derivatives' && command.parameters.profile === 'ordinary')
-    return 'derivatives-ordinary-remux-v1';
-  return undefined;
+export function mediaPlanRevision(command: MediaCommand): string {
+  // The shared probe arguments are part of the persisted step identity in every plan.
+  if (command.operation === 'composition.render') return 'composition-v2';
+  return 'probe-v2';
 }
 
 /** Shares the owning Journal's lock and connection; never opens another SQLite handle. */
@@ -139,12 +140,11 @@ export class MediaJournal {
         .get(command.jobId, command.attempt)
     )
       throw new Error('ATTEMPT_CONFLICT');
-    const planRevision = mediaPlanRevision(command);
     const attempt: MediaAttempt = {
       command,
       phase: 'received',
       startedAt: epochMs(),
-      ...(planRevision ? { planRevision } : {}),
+      planRevision: mediaPlanRevision(command),
       steps: {},
       inputs: {},
       uploads: {},

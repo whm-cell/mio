@@ -5,8 +5,9 @@ import type {
   MediaExecutionResult,
   MediaFileExecutionContext,
 } from '../media-execution.ts';
-import { mediaError, primaryVideoEnd, probeInput } from './probe.ts';
+import { mediaError, primaryVideoEnd, probeFile, probeInput } from './probe.ts';
 
+const POSTER_MAX_EDGE = 720;
 const SEGMENT_SECONDS = 6;
 const CANVAS_SECONDS = 720;
 const CANVAS_SEGMENTS = 120;
@@ -231,6 +232,24 @@ async function preview(
     ],
   });
   await inspect(ctx, video, size, source.duration, source.hasAudio);
+  return [video, await extractPoster(ctx, video.name)];
+}
+
+// Preview-based plans keep their original size. Recipients of a full-size source
+// use its rotation- and SAR-adjusted geometry and verify the bounded JPEG.
+export async function extractPoster(
+  ctx: MediaFileExecutionContext,
+  source: string,
+  display?: Size,
+): Promise<LocalMediaFile> {
+  let size: Size | undefined;
+  if (display) {
+    const scale = Math.min(1, POSTER_MAX_EDGE / Math.max(display.width, display.height));
+    size = {
+      width: Math.max(1, Math.round(display.width * scale)),
+      height: Math.max(1, Math.round(display.height * scale)),
+    };
+  }
   const poster: LocalMediaFile = { name: 'poster.jpg', role: 'poster', contentType: 'image/jpeg' };
   await ctx.run({
     id: 'derivatives-poster',
@@ -241,9 +260,10 @@ async function preview(
       'error',
       '-xerror',
       '-i',
-      '@file:preview.mp4',
+      `@file:${source}`,
       '-map',
       '0:V:0',
+      ...(size ? ['-vf', `scale=${size.width}:${size.height},setsar=1`] : []),
       '-frames:v',
       '1',
       '-q:v',
@@ -253,7 +273,12 @@ async function preview(
       '@file:poster.jpg',
     ],
   });
-  return [video, poster];
+  if (size) {
+    const image = await probeFile(poster.name, 'verify-poster', ctx);
+    if (image.videoCodec !== 'mjpeg' || image.width !== size.width || image.height !== size.height)
+      invalid();
+  }
+  return poster;
 }
 
 function entry(peak: number, size: Size, sub: LocalMediaFile): string {
@@ -546,6 +571,13 @@ export async function executeDerivatives(
   const probe: MediaProbe = await probeInput(0, ctx);
   if (!probe.hasVideo || !probe.width || !probe.height || probe.durationSeconds <= 0)
     throw mediaError('INPUT_INVALID');
+  if (command.parameters.profile === 'poster') {
+    const poster = await extractPoster(ctx, 'input-0', {
+      width: probe.width,
+      height: probe.height,
+    });
+    return { files: [poster], data: { probe } };
+  }
   const canvas = command.parameters.profile === 'canvas';
   if (canvas && probe.durationSeconds > CANVAS_SECONDS) throw mediaError('INPUT_TOO_LONG');
   const duration = await primaryVideoEnd(probe, ctx);

@@ -13,9 +13,10 @@ import { scopedHistoryCursor } from './history-query.ts';
 import { importCanvasProject } from './import-project.ts';
 import type { ProjectImport } from './import-project.ts';
 import { queueOperation, readOperation } from './operations.ts';
+import { projectCovers } from './project-covers.ts';
 import { ownedProject, requireActiveProject, writeCanvasOrder } from './project-store.ts';
 import type { AppendResult, CanvasPatch, PageInput, SelectResult } from './contracts.ts';
-import { saveCanvasPositions } from './document-store.ts';
+import { purgeCanvasScope, saveCanvasPositions } from './document-store.ts';
 import { mediaOperations } from './execution-contracts.ts';
 import type { CanvasOperation, ExecutionInput, MediaOperation } from './execution-contracts.ts';
 import {
@@ -32,7 +33,7 @@ import { appendManualResult, readNodeResults, selectCurrentResult } from './resu
 import { ownedCanvas, requireActive } from './store.ts';
 import type { CanvasStore } from './store.ts';
 import type { ExecutionView } from './execution-store.ts';
-import type { BrowserTransformProof } from './transform-image.ts';
+import type { BrowserTransformProof } from '../assets/browser-image.ts';
 import { textActor } from './text-prompt.ts';
 import type { CanvasTextPorts } from './text-prompt.ts';
 import {
@@ -70,8 +71,19 @@ export function createCanvasService(
         store.createProject(client, owner, name),
       );
     },
-    projects: (owner: string, query: PageInput, search: string | null) =>
-      store.projects(owner, query, search),
+    async projects(owner: string, query: PageInput, search: string | null, archived = false) {
+      const { items, nextCursor } = await store.projects(owner, query, search, archived);
+      const covers = await projectCovers(
+        store,
+        owner,
+        items.map((item) => item.id),
+        objects,
+      );
+      return {
+        items: items.map((item) => ({ ...item, coverUrl: covers.get(item.id) ?? null })),
+        nextCursor,
+      };
+    },
     project: (owner: string, projectId: string) => store.project(owner, projectId),
     renameProject(owner: string, projectId: string, requestId: string, name: string) {
       return store.write(
@@ -87,6 +99,18 @@ export function createCanvasService(
         store.archiveProject(client, owner, projectId),
       );
     },
+    purge(owner: string, kind: 'projectPurge' | 'canvasPurge', id: string, requestId: string) {
+      const project = kind === 'projectPurge';
+      return store.write(
+        owner,
+        'POST ' + kind + ':' + id,
+        requestId,
+        '',
+        (client) => purgeCanvasScope(client, owner, id, project),
+        project ? undefined : id,
+        project ? id : undefined,
+      );
+    },
     createCanvas(owner: string, requestId: string, projectId: string, title: string) {
       return store.write(
         owner,
@@ -96,8 +120,8 @@ export function createCanvasService(
         (client) => store.createCanvas(client, owner, projectId, title),
       );
     },
-    canvases: (owner: string, projectId: string, query: PageInput) =>
-      store.canvases(owner, projectId, query),
+    canvases: (owner: string, projectId: string, query: PageInput, archived = false) =>
+      store.canvases(owner, projectId, query, archived),
     canvas: (owner: string, canvasId: string) => store.canvas(owner, canvasId),
     async generationHistory(
       actor: AssetPrincipal,

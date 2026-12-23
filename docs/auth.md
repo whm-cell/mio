@@ -44,7 +44,7 @@ pnpm start:dev
 
 认证基础 schema 包括可空且唯一的手机号与 `displayId`、账号禁用列 `disabled`（默认 `false`）与 `disabledAt`、头像资产引用 `avatarAssetId`、验证码挑战、短信预算键表及账号复合唯一索引。运行与显式迁移都检查基础结构；短信事件表的迁移和启用条件见[发送预算切换与回退](#发送预算切换与回退)。账号表的 `(providerId, accountId)` 唯一约束防止同一凭据跨用户归属，`(userId, providerId)` 唯一约束确保一个用户至多有一个微信身份或一个万联身份；后一约束也适用于当前的 `credential` 账号。若既有账号违反任一约束，迁移失败并保留冲突供人工处理，不能静默合并或删除。未来支持同一 provider 的多个账号前须重新评估该约束。旧用户及会话保留，启动不自动应用变更；对已有用户表执行 `auth:migrate --apply` 时，`disabled` 按列默认值回填为 `false`，`displayId` 与 `avatarAssetId` 保持可空兼容。`account.wechatNickname` 也是可空字段，通过同一显式迁移添加，旧账号不回填；只有已核验的微信登录或绑定回调才刷新微信展示名，不覆盖用户自行编辑的 `name`。启用供应商但配置不全会拒绝装载；未启用或关闭配置开关时相应入口返回不可用，不影响其余已启用入口。
 
-新注册用户（邮箱、手机、微信或万联）在创建事务内自动分配唯一 `displayId`（`miioo_` 加 6 位数字），并把 `isNewUser` 设为真。客户端注册输入不可伪造 `displayId`、`avatarAssetId`、`disabled`、`disabledAt` 或 `isNewUser`。登录已有账号不改写该标记。`auth:migrate --apply` 在 Better Auth 加入可空列之后，把已有空值写成 `false`，再把列改为 `NOT NULL DEFAULT true`；因此存量账号保持假，之后省略该列的插入为真。同一迁移安装 `mio_user_trial_claims`、`mio_user_trial_idempotency` 和 `mio_user_trial_flag_events`。三张表与标记列都在认证库，领取确认和标记变更各自在一个短事务内提交。幂等行和事件不保存完整手机号或供应商 Key。启动只读检查列的非空、默认值真以及三张表存在，不在启动时建表或回填。通过事务性服务方法 `Authentication.setUserDisabled(userId, disabled)` 禁用账号时，在同一 PostgreSQL 事务内写入禁用状态并删除该用户全部活动会话；禁用账号无法通过邮箱、短信验证码、微信 OAuth、微信 QR 或万联 OneLink 签发新会话，若存在并发或遗留会话行，`/api/v1/me`、`/api/v1/me/profile`、`Authentication.identity`、`/api/auth/get-session` 及受会话限制的认证入口均将其视为无效并清理会话。重新启用后恢复登录能力，不恢复已撤销会话。
+新注册用户（邮箱、手机、微信或万联）在创建事务内自动分配唯一 `displayId`（`miioo_` 加 6 位数字）；客户端注册输入不可伪造 `displayId`、`avatarAssetId`、`disabled` 或 `disabledAt`。通过事务性服务方法 `Authentication.setUserDisabled(userId, disabled)` 禁用账号时，在同一 PostgreSQL 事务内写入禁用状态并删除该用户全部活动会话；禁用账号无法通过邮箱、短信验证码、微信 OAuth、微信 QR 或万联 OneLink 签发新会话，若存在并发或遗留会话行，`/api/v1/me`、`/api/v1/me/profile`、`Authentication.identity`、`/api/auth/get-session` 及受会话限制的认证入口均将其视为无效并清理会话。重新启用后恢复登录能力，不恢复已撤销会话。
 
 用户资料通过 `GET /api/v1/me/profile` 与 `PATCH /api/v1/me/profile` 读写，仅允许修改昵称（`name`）与头像资产（`avatarAssetId`）；非空 `avatarAssetId` 须经装配注入的资产核验回调确认属于本人、状态 `ready` 且 MIME 为 `image/jpeg`、`image/png` 或 `image/webp`，核验另检查实际 HEAD 大小（1 字节至资产域上限 1 GiB；GIF 转换另限 20 MiB）与 Content-Type，不依赖通用下载签名。不在认证表持久化签名 URL。默认资料回执保持兼容；`?view=display` 返回脱敏手机号、旧账号 `displayId` 回落和短期内联头像 URL，资产读取或签名故障仅将该 URL 降级为 `null`。新的非空头像绑定仍强核验并在媒体不可用时返回 503。GIF 首帧转换入口、边界与回执见[认证 HTTP 契约](apis/auth.md#post-apiv1meprofileavatarnormalize)。`src/auth` 不直接导入 `src/assets`；装配入口注入核验、签名和转换三个窄回调。
 
@@ -140,11 +140,21 @@ GET 不写入 `user` 或 `account`。已绑定活跃用户无需补号时直接�
 
 成功删除登录关联，微信同时删除 `account.wechatNickname`，不撤销当前或其他设备的有效会话，不修改万联独立供应商凭据。只保存当前归属，不建立永久解绑墓碑；解绑前发起的旧授权回调失效，之后的新授权仍可正常显式创建或绑定。自然过期、已退出、已撤销和禁用账号的会话继续无效。
 
+## 新用户试用
+
+`pnpm auth:migrate --apply` 在认证库的 `user` 表新增 `isNewUser` 和 `trialReminderDismissed`，两列均为 `boolean NOT NULL DEFAULT false`。Better Auth 插件禁止客户端输入这两项。只有邮箱、手机注册钩子和微信、万联共享建号路径会在实际创建时设置 `true/false`。存量用户与旧库导入均为 `false/false`。重复导入沿用原映射，重新登录、关联已有账号及换绑手机号均保留两项值和领取记录。
+
+同一迁移显式安装 `mioNewUserTrialClaim`。唯一主键为 `userId text`，其余四列均非空，分别为 `claimedPhoneNumber text`、`claimedByAdminId text`、`claimedByAdminName text` 和 `claimedAt timestamptz`。启动时只读检查插件迁移计划、两列类型与非空默认值、领取表结构及主键。用户列与领取表必须同属迁移目标 schema，后续搜索路径中的同名表不能替代。已有领取表结构不符时，预览和执行迁移均报错，须人工修复。
+
+管理员登记和本人关闭提醒都先锁定目标用户行，取得锁后再查首次记录。状态与核号规则见[本人试用状态](apis/auth.md#get-apiv1metrial)和[管理端登记](apis/admin.md#post-apiv1adminusersuseridtrial-claim)。
+
 ## 永久注销与清理
+
+注销提交及墓碑回放均将 `isNewUser` 与 `trialReminderDismissed` 置为 `false`。认证域清理按原 `userId` 删除 `mioNewUserTrialClaim` 中的整条记录，包括登记时的核验手机号。
 
 U3 HTTP 行为见[专用验证码](apis/auth.md#post-apiauthaccount-deletionsend-otp)和[注销提交](apis/auth.md#delete-apiv1me)。`deletedAt` 是独立于管理员暂时停用的永久终态，注销事务始终锁定原 user 行。会话插入、U2 最终绑定及 OAuth 最终关联遵循同一行锁并复核有效状态；数据库拒绝永久用户重新解禁或插入新会话。微信旧占位邮箱释放为随机、不可登录的技术值，不复用原外部身份。Cookie 继续 HttpOnly/SameSite=Lax、DB 权威且不设缓存，普通解绑仍保留多设备会话。
 
-认证库 `mio_account_cleanup_jobs` 以旧 userId 唯一保存 T0、24 小时 deadline、所需域、各阶段进度、剩余量、租约、下次尝试、脱敏错误、归档与完成信息。任务、日志及回执不保存手机号、密钥、签名 URL 或内容。认证最终只留不可恢复的最小技术用户行与注销核对事实。清理该用户时删除其试用领取、幂等和标记事件行，并把墓碑行的 `isNewUser` 写成假；回放插入的墓碑行同样显式为假，不沿用新账号的默认真。OAuth 数据库 state 通过 `verification.scopeUserId` 关联旧号，删除其可能含邮箱的待处理 state；它来自已存在的 state 结构，升级不重写用户或会话。
+认证库 `mio_account_cleanup_jobs` 以旧 userId 唯一保存 T0、24 小时 deadline、所需域、各阶段进度、剩余量、租约、下次尝试、脱敏错误、归档与完成信息。任务、日志及回执不保存手机号、密钥、签名 URL 或内容。认证最终只留不可恢复的最小技术用户行与注销核对事实。OAuth 数据库 state 通过 `verification.scopeUserId` 关联旧号，删除其可能含邮箱的待处理 state；它来自已存在的 state 结构，升级不重写用户或会话。
 
 `src/account-deletion/` 由插件生命周期装配。T0 后立即尽力并行清空供应商凭据、取消活跃对话、关闭域写入并归档私有最小墓碑；进程崩溃或首次失败由持久任务继续。在线域关闭栅栏留在本域 PG，与最终写入在本域事务内对账，不共享认证池、不跨库事务或 FK。每轮最多 10 个有界时间片、约 5 秒，未完成大账号按最近服务时间让出下一片；DB 领取与回执短事务，COS／文件等待期间不持有连接。租约与 token 共同约束当前回执，旧执行器不能更新新租约进度。失败按 1／5／15 分钟退避，不记录原异常正文。
 

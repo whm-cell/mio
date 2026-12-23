@@ -1,10 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import type { PlatformRouteRecord } from '../../src/providers/contracts.ts';
-import {
-  audioCapabilities,
-  resolveAudioRoute,
-  validAudioRoute,
-} from '../../src/providers/onelink/audio.ts';
+import { resolveAudioRoute, routeAudioCapabilities } from '../../src/providers/onelink/audio.ts';
 import { makeAudioRouteFixture } from './fixtures/onelink-audio-route.ts';
 
 it.each(['tts', 'clone'] as const)(
@@ -47,11 +43,42 @@ it.each(['tts', 'clone'] as const)(
                 pitch: { min: -100, max: 100 },
                 intensity: { min: -100, max: 100 },
                 timbre: { min: -100, max: 100 },
-                soundEffects: ['lofi_telephone'],
+                soundEffects: ['spacious_echo', 'auditorium_echo', 'lofi_telephone', 'robotic'],
                 formats: ['mp3'],
               },
-              emotions: ['happy'],
-              textMarkers: { pause: true, interjections: ['laughs'], segmentedEmotion: false },
+              maxSegmentRequests: 3,
+              emotions: [
+                'calm',
+                'fearful',
+                'happy',
+                'sad',
+                'fluent',
+                'angry',
+                'surprised',
+                'disgusted',
+              ],
+              textMarkers: {
+                pause: true,
+                interjections: [
+                  'laughs',
+                  'chuckle',
+                  'coughs',
+                  'clear-throat',
+                  'groans',
+                  'breath',
+                  'pant',
+                  'inhale',
+                  'exhale',
+                  'gasps',
+                  'sniffs',
+                  'sighs',
+                  'snorts',
+                  'burps',
+                  'lip-smacking',
+                  'hissing',
+                ],
+                segmentedEmotion: false,
+              },
             }
           : {}),
       },
@@ -68,15 +95,14 @@ it.each(['tts', 'clone'] as const)(
       expect(resolved!.capabilities.speed).not.toBe(spec.speed);
 
       clone.mockClear();
-      expect(validAudioRoute({ ...raw })).toBe(true);
+      expect(routeAudioCapabilities({ ...raw })).toEqual(spec);
       expect(clone).toHaveBeenCalledExactlyOnceWith(spec);
-      expect(audioCapabilities(spec)).toEqual(spec);
 
       clone.mockClear();
       const invalid = { ...spec, formats: ['wav', 'wav'] };
-      expect(validAudioRoute({ ...raw, paramSpec: invalid })).toBe(false);
+      expect(routeAudioCapabilities({ ...raw, paramSpec: invalid })).toBeUndefined();
       expect(resolveAudioRoute({ ...row, param_spec: invalid }, operation)).toBeUndefined();
-      expect(validAudioRoute({ ...raw, editPath: '/new-path' })).toBe(false);
+      expect(routeAudioCapabilities({ ...raw, editPath: '/new-path' })).toBeUndefined();
       expect(resolveAudioRoute({ ...row, edit_path: '/new-path' }, operation)).toBeUndefined();
       expect(resolveAudioRoute({ ...row, enabled: false }, operation)).toBeUndefined();
       expect(resolveAudioRoute(row, operation === 'tts' ? 'clone' : 'tts')).toBeUndefined();

@@ -10,6 +10,7 @@ import { Journal } from '../src/adapters/journal.ts';
 import { MediaFiles, MEDIA_TEXT_LIMIT } from '../src/adapters/media-files.ts';
 import {
   MediaProcessAdapter,
+  managedProcess,
   mediaProcessGone,
   resolveMediaArgs,
   checkMediaCapabilities,
@@ -54,33 +55,62 @@ afterEach(() => {
   for (const directory of roots.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
 describe('media process/files adapter with real FFmpeg', () => {
-  it.each(['asetnsamples', 'astats', 'atrim', 'ametadata', 'ass', 'loudnorm'])(
-    'refuses admission when media filter %s is unavailable',
-    async (filter) => {
+  it.each([
+    ...['asetnsamples', 'astats', 'atrim', 'ametadata', 'ass', 'loudnorm'].map(
+      (name) => ['filters', name] as const,
+    ),
+    ['encoders', 'libx264'],
+    ['muxers', 'segment'],
+    ['demuxers', 'concat'],
+    ['bsfs', 'noise'],
+    ['sections', 'stream_side_data'],
+    ['sections', 'packet_side_data'],
+    ['fps_mode', 'passthrough'],
+  ] as const)(
+    'refuses admission and logs the missing %s capability %s once',
+    async (kind, name) => {
+      const binary = kind === 'sections' ? 'ffprobe' : 'ffmpeg';
       const originalPath = process.env.PATH!;
-      const ffmpeg = originalPath
+      const executable = originalPath
         .split(delimiter)
-        .map((directory) => join(directory, 'ffmpeg'))
+        .map((directory) => join(directory, binary))
         .find(existsSync);
-      expect(ffmpeg).toBeTruthy();
+      expect(executable).toBeTruthy();
       const directory = mkdtempSync(join(tmpdir(), 'mio-media-capability-'));
       roots.push(directory);
       writeFileSync(
-        join(directory, 'ffmpeg'),
+        join(directory, binary),
         `#!${process.execPath}
 const { spawnSync } = require('node:child_process');
-const result = spawnSync(${JSON.stringify(ffmpeg)}, process.argv.slice(2), { encoding: 'utf8' });
-const text = process.argv.includes('-filters')
-  ? result.stdout.split('\\n').filter(line => line.trim().split(/\\s+/)[1] !== ${JSON.stringify(filter)}).join('\\n')
+const args = process.argv.slice(2);
+const option = '-${kind}';
+if (args.includes('-sections') && args.includes('-protocol_whitelist')) process.exit(2);
+if (option === '-fps_mode' && args.includes(option)) args[args.indexOf(option)] = '-missing_fps_mode';
+const result = spawnSync(${JSON.stringify(executable)}, args, { encoding: 'utf8' });
+const text = args.includes(option)
+  ? result.stdout.split('\\n').filter(line => !line.trim().split(/[\\s/]+/).includes('${name}')).join('\\n')
   : result.stdout;
 process.stdout.write(text || '');
 process.stderr.write(result.stderr || '');
-process.exit(result.status ?? 1);
+process.exitCode = result.status ?? 1;
 `,
         { mode: 0o700 },
       );
       vi.stubEnv('PATH', directory + delimiter + originalPath);
+      const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
       await expect(checkMediaCapabilities()).rejects.toThrow('CAPABILITY_UNAVAILABLE');
+      expect(stderr).toHaveBeenCalledOnce();
+      expect(JSON.parse(String(stderr.mock.calls[0]![0]))).toMatchObject({
+        level: 'error',
+        service: 'worker',
+        component: 'media',
+        event: 'CAPABILITY_UNAVAILABLE',
+        missing: [
+          kind === 'fps_mode'
+            ? expect.stringContaining('-fps_mode passthrough')
+            : `${kind}:${name}`,
+        ],
+      });
     },
   );
   it('streams intermediate output-time progress for a long step without capturing stdout', async () => {
@@ -304,6 +334,24 @@ process.exit(result.status ?? 1);
       }),
     ).rejects.toThrow('EXECUTION_FAILED');
   });
+
+  it.each(['-threads', '-filter_threads', '-filter_complex_threads'])(
+    'enforces the configured %s on real FFmpeg launches',
+    async (option) => {
+      const signal = AbortSignal.timeout(5000);
+      const args = [option, '6', '-version'];
+      await expect(managedProcess('ffmpeg', args, signal)).rejects.toThrow('MEDIA_THREADS_INVALID');
+      await expect(
+        managedProcess('ffmpeg', args, signal, undefined, { threads: 6 }),
+      ).resolves.toMatchObject({ exitCode: 0 });
+      await expect(
+        managedProcess('ffmpeg', [option, '4', '-version'], signal, undefined, { threads: 6 }),
+      ).rejects.toThrow('MEDIA_THREADS_INVALID');
+      await expect(
+        managedProcess('ffmpeg', [option, '4', '-version'], signal),
+      ).resolves.toMatchObject({ exitCode: 0 });
+    },
+  );
 
   it('does not rerun a durable launch intent and rejects changing thread limits', async () => {
     const { adapter, attempt } = fixture();

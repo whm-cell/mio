@@ -1,19 +1,21 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
-import { Pool } from 'pg';
-import type { PoolClient } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 import { AccountDomainStore } from '../account-deletion/domain-store.ts';
-import {
-  accountWriteWindowMs,
-  createMediaAssetGc,
-  rememberAssetObjects,
-  startMediaAssetGc,
-} from './gc.ts';
+import { createMediaAssetGc, rememberAssetObjects, startMediaAssetGc } from './gc.ts';
 import type { AssetObjectStore } from './contracts.ts';
 import type { StorageHolderSource } from './storage-worker.ts';
 import { checkAssetSchema } from './schema.ts';
 import { AssetError } from './contracts.ts';
+import {
+  enqueueVideoDerivativeIntents,
+  retireUnpublishedObjects,
+  thumbnailForReadyAsset,
+} from './media-ready.ts';
+import { transaction } from '../generations/transaction.ts';
+import { intentJob } from './storage-store.ts';
+import { releaseDerivativeInput } from '../compute/media/store.ts';
 import { mediaHlsPath } from '../compute/media/hls.ts';
 import type { AudioAssetEvent } from '../asset-library/contracts.ts';
 import { registerAssetHistory } from '../asset-library/history.ts';
@@ -60,10 +62,10 @@ interface DerivativeIntent {
   asset_id: string;
   owner_id: string;
   request_id: string;
-  profile: 'ordinary';
+  profile: 'ordinary' | 'poster';
 }
 interface DerivativeProfile {
-  profile: 'ordinary';
+  profile: DerivativeIntent['profile'];
   jobId: string | null;
   status: 'pending' | 'scheduled' | 'succeeded' | 'failed';
   errorCode: string | null;
@@ -71,36 +73,29 @@ interface DerivativeProfile {
 }
 // Never select or delete a ready/GC-owned direct-to-raw object whose staging_key equals raw_key.
 const cleanableStaging = `((state<>'ready' AND raw_key IS NULL) OR (raw_key IS NOT NULL AND staging_key<>raw_key AND staging_key LIKE 'mio/staging/%'))`;
-// Both the immutable request and its payload must belong to this intent.
-const intentJob = `j.owner_id=i.owner_id AND j.request_id=i.request_id AND j.operation='video.derivatives'
-  AND j.parameters->>'profile'=i.profile AND j.inputs->0->>'assetId'=i.asset_id::text`;
 
-async function retireUnpublishedObjects(
+type UploadCanvasCheck = (
   client: PoolClient,
-  ownerId: string,
-  keys: readonly string[],
-) {
-  // Serialize retirement with publication through the same exact-key lock.
-  await client.query(
-    "SELECT pg_advisory_xact_lock(hashtextextended('mio:asset-gc:'||k,0)) FROM unnest($1::text[]) k ORDER BY k",
-    [[...new Set(keys)]],
-  );
-  await client.query(
-    `UPDATE mio_asset_gc_objects g SET state='pending',
-      next_attempt_at=clock_timestamp()+$3::integer*interval '1 millisecond'
-      WHERE g.object_key=ANY($1::text[]) AND g.owner_id=$2 AND g.state='held'
-        AND NOT EXISTS(SELECT 1 FROM mio_assets a WHERE a.raw_key=g.object_key)`,
-    [keys, ownerId, accountWriteWindowMs],
-  );
-}
+  owner: string,
+  canvasId: string,
+) => Promise<void> | undefined;
 
 export class AssetStore {
-  private readonly pool: Pool;
+  readonly pool: Pool;
   private readonly derivativesEnabled: boolean;
+  private readonly checkUploadCanvas: UploadCanvasCheck | undefined;
 
-  constructor(pool: Pool, derivativesEnabled = false) {
+  constructor(pool: Pool, derivativesEnabled = false, checkUploadCanvas?: UploadCanvasCheck) {
     this.pool = pool;
     this.derivativesEnabled = derivativesEnabled;
+    this.checkUploadCanvas = checkUploadCanvas;
+  }
+
+  private async checkUploadScope(client: PoolClient, owner: string, scope: string) {
+    if (scope === 'upload') return;
+    const check = this.checkUploadCanvas?.(client, owner, scope);
+    if (check === undefined) throw new AssetError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+    await check;
   }
 
   startMediaGc(
@@ -123,11 +118,14 @@ export class AssetStore {
         .rowCount,
     );
   }
-  async rememberObject(owner: string, key: string) {
+  async rememberObject(owner: string, key: string, temporary?: { temporaryForMs: number }) {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
       await rememberAssetObjects(client, owner, [key]);
+      // Private scratch objects never become assets. Record their deletion before allowing
+      // a writer to run, so a crash or an unacknowledged PUT cannot strand an object.
+      if (temporary) await retireUnpublishedObjects(client, owner, [key], temporary.temporaryForMs);
       await client.query('COMMIT');
     } catch (error) {
       await client.query('ROLLBACK');
@@ -137,14 +135,34 @@ export class AssetStore {
     }
   }
 
-  async create(id: string, owner: string, filename: string, contentType: string, size: number) {
-    return (
-      await this.pool.query<AssetRow>(
-        `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,state,expires_at)
+  async create(
+    id: string,
+    owner: string,
+    filename: string,
+    contentType: string,
+    size: number,
+    uploadLease?: string,
+  ) {
+    const insert = async (db: Pool | PoolClient) =>
+      (
+        await db.query<AssetRow>(
+          `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,state,expires_at)
          VALUES($1,$2,$3,$4,$5,$6,'pending',now()+interval '24 hours') RETURNING *`,
-        [id, owner, filename, contentType, size, `mio/raw/${id}/${createId()}`],
-      )
-    ).rows[0]!;
+          [id, owner, filename, contentType, size, `mio/raw/${id}/${createId()}`],
+        )
+      ).rows[0]!;
+    if (!uploadLease) return insert(this.pool);
+    return transaction(this.pool, async (client) => {
+      await lockAssetOwner(client, owner);
+      await this.checkUploadScope(client, owner, uploadLease);
+      const row = await insert(client);
+      await client.query(
+        `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+        VALUES($1,$2,'upload_lease',$3)`,
+        [owner, id, uploadLease.toLowerCase()],
+      );
+      return row;
+    });
   }
 
   async owned(id: string, owner: string): Promise<AssetRow> {
@@ -287,15 +305,24 @@ export class AssetStore {
             ...(event.bootstrapAssetIds ?? []).map((id) => ({ type: 'asset', id, assetIds: [] })),
           ],
           undefined,
-          ownerLock,
+          event.holders.some((h) => h.holderType === 'provider_voice')
+            ? { ...ownerLock, source: 'provider_voice' }
+            : ownerLock,
         );
         if (event.history) {
           await registerAssetHistory(client, event.history, ownerLock);
           if (!event.bootstrapAssetIds?.includes(event.history.assetId))
             await handoffAssetBootstrap(client, event.ownerId, [event.history.assetId], ownerLock);
         }
-        if (event.retireUnpublishedKeys?.length)
-          await retireUnpublishedObjects(client, event.ownerId, event.retireUnpublishedKeys);
+        if (event.retireUnpublishedKeys?.length) {
+          const keys = event.retireUnpublishedKeys;
+          // Serialize retirement with publication through the same exact-key lock.
+          await client.query(
+            "SELECT pg_advisory_xact_lock(hashtextextended('mio:asset-gc:'||k,0)) FROM unnest($1::text[]) k ORDER BY k",
+            [[...new Set(keys)]],
+          );
+          await retireUnpublishedObjects(client, event.ownerId, keys);
+        }
       }
       await client.query('COMMIT');
     } catch (error) {
@@ -364,27 +391,59 @@ export class AssetStore {
     );
   }
 
-  async commit(id: string, owner: string, lease: string, rawKey: string): Promise<AssetRow | null> {
-    return (
-      (
-        await this.pool.query<AssetRow>(
-          `WITH ready AS (
-             UPDATE mio_assets SET state='ready', raw_key=$4,
-               staging_deleted_at=CASE WHEN staging_key=$4 THEN now() ELSE staging_deleted_at END,
-               lease_id=NULL, lease_until=NULL
-             WHERE id=$1 AND owner_id=$2 AND state='finalizing' AND lease_id=$3
-             AND lease_until>now() AND expires_at>now() RETURNING *
-           ), intent AS (
-             INSERT INTO mio_asset_derivative_intents(asset_id,owner_id,profile)
-             SELECT id,owner_id,'ordinary' FROM ready
-             WHERE $5 AND lower(content_type) LIKE 'video/%'
-               AND (staging_key='mio/staging/'||id OR staging_key=raw_key)
-             ON CONFLICT(asset_id,profile) DO NOTHING
-           )
-           SELECT * FROM ready`,
-          [id, owner, lease, rawKey, this.derivativesEnabled],
+  async commit(
+    id: string,
+    owner: string,
+    lease: string,
+    rawKey: string,
+    onVideoReady?: () => void,
+  ): Promise<AssetRow | null> {
+    const { ready, intentCreated } = await transaction(this.pool, async (client) => {
+      await lockAssetOwner(client, owner);
+      const {
+        rows: [upload],
+      } = await client.query<{ holder_id: string }>(
+        "SELECT holder_id FROM mio_asset_holders WHERE owner_id=$1 AND asset_id=$2 AND holder_type='upload_lease'",
+        [owner, id],
+      );
+      if (upload) await this.checkUploadScope(client, owner, upload.holder_id);
+      const ready = (
+        await client.query<AssetRow>(
+          `UPDATE mio_assets SET state='ready', raw_key=$4,
+             expires_at=CASE WHEN $5 THEN statement_timestamp()+interval '24 hours' ELSE expires_at END,
+             staging_deleted_at=CASE WHEN staging_key=$4 THEN now() ELSE staging_deleted_at END,
+             lease_id=NULL, lease_until=NULL
+           WHERE id=$1 AND owner_id=$2 AND state='finalizing' AND lease_id=$3
+             AND lease_until>statement_timestamp() AND expires_at>statement_timestamp() RETURNING *`,
+          [id, owner, lease, rawKey, Boolean(upload)],
         )
-      ).rows[0] ?? null
+      ).rows[0];
+      if (ready && upload) await handoffAssetBootstrap(client, owner, [id], { ownerLocked: true });
+      const intentCreated =
+        ready?.content_type.toLowerCase().startsWith('video/') &&
+        (ready.staging_key === 'mio/staging/' + id || ready.staging_key === rawKey) &&
+        (await enqueueVideoDerivativeIntents(client, owner, [id], this.derivativesEnabled));
+      return { ready, intentCreated };
+    });
+    if (intentCreated) onVideoReady?.();
+    return ready ?? null;
+  }
+
+  async thumbnailForUpload(
+    objects: AssetObjectStore,
+    row: AssetRow,
+    head: { size: number; etag: string },
+    signal: AbortSignal,
+  ) {
+    await thumbnailForReadyAsset(
+      this.pool,
+      objects,
+      row.owner_id,
+      row.id,
+      row.content_type,
+      row.raw_key!,
+      head,
+      signal,
     );
   }
 
@@ -394,7 +453,7 @@ export class AssetStore {
         WITH due AS (
           SELECT asset_id, profile FROM mio_asset_derivative_intents
           WHERE job_id IS NULL AND error_code IS NULL AND next_attempt_at<=now()
-          ORDER BY next_attempt_at, asset_id, profile
+          ORDER BY CASE WHEN profile='poster' THEN 0 ELSE 1 END, next_attempt_at, asset_id, profile
           LIMIT 1 FOR UPDATE SKIP LOCKED
         )
         UPDATE mio_asset_derivative_intents i SET next_attempt_at=now()+interval '5 seconds'
@@ -405,12 +464,16 @@ export class AssetStore {
   }
 
   async linkDerivative(intent: DerivativeIntent, jobId: string): Promise<void> {
-    await this.pool.query(
-      `UPDATE mio_asset_derivative_intents i SET job_id=j.id, error_code=NULL
-       FROM mio_media_jobs j WHERE i.asset_id=$1 AND i.profile=$2 AND j.id=$3 AND ${intentJob}
-       AND i.job_id IS NULL`,
-      [intent.asset_id, intent.profile, jobId],
-    );
+    await transaction(this.pool, async (client) => {
+      await lockAssetOwner(client, intent.owner_id);
+      const linked = await client.query(
+        `UPDATE mio_asset_derivative_intents i SET job_id=j.id, error_code=NULL
+         FROM mio_media_jobs j WHERE i.asset_id=$1 AND i.profile=$2 AND j.id=$3 AND ${intentJob}
+         AND i.owner_id=$4 AND i.request_id=$5 AND i.job_id IS NULL`,
+        [intent.asset_id, intent.profile, jobId, intent.owner_id, intent.request_id],
+      );
+      if (linked.rowCount) await releaseDerivativeInput(client, intent.owner_id, jobId);
+    });
   }
 
   async rejectDerivative(intent: DerivativeIntent, errorCode: string): Promise<void> {
@@ -521,6 +584,7 @@ export class AssetStore {
 export async function createAssetStore(
   databaseURL: string,
   derivativesEnabled = false,
+  checkUploadCanvas?: UploadCanvasCheck,
 ): Promise<AssetStore> {
   const pool = new Pool({
     connectionString: databaseURL,
@@ -533,7 +597,7 @@ export async function createAssetStore(
   pool.on('error', () => log.error('ASSET_DATABASE_CONNECTION_ERROR'));
   try {
     await checkAssetSchema(pool);
-    return new AssetStore(pool, derivativesEnabled);
+    return new AssetStore(pool, derivativesEnabled, checkUploadCanvas);
   } catch {
     await pool.end();
     throw new Error('ASSET_SCHEMA: run assets:migrate and check database access');

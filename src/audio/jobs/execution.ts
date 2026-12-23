@@ -8,7 +8,12 @@ import {
   AUDIO_VIDEO_REFERENCE,
   audioVideoReferenceKey,
 } from '@mio/compute-contracts';
-import type { AudioInspection, AudioInspectionInput } from '@mio/compute-contracts';
+import type {
+  AudioComposeInput,
+  AudioPrivateObject,
+  AudioInspection,
+  AudioInspectionInput,
+} from '@mio/compute-contracts';
 import { isProviderDispatchPolicyError } from '../../providers/contracts.ts';
 import type { CustomProviderEndpoint } from '../../providers/contracts.ts';
 import {
@@ -18,10 +23,16 @@ import {
 import type { AssetObjectStore } from '../../assets/contracts.ts';
 import type { AssetStore } from '../../assets/store.ts';
 import { downloadAudio, submitAudio } from '../../integrations/onelink/audio.ts';
-import { AudioError, AUDIO_SUBMIT_RESPONSE_BYTES } from '../contracts.ts';
+import {
+  AudioError,
+  AUDIO_OUTPUT_BYTES,
+  AUDIO_SUBMIT_RESPONSE_BYTES,
+  audioRuns,
+} from '../contracts.ts';
 import type { AudioAdmission } from '../contracts.ts';
 import { readCloneSample } from './sample.ts';
 import { publishVoiceReference, voiceReferenceAssetId } from './video-reference.ts';
+import { AUDIO_LEASE_MS, SEGMENT_POST_MS, SEGMENT_DOWNLOAD_MS, SEGMENT_PUT_MS } from './store.ts';
 import type { AudioJobRow, AudioStore } from './store.ts';
 
 const log = createLogger('app', 'audio-jobs');
@@ -33,6 +44,7 @@ export interface AudioExecutionProvider {
 }
 
 export interface AudioInspector {
+  compose?(input: AudioComposeInput, signal?: AbortSignal): Promise<AudioPrivateObject>;
   inspect(input: AudioInspectionInput, signal?: AbortSignal): Promise<AudioInspection>;
   close(): Promise<void>;
 }
@@ -225,6 +237,95 @@ async function saveCheckpoint(
   }
 }
 
+async function synthesizeSegments(
+  job: AudioJobRow,
+  store: AudioStore,
+  assets: AudioAssets,
+  objects: AssetObjectStore,
+  media: AudioInspector,
+  apiKey: string,
+  signal: AbortSignal,
+  submit: typeof submitAudio,
+  download: typeof downloadAudio,
+): Promise<{ bytes: Uint8Array }> {
+  const runs = audioRuns(job.input.segments!);
+  const { parts, outputKey } = job.segment_progress!;
+  const inputs: AudioPrivateObject[] = [];
+  if (
+    !objects.putAudio ||
+    parts.length !== runs.length ||
+    (runs.length > 1 && (!objects.readAudio || !media.compose || !outputKey))
+  )
+    throw new AudioError(503, 'AUDIO_COMPOSITION_UNAVAILABLE');
+  const reserve = (key: string) =>
+    assets.rememberObject(job.owner_id, key, { temporaryForMs: AUDIO_LEASE_MS });
+  for (const [index, run] of runs.entries()) {
+    signal.throwIfAborted();
+    await store.beginSegment(job, index);
+    const result = await submit(
+      job.admission,
+      apiKey,
+      {
+        text: run.text,
+        upstreamVoiceId: job.input.upstreamVoiceId!,
+        parameters: run.emotion
+          ? { ...job.input.parameters!, emotion: run.emotion }
+          : job.input.parameters!,
+      },
+      AbortSignal.any([signal, AbortSignal.timeout(SEGMENT_POST_MS)]),
+    );
+    // A confirmed gateway response is durable before doing any local I/O.
+    if (await store.confirmSegment(job, index)) throw new AudioError(409, 'AUDIO_CANCELLED');
+    const bytes =
+      result.bytes ??
+      (result.url
+        ? await download(
+            result.url,
+            AbortSignal.any([signal, AbortSignal.timeout(SEGMENT_DOWNLOAD_MS)]),
+          )
+        : undefined);
+    if (!bytes?.length || bytes.length > AUDIO_OUTPUT_BYTES)
+      throw new AudioError(400, 'AUDIO_OUTPUT_INVALID');
+    const { key, assetId } = parts[index]!;
+    const sha256 = sha256Bytes(bytes);
+    await reserve(key);
+    const receipt = await objects.putAudio(
+      key,
+      bytes,
+      'mp3',
+      sha256,
+      AbortSignal.any([signal, AbortSignal.timeout(SEGMENT_PUT_MS)]),
+    );
+    if (receipt.key !== key || receipt.sizeBytes !== bytes.length || receipt.sha256 !== sha256)
+      throw new AudioError(409, 'AUDIO_OUTPUT_MISMATCH');
+    const ref = { key, sha256, etag: receipt.etag, sizeBytes: bytes.length };
+    if (runs.length === 1) {
+      // There is no composition worker to verify the file before the recoverable checkpoint.
+      const inspection = await media.inspect(
+        { ...ref, assetId, jobId: job.id, purpose: 'output' },
+        signal,
+      );
+      if (inspection.format !== 'mp3' || inspection.codec !== 'mp3')
+        throw new AudioError(400, 'AUDIO_OUTPUT_INVALID');
+      return { bytes };
+    }
+    inputs.push(ref);
+  }
+  await reserve(outputKey!);
+  const output = await media.compose!({ jobId: job.id, inputs, outputKey: outputKey! }, signal);
+  if (output.key !== outputKey || output.sizeBytes > AUDIO_OUTPUT_BYTES)
+    throw new AudioError(409, 'AUDIO_OUTPUT_MISMATCH');
+  const bytes = await objects.readAudio!(
+    output.key,
+    output.etag,
+    output.sizeBytes,
+    AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
+  );
+  if (bytes.length !== output.sizeBytes || sha256Bytes(bytes) !== output.sha256)
+    throw new AudioError(409, 'AUDIO_OUTPUT_MISMATCH');
+  return { bytes };
+}
+
 export function createAudioExecution(
   store: AudioStore,
   providers: AudioExecutionProvider,
@@ -238,7 +339,7 @@ export function createAudioExecution(
   return async (original: AudioJobRow) => {
     let job = original;
     const freshSubmission = original.status === 'queued';
-    const signal = AbortSignal.any([stop, AbortSignal.timeout(30 * 60 * 1000)]);
+    const signal = AbortSignal.any([stop, AbortSignal.timeout(AUDIO_LEASE_MS)]);
     try {
       signal.throwIfAborted();
       if (freshSubmission) {
@@ -250,29 +351,45 @@ export function createAudioExecution(
             : undefined;
         const apiKey = providers.openAudioSnapshot(job.owner_id, job.admission);
         signal.throwIfAborted();
-        // This transition wins or loses against a cancellation atomically.
-        // A reclaimed submitted row can never authorize another supplier POST.
-        await store.beginSubmission(job);
-        job = { ...job, status: 'submitted' };
-        const outbound =
-          endpoint &&
-          createCustomProviderFetch({
-            allowLoopback: endpoint.allowLoopback,
-            timeoutMs: 180_000,
-            ...(job.kind === 'tts' ? { maxResponseBytes: AUDIO_SUBMIT_RESPONSE_BYTES } : {}),
-          });
-        const result = await submit(
-          job.admission,
-          apiKey,
-          {
-            text: job.input.text,
-            ...(job.input.parameters ? { parameters: job.input.parameters } : {}),
-            ...(job.input.upstreamVoiceId ? { upstreamVoiceId: job.input.upstreamVoiceId } : {}),
-            ...(sample ? { sample, voiceId: 'mio_' + job.id.replaceAll('-', '') } : {}),
-          },
-          AbortSignal.any([signal, AbortSignal.timeout(180_000)]),
-          outbound && job.kind === 'tts' ? singleUseSubmissionFetch(outbound) : outbound,
-        );
+        let result: Awaited<ReturnType<typeof submitAudio>>;
+        if (job.segment_progress) {
+          job = { ...job, status: 'submitted' };
+          result = await synthesizeSegments(
+            job,
+            store,
+            assets,
+            objects,
+            media,
+            apiKey,
+            signal,
+            submit,
+            download,
+          );
+        } else {
+          // This transition wins or loses against a cancellation atomically.
+          // A reclaimed submitted row can never authorize another supplier POST.
+          await store.beginSubmission(job);
+          job = { ...job, status: 'submitted' };
+          const outbound =
+            endpoint &&
+            createCustomProviderFetch({
+              allowLoopback: endpoint.allowLoopback,
+              timeoutMs: 180_000,
+              ...(job.kind === 'tts' ? { maxResponseBytes: AUDIO_SUBMIT_RESPONSE_BYTES } : {}),
+            });
+          result = await submit(
+            job.admission,
+            apiKey,
+            {
+              text: job.input.text,
+              ...(job.input.parameters ? { parameters: job.input.parameters } : {}),
+              ...(job.input.upstreamVoiceId ? { upstreamVoiceId: job.input.upstreamVoiceId } : {}),
+              ...(sample ? { sample, voiceId: 'mio_' + job.id.replaceAll('-', '') } : {}),
+            },
+            AbortSignal.any([signal, AbortSignal.timeout(SEGMENT_POST_MS)]),
+            outbound && job.kind === 'tts' ? singleUseSubmissionFetch(outbound) : outbound,
+          );
+        }
         await saveCheckpoint(store, job, result);
         job = {
           ...job,
@@ -304,7 +421,8 @@ export function createAudioExecution(
           ? error.code
           : 'AUDIO_PROCESSING_UNAVAILABLE';
       const missingOutput = job.status === 'materializing' && !job.output_bytes && !job.output_url;
-      const unknown = job.status === 'submitted' && code !== 'AUDIO_UPSTREAM_REJECTED';
+      const unknown =
+        !job.segment_progress && job.status === 'submitted' && code !== 'AUDIO_UPSTREAM_REJECTED';
       const invalidOutput =
         job.status === 'materializing' &&
         error instanceof AudioError &&
@@ -314,7 +432,7 @@ export function createAudioExecution(
       const resume =
         !policyError &&
         stop.aborted &&
-        !unknown &&
+        (job.status === 'queued' || job.status === 'materializing') &&
         !missingOutput &&
         !invalidOutput &&
         code !== 'AUDIO_UPSTREAM_REJECTED';
@@ -326,7 +444,12 @@ export function createAudioExecution(
             ? 'queued'
             : 'failed';
       await store
-        .defer(job, status, unknown ? 'AUDIO_SUBMIT_UNKNOWN' : resume ? null : code)
+        .defer(
+          job,
+          status,
+          unknown ? 'AUDIO_SUBMIT_UNKNOWN' : resume ? null : code,
+          status === 'failed' && error instanceof AudioError ? (error.publicMessage ?? null) : null,
+        )
         .catch(() => {
           log.error('AUDIO_JOB_STATE_WRITE_FAILED', { jobId: job.id });
         });

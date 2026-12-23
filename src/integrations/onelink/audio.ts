@@ -5,6 +5,11 @@ import {
 } from '../../audio/contracts.ts';
 import type { AudioAdmission, AudioParameters } from '../../audio/contracts.ts';
 import { createAudioRequestTarget } from '../outbound/audio.ts';
+import {
+  extractUpstreamErrorMessage,
+  readBoundedErrorJson,
+  sanitizePublicMessage,
+} from '../outbound/public-error.ts';
 import { ONELINK_ORIGIN } from './models.ts';
 import { withPublicHttps } from '../outbound/http.ts';
 
@@ -128,13 +133,18 @@ export async function submitAudio(
     signal,
   });
   if (!response.ok) {
-    await response.body?.cancel();
-    throw new AudioError(
-      503,
-      [400, 401, 403, 404, 413, 415, 422, 429].includes(response.status)
-        ? 'AUDIO_UPSTREAM_REJECTED'
-        : 'AUDIO_SUBMIT_UNKNOWN',
-    );
+    if ([400, 401, 403, 404, 413, 415, 422, 429].includes(response.status)) {
+      const payload = await readBoundedErrorJson(response, signal);
+      const publicMessage = extractUpstreamErrorMessage(payload, [apiKey]);
+      throw new AudioError(
+        503,
+        'AUDIO_UPSTREAM_REJECTED',
+        undefined,
+        publicMessage ? { publicMessage } : undefined,
+      );
+    }
+    void response.body?.cancel().catch(() => {});
+    throw new AudioError(503, 'AUDIO_SUBMIT_UNKNOWN');
   }
   const bytes = await bounded(response, AUDIO_SUBMIT_RESPONSE_BYTES, signal);
   const raw = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
@@ -146,7 +156,18 @@ export async function submitAudio(
     !Number.isSafeInteger(value.base_resp.status_code)
   )
     throw new AudioError(503, 'AUDIO_RESPONSE_INVALID');
-  if (value.base_resp.status_code !== 0) throw new AudioError(503, 'AUDIO_UPSTREAM_REJECTED');
+  if (value.base_resp.status_code !== 0) {
+    const publicMessage =
+      response.status === 200
+        ? sanitizePublicMessage(value.base_resp.status_msg, [apiKey])
+        : undefined;
+    throw new AudioError(
+      503,
+      'AUDIO_UPSTREAM_REJECTED',
+      undefined,
+      publicMessage ? { publicMessage } : undefined,
+    );
+  }
   if (admission.operation === 'clone') {
     // status_code=0 confirms creation even if the audition is absent or malformed.
     // Keep that resource identity durable; materialization must never repeat the clone POST.

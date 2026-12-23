@@ -1,4 +1,4 @@
-import { modelReference } from '../../providers/catalog.ts';
+import { modelReference, modelReferenceKey } from '../../providers/catalog.ts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { VoiceError, VOICE_SOURCES } from './contracts.ts';
@@ -14,18 +14,30 @@ export function voiceView(row: VoiceRow, generationEnabled: boolean) {
     favorite: row.favorite,
     available: row.available,
     generationAvailable: generationEnabled && row.available && row.generation_available === true,
-    previewAssetId: row.preview_asset_id ?? null,
-    registrationModelRef: row.registration_model_key
-      ? modelReference(row.registration_model_key)
-      : null,
-    language: null,
-    accent: null,
-    gender: null,
-    age: null,
+    previewAssetId: row.has_preview ? null : (row.preview_asset_id ?? null),
+    ...(row.official_voice_id
+      ? {
+          modelRefs:
+            generationEnabled && row.available ? (row.model_keys ?? []).map(modelReference) : [],
+          style: row.style ?? null,
+          ...(row.available && row.has_preview
+            ? { previewUrl: `/api/v1/audio/voices/${row.id}/preview` }
+            : {}),
+        }
+      : {}),
+    registrationModelRef:
+      !row.official_voice_id && row.registration_model_key
+        ? modelReference(row.registration_model_key)
+        : null,
+    language: row.language ?? null,
+    accent: row.accent ?? null,
+    gender: row.gender ?? null,
+    age: row.age ?? null,
     tags: row.tags,
     ...(row.source === 'voice_cloning'
       ? {
           cloneStatus: row.clone_status,
+          errorMessage: row.error_message ?? null,
           notes: row.notes,
           errorCode:
             row.error_code && /^[A-Z0-9_]{1,64}$/.test(row.error_code) ? row.error_code : null,
@@ -35,9 +47,28 @@ export function voiceView(row: VoiceRow, generationEnabled: boolean) {
   };
 }
 export function parseVoiceFilters(input: URLSearchParams): VoiceFilters {
-  const keys = ['search', 'source', 'favorite', 'limit', 'cursor'];
+  const dimensions = ['language', 'accent', 'gender', 'age'] as const;
+  const keys = ['search', 'source', 'favorite', 'limit', 'cursor', 'modelRef', ...dimensions];
   if ([...input.keys()].some((key) => !keys.includes(key) || input.getAll(key).length > 1))
     throw new VoiceError(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
+  const extra: Partial<VoiceFilters> = {};
+  if (input.has('modelRef')) {
+    const key = modelReferenceKey(input.get('modelRef')!);
+    if (!key) throw new VoiceError(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
+    extra.modelKey = key;
+  }
+  for (const field of dimensions) {
+    const value = input.get(field);
+    if (value === null) continue;
+    if (
+      !value.trim() ||
+      !value.isWellFormed() ||
+      Array.from(value).length > 100 ||
+      /[\x00-\x1f\x7f]/.test(value)
+    )
+      throw new VoiceError(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
+    extra[field] = value;
+  }
   const search = input.get('search') ?? '';
   const source = input.get('source');
   const favorite = input.get('favorite');
@@ -75,6 +106,7 @@ export function parseVoiceFilters(input: URLSearchParams): VoiceFilters {
     }
   }
   return {
+    ...extra,
     search,
     source: source as VoiceFilters['source'],
     favorite: favorite === null ? null : favorite === 'true',
@@ -119,6 +151,9 @@ export function createVoiceService(
         const last = rows.at(-1);
         return {
           catalog: result.catalog,
+          ...(!selected.before && result.filterOptions
+            ? { filterOptions: result.filterOptions }
+            : {}),
           total: result.total,
           items: rows.map((row) => voiceView(row, generationEnabled)),
           nextCursor:
@@ -126,6 +161,12 @@ export function createVoiceService(
               ? voiceCursor(last.cursor_time, last.id)
               : null,
         };
+      });
+    },
+    preview(owner: string, id: string) {
+      return admit(async () => {
+        if (!isUuidV4(id)) throw new VoiceError(404, 'VOICE_NOT_FOUND');
+        return store.preview(owner, id);
       });
     },
     get(owner: string, id: string, generationEnabled = true) {

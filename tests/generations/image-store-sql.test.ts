@@ -309,6 +309,60 @@ it('retains completed image recovery files after a retry used two physical keys'
   }
 });
 
+it('keeps a terminal image refusal across restart and clears both fields on recovery and local failure', async () => {
+  const f = await generationFixture();
+  try {
+    f.transport
+      .mockResolvedValueOnce(Response.json({ task_id: 'original-task' }))
+      .mockResolvedValueOnce(
+        Response.json({ task_id: 'original-task', state: 'failed', message: '版权限制' }),
+      );
+    const service = await f.start({ transport: f.transport });
+    const { jobId } = await service.createImage(f.actor, randomUUID(), f.asyncModelRef, {
+      prompt: 'async refusal',
+      async: true,
+    });
+    await expect
+      .poll(async () => (await service.getImage(f.actor, jobId)).status)
+      .toBe('submitted');
+    await f.pool.query('UPDATE mio_image_jobs SET next_query_at=now() WHERE id=$1', [jobId]);
+    const refusal = { status: 'failed', errorCode: 'IMAGE_QUERY_FAILED', errorMessage: '版权限制' };
+    await expect
+      .poll(() => service.getImage(f.actor, jobId), { timeout: 6000 })
+      .toMatchObject(refusal);
+    await f.stop();
+    const read = () => f.store.imageGet(f.actor.userId, jobId);
+    expect(await read()).toMatchObject(refusal);
+    await f.store.imageRecover(f.actor.userId, jobId);
+    expect(
+      (
+        await f.pool.query('SELECT error_code,error_message FROM mio_image_jobs WHERE id=$1', [
+          jobId,
+        ])
+      ).rows,
+    ).toEqual([{ error_code: null, error_message: null }]);
+    await f.pool.query(
+      "UPDATE mio_image_jobs SET error_code='IMAGE_QUERY_UNKNOWN',error_message='stale' WHERE id=$1",
+      [jobId],
+    );
+    expect(await read()).toMatchObject({
+      status: 'processing',
+      errorCode: null,
+      errorMessage: null,
+    });
+    const row = (await f.store.claim())!;
+    await f.store.terminal(row, 'failed', 'IMAGE_CREDENTIAL_UNAVAILABLE', null);
+    expect(await read()).toMatchObject({
+      status: 'failed',
+      errorCode: 'IMAGE_CREDENTIAL_UNAVAILABLE',
+      errorMessage: null,
+    });
+    expect(f.transport.mock.calls.map(([, init]) => init?.method)).toEqual(['POST', 'GET']);
+  } finally {
+    await f.close();
+  }
+});
+
 it.each([0, 90])('uses a fixed polling delay %i seconds after admission', async (age) => {
   const f = await generationFixture();
   try {
@@ -404,12 +458,16 @@ it.each([
 ] as const)('settles exhausted observation budgets for %j', async (outcome, status, errorCode) => {
   const { f, row } = await waitingImage();
   try {
-    await f.pool.query('UPDATE mio_image_jobs SET async_max_queries=1 WHERE id=$1', [row.id]);
+    await f.pool.query(
+      "UPDATE mio_image_jobs SET async_max_queries=1,error_message='stale' WHERE id=$1",
+      [row.id],
+    );
     const query = (await f.store.beginQuery(row))!;
     await f.store.acceptQueryOutputs(query, [], outcome);
     expect(await f.store.imageGet(f.actor.userId, row.id)).toMatchObject({
       status,
       errorCode,
+      errorMessage: null,
       recoverable: false,
     });
     expect(

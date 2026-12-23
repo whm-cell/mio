@@ -36,10 +36,27 @@ export function isChatRouteAvailabilityFailure(error: unknown): error is Provide
   );
 }
 
-export function dramaPromptFailure(error: unknown) {
+export type TaskFailure =
+  | { readonly state: 'pending' }
+  | {
+      readonly state: 'failed' | 'unknown';
+      readonly error: string;
+      readonly errorMessage?: string | null;
+    };
+
+export function taskFailure(
+  result: Exclude<DramaPromptResult<unknown>, { status: 'succeeded' }>,
+): TaskFailure {
+  if (result.status === 'pending') return { state: 'pending' };
+  if (result.status === 'unknown') return { state: 'unknown', error: result.error };
+  if (result.status === 'cancelled') return { state: 'failed', error: 'CANCELLED' };
+  return { state: 'failed', error: result.error, errorMessage: result.errorMessage ?? null };
+}
+
+export function dramaPromptFailure(error: unknown): TaskFailure {
   return isChatRouteAvailabilityFailure(error)
-    ? { state: 'failed' as const, error: error.code }
-    : { state: 'unknown' as const, error: 'EXECUTION_INTERRUPTED' };
+    ? { state: 'failed', error: error.code, errorMessage: error.publicMessage ?? null }
+    : { state: 'unknown', error: 'EXECUTION_INTERRUPTED' };
 }
 
 export function createDramaPromptRunner(

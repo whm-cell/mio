@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
@@ -24,15 +25,16 @@ import {
   syncCreationForm,
 } from './storyboard-references.ts';
 import { copiedShotMedia, insertCopiedShotMedia, syncCopiedShotMedia } from './storyboard-copy.ts';
-import { shotDirectorMeta } from './storyboard-contracts.ts';
+import { publicDialogues, retainDialogueAudio, shotDirectorMeta } from './storyboard-contracts.ts';
 import type {
   ShotCandidateInput,
-  ShotCandidateRow,
+  ShotCandidate,
   ShotCreateInput,
   ShotFields,
   ShotFinalInput,
   ShotPatchInput,
   ShotRevisionInput,
+  ShotRow,
   StoryboardImportInput,
   StoryboardOrderInput,
   StoryboardRestoreInput,
@@ -48,11 +50,28 @@ export class StoryboardEditor {
     this.store = store;
   }
 
-  private async checkDialogueVoices(ownerId: string, dialogues: ShotFields['dialogues']) {
-    const voices = new Set(
-      dialogues.flatMap(({ voiceRef }) => (voiceRef === undefined ? [] : [voiceRef])),
-    );
-    for (const voice of voices) await this.store.db.checkVoice(ownerId, voice);
+  private async checkDialogueVoices(
+    ownerId: string,
+    dialogues: ShotFields['dialogues'],
+    previous: ShotFields['dialogues'] = [],
+  ) {
+    // Lines have no persistent ID. Match prior bindings once per speaker so a
+    // deletion or a text edit retains them, but a copy or reassignment is new.
+    const key = (line: ShotFields['dialogues'][number]) =>
+      JSON.stringify([line.subjectId ?? null, line.speaker, line.voiceRef]);
+    const retained = new Map<string, number>();
+    for (const line of previous)
+      if (line.voiceRef) retained.set(key(line), (retained.get(key(line)) ?? 0) + 1);
+    const voices = new Map<string, boolean>();
+    for (const line of dialogues) {
+      if (!line.voiceRef) continue;
+      const binding = key(line);
+      const remaining = retained.get(binding) ?? 0;
+      if (remaining) retained.set(binding, remaining - 1);
+      voices.set(line.voiceRef, remaining > 0 && voices.get(line.voiceRef) !== false);
+    }
+    for (const [voice, unchanged] of voices)
+      await this.store.db.checkVoice(ownerId, voice, unchanged ? 'retain-official' : undefined);
   }
 
   create(ownerId: string, episodeId: string, input: ShotCreateInput) {
@@ -95,7 +114,7 @@ export class StoryboardEditor {
     const { db } = this.store;
     return db.write(ownerId, (client) =>
       db.replay(client, ownerId, `shot-patch:${shotId}`, input.requestId, input, async () => {
-        const { shot } = await this.store.loadShot(client, ownerId, shotId);
+        const { set, shot } = await this.store.loadShot(client, ownerId, shotId);
         checkRevision(shot.revision, input.baseRevision);
         const fields = await resolveShotSubjects(client, ownerId, shot.projectId, {
           ...shot,
@@ -107,15 +126,24 @@ export class StoryboardEditor {
               }),
         });
         if (input.fields.dialogues !== undefined)
-          await this.checkDialogueVoices(ownerId, input.fields.dialogues);
-        const saved = await writeShotFields(client, ownerId, shot.projectId, [
-          { ...fields, id: shot.id },
-        ]);
+          await this.checkDialogueVoices(ownerId, input.fields.dialogues, shot.dialogues);
+        const updated = {
+          ...shot,
+          ...fields,
+          dialogues:
+            input.fields.dialogues === undefined
+              ? fields.dialogues
+              : retainDialogueAudio(shot.dialogues, fields.dialogues),
+        };
+        const dialogues = publicDialogues(updated.dialogues);
+        if (isDeepStrictEqual(updated, shot))
+          return { ...shot, dialogues, setRevision: set.revision };
+        const saved = await writeShotFields(client, ownerId, shot.projectId, [updated]);
         const revision = saved[0]!.revision;
         if (input.fields.creationForm !== undefined)
           await syncCreationForm(client, ownerId, shot, fields.creationForm);
-        const set = await touchStoryboardSet(client, shot.setId);
-        return { ...shot, ...fields, revision, setRevision: set.revision };
+        const updatedSet = await touchStoryboardSet(client, shot.setId);
+        return { ...updated, dialogues, revision, setRevision: updatedSet.revision };
       }),
     );
   }
@@ -142,6 +170,7 @@ export class StoryboardEditor {
       db.replay(client, ownerId, `shot-copy:${shotId}`, input.requestId, input, async () => {
         const { shot } = await this.store.loadShot(client, ownerId, shotId);
         checkRevision(shot.revision, input.baseRevision);
+        await this.checkDialogueVoices(ownerId, shot.dialogues);
         const positions = (
           await client.query<{ id: string; number: number }>(
             'SELECT id,shot_number AS number FROM mio_drama_shots WHERE set_id=$1 ORDER BY sort_order',
@@ -174,7 +203,12 @@ export class StoryboardEditor {
         ids.splice(shot.sortOrder + 1, 0, id);
         await rewriteShotOrder(client, shot.setId, ids);
         const set = await touchStoryboardSet(client, shot.setId);
-        return { ...result, sortOrder: shot.sortOrder + 1, setRevision: set.revision };
+        return {
+          ...result,
+          dialogues: publicDialogues(result.dialogues),
+          sortOrder: shot.sortOrder + 1,
+          setRevision: set.revision,
+        };
       }),
     );
   }
@@ -307,13 +341,34 @@ export class StoryboardEditor {
         finalImageCandidateId: shot.finalImageCandidateId,
         finalVideoCandidateId: shot.finalVideoCandidateId,
         items: (
-          await client.query<ShotCandidateRow>(
+          await client.query<ShotCandidate>(
             `SELECT ${shotCandidateColumns} FROM mio_drama_shot_candidates
             WHERE shot_id=$1 ORDER BY created_at,id`,
             [shot.id],
           )
         ).rows,
       };
+    });
+  }
+
+  batchCandidates(ownerId: string, shotIds: readonly string[]) {
+    return this.store.db.read(async (client) => {
+      type Summary = Pick<ShotRow, 'revision' | 'finalImageCandidateId' | 'finalVideoCandidateId'>;
+      const { rows } = await client.query<Summary & { id: string }>(
+        `SELECT id,revision,final_image_candidate_id AS "finalImageCandidateId",
+           final_video_candidate_id AS "finalVideoCandidateId"
+         FROM mio_drama_shots WHERE owner_id=$1 AND id=ANY($2::uuid[])`,
+        [ownerId, shotIds],
+      );
+      const shots: Record<string, Summary & { items: ShotCandidate[] }> = {};
+      for (const { id, ...summary } of rows) shots[id] = { ...summary, items: [] };
+      const candidates = await client.query<ShotCandidate>(
+        `SELECT ${shotCandidateColumns} FROM mio_drama_shot_candidates
+         WHERE owner_id=$1 AND shot_id=ANY($2::uuid[]) ORDER BY shot_id,created_at,id`,
+        [ownerId, Object.keys(shots)],
+      );
+      for (const item of candidates.rows) shots[item.shotId]!.items.push(item);
+      return { shots };
     });
   }
 

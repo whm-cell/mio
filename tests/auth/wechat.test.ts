@@ -1,6 +1,5 @@
 import { accountDeletionSchemaSQL } from '../../src/account-deletion/schema.ts';
 import { authDeletionGuardsSQL } from '../../src/auth/deletion-schema.ts';
-import { trialSchemaSQL } from '../../src/auth/trial-schema.ts';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
@@ -202,7 +201,6 @@ beforeAll(async () => {
   })!;
   await (await getMigrations(authOptions(config, pool))).runMigrations();
   await pool.query(authDeletionGuardsSQL);
-  await pool.query(trialSchemaSQL);
   await pool.query(providerSchemaSQL);
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
@@ -906,7 +904,6 @@ it('requires explicit QR schema migration and includes its indexes idempotently'
     await pending.runMigrations();
     await oldPool.query(accountDeletionSchemaSQL);
     await oldPool.query(authDeletionGuardsSQL);
-    await oldPool.query(trialSchemaSQL);
     const current = await getMigrations(authOptions(config, oldPool));
     expect(current.toBeCreated).toHaveLength(0);
     expect(current.toBeAddedIndexes).toHaveLength(0);

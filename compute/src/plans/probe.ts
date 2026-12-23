@@ -11,10 +11,17 @@ export function mediaError(code: MediaFailureCode): Error {
 interface ProbeStream extends VideoDisplayStream {
   codec_name?: string;
   duration?: string;
+  start_time?: string;
   avg_frame_rate?: string;
   sample_rate?: string;
   channels?: number;
 }
+
+// Timing belongs to this probe only. Keep it off the public manifest object.
+const timings = new WeakMap<
+  MediaProbe,
+  { formatStart: number; V: ProbeStream | undefined; a: ProbeStream | undefined }
+>();
 
 /** Shared by output verification; only the adapter can resolve the local name. */
 export async function probeFile(
@@ -33,7 +40,7 @@ export async function probeFile(
         '-v',
         'error',
         '-show_entries',
-        'format=duration,format_name:stream=codec_type,codec_name,duration,width,height,sample_aspect_ratio,avg_frame_rate,sample_rate,channels:stream_tags=rotate:stream_side_data=rotation:stream_disposition=attached_pic',
+        'format=duration,format_name,start_time:stream=codec_type,codec_name,start_time,duration,width,height,sample_aspect_ratio,avg_frame_rate,sample_rate,channels:stream_tags=rotate:stream_side_data=rotation:stream_disposition=attached_pic',
         '-of',
         'json',
         `@file:${name}`,
@@ -48,7 +55,10 @@ export async function probeFile(
       throw mediaError('INPUT_INVALID');
     throw error;
   }
-  let parsed: { streams?: ProbeStream[]; format?: { duration?: string; format_name?: string } };
+  let parsed: {
+    streams?: ProbeStream[];
+    format?: { duration?: string; format_name?: string; start_time?: string };
+  };
   try {
     parsed = JSON.parse(stdout) as typeof parsed;
   } catch {
@@ -67,7 +77,7 @@ export async function probeFile(
   if (!durationSeconds && !video) throw mediaError('INPUT_INVALID');
   const display = video ? videoDisplayGeometry(video) : null;
   if (video && !display) throw mediaError('INPUT_INVALID');
-  return {
+  const probe: MediaProbe = {
     durationSeconds,
     format: parsed.format?.format_name ?? 'unknown',
     hasVideo: !!video,
@@ -82,6 +92,9 @@ export async function probeFile(
     channels: audio?.channels ?? null,
     fps: probeRatio(video?.avg_frame_rate, '/'),
   };
+  const start = Number(parsed.format?.start_time);
+  timings.set(probe, { formatStart: Number.isFinite(start) ? start : 0, V: video, a: audio });
+  return probe;
 }
 
 export async function probeInput(
@@ -105,29 +118,9 @@ export async function primaryStreamRange(
   const suffix = inputIndex === 0 ? '' : `-${inputIndex}`;
   const input = `@file:input-${inputIndex}`;
   const selection = `${stream}:0`;
-  const source = await context.run({
-    id: `probe-${kind}-timing${suffix}`,
-    tool: 'ffprobe',
-    capture: 'json',
-    args: [
-      '-v',
-      'error',
-      '-select_streams',
-      selection,
-      '-show_entries',
-      'format=start_time:stream=start_time,duration',
-      '-of',
-      'json',
-      input,
-    ],
-  });
-  const timing = JSON.parse(source.stdout) as {
-    format?: { start_time?: string };
-    streams?: { start_time?: string; duration?: string }[];
-  };
-  const overallStart = Number(timing.format?.start_time);
-  const formatStart = Number.isFinite(overallStart) ? overallStart : 0;
-  const selected = timing.streams?.[0];
+  const timing = timings.get(probe);
+  const formatStart = timing?.formatStart ?? 0;
+  const selected = timing?.[stream];
   const duration = Number(selected?.duration);
   const start = Number(selected?.start_time) - formatStart;
   const limit = probe.durationSeconds + MEDIA_STREAM_RANGE_DRIFT_SECONDS;

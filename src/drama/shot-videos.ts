@@ -1,6 +1,7 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
+import { aggregateMedia } from './media-dispatch.ts';
 import type { ExpectedReferenceMedia } from '../asset-library/references.ts';
 import { loadDramaProjectMedia } from '../asset-library/project-files.ts';
 import type {
@@ -10,11 +11,7 @@ import type {
 import { DramaError } from './contracts.ts';
 import { syncDramaReferences } from './references.ts';
 import type { DramaReference } from './references.ts';
-import type {
-  MediaDispatch,
-  ShotMediaScope,
-  VoiceReferenceAssetLookup,
-} from './shot-media-contracts.ts';
+import type { ShotMediaScope, VoiceReferenceAssetLookup } from './shot-media-contracts.ts';
 import { loadShotGenerationScope } from './shot-media-plan.ts';
 import type {
   DramaVideos,
@@ -89,17 +86,6 @@ export async function releaseShotVideoInputs(
   );
 }
 
-export function videoOutcome(
-  results: readonly ShotVideoResult[],
-): Pick<MediaDispatch, 'status' | 'errorCode'> {
-  const order = ['processing', 'pending', 'unknown', 'conflicted', 'failed'] as const;
-  for (const status of order) {
-    const match = results.find((item) => item.status === status);
-    if (match !== undefined) return { status, errorCode: match.errorCode };
-  }
-  return { status: 'succeeded', errorCode: null };
-}
-
 /** Acceptance uses a short local snapshot, remote material observation, and a guarded short commit. */
 export class ShotVideoStore {
   readonly storyboard: StoryboardStore;
@@ -160,6 +146,7 @@ export class ShotVideoStore {
                 candidateIds: [],
                 status: 'pending',
                 errorCode: null,
+                errorMessage: null,
               },
             ] satisfies ShotVideoResult[],
           },
@@ -175,7 +162,7 @@ export class ShotVideoStore {
         (shot) => !input.onlyWithoutFinalVideo || shot.finalVideoCandidateId === null,
       );
       const style = await db.style(client, ownerId, scene.project.visualStyle);
-      const planned = await planShotVideos(
+      const finishPlan = await planShotVideos(
         client,
         scene.project,
         selected,
@@ -185,10 +172,11 @@ export class ShotVideoStore {
         batch,
         resolveVoiceAssets,
       );
-      return { scene, planned };
+      return { scene, finishPlan };
     });
     if ('previous' in local) return local.previous;
-    const { scene, planned, edit } = local;
+    const { scene, edit } = local;
+    const planned = local.finishPlan ? await local.finishPlan(db.pool) : local.planned;
     const requests = planned.targets.flatMap(({ request }) => (request === null ? [] : [request]));
     let preflight: VideoBusinessPreflight | null = null;
     try {
@@ -218,6 +206,8 @@ export class ShotVideoStore {
           ...(edit === undefined ? {} : { edit }),
         };
         await this.checkCurrent(client, ownerId, scene.project.id, plan, scope, input.baseRevision);
+        // Only samples used by this plan need to survive the external preflight.
+        if ('verifySamples' in planned) await planned.verifySamples?.(client);
         const taskId = createId();
         await holdVideoInputs(client, {
           id: taskId,
@@ -254,7 +244,7 @@ export class ShotVideoStore {
         projectId,
         setId: plan.setId,
         shotId: scope.shotId,
-        revision,
+        expectedRevision: revision,
       });
       if (current === null) throw new DramaError(HTTP_STATUS.CONFLICT, 'REVISION_CONFLICT');
       return;
@@ -277,15 +267,15 @@ export class ShotVideoStore {
     ownerId: string,
     projectId: string,
     itemId: string,
-    input: Pick<ShotVideoGenerationInput, 'requestId' | 'modelRef' | 'baseRevision'>,
+    input: ShotVideoGenerationInput | ShotVideoEditInput,
     plan: ShotVideoPlan,
     results: readonly ShotVideoResult[],
   ) {
-    const outcome = videoOutcome(results);
+    const outcome = aggregateMedia(results);
     const { rows } = await client.query<ShotVideoTaskRow>(
-      `INSERT INTO mio_drama_tasks(id,owner_id,project_id,request_id,base_revision,action,item_id,model_ref,
-        template_version,snapshot,credential_snapshot,input,state,output,error_code)
-       VALUES($1,$2,$3,$4,$5,'shot_video',$6,$7,'drama.shot_video@v1','{}','{}',$8,$9,$10,$11) RETURNING ${taskColumns}`,
+      `INSERT INTO mio_drama_tasks(id,owner_id,project_id,request_id,base_revision,action,item_id,model_ref,scene_key,
+        template_version,snapshot,credential_snapshot,input,state,output,error_code,error_message)
+       VALUES($1,$2,$3,$4,$5,'shot_video',$6,$7,$8,'drama.shot_video@v1','{}','{}',$9,$10,$11,$12,$13) RETURNING ${taskColumns}`,
       [
         id,
         ownerId,
@@ -293,11 +283,13 @@ export class ShotVideoStore {
         input.requestId,
         input.baseRevision,
         itemId,
-        input.modelRef,
+        'modelRef' in input ? input.modelRef : null,
+        'modelRef' in input ? null : plan.targets[0]!.request!.sceneKey,
         JSON.stringify(plan),
         outcome.status,
         JSON.stringify(results),
         outcome.errorCode,
+        outcome.errorMessage,
       ],
     );
     return taskView(rows[0]!);

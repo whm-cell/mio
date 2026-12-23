@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { Pool } from 'pg';
 import sharp from 'sharp';
@@ -62,6 +62,21 @@ function controlledObjects() {
       const object = owned(key, undefined, undefined, signal);
       return { size: object.size, etag: object.etag, contentType: object.contentType };
     }),
+    putImage: vi.fn<NonNullable<AssetObjectStore['putImage']>>(
+      async (key, bytes, format, sha256, signal, acl) => {
+        signal.throwIfAborted();
+        if (
+          acl !== 'private' ||
+          stored.has(key) ||
+          createHash('sha256').update(bytes).digest('hex') !== sha256
+        )
+          throw new Error('invalid fixture PUT');
+        const etag = 'etag-' + randomUUID();
+        const contentType = 'image/' + format;
+        stored.set(key, { bytes, size: bytes.byteLength, etag, contentType });
+        return { key, sizeBytes: bytes.byteLength, sha256, etag, contentType };
+      },
+    ),
     readImage: vi.fn<NonNullable<AssetObjectStore['readImage']>>(
       async (key, etag, size, signal) => owned(key, etag, size, signal).bytes,
     ),
@@ -95,11 +110,11 @@ function controlledObjects() {
 }
 
 /** Every request uses isolated PostgreSQL and in-memory COS; no signed URL is fetched. */
-export async function uploadsFixture() {
+export async function uploadsFixture(readInputTypes?: () => Promise<readonly string[]>) {
   const f = await libraryFixture(true);
   const { stored, objects } = controlledObjects();
   const uploadStore = new PersonalUploadStore(f.pool, true);
-  const uploads = createPersonalUploads(uploadStore, objects);
+  const uploads = createPersonalUploads(uploadStore, objects, undefined, readInputTypes);
   // The generic service owns a separate pool; uploads.close() must not end f.pool.
   const assetStore = new AssetStore(new Pool({ connectionString: f.database.url }), true);
   const assets = createAssetService(assetStore, objects);

@@ -70,6 +70,7 @@ function videoOutcome(job: VideoJobView): ExecutionOutcome {
     downstreamId: job.id,
     outputs: status === 'succeeded' || status === 'partial' ? outputs : [],
     errorCode: job.error?.code ?? (status === 'failed' ? 'VIDEO_NO_OUTPUTS' : null),
+    errorMessage: job.error?.message ?? null,
     canRecover: job.recovery.available,
     ...noDeadline,
   };
@@ -98,6 +99,7 @@ function audioOutcome(job: AudioJobView): ExecutionOutcome {
           }))
         : [],
     errorCode: job.errorCode ?? (status === 'failed' ? 'AUDIO_NO_OUTPUTS' : null),
+    errorMessage: job.errorMessage,
     canRecover: job.recoverable,
     ...noDeadline,
   };
@@ -130,6 +132,7 @@ function mediaOutcome(
     downstreamId: job.jobId,
     outputs,
     errorCode: job.errorCode ?? (status === 'failed' ? 'MEDIA_NO_OUTPUTS' : null),
+    errorMessage: null,
     canRecover: job.status === 'reconciling' && job.errorCode !== null && !job.cancelRequested,
     ...noDeadline,
   };
@@ -211,7 +214,10 @@ async function runMedia(
   if (prepared.operation === 'audio.generate') {
     const audio = ports.audio!;
     const get = (jobId: string) => audio.get(actor, jobId);
-    const job = id === null ? (await audio.create(actor, prepared.request)).job : await get(id);
+    const job =
+      id === null
+        ? (await audio.create(actor, prepared.request, prepared.origin)).job
+        : await get(id);
     return reconcile(store, row, job, audioOutcome, (jobId) => audio.recover(actor, jobId), get);
   }
   if (prepared.operation === 'video.extract_frame' || prepared.operation === 'video.trim') {

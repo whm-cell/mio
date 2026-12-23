@@ -28,6 +28,9 @@ const root = mkdtempSync(join(tmpdir(), 'mio-media-render-'));
 const journal = new Journal(root, 'm4-synthetic', true);
 const red = join(root, 'red.mp4');
 const shortOriginalAudio = join(root, 'short-audio.mov');
+const audioTail = join(root, 'audio-tail.mp4');
+const secondTail = join(root, 'second-tail.mp4');
+const longTail = join(root, 'long-tail.mp4');
 const portrait = join(root, 'portrait.mp4');
 const blue = join(root, 'blue.mp4');
 const image = join(root, 'image.png');
@@ -38,6 +41,30 @@ const frequencies = [513, 637, 781, 907, 1123, 1291];
 const voices = frequencies.map((frequency) => join(root, `sine-${frequency}.wav`));
 
 beforeAll(() => {
+  // A single blue final picture distinguishes a held frame from both black and earlier red frames.
+  for (const [path, length, last, sound] of [
+    [audioTail, 6.04, 144, 6.08],
+    [secondTail, 5.04, 120, 5.088],
+    [longTail, 6.04, 144, 6.24],
+  ] as const) {
+    ffmpeg(
+      '-f',
+      'lavfi',
+      '-i',
+      `color=c=red:s=160x90:r=24:d=${length}`,
+      '-f',
+      'lavfi',
+      '-i',
+      `sine=frequency=440:sample_rate=32000:duration=${sound}`,
+      '-vf',
+      `drawbox=c=blue:t=fill:enable='eq(n,${last})'`,
+      '-c:v',
+      'libx264',
+      '-c:a',
+      'aac',
+      path,
+    );
+  }
   ffmpeg(
     '-f',
     'lavfi',
@@ -343,13 +370,256 @@ describe('M4 real media through the process, journal, and file adapters', () => 
       );
       const context = fixture.context();
       const output = await renderComposition(fixture.command, context);
-      expect(await probeFile(output.files[0]!.name, 'measure-canvas', context)).toMatchObject({
-        width,
-        height,
-      });
+      expect(output.files).toEqual([
+        { name: 'composition.mp4', role: 'primary', contentType: 'video/mp4' },
+        { name: 'poster.jpg', role: 'poster', contentType: 'image/jpeg' },
+      ]);
+      expect(fixture.steps.slice(-3).map((step) => step.id)).toEqual([
+        'probe-render-output',
+        'derivatives-poster',
+        'verify-poster',
+      ]);
+      expect(fixture.steps.at(-2)?.args).toContain('@file:composition.mp4');
+      const poster = await probeFile('poster.jpg', 'measure-poster', context);
+      expect(poster.videoCodec).toBe('mjpeg');
+      expect(Math.max(poster.width!, poster.height!)).toBe(720);
+      const slice = fixture.steps.find((step) => step.id === 'composition-slice-0')!.args.join(' ');
+      const path = fixture.files.path(output.files[0]!.name);
+      expect(slice).not.toMatch(/lavfi|format=rgba|overlay/);
+      expect(slice).toContain('-c:v libx264 -preset fast -pix_fmt yuv420p -bf 0');
+      expect(videoPacketTimes(path)).toHaveLength(3);
+      if (ratio === 'auto' || ratio === undefined) {
+        expect(slice).toContain(
+          'scale=720:1280,setsar=1,tpad=stop_mode=clone:stop=-1,fps=30:start_time=0:round=up',
+        );
+        expect(slice).not.toMatch(/,pad=|,crop=|color=/);
+      } else {
+        expect(slice).toContain(`,pad=${width}:${height}:`);
+        if (ratio === '16:9') {
+          expect(slice).toContain('scale=1216:2160,setsar=1,pad=3840:2160:1312:0:color=black');
+          const row = pixels(path, 0.03, 'crop=3840:2:0:1080');
+          for (const x of [1304, 2536])
+            expect(Math.max(...pixel(row, width, x, 0))).toBeLessThan(10);
+          for (const x of [1320, 2520]) expect(pixel(row, width, x, 0)[0]).toBeGreaterThan(220);
+        }
+      }
+      const measured = await probeFile(output.files[0]!.name, 'measure-canvas', context);
+      expect(measured).toMatchObject({ width, height });
+      expect(measured.durationSeconds).toBeCloseTo(3 / 30, 2);
     },
     30000,
   );
+
+  it('crops the centre of a portrait cover in YUV, removing both outer red bands', async () => {
+    const source = join(root, 'cover-bands.mp4');
+    ffmpeg(
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=red:s=90x160:r=25:d=0.2',
+      '-vf',
+      'drawbox=y=52:w=iw:h=28:c=blue:t=fill,drawbox=y=80:w=iw:h=28:c=lime:t=fill',
+      '-c:v',
+      'libx264',
+      source,
+    );
+    const fixture = renderFixture(
+      root,
+      journal,
+      'composition.render',
+      {
+        resolution: '720p',
+        aspectRatio: '16:9',
+        durationSeconds: 0.2,
+        tracks: [{ kind: 'video', index: 0 }],
+        items: [
+          {
+            ...visual(0, 0, 0, 0.2),
+            transform: { fit: 'cover', x: 0, y: 0, scale: 1, rotation: 0 },
+          },
+        ],
+      },
+      [source],
+    );
+    const context = fixture.context();
+    const output = await renderComposition(fixture.command, context);
+    const slice = fixture.steps.find((step) => step.id === 'composition-slice-0')!.args.join(' ');
+    expect(slice).toContain('scale=1280:2276,setsar=1,crop=1280:720:0:778');
+    expect(slice).not.toMatch(/lavfi|format=rgba|overlay|,pad=/);
+    const path = fixture.files.path(output.files[0]!.name);
+    const column = pixels(path, 0.1, 'crop=2:720:640:0');
+    for (const y of [8, 320]) expect(pixel(column, 2, 0, y)[2]).toBeGreaterThan(220);
+    for (const y of [400, 712]) expect(pixel(column, 2, 0, y)[1]).toBeGreaterThan(220);
+    expect(videoPacketTimes(path)).toHaveLength(6);
+    const measured = await probeFile(output.files[0]!.name, 'measure-cover', context);
+    expect(measured).toMatchObject({ width: 1280, height: 720 });
+    expect(measured.durationSeconds).toBeCloseTo(0.2, 2);
+  });
+
+  it.each([
+    { x: 160, rotation: 0 },
+    { x: 0, rotation: 90 },
+  ])('retains the overlay for a shifted or rotated single video %j', async ({ x, rotation }) => {
+    const fixture = renderFixture(
+      root,
+      journal,
+      'composition.render',
+      {
+        resolution: '720p',
+        durationSeconds: 0.1,
+        tracks: [{ kind: 'video', index: 0 }],
+        items: [
+          { ...visual(0, 0, 0, 0.1), transform: { fit: 'contain', x, y: 0, scale: 1, rotation } },
+        ],
+      },
+      [red],
+    );
+    const output = await renderComposition(fixture.command, fixture.context());
+    const slice = fixture.steps.find((step) => step.id === 'composition-slice-0')!.args.join(' ');
+    expect(slice).toContain('lavfi -i color=c=black');
+    expect(slice).toContain('format=rgba');
+    expect(slice).toContain('overlay=');
+    const row = pixels(fixture.files.path(output.files[0]!.name), 0.03, 'crop=1280:2:0:360');
+    expect(Math.max(...pixel(row, 1280, 80, 0))).toBeLessThan(10);
+    expect(pixel(row, 1280, 640, 0)[0]).toBeGreaterThan(220);
+  });
+
+  it.each([
+    [audioTail, 6.041667, 6.08],
+    [secondTail, 5.041667, 5.088],
+  ] as const)('measures real H.264 and AAC stream ends in %s', async (file, end, total) => {
+    const timed = renderFixture(root, journal, 'media.probe', { sourceRanges: true }, [file]);
+    const { data } = await executeBasic(timed.command, timed.context());
+    expect(timed.steps.map((step) => step.id)).toEqual(['probe-input-0']);
+    expect(data.probe).toMatchObject({
+      videoCodec: 'h264',
+      audioCodec: 'aac',
+      fps: 24,
+      sampleRate: 32000,
+      durationSeconds: total,
+      sourceRanges: { video: { start: 0, end }, audio: { start: 0, end: total } },
+    });
+  });
+
+  it.each([
+    { source: audioTail, start: 0, speed: 1, duration: 6.08, muted: false },
+    { source: secondTail, start: 4, speed: 1, duration: 1.088, muted: true },
+    { source: audioTail, start: 5, speed: 2, duration: 0.54, muted: false },
+    { source: audioTail, start: 5.5, speed: 0.5, duration: 1.16, muted: false },
+  ])(
+    'renders through the audio tail from $start at $speed x, muted=$muted',
+    async ({ source, start, speed, duration, muted }) => {
+      const setup = renderFixture(
+        root,
+        journal,
+        'composition.render',
+        {
+          resolution: '720p',
+          durationSeconds: duration,
+          tracks: [{ kind: 'video', index: 0 }],
+          items: [{ ...visual(0, 0, 0, duration), sourceStartSeconds: start, speed, muted }],
+        },
+        [source],
+      );
+      const rendered = await renderComposition(setup.command, setup.context());
+      const output = setup.files.path(rendered.files[0]!.name);
+      const frames = Math.ceil(duration * 30);
+      expect(videoPacketTimes(output)).toHaveLength(frames);
+      const last = pixels(output, (frames - 1.5) / 30, 'crop=2:2:640:360');
+      expect(dominantColors(last).blue).toBe(4);
+      const level = tone(audioSamples(output, 0.1, 0.2), 440);
+      if (muted) expect(level).toBe(0);
+      else expect(level).toBeGreaterThan(100);
+      expect(setup.steps.filter(({ id }) => id === 'probe-input-0')).toHaveLength(1);
+      expect(setup.steps.filter(({ id }) => /-timing|-packet-end/.test(id))).toEqual([]);
+    },
+    30000,
+  );
+
+  it('holds the last picture when an overlay ends inside the audio tail and reuses the detached audio probe', async () => {
+    const setup = renderFixture(
+      root,
+      journal,
+      'composition.render',
+      {
+        resolution: '720p',
+        durationSeconds: 6.08,
+        tracks: [
+          { kind: 'video', index: 0 },
+          { kind: 'video', index: 1 },
+          { kind: 'audio', index: 0 },
+        ],
+        items: [
+          { ...visual(0, 0, 0, 6.08), muted: true },
+          { ...visual(1, 1, 0, 6.06), kind: 'image' },
+          { kind: 'audio', inputIndex: 0, track: 0, startSeconds: 0, durationSeconds: 6.08 },
+        ],
+      },
+      [audioTail, image],
+    );
+    const rendered = await renderComposition(setup.command, setup.context());
+    const output = setup.files.path(rendered.files[0]!.name);
+    expect(setup.steps.filter(({ id }) => id === 'probe-input-0')).toHaveLength(1);
+    expect(setup.steps.filter(({ id }) => /-timing|-packet-end/.test(id))).toEqual([]);
+    expect(setup.steps.find(({ id }) => id === 'composition-slice-1')?.durationSeconds).toBe(
+      1 / 30,
+    );
+    expect(videoPacketTimes(output)).toHaveLength(183);
+    expect(pixel(pixels(output, 6.03, 'crop=2:2:640:360'), 2, 0, 0)[1]).toBeGreaterThan(200);
+    expect(dominantColors(pixels(output, 6.06, 'crop=2:2:640:360')).blue).toBe(4);
+    expect(tone(audioSamples(output, 5.86, 0.2), 440)).toBeGreaterThan(100);
+  }, 30000);
+
+  it('does not probe audio on a strict video hit and rejects unsupported tails before encoding', async () => {
+    const compose = (file: string, start: number, duration: number) =>
+      renderFixture(
+        root,
+        journal,
+        'composition.render',
+        {
+          resolution: '720p',
+          durationSeconds: duration,
+          tracks: [{ kind: 'video', index: 0 }],
+          items: [{ ...visual(0, 0, 0, duration), sourceStartSeconds: start }],
+        },
+        [file],
+      );
+    const strict = compose(audioTail, 0, 0.2);
+    await renderComposition(strict.command, strict.context());
+    expect(strict.steps.some(({ id }) => id.startsWith('probe-audio-'))).toBe(false);
+    for (const setup of [
+      compose(blue, 0, 0.42),
+      compose(longTail, 0, 6.24),
+      compose(audioTail, 6.06, 0.02),
+    ]) {
+      await expect(renderComposition(setup.command, setup.context())).rejects.toMatchObject({
+        code: 'INPUT_INVALID',
+      });
+      expect(setup.steps.every(({ tool }) => tool === 'ffprobe')).toBe(true);
+    }
+    const mix = renderFixture(
+      root,
+      journal,
+      'video.mix',
+      {
+        seed: 1,
+        clips: [{ inputIndex: 0, startSeconds: 0, durationSeconds: 6.08 }],
+      },
+      [audioTail],
+    );
+    await expect(renderMix(mix.command, mix.context())).rejects.toMatchObject({
+      code: 'INPUT_INVALID',
+    });
+  });
+
+  it('falls back to the selected packet stream when a Matroska stream omits its duration', async () => {
+    const source = join(root, 'no-stream-duration.mkv');
+    ffmpeg('-i', red, '-an', '-c:v', 'copy', source);
+    const task = renderFixture(root, journal, 'media.probe', { sourceRanges: true }, [source]);
+    const { data } = await executeBasic(task.command, task.context());
+    expect(task.steps.map((step) => step.id)).toEqual(['probe-input-0', 'probe-video-packet-end']);
+    expect(data.probe?.sourceRanges?.video?.end).toBeCloseTo(2, 2);
+  });
 
   it('reports and enforces the independently timed original video and audio windows', async () => {
     const sources = [shortOriginalAudio];
@@ -657,6 +927,22 @@ describe('M4 real media through the process, journal, and file adapters', () => 
     const composition = composed(0.4, 0.4);
     const mixResult = await renderMix(mix.command, mix.context());
     const compositionResult = await renderComposition(composition.command, composition.context());
+    const slice = composition.steps
+      .find((step) => step.id === 'composition-slice-0')!
+      .args.join(' ');
+    expect(slice).toContain(
+      "fps=30:start_time=0:round=up,drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill:enable='lt(t,0.200000)'",
+    );
+    expect(slice).not.toMatch(/lavfi|format=rgba|overlay/);
+    const video = compositionResult.files[0]!.name;
+    const output = composition.files.path(video);
+    expect(videoPacketTimes(output)).toHaveLength(12);
+    expect(
+      (await probeFile(video, 'measure-gap', composition.context())).durationSeconds,
+    ).toBeCloseTo(0.4, 2);
+    // The sixth frame is still black. The seventh is at the exact source boundary.
+    expect(Math.max(...pixels(output, 0.16, 'crop=2:2:640:360'))).toBeLessThan(10);
+    expect(pixels(output, 0.2, 'crop=2:2:640:360')[2]).toBeGreaterThan(220);
     for (const [path, crop] of [
       [mix.files.path(mixResult.files[0]!.name), 'crop=2:2:960:540'],
       [composition.files.path(compositionResult.files[0]!.name), 'crop=2:2:640:360'],
@@ -947,6 +1233,9 @@ describe('M4 real media through the process, journal, and file adapters', () => 
     );
     const result = await renderComposition(setup.command, setup.context());
     const output = result.files[0]!.name;
+    const slice = setup.steps.find((step) => step.id === 'composition-slice-0')!.args.join(' ');
+    expect(slice).toContain('format=rgba');
+    expect(slice).toContain('overlay=');
     expect(await probeFile(output, 'verify-4k', setup.context())).toMatchObject({
       width: 3840,
       height: 2160,

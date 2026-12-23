@@ -162,6 +162,36 @@ it('preserves typed/untyped cursor pages, counts, ownership and microseconds whi
   });
 });
 
+it('selects the newest two non-deleted members before filtering covers by activity and group state', async () => {
+  const f = await fixture();
+  const ready = await f.create('Ready');
+  const [latest, older, second, deleted] = Array.from({ length: 4 }, () => randomUUID()).sort();
+  for (const [id, type, state, day] of [
+    [deleted, 'image', 'deleted', 3],
+    [latest, 'video', 'active', 2],
+    [second, 'image', 'active', 1],
+    [older, 'image', 'active', 1],
+  ] as const) {
+    await f.pool.query(
+      `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,asset_type,name,state,registration_credential_version,created_at)
+       VALUES($1,$2,'onelink',$3,$4,'Cover',$5,1,'2026-01-01'::date + $6::int)`,
+      [id, f.actor.userId, ready.groupId, type, state, day],
+    );
+  }
+  const read = async () => (await f.service.groups(f.actor, undefined, 10)).items[0]!;
+  const page = await read();
+  expect(page.materialCount).toBe(3);
+  expect(page.coverMaterials).toEqual([
+    { materialId: latest, assetType: 'video' },
+    { materialId: second, assetType: 'image' },
+  ]);
+  expect(await f.service.group(f.actor, ready.groupId)).toEqual(page);
+  await f.pool.query("UPDATE mio_materials SET state='processing' WHERE id=$1", [latest]);
+  expect((await read()).coverMaterials).toEqual([{ materialId: second, assetType: 'image' }]);
+  await f.pool.query("UPDATE mio_material_groups SET state='unknown' WHERE id=$1", [ready.groupId]);
+  expect(await read()).toMatchObject({ materialCount: 3, coverMaterials: [] });
+});
+
 it('counts the selected group page in the same snapshot when a material commits during the count', async () => {
   const f = await fixture(),
     group = await f.create();
@@ -195,8 +225,12 @@ it('counts the selected group page in the same snapshot when a material commits 
     await gate.query('SELECT pg_advisory_unlock(hashtext(current_schema()),5)');
     gate.release();
   }
-  expect((await pending)![0]!.material_count).toBe(1);
-  expect((await reader.groups(f.actor.userId, undefined, 10))[0]!.material_count).toBe(2);
+  const before = (await pending)![0]!;
+  expect(before.material_count).toBe(1);
+  expect(before.cover_materials).toHaveLength(1);
+  const after = (await reader.groups(f.actor.userId, undefined, 10))[0]!;
+  expect(after.material_count).toBe(2);
+  expect(after.cover_materials).toHaveLength(2);
 });
 
 it('adds five access-path indexes idempotently to existing tables without changing stored rows or uniqueness', async () => {

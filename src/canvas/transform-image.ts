@@ -1,20 +1,12 @@
-import { crc32 } from 'node:zlib';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { matchesImageSignature } from '../integrations/onelink/shared/index.ts';
-import { waitForObjectHead } from '../assets/contracts.ts';
+import { inspectBrowserPng } from '../assets/browser-image.ts';
+import type { BrowserTransformProof } from '../assets/browser-image.ts';
 import type { AssetObjectStore } from '../assets/contracts.ts';
 import { CanvasError, invalidBody } from './contracts.ts';
 import type { ExecutionInput } from './execution-contracts.ts';
 import { authorizeCanvasMedia } from './media-bindings.ts';
 import { ownedCanvas, ownedNode, requireActive } from './store.ts';
 import type { CanvasStore } from './store.ts';
-
-export interface BrowserTransformProof {
-  readonly rawKey: string;
-  readonly size: number;
-  readonly width: number;
-  readonly height: number;
-}
 
 /** The confirmed private object is immutable; verify its PNG header before taking the write lock. */
 export async function verifyBrowserTransform(
@@ -48,25 +40,7 @@ export async function verifyBrowserTransform(
   if (object.contentType !== 'image/png' || object.size < 46) invalidBody();
   if (!objects?.readPrefix)
     throw new CanvasError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'CANVAS_STORAGE_UNAVAILABLE');
-  const signal = AbortSignal.timeout(15_000);
-  const head = await waitForObjectHead(() => objects.head(object.rawKey, signal), signal);
-  if (head.size !== object.size || !head.etag)
-    throw new CanvasError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
-  const prefix = await waitForObjectHead(
-    () => objects.readPrefix!(object.rawKey, head.etag, object.size, 33, signal),
-    signal,
-  );
-  const header = Buffer.from(prefix.buffer, prefix.byteOffset, prefix.byteLength);
-  if (
-    header.length !== 33 ||
-    !matchesImageSignature(header, 'image/png') ||
-    header.readUInt32BE(8) !== 13 ||
-    header.toString('ascii', 12, 16) !== 'IHDR' ||
-    crc32(header.subarray(12, 29)) !== header.readUInt32BE(29)
-  )
-    invalidBody();
-  const width = header.readUInt32BE(16);
-  const height = header.readUInt32BE(20);
-  if (width < 1 || height < 1 || width > 2147483647 || height > 2147483647) invalidBody();
-  return { rawKey: object.rawKey, size: object.size, width, height };
+  const proof = await inspectBrowserPng(objects, object);
+  if (!proof) invalidBody();
+  return proof;
 }

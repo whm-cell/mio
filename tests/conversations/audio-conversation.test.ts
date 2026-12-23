@@ -73,6 +73,7 @@ function job(kind: 'tts' | 'clone' = 'tts'): AudioJobView {
     kind,
     status: 'queued',
     errorCode: null,
+    errorMessage: null,
     recordId: null,
     voiceRef: null,
     text: '公开卡片正文',
@@ -740,13 +741,17 @@ it('authorizes one audio submit across tool names and only for the active audio 
 });
 
 it('validates durable audio cards without leaking provider metadata or sample identity', () => {
+  const { errorMessage, ...card } = job('clone');
   const confirmed = {
-    ...job('clone'),
+    ...card,
     status: 'failed',
     errorCode: 'AUDIO_AUDITION_MISSING',
     upstreamConfirmed: true,
   };
   const metadata = { kind: 'mio.audio-job', tool: 'clone_audio_voice', job: confirmed };
+  expect(
+    parseAudioJobPresentationMeta({ ...metadata, job: { ...confirmed, errorMessage } }),
+  ).toBeNull();
   expect(parseAudioJobPresentationMeta(metadata)).toMatchObject({
     job: { upstreamConfirmed: true },
   });
@@ -847,6 +852,9 @@ it('runs real audio tools and public TTS through the full plugin, then isolates 
         downloadUrl: () => 'https://cos.fixture/synthetic-preview',
       } as unknown as ReturnType<typeof Cos.createCosStorage>);
       vi.spyOn(AudioMedia, 'createAudioMediaClient').mockReturnValue({
+        async compose() {
+          throw new Error('conversation audio must not compose segments');
+        },
         inspect: async ({ key, etag, purpose }) => {
           const object = objects.get(key)!;
           expect(object.etag).toBe(etag);

@@ -52,6 +52,20 @@
 
 副作用：只读本人消息与已读状态。保留天数未设置时展示已有消息；设置后每次查询（包括旧游标续页）都按当前保留窗口过滤，恰满 `retentionDays × 24 小时` 即到期。延长后仅仍在库中的消息可重新展示，已清理的记录不回填。管理策略快照不可用／过期时返回 503 `NOTIFICATIONS_UNAVAILABLE`。
 
+## GET /api/v1/notifications/{id}/downloads
+
+身份：本人登录 Cookie，可无 Origin。提供 Origin 时必须精确匹配允许列表。允许来源的 OPTIONS 返回 204 和 `GET, OPTIONS`。
+
+输入：小写 UUID v4 创作日志 ID，无查询参数。
+
+成功：200 `{notificationId:string,ttlSeconds:86400,items:Array<{index:number,name:string,downloadUrl:string,expiresAt:string}>}`。每项对应一件本人可下载的原件，按任务输出索引 `index` 升序保留原编号。文件名沿用资产库展示名和实际内容类型的扩展名规则。`downloadUrl` 为私有 COS 的 attachment GET，`expiresAt` 为签名截止时间（UTC），短期 `MIO_COS_SESSION_TOKEN` 提前到期会截断实际有效期，详见 [COS 签名约束](../integrations/cos.md#必须遵守的约束)。
+
+失败日志直接返回 `items: []`。完成或部分完成的日志只返回对应任务的活动历史中已就绪、原件键存在且未被 GC 认领的输出。回收、清除或 GC 认领的输出从结果中省略，全部不可用时返回空数组。音频日志可能先于作品登记到达，此时也返回空数组，登记后再次查询即可看到原件。
+
+错误：查询参数返回 400 `QUERY_INVALID`。ID 格式非法、日志不存在、归属他人或达到当前保留期限均返回 404 `NOTIFICATION_NOT_FOUND`。保留策略快照不可用或过期返回 503 `NOTIFICATIONS_UNAVAILABLE`。
+
+副作用：只读，响应为 `Cache-Control: no-store`。按请求签发 24 小时链接，不标记已读，不持久化链接，不写入 `summary`，不返回上游供应商 URL。日志删除或过期后不能再通过该接口签发，已签出的链接仍受 COS 签名、凭据和原件可用性约束。
+
 ## PATCH /api/v1/notifications/{id}/read
 
 身份：本人登录 Cookie，必须携带精确匹配允许列表的 Origin；读取正文前完成单次会话鉴权。

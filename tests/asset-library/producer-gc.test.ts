@@ -10,10 +10,16 @@ import { expect, it, onTestFinished, vi } from 'vitest';
 import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
 import { collectDeletedAccountAssets } from '../../src/assets/account-deletion.ts';
 import { createAssetGc, createMediaAssetGc } from '../../src/assets/gc.ts';
+import { PersonalLibraryStore } from '../../src/personal-library/store.ts';
+import { startCanvasDerivatives } from '../../src/canvas/derivatives.ts';
+import { canvasFixture, document, node } from '../canvas/fixture.ts';
+import { enqueueVideoDerivativeIntents } from '../../src/assets/media-ready.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { handoffAssetBootstrap } from '../../src/asset-library/references.ts';
 import { mediaHls } from '../../src/compute/media/hls.ts';
 import type { MediaJobRow } from '../../src/compute/media/model.ts';
+import { createMediaService } from '../../src/compute/media/service.ts';
+import { ComputeBroker } from '../../src/integrations/rabbitmq.ts';
 import { MediaStore } from '../../src/compute/media/store.ts';
 import { imageOutputKey } from '../../src/generations/image/contracts.ts';
 import { cleanCompletedGeneration } from '../../src/generations/image/materialize.ts';
@@ -159,7 +165,12 @@ it('retains frozen inputs when the real manual retry transaction binds before GC
     CREATE TRIGGER pause_producer_retry BEFORE INSERT ON mio_media_outbox
       FOR EACH ROW EXECUTE FUNCTION pause_producer_retry()`);
   const gate = await f.pool.connect();
-  await gate.query("SELECT pg_advisory_lock(hashtextextended('producer-retry:'||$1,0))", [job.id]);
+  const gatePid = (
+    await gate.query<{ pid: number }>(
+      "SELECT pg_advisory_lock(hashtextextended('producer-retry:'||$1,0)),pg_backend_pid() AS pid",
+      [job.id],
+    )
+  ).rows[0]!.pid;
   const media = new MediaStore(retryPool);
   const requestId = randomUUID();
   const retrying = media.retry(f.ownerId, job.id, requestId);
@@ -170,8 +181,9 @@ it('retains frozen inputs when the real manual retry transaction binds before GC
         return (
           await f.pool.query<{ waiting: boolean }>(
             `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE application_name=$1
-            AND wait_event='advisory') AS waiting`,
-            [retryName],
+            AND wait_event='advisory' AND $2::int=ANY(pg_blocking_pids(pid))) AS waiting`,
+            // Admission also takes the shared compute capacity advisory lock. Only the outbox gate proves binding.
+            [retryName, gatePid],
           )
         ).rows[0]!.waiting;
       })
@@ -222,16 +234,26 @@ async function hlsJob(f: MediaFixture) {
     inputs: [{ assetId: f.assetId }],
     parameters: { profile: 'ordinary' },
   });
+  return finishPreview(f.media, f.ownerId, job, f.contents);
+}
+
+async function finishPreview(
+  media: MediaStore,
+  owner: string,
+  job: MediaJobRow,
+  contents: Map<string, Buffer>,
+) {
   const prefix = mediaObjectPrefix(job.id, job.attempt_id);
   const put = (name: string, text: string) => {
     const bytes = Buffer.from(text);
     const key = prefix + name;
     const sha256 = sha256Bytes(bytes);
-    f.contents.set(key, bytes);
+    contents.set(key, bytes);
     return { key, sizeBytes: bytes.length, etag: sha256, sha256 };
   };
-  const child = 'sub-ordinary.m3u8';
-  const segment = 'sub-ordinary0.ts';
+  const canvas = 'profile' in job.parameters && job.parameters.profile === 'canvas';
+  const child = canvas ? 'sub-720.m3u8' : 'sub-ordinary.m3u8';
+  const segment = canvas ? 'seg-720-000.ts' : 'sub-ordinary0.ts';
   const type = 'application/vnd.apple.mpegurl';
   const start = '#EXTM3U\n#EXT-X-VERSION:3\n';
   const manifest: MediaManifest = {
@@ -240,15 +262,43 @@ async function hlsJob(f: MediaFixture) {
     attemptId: job.attempt_id,
     operation: job.operation,
     profile: job.profile,
-    data: {},
+    data: {
+      probe: {
+        durationSeconds: 6,
+        format: 'mov',
+        width: 160,
+        height: 90,
+        hasVideo: true,
+        hasAudio: true,
+        rotation: 0,
+        sampleAspectRatio: '1:1',
+        videoCodec: 'h264',
+        audioCodec: 'aac',
+        sampleRate: 48000,
+        channels: 1,
+        fps: 25,
+      },
+    },
     files: [
+      {
+        name: 'poster.jpg',
+        role: 'poster',
+        contentType: 'image/jpeg',
+        ...put('poster.jpg', 'poster'),
+      },
+      {
+        name: 'preview.mp4',
+        role: 'preview',
+        contentType: 'video/mp4',
+        ...put('preview.mp4', 'preview'),
+      },
       {
         name: 'master.m3u8',
         role: 'hls',
         contentType: type,
         ...put(
           'master.m3u8',
-          start + `#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=10x10\n${child}\n`,
+          start + `#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=160x90\n${child}\n`,
         ),
       },
       {
@@ -269,8 +319,8 @@ async function hlsJob(f: MediaFixture) {
     state: 'succeeded',
     manifest: put('manifest.json', JSON.stringify(manifest)),
   };
-  await f.media.accept(result, manifest);
-  const saved = (await f.media.ownerView(job.id, f.ownerId))!;
+  await media.accept(result, manifest);
+  const saved = (await media.ownerView(job.id, owner))!;
   return { job, saved, childId: saved.outputs.find(({ name }) => name === child)!.assetId };
 }
 
@@ -298,7 +348,20 @@ it('rejects new HLS signatures when GC claims the package during a playlist read
   await childRead.promise;
   try {
     const collector = gc(f);
-    expect((await collector.inspect(f.ownerId, f.assetId))?.exactObjectKeys).toHaveLength(5);
+    const prefix = mediaObjectPrefix(job.id, job.attempt_id);
+    expect((await collector.inspect(f.ownerId, f.assetId))?.exactObjectKeys.slice().sort()).toEqual(
+      [
+        f.key,
+        ...[
+          'manifest.json',
+          'master.m3u8',
+          'sub-ordinary.m3u8',
+          'sub-ordinary0.ts',
+          'preview.mp4',
+          'poster.jpg',
+        ].map((name) => prefix + name),
+      ].sort(),
+    );
     await collector.collect(f.ownerId, signal);
   } finally {
     finishReading.resolve();
@@ -642,4 +705,345 @@ it('retires only owned and unpublished reservations, then collects a late PUT by
     ownerId: f.ownerId,
     exactObjectKeys: [published],
   });
+});
+
+it('retains automatic jobs through retry, reconciliation and pending cancellation; rebinds manually before GC', async () => {
+  const f = await mediaFixture();
+  await f.transaction((client) =>
+    enqueueVideoDerivativeIntents(client, f.ownerId, [f.assetId], true),
+  );
+  const assets = new AssetStore(f.pool, true);
+  const usage = async () =>
+    Number(
+      (
+        await f.pool.query('SELECT used_bytes FROM mio_storage_usage WHERE owner_id=$1', [
+          f.ownerId,
+        ])
+      ).rows[0].used_bytes,
+    );
+  const intent = (await assets.claimDerivative())!;
+  const job = await mediaJob(f, {
+    requestId: intent.request_id,
+    operation: 'video.derivatives',
+    inputs: [{ assetId: f.assetId }],
+    parameters: { profile: intent.profile },
+  });
+  await assets.linkDerivative(intent, job.id);
+  await f.media.accept({ ...resultIdentity(job), state: 'failed', errorCode: 'STORAGE_FAILURE' });
+  const second = (await f.media.ownerView(job.id, f.ownerId))!;
+  expect(second).toMatchObject({ attempt: 2, state: 'accepted' });
+  expect(await usage()).toBe(42);
+  await f.media.accept({ ...resultIdentity(second), state: 'failed', errorCode: 'INPUT_INVALID' });
+  expect(await usage()).toBe(0);
+  const retryId = randomUUID();
+  const third = await f.media.retry(f.ownerId, job.id, retryId);
+  expect(third.attempt).toBe(3);
+  expect(await usage()).toBe(42);
+  expect((await f.media.control(f.ownerId, job.id, 'cancel')).state).toBe('cancel_requested');
+  expect(await usage()).toBe(42);
+  const cancelled = { ...resultIdentity(third), state: 'cancelled' as const };
+  await f.media.accept(cancelled);
+  await f.media.accept(cancelled);
+  expect(await usage()).toBe(0);
+  expect((await f.media.retry(f.ownerId, job.id, retryId)).state).toBe('cancelled');
+  expect(await usage()).toBe(0);
+  const late = (await assets.claimDerivative())!;
+  await expect(
+    mediaJob(f, {
+      requestId: late.request_id,
+      operation: 'video.derivatives',
+      inputs: [{ assetId: f.assetId }],
+      parameters: { profile: late.profile },
+    }),
+  ).rejects.toMatchObject({ status: 404, code: 'ASSET_NOT_FOUND' });
+  expect(await usage()).toBe(0);
+});
+
+it('does not rebind a terminal automatic derivative after GC claims the released input', async () => {
+  const f = await mediaFixture();
+  await f.transaction((client) =>
+    enqueueVideoDerivativeIntents(client, f.ownerId, [f.assetId], true),
+  );
+  const late = (await new AssetStore(f.pool, true).claimDerivative())!;
+  const usage = async () =>
+    Number(
+      (
+        await f.pool.query('SELECT used_bytes FROM mio_storage_usage WHERE owner_id=$1', [
+          f.ownerId,
+        ])
+      ).rows[0].used_bytes,
+    );
+  const next = await mediaJob(f, {
+    requestId: late.request_id,
+    operation: 'video.derivatives',
+    inputs: [{ assetId: f.assetId }],
+    parameters: { profile: late.profile },
+  });
+  await f.media.accept({ ...resultIdentity(next), state: 'failed', errorCode: 'INPUT_INVALID' });
+  expect(await usage()).toBe(0);
+  const collector = gc(f);
+  expect(await collector.inspect(f.ownerId, f.assetId)).toMatchObject({ assetId: f.assetId });
+  await collector.collect(f.ownerId, signal);
+  await expect(f.media.retry(f.ownerId, next.id, randomUUID())).rejects.toMatchObject({
+    status: 404,
+    code: 'ASSET_NOT_FOUND',
+  });
+  expect(await usage()).toBe(0);
+});
+
+it.each([
+  'before',
+  'after',
+  'public',
+  'before-failed',
+  'after-failed',
+  'before-admission',
+  'public-during-admission',
+  'reimport',
+])('removes a canvas video %s settlement and distinguishes public job reuse', async (phase) => {
+  const f = await canvasFixture(true);
+  const media = new MediaStore(f.pool);
+  const { firstCanvasId: id } = await f.project();
+  const assetId = await f.asset(f.ownerId, 'video/mp4');
+  const { raw_key: key } = (
+    await f.pool.query<{ raw_key: string }>('SELECT raw_key FROM mio_assets WHERE id=$1', [assetId])
+  ).rows[0]!;
+  const submit = async (requestId: string) =>
+    (
+      await media.create(
+        f.ownerId,
+        {
+          requestId,
+          operation: 'video.derivatives',
+          inputs: [{ assetId }],
+          parameters: { profile: 'canvas' },
+        },
+        [{ assetId, key, sizeBytes: 42, etag: 'canvas' }],
+      )
+    ).job;
+  const publicJob = phase === 'public' ? await submit(randomUUID()) : undefined;
+  const patch = (baseRevision: number) =>
+    f.request('canvases/' + id, 'PATCH', {
+      requestId: randomUUID(),
+      baseRevision,
+      document: document(baseRevision === 1 ? [] : [node('video', 'video', { assetId })]),
+    });
+  expect((await patch(0)).status).toBe(200);
+  const intent = (
+    await f.pool.query<{ request_id: string; job_id: string | null }>(
+      'SELECT request_id,job_id FROM mio_canvas_derivatives WHERE asset_id=$1',
+      [assetId],
+    )
+  ).rows[0]!;
+  if (phase === 'before-admission' || phase === 'reimport' || phase === 'public-during-admission') {
+    if (phase === 'reimport') {
+      const history = await f.history({ producerKind: 'video', mediaType: 'video', assetId });
+      await new PersonalLibraryStore(f.pool).save(f.ownerId, {
+        requestId: randomUUID(),
+        targetFolderId: null,
+        sources: [{ kind: 'generation_history', historyId: history.historyId }],
+      });
+      await f.service.deleteHistory(f.actor, {
+        requestId: randomUUID(),
+        historyIds: [history.historyId],
+      });
+    }
+    const claimed = Promise.withResolvers<void>(),
+      resume = Promise.withResolvers<void>();
+    const broker = vi.spyOn(ComputeBroker, 'connect').mockResolvedValue({
+      onClose: () => {},
+      consumeMedia: async () => {},
+      publishMedia: async () => {},
+      close: async () => {},
+    } as unknown as ComputeBroker);
+    const service = createMediaService(
+      new MediaStore(new Pool({ connectionString: f.database.url })),
+      {
+        ...f.objects,
+        async head() {
+          claimed.resolve();
+          await resume.promise;
+          return { size: 42, etag: 'canvas' };
+        },
+        async readMedia() {
+          throw new Error('unexpected worker read');
+        },
+      },
+      { brokerURL: 'amqp://127.0.0.1/unused', brokerUser: 'fixture', expectedResultUser: 'worker' },
+    );
+    onTestFinished(async () => {
+      await service.close();
+      broker.mockRestore();
+    });
+    const scheduler = startCanvasDerivatives(f.store, service);
+    if (phase === 'public-during-admission') {
+      let reused;
+      try {
+        await claimed.promise;
+        // The first worker is still inspecting the source when a second worker can reclaim it.
+        reused = await submit(randomUUID());
+        await f.pool.query(
+          'UPDATE mio_canvas_derivatives SET next_attempt_at=now() WHERE asset_id=$1',
+          [assetId],
+        );
+        const other = startCanvasDerivatives(f.store, service);
+        try {
+          await expect
+            .poll(
+              async () =>
+                (
+                  await f.pool.query(
+                    'SELECT job_id FROM mio_canvas_derivatives WHERE asset_id=$1',
+                    [assetId],
+                  )
+                ).rows[0].job_id,
+            )
+            .toBe(reused.id);
+        } finally {
+          await other.close();
+        }
+      } finally {
+        resume.resolve();
+        await scheduler.close();
+      }
+      expect(
+        (await f.pool.query('SELECT id FROM mio_media_jobs WHERE owner_id=$1', [f.ownerId])).rows,
+      ).toEqual([{ id: reused.id }]);
+      expect((await f.pool.query('SELECT job_id FROM mio_media_outbox')).rows).toEqual([
+        { job_id: reused.id },
+      ]);
+      expect(
+        (
+          await f.pool.query('SELECT automatic_derivative FROM mio_media_jobs WHERE id=$1', [
+            reused.id,
+          ])
+        ).rows,
+      ).toEqual([{ automatic_derivative: false }]);
+      expect(
+        (
+          await f.pool.query(
+            "SELECT holder_id FROM mio_asset_holders WHERE asset_id=$1 AND holder_type='media:input'",
+            [assetId],
+          )
+        ).rows,
+      ).toEqual([{ holder_id: reused.id }]);
+      await media.accept({
+        ...resultIdentity(reused),
+        state: 'failed',
+        errorCode: 'INPUT_INVALID',
+      });
+      expect((await patch(1)).status).toBe(200);
+      expect(
+        (
+          await f.pool.query(
+            "SELECT holder_id FROM mio_asset_holders WHERE asset_id=$1 AND holder_type='media:input'",
+            [assetId],
+          )
+        ).rows,
+      ).toEqual([]);
+      return;
+    }
+    try {
+      await claimed.promise;
+      expect((await patch(1)).status).toBe(200);
+    } finally {
+      resume.resolve();
+      await scheduler.close();
+    }
+    expect(
+      (
+        await f.pool.query(
+          'SELECT job_id,error_code FROM mio_canvas_derivatives WHERE asset_id=$1',
+          [assetId],
+        )
+      ).rows,
+    ).toEqual([{ job_id: null, error_code: null }]);
+    expect(
+      (
+        await f.pool.query('SELECT used_bytes FROM mio_storage_usage WHERE owner_id=$1', [
+          f.ownerId,
+        ])
+      ).rows[0].used_bytes,
+    ).toBe(phase === 'reimport' ? '42' : '0');
+    if (phase === 'before-admission') {
+      expect((await patch(2)).status).toBe(404);
+      return;
+    }
+    expect((await patch(2)).status).toBe(200);
+    await f.pool.query(
+      'UPDATE mio_canvas_derivatives SET next_attempt_at=now() WHERE asset_id=$1',
+      [assetId],
+    );
+    const restarted = startCanvasDerivatives(f.store, service);
+    try {
+      await expect
+        .poll(
+          async () =>
+            (
+              await f.pool.query(
+                `SELECT j.automatic_derivative,j.id<>j.request_id AS independent
+           FROM mio_canvas_derivatives d JOIN mio_media_jobs j ON j.id=d.job_id
+          WHERE d.asset_id=$1 AND j.request_id=$2`,
+                [assetId, intent.request_id],
+              )
+            ).rows,
+        )
+        .toEqual([{ automatic_derivative: true, independent: true }]);
+    } finally {
+      await restarted.close();
+    }
+    return;
+  }
+  const job = publicJob ?? (await submit(intent.request_id));
+  expect(intent.job_id).toBe(publicJob?.id ?? null);
+  expect(job.id).not.toBe(job.request_id);
+  expect(
+    (await f.pool.query('SELECT automatic_derivative FROM mio_media_jobs WHERE id=$1', [job.id]))
+      .rows,
+  ).toEqual([{ automatic_derivative: !publicJob }]);
+  const usage = async () =>
+    Number(
+      (
+        await f.pool.query('SELECT used_bytes FROM mio_storage_usage WHERE owner_id=$1', [
+          f.ownerId,
+        ])
+      ).rows[0].used_bytes,
+    );
+  const before = phase.startsWith('before');
+  if (before) expect((await patch(1)).status).toBe(200);
+  expect(await usage()).toBe(42);
+  if (phase.endsWith('failed'))
+    await media.accept({ ...resultIdentity(job), state: 'failed', errorCode: 'INPUT_INVALID' });
+  else {
+    const { saved } = await finishPreview(media, f.ownerId, job, new Map());
+    expect(saved.state).toBe('succeeded');
+    expect(saved.outputs.map((o) => o.role)).toEqual([
+      'poster',
+      'preview',
+      'hls',
+      'hls',
+      'segment',
+    ]);
+    expect(
+      (
+        await f.pool.query(
+          "SELECT 1 FROM mio_asset_holders WHERE holder_type='media:result' AND holder_id=$1",
+          [job.id],
+        )
+      ).rowCount,
+    ).toBe(5);
+  }
+  if (!before) {
+    expect(await usage()).toBe(42);
+    expect((await patch(1)).status).toBe(200);
+  }
+  expect(await usage()).toBe(0);
+  expect(
+    (
+      await f.pool.query(
+        "SELECT 1 FROM mio_asset_holders WHERE holder_type='media:input' AND holder_id=$1",
+        [job.id],
+      )
+    ).rowCount,
+  ).toBe(0);
 });

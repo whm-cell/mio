@@ -13,6 +13,7 @@ export type ImageRouteTarget =
   | { readonly kind: 'scene'; readonly sceneKey: string };
 
 export interface FrozenImageCandidate {
+  readonly modelName: string;
   readonly modelKey: string;
   readonly modelRef: string;
   readonly modelId: string;
@@ -36,6 +37,8 @@ export interface FrozenImageSceneRouting {
   readonly candidateIndex: number;
   readonly candidates: readonly FrozenSceneCandidate[];
   readonly requestedAspectRatio?: string;
+  /** Present when an internal instruction replaces the user's text. */
+  readonly editPrompt?: string;
 }
 
 export function freezeSceneCandidate({
@@ -79,12 +82,22 @@ export function activateSceneCandidate(
 }
 
 export function imageCandidateAdmission(candidate: FrozenImageCandidate | FrozenSceneCandidate) {
-  const { modelKey, modelRef, modelId, vendor, profile, adaptationVersion, input, async } =
-    candidate;
+  const {
+    modelKey,
+    modelRef,
+    modelId,
+    modelName,
+    vendor,
+    profile,
+    adaptationVersion,
+    input,
+    async,
+  } = candidate;
   return {
     modelKey,
     modelRef,
     modelId,
+    modelName,
     vendor,
     profile,
     adaptationVersion,
@@ -192,7 +205,7 @@ export type ImageQueryDiagnostics = Pick<
 export type ImageQueryOutcome = (
   | { state: 'processing' }
   | { state: 'returned' }
-  | { state: 'failed'; code: 'IMAGE_QUERY_FAILED' | 'IMAGE_QUERY_LIMIT' }
+  | { state: 'failed'; code: 'IMAGE_QUERY_FAILED' | 'IMAGE_QUERY_LIMIT'; publicMessage?: string }
   | { state: 'unknown'; code: 'IMAGE_QUERY_UNKNOWN' }
   | {
       state: 'retry';

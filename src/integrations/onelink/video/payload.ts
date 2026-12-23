@@ -3,8 +3,11 @@ import type { CertifiedVideoMaterial } from '../../../generations/video/business
 import {
   defaultVideoGenerateAudio,
   KLING_OMNI_MODEL,
+  KLING_AVATAR_MODEL,
+  KLING_AVATAR_PATH,
   KLING_OMNI_SUBMIT_PATH,
   VIDU_Q2_MODEL,
+  WAN_SUBMIT_PATH,
 } from '../../../generations/video/driver-capabilities.ts';
 import type { VideoRouteConfig } from '../../../providers/contracts.ts';
 import { happyhorsePrompt } from './happyhorse-prompt.ts';
@@ -71,6 +74,25 @@ function kling(
   refs: Record<string, string>,
   providerKind: 'onelink' | 'custom',
 ): Submission {
+  if (providerKind === 'onelink' && model === KLING_AVATAR_MODEL) {
+    const voice = input.references?.[0];
+    if (
+      route.submitPath !== KLING_AVATAR_PATH ||
+      input.mode !== 'avatar' ||
+      !input.firstFrame ||
+      voice?.mediaType !== 'audio'
+    )
+      throw new Error('VIDEO_INPUT_INVALID');
+    return {
+      path: KLING_AVATAR_PATH,
+      body: {
+        image: reference(refs, input.firstFrame.assetId),
+        sound_file: reference(refs, voice.assetId),
+        mode: 'std',
+        prompt: input.prompt,
+      },
+    };
+  }
   const audioDefault = defaultVideoGenerateAudio('kling-videos', model, providerKind);
   const nativeAudio = input.generateAudio ?? audioDefault;
   const audio = nativeAudio ? 'native' : 'off';
@@ -221,6 +243,41 @@ function veo(
   };
 }
 
+function wanxiang(
+  model: string,
+  input: VideoRequestParameters,
+  refs: Record<string, string>,
+): Submission {
+  const media: { type: string; url: string }[] = [];
+  if (input.firstFrame)
+    media.push({ type: 'first_frame', url: reference(refs, input.firstFrame.assetId) });
+  if (input.lastFrame)
+    media.push({ type: 'last_frame', url: reference(refs, input.lastFrame.assetId) });
+  for (const ref of input.references ?? [])
+    media.push({
+      type: `reference_${ref.mediaType ?? 'image'}`,
+      url: reference(refs, ref.assetId),
+    });
+  return {
+    path: WAN_SUBMIT_PATH,
+    headers: { 'X-DashScope-Async': 'enable' },
+    body: {
+      model,
+      input: {
+        ...(input.prompt ? { prompt: input.prompt } : {}),
+        ...(media.length ? { media } : {}),
+      },
+      parameters: {
+        ...(input.durationSeconds !== undefined ? { duration: input.durationSeconds } : {}),
+        ...(input.resolution !== undefined ? { resolution: input.resolution.toUpperCase() } : {}),
+        ...(input.ratio !== undefined ? { ratio: input.ratio } : {}),
+        ...(input.generateAudio !== undefined ? { audio: input.generateAudio } : {}),
+        ...(input.watermark !== undefined ? { watermark: input.watermark } : {}),
+      },
+    },
+  };
+}
+
 function happyhorse(
   model: string,
   input: VideoRequestParameters,
@@ -278,5 +335,6 @@ export function videoSubmission(
   if (route.driver === 'kling-videos') return kling(route, model, input, refs, providerKind);
   if (route.driver === 'vidu-videos') return vidu(model, input, refs, providerKind);
   if (route.driver === 'veo-videos') return veo(model, input, refs, providerKind);
+  if (route.driver === 'wanxiang-videos') return wanxiang(model, input, refs);
   return happyhorse(model, input, refs);
 }

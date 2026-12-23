@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import { expect, it, onTestFinished, vi } from 'vitest';
+import { legacyVideoRouteEntries } from '../../scripts/service/legacy-video-routes.ts';
 import { audioParameters } from '../../src/audio/contracts.ts';
 import { textBindingFingerprint } from '../../src/canvas/text-prompt.ts';
 import { createProviderBridge } from '../../src/custom-providers/bridge/index.ts';
@@ -174,6 +175,9 @@ it('chooses active and personal defaults before exact platform matches and resto
     'image.smart_upscale': { available: false, reason: 'SCENE_NOT_ENABLED' },
     'image.inpaint': { available: false, reason: 'SCENE_NOT_ENABLED' },
     'image.outpaint': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'video.smart_upscale_1080p': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'video.smart_upscale_4k': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'video.subtitle_remove': { available: false, reason: 'SCENE_NOT_ENABLED' },
   });
   const cards = await bridge.providers(actor);
   expect(cards.customProviders.map(({ id, modelCount }) => ({ id, modelCount }))).toEqual([
@@ -413,7 +417,7 @@ it('freezes the selected custom credential and endpoint, isolates owners and gat
   });
   expect(
     await bridge.assertChatRouteAvailable(actor, frozen.snapshot).catch(dramaPromptFailure),
-  ).toEqual({ state: 'failed', error: 'CUSTOM_PROVIDER_DISABLED' });
+  ).toEqual({ state: 'failed', error: 'CUSTOM_PROVIDER_DISABLED', errorMessage: null });
   await expect(bridge.snapshotVideo(actor, model.modelRef)).rejects.toMatchObject({
     code: 'CUSTOM_PROVIDER_DISABLED',
   });
@@ -732,6 +736,8 @@ it('lists four image protocols with the existing DSH and aggregate contracts', a
   expect(await bridge.snapshotImage(actor, models[0]!.modelRef)).toMatchObject({
     route: { paramSpec: { allowOutpaintGeometry: true } },
   });
+  expect(catalog.items[1]!.image.parameters).toMatchObject({ maxN: 4, maxReferenceImages: 14 });
+  expect(listed[1]).toMatchObject({ driver: 'volcengine-ark-images', maxN: 4 });
   expect(listed[2]).toMatchObject({ requiresAsync: true, allowExplicitN: false, maxN: 1 });
   expect(listed[3]).toMatchObject({ requiresAsync: true, allowedSizes: ['1K', '2K'] });
   await expect(bridge.snapshotImage(actor, expand.modelRef)).rejects.toMatchObject({
@@ -1033,6 +1039,7 @@ it('projects five custom video templates, admits Veo, and freezes exact card cre
       defaultVideoWatermark: true,
       catalogVersion: null,
       endpoint: { baseUrl: card.baseUrl, authMode: 'token', allowLoopback: false },
+      modelName: model.displayName,
       route: { submitPath: model.submitPath },
       adaptationVersion: 1,
     });
@@ -1203,5 +1210,82 @@ it('takes query paths and parameter bounds from the matched server template desp
   expect((await f.custom.findModel(f.actor.userId, model.modelKey))?.model.queryPathTemplate).toBe(
     '/drift/{task_id}',
   );
+  expect(f.discoverTransport).not.toHaveBeenCalled();
+});
+
+it('keeps a custom image default out of enabled video scenes before and after OneLink setup', async () => {
+  const f = await fixture(true);
+  const { actor, bridge, custom } = f;
+  await f.setEnabled(true);
+  const card = await f.card('Image default');
+  const { model } = await custom.createModel(actor.userId, card.id, {
+    rawModelId: 'image-default',
+    usage: 'image',
+    driver: 'openai-images',
+    operation: 'image.generate',
+    isDefault: true,
+  });
+  const sceneKey = 'video.smart_upscale_1080p';
+  const primary = 'happyhorse-1.0-video-edit';
+  await f.store.importRoutes(legacyVideoRouteEntries([primary]));
+  await f.pool.query(
+    "INSERT INTO mio_provider_scene_bindings(scene_key,enabled) VALUES ('image.smart_upscale',true), ($1,true), ('video.smart_upscale_4k',true)",
+    [sceneKey],
+  );
+  await f.pool.query(
+    'INSERT INTO mio_provider_scene_binding_models(scene_key,priority,raw_model_id) VALUES ($1,0,$2)',
+    [sceneKey, primary],
+  );
+  const before = await bridge.models(actor);
+  expect(before.scenes['image.smart_upscale']).toMatchObject({
+    available: true,
+    resolvedSource: { providerKind: 'custom', modelName: model.displayName },
+  });
+  for (const key of [sceneKey, 'video.smart_upscale_4k']) {
+    expect(before.scenes[key]).toEqual({ available: false, reason: 'PROVIDER_NOT_CONFIGURED' });
+    expect(await bridge.resolveSceneRouteCandidates(actor, key)).toEqual({
+      ok: false,
+      code: 'PROVIDER_NOT_CONFIGURED',
+    });
+    await expect(bridge.snapshotSceneVideo(actor, key)).rejects.toMatchObject({
+      status: 404,
+      code: 'PROVIDER_NOT_CONFIGURED',
+    });
+  }
+  await bridge.save(actor, 0, 'synthetic-bridge-scene-key');
+  const after = await bridge.models(actor, 'image');
+  expect(after.scenes[sceneKey]).toEqual({ available: true });
+  expect(after.scenes['video.smart_upscale_4k']).toEqual({
+    available: false,
+    reason: 'SCENE_MODEL_UNAVAILABLE',
+  });
+  expect(await bridge.snapshotSceneVideo(actor, sceneKey)).toMatchObject([
+    { providerKind: 'onelink', modelId: primary },
+  ]);
+  const text = 'happyhorse-1.0-t2v';
+  const backup = 'doubao-seedance-2-0-fast';
+  await f.store.importRoutes(legacyVideoRouteEntries([text, backup]));
+  await f.pool.query(
+    `INSERT INTO mio_provider_scene_binding_models(scene_key,priority,raw_model_id)
+     VALUES ($1,1,$2),($1,2,$3),('video.smart_upscale_4k',0,$4),('video.smart_upscale_4k',1,$3)`,
+    [sceneKey, text, backup, primary],
+  );
+  await f.pool.query(
+    "UPDATE mio_provider_model_routes SET enabled=false WHERE raw_model_id=$1 AND operation='video.generate'",
+    [primary],
+  );
+  const mismatch = { available: false, reason: 'SCENE_MODEL_CAPABILITY_MISMATCH' };
+  const catalog = await bridge.models(actor, 'video');
+  expect(catalog.scenes[sceneKey]).toEqual(mismatch);
+  expect(catalog.scenes['video.smart_upscale_4k']).toEqual({ available: true });
+  await f.pool.query(
+    "UPDATE mio_provider_model_routes SET enabled=true WHERE raw_model_id=$1 AND operation='video.generate'",
+    [primary],
+  );
+  expect((await bridge.models(actor)).scenes['video.smart_upscale_4k']).toEqual(mismatch);
+  expect((await bridge.snapshotSceneVideo(actor, sceneKey)).map((item) => item.modelId)).toEqual([
+    primary,
+    backup,
+  ]);
   expect(f.discoverTransport).not.toHaveBeenCalled();
 });

@@ -15,7 +15,9 @@ import { registerAssetHistory } from '../asset-library/history.ts';
 import { handoffAssetBootstrap } from '../asset-library/references.ts';
 
 export const candidateColumns = `id,subject_id AS "subjectId",asset_id AS "assetId",source,
-  display_prompt AS "displayPrompt",task_id AS "taskId",output_index AS "outputIndex"`;
+  display_prompt AS "displayPrompt",task_id AS "taskId",output_index AS "outputIndex",
+  to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "createdAt",
+  generation_snapshot AS generation`;
 
 export class SubjectMediaStore {
   readonly subjects: SubjectStore;
@@ -50,6 +52,7 @@ export class SubjectMediaStore {
           displayPrompt: null,
           taskId: null,
           outputIndex: null,
+          generation: null,
         });
         await syncSubjectReferences(client, ownerId, subject.projectId, id);
         if (input.source === 'project_upload')
@@ -153,6 +156,7 @@ export class SubjectMediaStore {
           displayPrompt: null,
           taskId: null,
           outputIndex: null,
+          generation: null,
         });
         await syncSubjectReferences(client, ownerId, subject.projectId, id);
         await registerAssetHistory(client, {
@@ -184,12 +188,12 @@ export class SubjectMediaStore {
 export async function appendCandidate(
   client: PoolClient,
   subject: SubjectRow,
-  input: Omit<CandidateRow, 'id' | 'subjectId'>,
+  input: Omit<CandidateRow, 'id' | 'subjectId' | 'createdAt'>,
 ): Promise<CandidateRow> {
   return (
     await client.query<CandidateRow>(
-      `INSERT INTO mio_drama_subject_candidates(owner_id,project_id,subject_id,asset_id,source,display_prompt,task_id,output_index)
-    VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING ${candidateColumns}`,
+      `INSERT INTO mio_drama_subject_candidates(owner_id,project_id,subject_id,asset_id,source,display_prompt,task_id,output_index,generation_snapshot)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING ${candidateColumns}`,
       [
         subject.ownerId,
         subject.projectId,
@@ -199,6 +203,7 @@ export async function appendCandidate(
         input.displayPrompt,
         input.taskId,
         input.outputIndex,
+        input.generation,
       ],
     )
   ).rows[0]!;

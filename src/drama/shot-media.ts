@@ -26,8 +26,9 @@ import type { ShotRow } from './storyboard-contracts.ts';
 import { shotHistoryContext } from './storyboard-references.ts';
 import type { StoryboardStore } from './storyboard-store.ts';
 import { taskColumns, taskView } from './tasks.ts';
+import { preflightBusinessImageRoute } from '../generations/image/admission.ts';
 import { assertSceneRouteAvailable } from '../providers/service.ts';
-import type { SceneRouteProvider } from '../providers/service.ts';
+import type { ProviderService, SceneRouteProvider } from '../providers/service.ts';
 import { dramaImageTaskRoute } from './script-contracts.ts';
 import { candidateEditReplayInput } from './subject-contracts.ts';
 
@@ -63,20 +64,21 @@ export class ShotMediaStore {
     this.storyboard = storyboard;
   }
 
-  createImages(ownerId: string, scope: ShotMediaScope, input: ShotImageGenerationInput) {
+  createImages(
+    ownerId: string,
+    scope: ShotMediaScope,
+    input: ShotImageGenerationInput,
+    providers?: Pick<ProviderService, 'snapshotImage'>,
+  ) {
     return this.createGeneration(ownerId, scope, input, 'shot_image', async (client, scene) => {
-      const preceding =
-        'shotId' in scope
-          ? ((
-              await client.query<{ tail: string | null }>(
-                `SELECT creation_form->>'lastFrameAssetId' AS tail FROM mio_drama_shots
-             WHERE set_id=$1 AND sort_order<$2 ORDER BY sort_order DESC LIMIT 1`,
-                [scene.setId, scene.shots[0]!.sortOrder],
-              )
-            ).rows[0]?.tail ?? null)
-          : null;
       const style = await this.storyboard.db.style(client, ownerId, scene.project.visualStyle);
-      return planShotImages(client, scene.project, scene.shots, preceding, input, style);
+      const targets = await planShotImages(client, scene.project, scene.shots, input, style);
+      if (providers && targets.length > 0) {
+        const snapshot = await providers.snapshotImage({ userId: ownerId }, input.modelRef);
+        const count = 'shotId' in scope ? (targets[0]!.parameters.imageAssetIds?.length ?? 0) : 0;
+        preflightBusinessImageRoute(snapshot, input.parameters, count);
+      }
+      return targets;
     });
   }
 

@@ -156,12 +156,15 @@ export function parseMediaParameters<O extends MediaOperation>(
   } else if (operation === 'video.reference_prepare') fields(p, []);
   else if (operation === 'video.derivatives') {
     fields(p, ['profile']);
-    choice(p.profile, ['ordinary', 'canvas']);
+    choice(p.profile, ['ordinary', 'canvas', 'poster']);
   } else if (operation === 'video.trim') {
     fields(p, ['startSeconds', 'endSeconds']);
     const start = number(p.startSeconds, 0, 3600),
       end = number(p.endSeconds, 0.001, 3600);
     if (end <= start || end - start > 600) invalid();
+  } else if (operation === 'frames.extract' && p.mode === 'single') {
+    fields(p, ['mode', 'timestamp']);
+    number(p.timestamp, 0, 3600);
   } else if (operation === 'frames.extract') {
     fields(p, ['mode'], ['timestamps', 'intervalSeconds', 'threshold', 'maxFrames', 'width']);
     choice(p.mode, ['first_last', 'timestamps', 'interval', 'scene']);
@@ -185,6 +188,16 @@ export function parseMediaParameters<O extends MediaOperation>(
       if (n <= previous) invalid();
       previous = n;
     }
+  } else if (operation === 'audio.trim') {
+    fields(p, ['startSeconds', 'endSeconds']);
+    const start = number(p.startSeconds, 0, 600),
+      end = number(p.endSeconds, 0.1, 600);
+    if (end <= start || !Number.isInteger(start * 10) || !Number.isInteger(end * 10)) invalid();
+  } else if (operation === 'audio.speed') {
+    fields(p, ['speed'], ['preservePitch']);
+    const speed = number(p.speed, 0.5, 3);
+    if (speed === 1 || Math.round(speed * 100) / 100 !== speed) invalid();
+    if (Object.hasOwn(p, 'preservePitch') && p.preservePitch !== true) invalid();
   } else if (operation === 'audio.extract') {
     fields(p, ['profile'], ['format']);
     choice(p.profile, ['original', 'asr']);

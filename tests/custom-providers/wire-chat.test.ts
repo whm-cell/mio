@@ -313,6 +313,34 @@ it('surfaces revoked loopback permission as a failed conversation before dispatc
   }
 });
 
+it.each([
+  ['openai-responses', 400],
+  ['openai-chat', 403],
+  ['anthropic-messages', 429],
+  ['openai-responses', 408],
+  ['openai-chat', 421],
+  ['anthropic-messages', 504],
+] as const)(
+  'isolates the public failure from %s observation at HTTP %i',
+  async (protocol, status) => {
+    const selected = snapshot(protocol, 'https://gateway.example/v1', 'bearer');
+    const message = '内容涉及版权，无法生成';
+    transport.mockResolvedValueOnce(
+      new UndiciResponse(JSON.stringify({ error: { message } }), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    const result = await prompt(selected);
+    expect(result.status).toBe('failed');
+    if (status === 408 || status === 421 || status === 504)
+      expect(result).not.toHaveProperty('errorMessage');
+    else expect(result).toHaveProperty('errorMessage', message);
+    expect(JSON.stringify(result.observation)).not.toContain(message);
+    expect(transport).toHaveBeenCalledTimes(1);
+  },
+);
+
 it('keeps upstream errors and retry hints from exposing credentials or sending another request', async () => {
   const selected = snapshot('openai-responses', 'https://gateway.example/v1', 'bearer');
   transport.mockResolvedValueOnce(

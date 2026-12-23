@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { createAccountDomainStore } from '../../src/account-deletion/domain-store.ts';
 import { releaseDeletedAccountHolds } from '../../src/assets/account-deletion.ts';
 import { lockAssetOwner } from '../../src/asset-library/references.ts';
@@ -199,7 +199,7 @@ it('shares an explicit current projection and signs exactly the media it exposes
     expect(await signed.json()).toEqual({
       assetId,
       url: expect.stringContaining('/mio/raw/' + assetId),
-      expiresIn: 300,
+      expiresIn: 600,
     });
   }
   for (const id of [
@@ -253,6 +253,57 @@ it('shares an explicit current projection and signs exactly the media it exposes
   expect((await anonymous('canvas-shares/' + next.token)).status).toBe(200);
 });
 
+it('signs only matching, live thumbnails without hiding the granted original', async () => {
+  const f = await canvasFixture();
+  const { firstCanvasId: canvasId } = await f.project('接收方', 'bob');
+  const assetId = await f.asset();
+  const key = `mio/thumbnails/${assetId}.webp`;
+  await f.pool.query(
+    `INSERT INTO mio_canvas_granted_assets(owner_id,canvas_id,asset_id,source_owner_id)
+      VALUES($1,$2,$3,$4)`,
+    [f.otherId, canvasId, assetId, f.ownerId],
+  );
+  const resolve = async () => {
+    const response = await f.request(
+      'assets/resolve',
+      'POST',
+      { canvasId, assetIds: [assetId] },
+      'bob',
+    );
+    expect(response.status).toBe(200);
+    const { assets } = await response.json();
+    expect(assets).toMatchObject([
+      {
+        assetId,
+        available: true,
+        originalUrl: expect.stringContaining('/mio/raw/' + assetId),
+        expiresIn: 600,
+      },
+    ]);
+    return assets[0].thumbnailUrl;
+  };
+  expect(await resolve()).toBeNull();
+  await f.pool.query(
+    `INSERT INTO mio_asset_thumbnails(asset_id,owner_id,thumbnail_key,content_type,size_bytes,width,height)
+      VALUES($1,$2,$3,'image/webp',42,480,240)`,
+    [assetId, f.otherId, key],
+  );
+  expect(await resolve()).toBeNull();
+  await f.pool.query('UPDATE mio_asset_thumbnails SET owner_id=$1 WHERE asset_id=$2', [
+    f.ownerId,
+    assetId,
+  ]);
+  expect(await resolve()).toBe(`https://cos.invalid/${key}?inline=image%2Fwebp`);
+  for (const state of ['pending', 'deleting', 'deleted']) {
+    await f.pool.query(
+      `INSERT INTO mio_asset_gc_objects(object_key,owner_id,state) VALUES($1,$2,$3)
+        ON CONFLICT(object_key) DO UPDATE SET state=EXCLUDED.state`,
+      [key, f.ownerId, state],
+    );
+    expect(await resolve()).toBeNull();
+  }
+});
+
 it('clones to a new recipient project and manages independent holds after share revocation', async () => {
   const f = await canvasFixture();
   const { firstCanvasId } = await f.project();
@@ -297,7 +348,7 @@ it('clones to a new recipient project and manages independent holds after share 
   const { canvasId, projectId } = completed.result;
   expect(
     (await (await f.request('canvas-projects', 'GET', undefined, 'bob')).json()).items,
-  ).toMatchObject([{ id: projectId }]);
+  ).toMatchObject([{ id: projectId, coverUrl: expect.stringContaining('/mio/raw/' + assetId) }]);
   const ownCanvas = 'canvases/' + canvasId;
   const bob = (route: string, method = 'GET', input?: unknown) =>
     f.request(route, method, input, 'bob');
@@ -352,7 +403,9 @@ it('clones to a new recipient project and manages independent holds after share 
   expect(await physicalUsage()).toEqual(initialUsage);
   expect((await f.pool.query('SELECT id FROM mio_assets')).rowCount).toBe(2);
   expect((await f.pool.query('SELECT id FROM mio_asset_history')).rowCount).toBe(0);
-  expect((await (await receive(canvasId)).json()).assets).toMatchObject(
+  const grantedAssets = (await (await receive(canvasId)).json()).assets;
+  for (const grant of grantedAssets) expect(grant).not.toHaveProperty('filename');
+  expect(grantedAssets).toMatchObject(
     [assetId, separate].map((id) => ({
       assetId: id,
       available: true,
@@ -467,7 +520,19 @@ it('clones to a new recipient project and manages independent holds after share 
   expect(await physicalUsage()).toEqual(initialUsage);
   const domain = await createAccountDomainStore(f.database.url, 'canvas-grants');
   try {
+    const covers = async () => {
+      const page: { items: { coverUrl: string | null }[] } = await (
+        await bob('canvas-projects')
+      ).json();
+      return page.items.map(({ coverUrl }) => coverUrl);
+    };
+    expect(await covers()).toContainEqual(expect.stringContaining('/mio/raw/' + assetId));
     await domain.closeAccount(f.otherId, new Date());
+    // The fixture still authenticates the old cookie before the receiver's rows are cleaned.
+    const sign = vi.spyOn(f.objects, 'originalUrl');
+    expect(await covers()).not.toContainEqual(expect.any(String));
+    expect(sign).not.toHaveBeenCalled();
+    sign.mockRestore();
     await releaseDeletedAccountHolds(domain, f.otherId);
     expect(await releaseDeletedAccountHolds(domain, f.otherId)).toMatchObject({
       done: true,
@@ -562,6 +627,9 @@ it('clears unavailable granted input slots when copying after a lost original an
   ).json();
   const imported = await awaitOperation(f, accepted.operationId, 'succeeded');
   const received = 'canvases/' + imported.result.canvasId;
+  expect((await (await bob('canvas-projects')).json()).items[0].coverUrl).toContain(
+    '/mio/raw/' + grantedAssetId,
+  );
   expect(
     (
       await bob(received, 'PATCH', {

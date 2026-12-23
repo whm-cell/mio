@@ -79,8 +79,12 @@ function shotFields(shotNumber: number, fields: Partial<ShotFields> = {}): ShotF
   };
 }
 
-async function existingSpeech(ownerId: string, label: string, contentType = 'audio/wav') {
-  const assetId = randomUUID();
+async function existingSpeech(
+  ownerId: string,
+  label: string,
+  contentType = 'audio/wav',
+  assetId: string = randomUUID(),
+) {
   const key = `mio/raw/${assetId}/${randomUUID()}`;
   const bytes = Buffer.concat([Buffer.from('RIFF\x20\x00\x00\x00WAVE'), Buffer.from(label)]);
   const etag = randomUUID();
@@ -238,6 +242,30 @@ async function checkHeldOwnerVoiceSamples(manualDurationMs: number | null) {
       }),
     ]);
     const shot = shots[0]!;
+    await f.pool.query("UPDATE mio_assets SET storage_class='internal' WHERE id=$1", [cloneAnchor]);
+    if (manualDurationMs === null) {
+      await f.pool.query(
+        "UPDATE mio_drama_shots SET creation_form=jsonb_set(creation_form,'{references,1,assetId}',to_jsonb($2::text)) WHERE id=$1",
+        [shot.id, cloneAnchor],
+      );
+      const denied = await f.api(
+        shotPath(shot.id) + '/video-generations',
+        {
+          requestId: randomUUID(),
+          modelRef: v.modelRef,
+          baseRevision: shot.revision,
+          expectedCapabilitiesVersion: v.capabilitiesVersion,
+          parameters: { mode: 'full', durationSeconds: 4, generateAudio: true },
+        },
+        v.owner.cookie,
+      );
+      expect(denied.status).toBe(404);
+      expect(await denied.json()).toMatchObject({ error: { code: 'ASSET_NOT_FOUND' } });
+      await f.pool.query('UPDATE mio_drama_shots SET creation_form=$2 WHERE id=$1', [
+        shot.id,
+        shot.creationForm,
+      ]);
+    }
     const response = await f.api(
       shotPath(shot.id) + '/video-generations',
       {
@@ -258,6 +286,13 @@ async function checkHeldOwnerVoiceSamples(manualDurationMs: number | null) {
       },
       { timeout: 8000 },
     );
+    const { items } = await f.dramaStore.storyboardEditor.candidates(ownerId, shot.id);
+    expect(items[0]!.generation?.references).toEqual([
+      { assetId: visual, mediaType: 'image', role: 'reference_image' },
+      { assetId: manual, mediaType: 'audio', role: 'reference_audio' },
+    ]);
+    for (const id of [cloneAnchor, preview, cloneSource, clonePreview])
+      expect(JSON.stringify(items)).not.toContain(id);
     const content = v.submissions[0]!.content as { text?: string }[];
     expect(content).toEqual([
       expect.objectContaining({ type: 'text' }),
@@ -487,6 +522,12 @@ it('freezes suitable references, verifies certified material before admission an
         existingSpeech(userId, 'wrong text'),
         existingSpeech(userId, 'previous speaking rate'),
       ]);
+    const video = await f.uploadOriginal(
+      '运镜.mp4',
+      'video/mp4',
+      Buffer.from('000000186674797069736f6d0000020069736f6d69736f32', 'hex'),
+      v.owner,
+    );
     const line = '这段台词只供上游口型同步。';
     const { p, shots } = await scene(v, async (projectId) => {
       const roles = f.dramaStore.subjects;
@@ -540,6 +581,8 @@ it('freezes suitable references, verifies certified material before admission an
             references: [
               { assetId: draft!, mediaType: 'image', role: '场景参考' },
               { assetId: manual, mediaType: 'audio', role: '声音素材' },
+              { assetId: video, mediaType: 'video' },
+              { assetId: propImage!, mediaType: 'image', role: '灯光' },
             ],
           },
         }),
@@ -572,7 +615,13 @@ it('freezes suitable references, verifies certified material before admission an
       baseRevision: shot.revision,
       modelRef: v.modelRef,
       expectedCapabilitiesVersion: v.capabilitiesVersion,
-      parameters: { mode: 'full', durationSeconds: 4, generateAudio: true },
+      parameters: {
+        mode: 'full',
+        ratio: '9:16',
+        resolution: '720p',
+        durationSeconds: 4,
+        generateAudio: true,
+      },
     };
     const submit = () => f.api(shotPath(shot.id) + '/video-generations', request, v.owner.cookie);
     v.materialState.status = 'Failed';
@@ -589,6 +638,12 @@ it('freezes suitable references, verifies certified material before admission an
     expect(v.submissions).toEqual([]);
     v.materialState.offline = false;
     v.reads.length = 0;
+    const rename = (name: string) =>
+      f.pool.query(
+        'UPDATE mio_provider_models m SET display_name=$2 FROM mio_provider_configs c WHERE c.id=m.provider_id AND c.owner_id=$1',
+        [userId, name],
+      );
+    await rename('受理时的模型名');
     const response = await submit();
     expect(response.status, await response.clone().text()).toBe(202);
     const admitted = (await response.json()) as PublicTask;
@@ -613,6 +668,7 @@ it('freezes suitable references, verifies certified material before admission an
     const busy = await deleteMaterial();
     expect(busy.status, await busy.clone().text()).toBe(409);
     expect(await busy.json()).toMatchObject({ error: { code: 'RESOURCE_IN_USE' } });
+    await rename('改名后的模型');
     const role = await f.dramaStore.subjects.get(userId, roleId);
     await f.dramaStore.subjects.patch(userId, roleId, {
       baseRevision: role.revision,
@@ -641,13 +697,18 @@ it('freezes suitable references, verifies certified material before admission an
           role: 'reference_audio',
         },
         {
-          type: 'image_url',
-          image_url: { url: 'asset://' + v.supplierAssetId },
-          role: 'reference_image',
+          type: 'video_url',
+          video_url: { url: expect.stringContaining(video) },
+          role: 'reference_video',
         },
         {
           type: 'image_url',
           image_url: { url: expect.stringContaining(propImage!) },
+          role: 'reference_image',
+        },
+        {
+          type: 'image_url',
+          image_url: { url: 'asset://' + v.supplierAssetId },
           role: 'reference_image',
         },
         {
@@ -712,6 +773,53 @@ it('freezes suitable references, verifies certified material before admission an
     const removed = await deleteMaterial();
     expect(removed.status, await removed.clone().text()).toBe(200);
     expect(await removed.json()).toMatchObject({ material: { state: 'deleted' } });
+    const generation = {
+      mediaType: 'video',
+      modelRef: v.modelRef,
+      modelName: '受理时的模型名',
+      ...request.parameters,
+      completedAt: job.completedAt,
+      references: [
+        { assetId: draft, mediaType: 'image', role: 'reference_image', name: '场景参考' },
+        { assetId: manual, mediaType: 'audio', role: 'reference_audio', name: '声音素材' },
+        { assetId: video, mediaType: 'video', role: 'reference_video' },
+        { assetId: propImage, mediaType: 'image', role: 'reference_image', name: '灯光' },
+        { materialId, mediaType: 'image', role: 'character', name: '阿青' },
+        { assetId: propImage, mediaType: 'image', role: 'prop', name: '古灯' },
+      ],
+    };
+    const editor = f.dramaStore.storyboardEditor;
+    const original = await editor.candidates(userId, shot.id);
+    expect(job.completedAt).toEqual(expect.any(String));
+    expect(original.items[0]!.generation).toEqual(generation);
+    const held = async (id: string) =>
+      (
+        await f.pool.query<{ asset_id: string }>(
+          'SELECT asset_id FROM mio_asset_holders WHERE owner_id=$1 AND holder_type=$2 AND holder_id=$3',
+          [userId, 'drama_project:' + p.id, `episode/${shot.episodeId}/shot-candidate/${id}`],
+        )
+      ).rows
+        .map(({ asset_id }) => asset_id)
+        .sort();
+    const assets = [draft, manual, video, propImage, job.outputs[0]!.assetId].sort();
+    expect(await held(shot.id)).toEqual(assets);
+    const selected = await editor.final(userId, shot.id, {
+      requestId: randomUUID(),
+      baseRevision: original.revision,
+      candidateId: original.items[0]!.id,
+      mediaType: 'video',
+    });
+    const copy = await editor.copy(userId, shot.id, {
+      requestId: randomUUID(),
+      baseRevision: selected.revision,
+    });
+    const copied = await editor.candidates(userId, copy.id);
+    expect(copied.items[0]!.generation).toEqual(generation);
+    expect(copied.items[0]!.createdAt).not.toBe(original.items[0]!.createdAt);
+    expect(await held(copy.id)).toEqual(assets);
+    await editor.removeCandidate(userId, copy.id, copied.items[0]!.id, copied.revision);
+    expect(await held(copy.id)).toEqual([]);
+    expect(await held(shot.id)).toEqual(assets);
     const resolved = await f.api(
       '/api/v1/assets/resolve',
       {
@@ -848,6 +956,96 @@ it.each([5, 6])(
   },
 );
 
+it('checks the shot again after video preflight but appends across later draft and final changes', async () => {
+  const v = await nativeShotVideoFixture(f);
+  try {
+    const { shots, episode } = await scene(v, async () => [shotFields(1)]);
+    const shot = shots[0]!;
+    const path = shotPath(shot.id);
+    const own = (url: string, body?: object, method?: string) =>
+      f.api(url, body, v.owner.cookie, method);
+    const generate = (baseRevision: number) =>
+      own(path + '/video-generations', {
+        requestId: randomUUID(),
+        baseRevision,
+        modelRef: v.modelRef,
+        expectedCapabilitiesVersion: v.capabilitiesVersion,
+        parameters: { mode: 'text_to_video' },
+      });
+    const edit = (baseRevision: number, videoPrompt: string) =>
+      own(
+        path,
+        {
+          requestId: randomUUID(),
+          baseRevision,
+          videoPrompt,
+        },
+        'PATCH',
+      );
+    const preflight = v.native.preflightForBusiness;
+    vi.spyOn(v.native, 'preflightForBusiness').mockImplementationOnce(async (...args) => {
+      const checked = await preflight(...args);
+      expect((await edit(shot.revision, '受理时的稿件')).status).toBe(200);
+      return checked;
+    });
+    const stale = await generate(shot.revision);
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({ error: { code: 'REVISION_CONFLICT' } });
+
+    const admitted = await generate(shot.revision + 1);
+    expect(admitted.status, await admitted.clone().text()).toBe(202);
+    const task = (await admitted.json()) as PublicTask;
+    expect((await edit(shot.revision + 1, '排队时的新稿件')).status).toBe(200);
+    await v.advance();
+    expect((await status(v, task)).state).toBe('running');
+    const added = await own(path + '/candidates', {
+      requestId: randomUUID(),
+      baseRevision: shot.revision + 2,
+      mediaType: 'image',
+      source: 'project_upload',
+      assetId: await f.asset(v.actor.userId),
+    });
+    expect(added.status, await added.clone().text()).toBe(201);
+    const image = (await added.json()) as { id: string; revision: number };
+    const selected = await own(
+      path + '/final',
+      {
+        requestId: randomUUID(),
+        baseRevision: image.revision,
+        mediaType: 'image',
+        candidateId: image.id,
+      },
+      'PUT',
+    );
+    expect(selected.status, await selected.clone().text()).toBe(200);
+    await vi.waitFor(
+      async () => {
+        await v.advance();
+        expect((await status(v, task)).state).toBe('succeeded');
+      },
+      { timeout: 7000 },
+    );
+    expect(v.submissions).toHaveLength(1);
+    const { candidateIds } = (await status(v, task)).output[0]!;
+    expect(candidateIds).toHaveLength(1);
+    expect(await (await own(path + '/candidates')).json()).toMatchObject({
+      revision: image.revision + 2,
+      finalImageCandidateId: image.id,
+      finalVideoCandidateId: null,
+      items: [
+        { id: image.id },
+        { id: candidateIds[0], mediaType: 'video', displayPrompt: '受理时的稿件' },
+      ],
+    });
+    expect(await (await own(episodePath(episode.id) + '/storyboard')).json()).toMatchObject({
+      shots: [{ videoPrompt: '排队时的新稿件', revision: image.revision + 2 }],
+      set: { revision: image.revision + 2 },
+    });
+  } finally {
+    await v.close();
+  }
+});
+
 it('bounds attempts on an archived episode and settles the remaining conflicts next round', async () => {
   const v = await nativeShotVideoFixture(f);
   try {
@@ -893,6 +1091,47 @@ it('bounds attempts on an archived episode and settles the remaining conflicts n
       output: shots.map(({ id: shotId }) => ({ shotId, ...conflict })),
     });
     expect(create).not.toHaveBeenCalled();
+  } finally {
+    await v.close();
+  }
+});
+
+it('returns the public rejection message on the native video, shot and task without recovery details', async () => {
+  const v = await nativeShotVideoFixture(f);
+  try {
+    const { shots } = await scene(v, async () => [shotFields(1)]);
+    const shot = shots[0]!;
+    const response = await f.api(
+      shotPath(shot.id) + '/video-generations',
+      {
+        requestId: randomUUID(),
+        baseRevision: shot.revision,
+        modelRef: v.modelRef,
+        expectedCapabilitiesVersion: v.capabilitiesVersion,
+        parameters: { mode: 'text_to_video' },
+      },
+      v.owner.cookie,
+    );
+    expect(response.status).toBe(202);
+    const task = (await response.json()) as PublicTask;
+    v.responses.push('failed');
+    await v.advance();
+    await v.advance();
+    const current = await status(v, task);
+    const error = {
+      errorCode: 'VIDEO_UPSTREAM_FAILED',
+      errorMessage: '视频参考素材比例不符合要求',
+    };
+    expect(current).toMatchObject({
+      state: 'failed',
+      ...error,
+      output: [{ status: 'failed', ...error }],
+    });
+    expect(current.output[0]).not.toHaveProperty('recovery');
+    expect((await v.native.get(v.actor, current.output[0]!.jobId!)).error).toEqual({
+      code: error.errorCode,
+      message: error.errorMessage,
+    });
   } finally {
     await v.close();
   }
@@ -959,18 +1198,32 @@ it('skips video finals, retains partial batch results and never re-submits an un
       state: 'running',
       output: [
         { status: 'processing', candidateIds: [] },
-        { status: 'failed', errorCode: 'VIDEO_UPSTREAM_FAILED' },
+        {
+          status: 'failed',
+          errorCode: 'VIDEO_UPSTREAM_FAILED',
+          errorMessage: '视频参考素材比例不符合要求',
+        },
         { status: 'unknown', errorCode: 'VIDEO_SUBMISSION_UNKNOWN' },
       ],
     });
     await v.advanceNative();
     await v.runner.round();
     const final = await status(v, task);
-    expect(final.state).toBe('unknown');
+    expect(final).toMatchObject({ state: 'unknown', errorMessage: null });
     expect(final.output).toMatchObject([
       { shotId: shots[1]!.id, status: 'succeeded', candidateIds: [expect.any(String)] },
-      { shotId: shots[2]!.id, status: 'failed', errorCode: 'VIDEO_UPSTREAM_FAILED' },
-      { shotId: shots[3]!.id, status: 'unknown', errorCode: 'VIDEO_SUBMISSION_UNKNOWN' },
+      {
+        shotId: shots[2]!.id,
+        status: 'failed',
+        errorCode: 'VIDEO_UPSTREAM_FAILED',
+        errorMessage: '视频参考素材比例不符合要求',
+      },
+      {
+        shotId: shots[3]!.id,
+        status: 'unknown',
+        errorCode: 'VIDEO_SUBMISSION_UNKNOWN',
+        errorMessage: null,
+      },
     ]);
     expect(await (await f.api(route, request, v.owner.cookie)).json()).toMatchObject({
       id: task.id,
@@ -1007,7 +1260,8 @@ it('skips video finals, retains partial batch results and never re-submits an un
     await v.advance();
     expect(await status(v, late)).toMatchObject({
       state: 'conflicted',
-      output: [{ candidateIds: [] }],
+      errorMessage: null,
+      output: [{ candidateIds: [], errorMessage: null }],
     });
     expect(
       (
@@ -1116,7 +1370,9 @@ it.each([
         async () => {
           await v.advance();
           expect((await status(v, task)).state).toBe(
-            mutation === 'unchanged' ? 'succeeded' : 'conflicted',
+            mutation === 'unchanged' || mutation === 'candidate-removed'
+              ? 'succeeded'
+              : 'conflicted',
           );
         },
         { timeout: 7000 },
@@ -1146,6 +1402,13 @@ it.each([
         expect(await (await own(path + '/candidates')).json()).toMatchObject({
           revision: before + 1,
         });
+      } else if (mutation === 'candidate-removed') {
+        expect(retained).toEqual([{ id: expect.any(String), output_index: 0 }]);
+        expect(await (await own(path + '/candidates')).json()).toMatchObject({
+          revision: before + 2,
+          items: [{ id: retained[0]!.id, outputIndex: 0 }],
+        });
+        expect(final.output[0]?.candidateIds).toEqual([retained[0]!.id, candidateIds[0]]);
       } else {
         expect(final.output[0]?.candidateIds).toEqual(candidateIds);
         expect(retained).toEqual(
@@ -1174,6 +1437,95 @@ it.each([
   },
   30_000,
 );
+
+it('only prepares short samples that fit and rejects a withdrawal during video preflight', async () => {
+  const v = await nativeShotVideoFixture(f, { integrated: true });
+  try {
+    const owner = v.actor.userId;
+    const voiceRefs = await Promise.all(Array.from({ length: 5 }, () => v.voice()));
+    const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'pink' } })
+      .png()
+      .toBuffer();
+    const visual = await f.uploadOriginal('visual.png', 'image/png', png, v.owner);
+    const { shots } = await scene(v, async () => [
+      shotFields(1, {
+        creationForm: {
+          ...emptyCreationForm,
+          references: [{ assetId: visual, mediaType: 'image' }],
+        },
+        dialogues: voiceRefs.map((voiceRef, i) => ({
+          speaker: '角色' + i,
+          voiceRef,
+          text: '你好。',
+        })),
+      }),
+    ]);
+    const shot = shots[0]!;
+    const ids = new Map<string, string>();
+    for (const ref of voiceRefs) ids.set(ref, randomUUID());
+    const prepared: string[] = [];
+    let withdrawn = false;
+    const check = v.native.preflightForBusiness;
+    vi.spyOn(v.native, 'preflightForBusiness').mockImplementationOnce(async (...args) => {
+      const checked = await check(...args);
+      withdrawn = true;
+      return checked;
+    });
+    await expect(
+      f.dramaStore.shotVideos.create(
+        owner,
+        { shotId: shot.id },
+        {
+          requestId: randomUUID(),
+          baseRevision: shot.revision,
+          modelRef: v.modelRef,
+          expectedCapabilitiesVersion: v.capabilitiesVersion,
+          parameters: { mode: 'full', durationSeconds: 4, generateAudio: true },
+        },
+        v.native,
+        async (_, refs, mode) => {
+          if (withdrawn) return new Map();
+          if (!mode) {
+            prepared.push(...refs);
+            for (const ref of refs) {
+              const assetId = ids.get(ref)!;
+              await existingSpeech(owner, 'sample', 'audio/wav', assetId);
+              const assets = new AssetStore(f.pool);
+              await assets.applyAudioAssetEvent(randomUUID(), {
+                ownerId: owner,
+                holders: [{ holderType: 'provider_voice', holderId: ref, assetIds: [assetId] }],
+              });
+            }
+          }
+          return new Map(
+            refs.map((ref) => [
+              ref,
+              {
+                state: 'ready' as const,
+                assetId: ids.get(ref)!,
+                durationMs: 5000,
+                ...(mode === 'plan' ? { pending: true as const } : {}),
+              },
+            ]),
+          );
+        },
+      ),
+    ).rejects.toMatchObject({ code: 'REVISION_CONFLICT' });
+    expect(prepared).toEqual(voiceRefs.slice(0, 3));
+    expect(withdrawn).toBe(true);
+    expect(v.submissions).toEqual([]);
+    expect(
+      (
+        await f.pool.query(
+          "SELECT id FROM mio_drama_tasks WHERE owner_id=$1 AND action='shot_video'",
+          [owner],
+        )
+      ).rows,
+    ).toEqual([]);
+  } finally {
+    await v.close();
+  }
+}, 30000);
 
 it('rejects a missing own sample for a sound-enabled shot, accepts mute, and isolates the failure in an episode', async () => {
   const v = await nativeShotVideoFixture(f, { integrated: true });

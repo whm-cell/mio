@@ -1,12 +1,11 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { AssetPrincipal } from '../assets/contracts.ts';
 import { readJsonBody, RequestBodyError } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
-import { PersonalLibraryError } from '../personal-library/contracts.ts';
 import { parseDownloadManifest, parseDownloadResolve } from './download-http.ts';
-import { AssetLibraryError } from './contracts.ts';
 import type {
   HistoryClear,
   HistoryCursor,
@@ -137,7 +136,9 @@ function parseResolve(value: Record<string, unknown>): ResolveInput {
   if (
     Object.keys(value).some(
       (key) =>
-        !['assetIds', 'materialIds', 'canvasId', 'dramaProjectId', 'historyId'].includes(key),
+        !['assetIds', 'materialIds', 'canvasId', 'dramaProjectId', 'historyId', 'turnId'].includes(
+          key,
+        ),
     )
   )
     throw new RequestBodyError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
@@ -145,7 +146,7 @@ function parseResolve(value: Record<string, unknown>): ResolveInput {
   const materialIds = value.materialIds === undefined ? [] : ids(value.materialIds, true);
   if (assetIds.length + materialIds.length === 0 || assetIds.length + materialIds.length > 200)
     throw new RequestBodyError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
-  const contexts = [value.canvasId, value.dramaProjectId, value.historyId].filter(
+  const contexts = [value.canvasId, value.dramaProjectId, value.historyId, value.turnId].filter(
     (id) => id !== undefined,
   );
   if (contexts.length > 1 || contexts.some((id) => typeof id !== 'string' || !isUuidV4(id)))
@@ -155,6 +156,7 @@ function parseResolve(value: Record<string, unknown>): ResolveInput {
     assetIds,
     materialIds,
     ...(value.historyId === undefined ? {} : { historyId: value.historyId as string }),
+    ...(value.turnId === undefined ? {} : { turnId: value.turnId as string }),
     context:
       contextId === undefined
         ? null
@@ -214,8 +216,8 @@ export function createAssetLibraryHandler(
   const allowed = new Set(origins);
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const requestId = startHttpResponse(response);
-    const fail = (status: number, code: string) =>
-      writeApiError(response, status, { code, message: code, requestId }, 'application/json');
+    const fail = (status: number, code: string, message = code) =>
+      writeApiError(response, status, { code, message, requestId }, 'application/json');
     try {
       const origin = request.headers.origin;
       if (origin !== undefined && !allowed.has(origin))
@@ -255,8 +257,8 @@ export function createAssetLibraryHandler(
       if (route === 'history')
         result = await service.history(actor, parseHistoryQuery(url.searchParams, actor.userId));
       else if (route === 'recycle')
-        result = await service.recycle.list(
-          actor.userId,
+        result = await service.listRecycle(
+          actor,
           parseRecycleQuery(url.searchParams, actor.userId),
         );
       else {
@@ -271,12 +273,10 @@ export function createAssetLibraryHandler(
       response.end(JSON.stringify(result));
     } catch (error) {
       if (error instanceof QueryError) return fail(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
-      if (
-        error instanceof RequestBodyError ||
-        error instanceof AssetLibraryError ||
-        error instanceof PersonalLibraryError
-      )
-        return fail(error.status, error.code);
+      if (error instanceof HttpError) {
+        const { code, message } = error.toPublicError();
+        return fail(error.status, code, message);
+      }
       return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
     }
   };

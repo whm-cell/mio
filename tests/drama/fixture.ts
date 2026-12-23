@@ -293,8 +293,10 @@ export async function dramaFixture(
     let dramaStore: Parameters<typeof Drama.createDramaService>[0];
     const createDrama = Drama.createDramaService;
     let fixtureVideo: DramaVideos | undefined;
+    let media: NonNullable<Parameters<typeof Drama.createDramaService>[1]>['media'];
     vi.spyOn(Drama, 'createDramaService').mockImplementation((store, ports) => {
       dramaStore = store;
+      media = ports?.media;
       drama = createDrama(store, { ...ports, videos: () => fixtureVideo ?? ports?.videos?.() });
       return drama;
     });
@@ -337,16 +339,53 @@ export async function dramaFixture(
     };
     const owner = await register(),
       other = await register();
+    // The fixture has no Worker. Settle both automatic jobs through the actual result consumer
+    // so they don't occupy the owner's quota throughout unrelated waveform/export tests.
+    function automaticCommands(assetId: string) {
+      return vi.waitFor(
+        () => {
+          const matches = mediaCommands.filter(
+            (command) =>
+              command.operation === 'video.derivatives' && command.inputs[0]?.assetId === assetId,
+          );
+          expect(
+            matches
+              .map(
+                (command) =>
+                  command.operation === 'video.derivatives' && command.parameters.profile,
+              )
+              .sort(),
+          ).toEqual(['ordinary', 'poster']);
+          return matches;
+        },
+        { timeout: 5000 },
+      );
+    }
+    async function settleAutoDerivatives(assetId: string) {
+      for (const command of await automaticCommands(assetId))
+        await receiveMedia!({
+          version: command.version,
+          type: 'media.result',
+          messageId: randomUUID(),
+          commandId: command.messageId,
+          jobId: command.jobId,
+          attemptId: command.attemptId,
+          attempt: command.attempt,
+          state: 'cancelled',
+        });
+    }
+
     async function uploadOriginal(
       filename: string,
       contentType: string,
       bytes: Buffer,
       actor = owner,
       complete = true,
+      uploadLease = false,
     ) {
       const signed = await api(
         '/api/v1/assets/uploads',
-        { filename, contentType, size: bytes.length },
+        { filename, contentType, size: bytes.length, ...(uploadLease && { uploadLease }) },
         actor.cookie,
       );
       expect(signed.status, await signed.clone().text()).toBe(201);
@@ -364,6 +403,7 @@ export async function dramaFixture(
         const response = await api('/api/v1/assets/' + assetId + '/complete', {}, actor.cookie);
         expect(response.status, await response.clone().text()).toBe(200);
         expect(await response.json()).toMatchObject({ assetId, status: 'ready' });
+        if (options.media && contentType.startsWith('video/')) await settleAutoDerivatives(assetId);
       }
       return assetId;
     }
@@ -437,6 +477,8 @@ export async function dramaFixture(
       archiveTransport,
       stored,
       mediaCommands,
+      automaticCommands,
+      settleAutoDerivatives,
       async receiveMedia(event: MediaResult) {
         if (!receiveMedia) throw new Error('media result consumer not connected');
         await receiveMedia(event);
@@ -521,6 +563,9 @@ export async function dramaFixture(
       },
       get dramaStore() {
         return dramaStore;
+      },
+      get dramaMedia() {
+        return media?.();
       },
       installDramaVideoPort(native: DramaVideos) {
         fixtureVideo = native;

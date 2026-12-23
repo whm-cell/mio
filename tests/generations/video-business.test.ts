@@ -66,6 +66,7 @@ async function createFixture() {
       modelRef,
       modelId,
       modelKey: 'seedance',
+      modelName: '动态画面',
       vendor: declaration.vendor,
       profile: declaration.driver,
       route: { ...declaration, requestDefaults: {}, outputSpec: {} },
@@ -185,6 +186,7 @@ it('reserves one observation across two shots and takes over the exact input in 
     const first = f.request();
     const second = f.request();
     await expect(f.native.admissionForBusiness(owner, modelRef, version, 'full')).resolves.toEqual({
+      modelName: '动态画面',
       certifiedImages: true,
       certifiedVideos: true,
       referenceAudio: true,
@@ -238,7 +240,7 @@ it('reserves one observation across two shots and takes over the exact input in 
     await expect(
       f.materials.remove(owner, 'material', f.materialId, randomUUID(), 1, 'local'),
     ).rejects.toMatchObject({ status: 409, code: 'RESOURCE_IN_USE' });
-    await execution.terminal(claim, 'rejected', 'VIDEO_UPSTREAM_REJECTED');
+    await execution.terminal(claim, 'rejected', 'VIDEO_UPSTREAM_REJECTED', null);
     await expect(
       f.materials.remove(owner, 'material', f.materialId, randomUUID(), 1, 'local'),
     ).resolves.toMatchObject({ material: { state: 'deleted' } });
@@ -289,7 +291,7 @@ it('distinguishes verified material loss from lookup errors and protects unknown
     const execution = f.store.executorStore();
     const claim = (await execution.claim())!;
     expect(await execution.submitting(claim)).toBe(true);
-    await execution.terminal(claim, 'unknown', 'VIDEO_SUBMISSION_UNKNOWN');
+    await execution.terminal(claim, 'unknown', 'VIDEO_SUBMISSION_UNKNOWN', null);
     await expect(
       f.materials.remove(owner, 'material', f.materialId, randomUUID(), 1, 'local'),
     ).rejects.toMatchObject({ status: 409, code: 'RESOURCE_IN_USE' });

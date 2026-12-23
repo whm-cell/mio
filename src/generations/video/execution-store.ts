@@ -1,16 +1,22 @@
+import { releaseGenerationInputs } from '../../assets/storage-store.ts';
 import { recordGenerationCreationLog } from '../creation-log.ts';
 import type { Pool, PoolClient } from 'pg';
 import { createId } from '@mio/foundation/identifiers';
 import { utcISOString } from '@mio/foundation/time';
 import { GenerationError } from '../errors.ts';
 import { transaction } from '../transaction.ts';
+import { enqueueVideoDerivativeIntents } from '../../assets/media-ready.ts';
+import { canonicalStoredMime } from '../../assets/media-formats.ts';
 import { isAssetGcDeleted } from '../../assets/gc.ts';
 import { registerAssetHistory } from '../../asset-library/history.ts';
 import {
   addAssetHolders,
   handoffAssetBootstrap,
   lockAssetOwner,
+  replaceAssetHolders,
 } from '../../asset-library/references.ts';
+import type { VideoAdmissionSnapshot } from '../../providers/contracts.ts';
+import { planVideoSceneRoute, selectUpscaleDuration, videoSceneRequest } from './upscale.ts';
 import { publicVideoParameters } from './business.ts';
 import {
   assertAttachedVideoMaterials,
@@ -27,6 +33,7 @@ import type {
   VideoSubmissionReceipt,
 } from './execution.ts';
 import {
+  freezeVideoSnapshot,
   hasVideoQueryBudget,
   VIDEO_EXECUTOR_MAX_AGE_SECONDS,
   VIDEO_EXECUTOR_MAX_QUERIES,
@@ -68,15 +75,21 @@ export class VideoExecutionStore {
   private readonly pool: Pool;
   private readonly capacity: (client: PoolClient, ownerId: string) => Promise<void>;
   private readonly wakeCanvas: ((downstreamId: string) => Promise<void>) | undefined;
+  private readonly derivativesEnabled: boolean;
+  private readonly onVideoReady: (() => void) | undefined;
 
   constructor(
     pool: Pool,
     capacity: (client: PoolClient, ownerId: string) => Promise<void>,
     wakeCanvas?: (downstreamId: string) => Promise<void>,
+    derivativesEnabled = false,
+    onVideoReady?: () => void,
   ) {
     this.pool = pool;
     this.capacity = capacity;
     this.wakeCanvas = wakeCanvas;
+    this.derivativesEnabled = derivativesEnabled;
+    this.onVideoReady = onVideoReady;
   }
 
   async accountClosed(owner: string): Promise<boolean> {
@@ -234,11 +247,80 @@ export class VideoExecutionStore {
         ).rowCount,
       );
     const materials = row.command.certifiedImages;
+    if (row.command.upscale) {
+      return transaction(this.pool, async (client) => {
+        if (!(await persist(client))) return false;
+        await client.query('UPDATE mio_video_jobs SET command=$2,updated_at=now() WHERE id=$1', [
+          row.id,
+          JSON.stringify(row.command),
+        ]);
+        return true;
+      });
+    }
     if (!materials?.length) return persist(this.pool);
     return transaction(this.pool, async (client) => {
       await assertAttachedVideoMaterials(client, row.owner_id, row.id, materials.length);
       return persist(client);
     });
+  }
+
+  /** Only a definite model rejection can consume the next admitted candidate. */
+  async advanceScene(row: VideoExecution, candidates: readonly VideoAdmissionSnapshot[]) {
+    const upscale = row.command.upscale!;
+    const sourceAssetId = row.command.inputSnapshot[0]!.assetId;
+    const {
+      rows: [asset],
+    } = await this.pool.query<{ content_type: string }>(
+      "SELECT content_type FROM mio_assets WHERE id=$1 AND owner_id=$2 AND state='ready'",
+      [sourceAssetId, row.owner_id],
+    );
+    if (!asset) return false;
+    const mime = canonicalStoredMime(asset.content_type);
+    const { requestId, sceneKey } = row.command.request;
+    const next = candidates.find(({ capabilitiesVersion, route }) => {
+      if (!upscale.fallbacks.includes(capabilitiesVersion)) return false;
+      const plan = planVideoSceneRoute(route, sceneKey!);
+      if (!plan) return false;
+      const { allowedInputMedia, durations, referenceDurations } = route.paramSpec.parameters!;
+      if (!allowedInputMedia!.video.includes(mime)) return false;
+      if (!plan.needsDuration || !upscale.source) return true;
+      return (
+        selectUpscaleDuration(durations, upscale.source.durationSeconds, referenceDurations) !==
+        undefined
+      );
+    });
+    if (!next) return false;
+    const { admitted, routeSnapshot, executionSnapshot } = freezeVideoSnapshot(next);
+    const request = videoSceneRequest(
+      {
+        requestId,
+        sceneKey: sceneKey!,
+        parameters: { sourceAssetId },
+      },
+      next,
+    );
+    const command = {
+      ...row.command,
+      request,
+      upscale: {
+        ...upscale,
+        fallbacks: upscale.fallbacks.slice(upscale.fallbacks.indexOf(next.capabilitiesVersion) + 1),
+      },
+    };
+    await transaction(this.pool, async (client) => {
+      const changed = await client.query(
+        `UPDATE mio_video_executions SET phase='ready',claim_id=NULL,snapshot=$3,
+           async_max_queries=NULL,async_deadline=NULL,next_query_at=NULL,updated_at=now()
+         WHERE job_id=$1 AND claim_id=$2 AND phase='submitting' AND upstream_task_id IS NULL`,
+        [row.id, row.claim_id, JSON.stringify(executionSnapshot)],
+      );
+      if (!changed.rowCount) return;
+      await client.query(
+        'UPDATE mio_video_jobs SET command=$2,admitted=$3,route_snapshot=$4,updated_at=now() WHERE id=$1',
+        [row.id, JSON.stringify(command), JSON.stringify(admitted), JSON.stringify(routeSnapshot)],
+      );
+    });
+    return true;
   }
 
   async receive(
@@ -316,7 +398,7 @@ export class VideoExecutionStore {
       const waiting = changed.rows[0]!.phase === 'waiting';
       if (waiting || submitting)
         await client.query(
-          `UPDATE mio_video_jobs SET state=$2,error_code=$3,
+          `UPDATE mio_video_jobs SET state=$2,error_code=$3,error_message=NULL,
             completed_at=CASE WHEN $2='submitted' THEN NULL ELSE now() END,updated_at=now()
            WHERE id=$1`,
           [
@@ -325,6 +407,7 @@ export class VideoExecutionStore {
             waiting ? null : 'VIDEO_SUBMISSION_UNKNOWN',
           ],
         );
+      if (!waiting) await releaseGenerationInputs(client, receipt.ownerId, 'video', receipt.jobId);
       becameUnknown = !waiting && submitting;
       return 'confirmed';
     });
@@ -350,13 +433,13 @@ export class VideoExecutionStore {
 
   async queryLimit(row: VideoExecution): Promise<void> {
     if (row.error_code && queryRetryCodes.has(row.error_code))
-      await this.terminal(row, 'unknown', row.error_code);
-    else await this.terminal(row, 'failed', 'VIDEO_QUERY_LIMIT');
+      await this.terminal(row, 'unknown', row.error_code, null);
+    else await this.terminal(row, 'failed', 'VIDEO_QUERY_LIMIT', null);
   }
 
   async continueQuery(row: VideoExecution, code: VideoQueryRetryCode | null): Promise<void> {
     if (!hasVideoQueryBudget(row)) {
-      await this.terminal(row, code ? 'unknown' : 'failed', code ?? 'VIDEO_QUERY_LIMIT');
+      await this.terminal(row, code ? 'unknown' : 'failed', code ?? 'VIDEO_QUERY_LIMIT', null);
       return;
     }
     await transaction(this.pool, async (client) => {
@@ -369,7 +452,7 @@ export class VideoExecutionStore {
       if (changed.rowCount)
         await client.query(
           `UPDATE mio_video_jobs
-           SET state=$2,error_code=$3,updated_at=now() WHERE id=$1`,
+           SET state=$2,error_code=$3,error_message=NULL,updated_at=now() WHERE id=$1`,
           [row.id, code ? 'submitted' : 'processing', code],
         );
     });
@@ -394,7 +477,7 @@ export class VideoExecutionStore {
       if (changed.rowCount)
         await client.query(
           `UPDATE mio_video_jobs
-        SET state='materializing',error_code=NULL,updated_at=now() WHERE id=$1`,
+        SET state='materializing',error_code=NULL,error_message=NULL,updated_at=now() WHERE id=$1`,
           [row.id],
         );
       return Boolean(changed.rowCount);
@@ -465,7 +548,7 @@ export class VideoExecutionStore {
       ), settled AS (
         UPDATE mio_video_executions e SET ${terminalExecutionSet}
         FROM locked_job j WHERE e.job_id=j.id RETURNING e.job_id
-      ) UPDATE mio_video_jobs j SET state=$3,error_code=$4,completed_at=now(),updated_at=now()
+      ) UPDATE mio_video_jobs j SET state=$3,error_code=$4,error_message=NULL,completed_at=now(),updated_at=now()
         FROM settled e WHERE j.id=e.job_id
         RETURNING j.owner_id,(j.command?'certifiedImages') AS has_materials`,
       values: [row.id, row.claim_id, state, code],
@@ -474,6 +557,7 @@ export class VideoExecutionStore {
     const saved = await transaction(this.pool, async (client) => {
       const changed = await client.query<{ owner_id: string; has_materials: boolean }>(settlement);
       const job = changed.rows[0];
+      if (job) await releaseGenerationInputs(client, job.owner_id, 'video', row.id);
       if (job?.has_materials && state === 'rejected')
         await releaseAttachedVideoMaterials(client, job.owner_id, row.id);
       if (changed.rowCount)
@@ -487,6 +571,7 @@ export class VideoExecutionStore {
     row: Pick<VideoExecution, 'id' | 'claim_id'>,
     state: VideoJobState,
     code: string | null,
+    errorMessage: string | null,
     signal?: AbortSignal,
   ): Promise<boolean> {
     const saved = await transaction(
@@ -498,12 +583,35 @@ export class VideoExecutionStore {
           [row.id, row.claim_id],
         );
         if (!changed.rowCount) return false;
-        const { rows } = await client.query<{ owner_id: string; has_materials: boolean }>(
-          `UPDATE mio_video_jobs SET state=$2,error_code=$3,completed_at=now(),updated_at=now()
-            WHERE id=$1 RETURNING owner_id,(command?'certifiedImages') AS has_materials`,
-          [row.id, state, code],
+        const { rows } = await client.query<{
+          owner_id: string;
+          has_materials: boolean;
+          postprocess_id: string | null;
+        }>(
+          `UPDATE mio_video_jobs SET state=$2,error_code=$3,error_message=$4,completed_at=now(),updated_at=now()
+            WHERE id=$1 RETURNING owner_id,(command?'certifiedImages') AS has_materials,
+              CASE WHEN command?'upscale' AND to_regclass('mio_media_jobs') IS NOT NULL
+                THEN command#>>'{upscale,postprocessId}' END AS postprocess_id`,
+          [row.id, state, code, errorMessage],
         );
         const job = rows[0]!;
+        if (
+          job.postprocess_id &&
+          (code === 'VIDEO_UPSCALE_OUTPUT_INVALID' || code === 'VIDEO_UPSCALE_POSTPROCESS_FAILED')
+        ) {
+          const {
+            rows: [media],
+          } = await client.query<{ id: string }>(
+            `SELECT id FROM mio_media_jobs WHERE owner_id=$1 AND request_id=$2
+              AND business_context->>'publish'='false'`,
+            [job.owner_id, job.postprocess_id],
+          );
+          if (media)
+            await replaceAssetHolders(client, job.owner_id, [
+              { type: 'media:result', id: media.id, assetIds: [] },
+            ]);
+        }
+        await releaseGenerationInputs(client, job.owner_id, 'video', row.id);
         if (job.has_materials && state !== 'unknown' && code !== 'VIDEO_QUERY_LIMIT')
           await releaseAttachedVideoMaterials(client, job.owner_id, row.id);
         await recordGenerationCreationLog(client.query.bind(client), 'video', row.id, state, code);
@@ -530,7 +638,10 @@ export class VideoExecutionStore {
   async writeOutput(
     row: VideoExecution,
     index: number,
-    result: VideoMaterializedOutput | string,
+    result:
+      | VideoMaterializedOutput
+      | (Omit<VideoMaterializedOutput, 'key' | 'etag' | 'sha256'> & { mediaJobId: string })
+      | string,
     signal: AbortSignal,
   ): Promise<'registered' | 'failed' | undefined> {
     if (!row.checkpoint?.videos[index]) throw new Error('VIDEO_RESULT_INVALID');
@@ -544,7 +655,8 @@ export class VideoExecutionStore {
         : errorCode !== null && VIDEO_INVALID_OUTPUT_ERRORS.has(errorCode)
           ? 'invalidOutputs'
           : undefined;
-    return transaction(
+    let intentCreated = false;
+    const saved = await transaction<typeof phase | undefined>(
       this.pool,
       async (client) => {
         // Take the execution lock before an output FK can acquire a job row lock.
@@ -560,7 +672,8 @@ export class VideoExecutionStore {
           [row.id, index],
         );
         if (registered.rowCount) return 'registered';
-        if (output) {
+        const staged = row.checkpoint?.staged;
+        if (output && !staged && 'key' in output) {
           await lockAssetOwner(client, row.owner_id);
           await client.query(
             `INSERT INTO mio_assets
@@ -577,6 +690,30 @@ export class VideoExecutionStore {
               output.etag,
             ],
           );
+          if (row.command.upscale && row.command.request.parameters.audioSetting !== 'origin') {
+            await client.query(
+              "INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id) VALUES($1,$2,'video_output',$3)",
+              [row.owner_id, output.assetId, row.id],
+            );
+            await handoffAssetBootstrap(client, row.owner_id, [output.assetId]);
+            await client.query(
+              `UPDATE mio_video_executions SET checkpoint=jsonb_set(checkpoint,'{staged}',$2::jsonb),
+                claim_id=NULL,next_query_at=NULL,updated_at=now() WHERE job_id=$1`,
+              [row.id, JSON.stringify(output)],
+            );
+            return;
+          }
+        }
+        let sha256: string | null = null;
+        if (output) {
+          if ('sha256' in output) sha256 = output.sha256;
+          else {
+            const files = await client.query<{ sha256: string }>(
+              'SELECT sha256 FROM mio_media_files WHERE asset_id=$1 AND job_id=$2',
+              [output.assetId, output.mediaJobId],
+            );
+            sha256 = files.rows[0]!.sha256;
+          }
         }
         await client.query(
           `INSERT INTO mio_video_outputs
@@ -594,7 +731,7 @@ export class VideoExecutionStore {
             errorCode,
             output?.contentType ?? null,
             output?.sizeBytes ?? null,
-            output?.sha256 ?? null,
+            sha256,
             output?.width ?? null,
             output?.height ?? null,
             output?.durationMs ?? null,
@@ -602,13 +739,31 @@ export class VideoExecutionStore {
           ],
         );
         if (output) {
-          await client.query(
-            `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+          if (staged) {
+            await replaceAssetHolders(
+              client,
+              row.owner_id,
+              [{ type: 'video_output', id: row.id, assetIds: [output.assetId] }],
+              'video',
+            );
+          } else
+            await client.query(
+              `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
              VALUES($1,$2,'video_output',$3)`,
-            [row.owner_id, output.assetId, row.id],
-          );
+              [row.owner_id, output.assetId, row.id],
+            );
+          if (!staged || staged.assetId === output.assetId)
+            intentCreated = await enqueueVideoDerivativeIntents(
+              client,
+              row.owner_id,
+              [output.assetId],
+              this.derivativesEnabled,
+            );
           const { request, history, certifiedImages } = row.command;
-          const edit = request.parameters.mode === 'video_edit' || history?.outputKind === 'edit';
+          const edit =
+            request.sceneKey !== undefined ||
+            request.parameters.mode === 'video_edit' ||
+            history?.outputKind === 'edit';
           const workbench = row.command.source === 'workbench';
           const registered =
             history?.publish === false
@@ -624,12 +779,30 @@ export class VideoExecutionStore {
                   outputKind: edit ? 'edit' : 'generation',
                   displayPrompt: edit ? null : request.parameters.prompt,
                   transcript: null,
-                  sourceLabel: history?.sourceLabel ?? (edit ? '视频编辑' : '生视频'),
+                  sourceLabel:
+                    history?.sourceLabel ??
+                    (request.sceneKey === 'video.subtitle_remove'
+                      ? '视频去字幕'
+                      : request.sceneKey
+                        ? '视频智能超清'
+                        : edit
+                          ? '视频编辑'
+                          : '生视频'),
                   sourceSnapshot: workbench
-                    ? {
-                        modelRef: request.modelRef,
-                        parameters: publicVideoParameters(request.parameters, certifiedImages),
-                      }
+                    ? request.sceneKey
+                      ? {
+                          sceneKey: request.sceneKey,
+                          parameters: {
+                            sourceAssetId: row.command.inputSnapshot[0]!.assetId,
+                            ...(row.command.upscale?.region
+                              ? { region: row.command.upscale.region }
+                              : {}),
+                          },
+                        }
+                      : {
+                          modelRef: request.modelRef,
+                          parameters: publicVideoParameters(request.parameters, certifiedImages),
+                        }
                     : {
                         ...history?.sourceSnapshot,
                         name: edit ? '视频编辑' : '视频生成',
@@ -653,6 +826,14 @@ export class VideoExecutionStore {
               { type: 'history_input', id: registered.historyId, assetIds: inputAssetIds },
             ]);
           await handoffAssetBootstrap(client, row.owner_id, [output.assetId, ...inputAssetIds]);
+          if ('mediaJobId' in output)
+            await replaceAssetHolders(
+              client,
+              row.owner_id,
+              [{ type: 'media:result', id: output.mediaJobId, assetIds: [] }],
+              undefined,
+              { ownerLocked: true },
+            );
         }
         if (row.checkpoint?.recoveryQuery?.refreshed?.[index] === 'pending')
           await client.query(
@@ -672,5 +853,7 @@ export class VideoExecutionStore {
       },
       signal,
     );
+    if (intentCreated) this.onVideoReady?.();
+    return saved;
   }
 }

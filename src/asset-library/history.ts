@@ -11,6 +11,12 @@ import type {
 import { assetNameDay, defaultAssetName } from './naming.ts';
 import { lockAssetOwner } from './references.ts';
 
+/** Creation turn t identifies a producer independently of the output media type. */
+export const turnHistorySQL = `h.owner_id=t.owner_id
+  AND h.producer_kind=CASE WHEN t.task_kind='local' THEN 'creation.local_edit' ELSE t.task_kind END
+  AND h.business_task_id=CASE WHEN t.task_kind='local' THEN t.id ELSE t.task_id END::text
+  AND h.output_index<t.expected_count`;
+
 export interface HistoryIdentity {
   readonly historyId: string;
   readonly state: HistoryState;
@@ -194,6 +200,19 @@ export async function markHistorySourcesDeleted(
     `UPDATE mio_asset_history SET source_deleted=true
     WHERE owner_id=$1 AND project_id=$2 AND context_type=$3 AND context_id=ANY($4::uuid[])`,
     [ownerId, context.projectId, context.contextType, contextIds],
+  );
+}
+
+export async function markDramaProjectDeleted(
+  client: PoolClient,
+  ownerId: string,
+  projectId: string,
+) {
+  await client.query(
+    `UPDATE mio_asset_history SET source_deleted=true WHERE owner_id=$1 AND project_id=$2
+      AND context_type IN ('drama_subject','drama_shot','drama_composition','drama_waveform')
+      AND state<>'purged' AND NOT source_deleted`,
+    [ownerId, projectId],
   );
 }
 

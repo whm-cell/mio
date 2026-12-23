@@ -10,6 +10,7 @@ import {
 } from '../asset-library/references.ts';
 import { releaseReservedVideoMaterials } from '../materials/video-references.ts';
 import type { ChatRuntimeSnapshot } from '../providers/contracts.ts';
+import { imageRecoverableSQL, queryDeadline } from '../generations/image/recovery.ts';
 import { transaction } from '../generations/transaction.ts';
 import { CanvasError, invalidBody } from './contracts.ts';
 import type { PageInput, UsedInput } from './contracts.ts';
@@ -42,7 +43,7 @@ import { resultJsonSQL } from './rows.ts';
 import { ownedCanvas, ownedNode, requireActive } from './store.ts';
 import { prepareText } from './text-prompt.ts';
 import { requestTextCancellation } from './text-state.ts';
-import type { BrowserTransformProof } from './transform-image.ts';
+import type { BrowserTransformProof } from '../assets/browser-image.ts';
 import type { CanvasStore } from './store.ts';
 
 const outputProjection = `COALESCE((
@@ -61,6 +62,7 @@ type ExecutionSummaryRow = Pick<
   | 'status'
   | 'used_inputs'
   | 'error_code'
+  | 'error_message'
   | 'cancel_requested'
   | 'text_abort_cause'
   | 'model_observation'
@@ -89,6 +91,7 @@ function executionSummary(row: ExecutionSummaryRow) {
     usedInputs: row.used_inputs,
     outputs: row.outputs ?? [],
     errorCode: row.error_code,
+    errorMessage: row.error_message,
     canCancel:
       row.operation === 'text.generate' &&
       row.text_abort_cause === null &&
@@ -310,9 +313,13 @@ export async function createExecution(
   }
   const usedInputs = sources.map(usedInput);
   if ('inputAssetIds' in prepared && prepared.inputAssetIds.length > 0)
-    await replaceAssetHolders(client, owner, [
-      { type: 'canvas_execution', id, assetIds: prepared.inputAssetIds },
-    ]);
+    await replaceAssetHolders(
+      client,
+      owner,
+      [{ type: 'canvas_execution', id, assetIds: prepared.inputAssetIds }],
+      undefined,
+      { source: `canvas:${canvasId}` },
+    );
   const row = (
     await client.query<ExecutionRow>(
       `INSERT INTO mio_canvas_executions(id,owner_id,canvas_id,node_id,node_generation,
@@ -419,7 +426,7 @@ export async function listExecutions(
     ), boundaries AS (
       SELECT max(list_order) AS sentinel FROM sized WHERE ordinal>$4 OR input_count>4000
     )
-    SELECT e.id,e.canvas_id,e.node_id,e.result_node_id,e.operation,e.status,e.used_inputs,e.error_code,
+    SELECT e.id,e.canvas_id,e.node_id,e.result_node_id,e.operation,e.status,e.used_inputs,e.error_code,e.error_message,
       e.cancel_requested,e.text_abort_cause,e.model_observation,e.can_recover,e.created_at,e.updated_at,e.list_order,
       b.sentinel IS NOT NULL AS more,
       COALESCE((
@@ -490,7 +497,7 @@ export async function requestExecutionRecovery(
   const next = (
     await client.query<ExecutionRow>(
       `UPDATE mio_canvas_executions SET status='running',can_recover=false,recovery_until=NULL,
-        recovery_checkpoint=$2::jsonb,error_code=NULL,lease_id=NULL,lease_until=NULL,run_after=now(),updated_at=now()
+        recovery_checkpoint=$2::jsonb,error_code=NULL,error_message=NULL,lease_id=NULL,lease_until=NULL,run_after=now(),updated_at=now()
         WHERE id=$1 RETURNING *`,
       [id, JSON.stringify(checkpoint)],
     )
@@ -565,6 +572,7 @@ export interface ExecutionOutcome {
   readonly downstreamId: string | null;
   readonly outputs: readonly ExecutionOutput[];
   readonly errorCode: string | null;
+  readonly errorMessage: string | null;
   readonly canRecover: boolean;
   readonly recoveryUntil: Date | null;
 }
@@ -585,15 +593,10 @@ export async function readImageRecovery(
       recoveryUntil: Date | null;
       checkpoint: ImageRecoveryCheckpoint;
     }>(
-      `SELECT (j.state='materialization_failed' AND j.active_recovery_seq<2147483647
-          OR j.state IN ('failed','unknown') AND j.upstream_task_id IS NOT NULL
-            AND j.query_attempt<j.async_max_queries AND j.async_deadline>statement_timestamp()
-            AND to_timestamp((j.command->>'expiresAt')::double precision/1000)>statement_timestamp()) IS TRUE AS "canRecover",
-        CASE WHEN j.state IN ('failed','unknown') THEN
-          LEAST(j.async_deadline,to_timestamp((j.command->>'expiresAt')::double precision/1000))
-        END AS "recoveryUntil",
+      `SELECT ${imageRecoverableSQL} AS "canRecover",
+        CASE WHEN j.state IN ('failed','unknown') THEN ${queryDeadline} END AS "recoveryUntil",
         jsonb_build_object('sequence',j.active_recovery_seq,'queryAttempt',j.query_attempt) AS checkpoint
-        FROM mio_image_jobs j JOIN mio_image_executions x ON x.job_id=j.id
+        FROM mio_image_jobs j JOIN mio_image_executions e ON e.job_id=j.id
         WHERE j.owner_id=$1 AND j.id=$2`,
       [owner, id],
     )
@@ -613,6 +616,7 @@ export function settleExecution(store: CanvasStore, row: ExecutionRow, outcome: 
     if (!live) return;
     let status = outcome.status;
     let errorCode = outcome.errorCode;
+    let errorMessage = outcome.errorMessage;
     let canRecover = outcome.canRecover;
     if (
       row.operation === 'text.generate' &&
@@ -622,6 +626,7 @@ export function settleExecution(store: CanvasStore, row: ExecutionRow, outcome: 
     ) {
       status = 'cancelled';
       errorCode = null;
+      errorMessage = null;
     }
     if (status !== 'cancelled' && outcome.outputs.length > 0) {
       const destination =
@@ -631,6 +636,7 @@ export function settleExecution(store: CanvasStore, row: ExecutionRow, outcome: 
       if (typeof destination === 'string') {
         status = 'failed';
         errorCode = destination;
+        errorMessage = null;
         canRecover = false;
       } else {
         const added = await appendExecutionBatch(client, row, outcome.outputs, destination);
@@ -646,10 +652,18 @@ export function settleExecution(store: CanvasStore, row: ExecutionRow, outcome: 
       }
     }
     await client.query(
-      `UPDATE mio_canvas_executions SET status=$2,downstream_id=$3,error_code=$4,can_recover=$5,recovery_until=$6,
+      `UPDATE mio_canvas_executions SET status=$2,downstream_id=$3,error_code=$4,error_message=$5,can_recover=$6,recovery_until=$7,
         recovery_checkpoint=NULL,lease_id=NULL,lease_until=NULL,run_after=now()+interval '1 second',updated_at=now()
         WHERE id=$1`,
-      [row.id, status, outcome.downstreamId, errorCode, canRecover, outcome.recoveryUntil],
+      [
+        row.id,
+        status,
+        outcome.downstreamId,
+        errorCode,
+        errorMessage,
+        canRecover,
+        outcome.recoveryUntil,
+      ],
     );
     if (
       row.downstream_id === null &&

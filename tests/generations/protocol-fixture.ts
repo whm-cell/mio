@@ -1,3 +1,4 @@
+import { IMAGE_INPUT_TYPES } from '../../src/assets/media-formats.ts';
 import { createImageDecoder } from '../../src/generations/image/decode.ts';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -5,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   imageOutputIndex,
   imageOutputKey,
-  validateImageInputByRoute,
+  diagnoseImageInputByRoute,
   validateImageRouteConfig,
   type ImageAssetRef,
   type ImageDriver,
@@ -78,6 +79,7 @@ function makeRoute(
       allowedSizes: null,
       allowCustomDimensions: false,
       maxReferenceImages: 0,
+      allowedInputImageTypes: paramOverrides.maxReferenceImages ? IMAGE_INPUT_TYPES : [],
       allowGenerateReferences: false,
       allowMaskPng: false,
       allowOutpaintGeometry: false,
@@ -145,7 +147,7 @@ export function registerVendorRoutingCases() {
       expect(imageOutputIndex(jobId, overKey, 'image/png')).toBeNull();
     });
 
-    it('enforces driver path prefixes, traversal bans, {task_id} templates, maxN=15 and maxReferenceImages=1', () => {
+    it('enforces driver path prefixes, traversal bans, {task_id} templates, legacy maxN=15 and reference formats', () => {
       const validSeedream5 = makeRoute(
         'volcengine-ark-images',
         'volcengine',
@@ -162,11 +164,11 @@ export function registerVendorRoutingCases() {
       );
       expect(validateImageRouteConfig(validSeedream5)).toBe(true);
       expect(
-        validateImageInputByRoute(
+        diagnoseImageInputByRoute(
           { model: 'doubao-seedream-5.0-lite', prompt: 'poster', n: 15, size: '2K' },
           validSeedream5,
         ),
-      ).toBe(true);
+      ).toBeNull();
       expect(
         validateImageRouteConfig({ ...validSeedream5, submitPath: '/v1/images/generations' }),
       ).toBe(false);
@@ -183,7 +185,7 @@ export function registerVendorRoutingCases() {
         {
           supportedOperations: ['generate', 'edit'],
           requiresAsync: true,
-          maxReferenceImages: 1,
+          maxReferenceImages: 10,
           allowGenerateReferences: true,
           async: { operations: ['generate', 'edit'], maxQueries: 12, maxAgeSeconds: 300 },
         },
@@ -302,7 +304,7 @@ export function registerVendorRoutingCases() {
       expect(serialized).not.toContain(ref.etag);
     });
 
-    it('runs volcengine-ark-images sequential n=15, reference data URI, effectiveWatermark=false and URL download', async () => {
+    it('dispatches a frozen Ark n=15 as independent single images with one reference read and at most four concurrent POSTs', async () => {
       const route = makeRoute(
         'volcengine-ark-images',
         'volcengine',
@@ -318,22 +320,33 @@ export function registerVendorRoutingCases() {
         { effectiveWatermark: false, watermarkDefault: true, fixedOutputFormat: 'jpeg' },
       );
       const ref = assetRef('image/png');
-      const outboundBodies: Record<string, unknown>[] = [];
-      const transport = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
-        outboundBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
-        return Response.json({
-          data: Array.from({ length: 15 }, (_, index) =>
-            index % 2 === 0
-              ? { b64_json: Buffer.from(JPEG_BYTES).toString('base64') }
-              : { url: 'https://cdn.example.com/out-' + index + '.jpg' },
-          ),
-        });
+      const read = vi.fn(async () => PNG_BYTES);
+      let active = 0;
+      let peak = 0;
+      let calls = 0;
+      const transport = vi.fn<typeof fetch>().mockImplementation(async () => {
+        const index = calls++;
+        peak = Math.max(peak, ++active);
+        await Promise.resolve();
+        active--;
+        const image =
+          index % 2 === 0
+            ? { b64_json: Buffer.from(JPEG_BYTES).toString('base64') }
+            : { url: 'https://cdn.example.com/out-' + index + '.jpg' };
+        return Response.json({ data: [image] });
       });
       const protocol = createRoutedImageProtocol(
-        route,
+        {
+          ...route,
+          requestDefaults: {
+            ...route.requestDefaults,
+            sequentialImageGeneration: 'auto',
+            stream: true,
+          },
+        },
         'edit',
         transport,
-        async () => PNG_BYTES,
+        read,
         undefined,
         mockDownload(JPEG_BYTES),
       );
@@ -341,7 +354,7 @@ export function registerVendorRoutingCases() {
         {
           model: 'doubao-seedream-5.0-lite',
           operation: 'edit',
-          prompt: '15 storyboard frames',
+          prompt: 'independent portraits',
           n: 15,
           size: '2K',
           image: ref,
@@ -361,15 +374,23 @@ export function registerVendorRoutingCases() {
           height: 16,
         });
       }
-      expect(outboundBodies[0]).toMatchObject({
+      expect(peak).toBe(4);
+      expect(read).toHaveBeenCalledExactlyOnceWith(ref, expect.any(AbortSignal));
+      expect(transport).toHaveBeenCalledTimes(15);
+      const first = transport.mock.calls[0]![1]!;
+      expect(JSON.parse(String(first.body))).toEqual({
         model: 'doubao-seedream-5.0-lite',
+        prompt: 'independent portraits',
         size: '2K',
+        response_format: 'b64_json',
+        image: 'data:image/png;base64,' + Buffer.from(PNG_BYTES).toString('base64'),
         watermark: false,
-        sequential_image_generation: 'auto',
-        sequential_image_generation_options: { max_images: 15 },
       });
-      expect(String(outboundBodies[0]?.image)).toMatch(/^data:image\/png;base64,/);
-      expect(transport).toHaveBeenCalledOnce();
+      for (const [, options] of transport.mock.calls) {
+        expect(options?.method).toBe('POST');
+        expect(options?.body).toBe(first.body);
+        expect(options?.signal).toBe(first.signal);
+      }
     });
 
     it('preserves an unspecified-format Seedream Base64 JPEG for container metadata validation', async () => {
@@ -635,7 +656,7 @@ export function registerVendorRoutingCases() {
           requiresAsync: true,
           allowedAspectRatios: ['16:9', 'auto'],
           maxN: 9,
-          maxReferenceImages: 2,
+          maxReferenceImages: 10,
           allowGenerateReferences: true,
           async: { operations: ['generate', 'edit'], maxQueries: 12, maxAgeSeconds: 600 },
         },
@@ -698,7 +719,7 @@ export function registerVendorRoutingCases() {
       const singleRefSubmitted = await singleRefDriver.submit(
         {
           model: 'image-kling-v3',
-          prompt: 'reference mountain',
+          prompt: '参考图1 mountain',
           async: true,
           images: [assetRef('image/png')],
         },
@@ -710,7 +731,7 @@ export function registerVendorRoutingCases() {
         url: 'https://api.onelinkai.cloud/kling/v1/images/generations',
         body: {
           model_name: 'image-kling-v3',
-          prompt: 'reference mountain',
+          prompt: '参考图1 mountain',
           n: 1,
           image: Buffer.from(PNG_BYTES).toString('base64'),
         },
@@ -735,9 +756,9 @@ export function registerVendorRoutingCases() {
       const omniDriver = defaultRouteAsyncTransport(
         omniRoute,
         transport,
-        async () => PNG_BYTES,
+        async (ref) => (ref.contentType === 'image/png' ? PNG_BYTES : JPEG_BYTES),
         mockDownload(PNG_BYTES),
-      );
+      )!;
       const omniProto = createRoutedImageProtocol(
         omniRoute,
         'edit',
@@ -748,10 +769,10 @@ export function registerVendorRoutingCases() {
       const editInput: ImageInput = {
         model: 'image-kling-v3-omni',
         operation: 'edit',
-        prompt: 'make winter',
+        prompt: '参考图2和参考图1，参考图2。参考图0、参考图3、参考图10、<<<image_1>>>',
         async: true,
         aspect_ratio: '16:9',
-        images: [assetRef('image/png'), assetRef('image/png')],
+        images: [assetRef('image/png'), assetRef('image/jpeg')],
       };
       const submitted = await omniProto.submitAsync(editInput, 'sk-kling');
       expect(submitted.state).toBe('submitted');
@@ -762,7 +783,25 @@ export function registerVendorRoutingCases() {
       expect(imageList).toHaveLength(2);
       expect(imageList[0]?.image.startsWith('data:')).toBe(false);
       expect(imageList[0]?.image).toBe(Buffer.from(PNG_BYTES).toString('base64'));
-      expect(imageList[1]?.image).toBe(Buffer.from(PNG_BYTES).toString('base64'));
+      expect(imageList[1]?.image).toBe(Buffer.from(JPEG_BYTES).toString('base64'));
+      expect(posts[2]?.body.prompt).toBe(
+        '<<<image_2>>>和<<<image_1>>>，<<<image_2>>>。参考图0、参考图3、参考图10、<<<image_1>>>',
+      );
+      expect(editInput.prompt).toContain('参考图2和参考图1');
+      const ten = {
+        ...editInput,
+        images: Array.from({ length: 10 }, () => assetRef()),
+        prompt: '参考图10 参考图11',
+      };
+      expect((await omniProto.submitAsync(ten, 'sk-kling')).state).toBe('submitted');
+      expect(posts[3]?.body.prompt).toBe('<<<image_10>>> 参考图11');
+      await omniDriver.submit(
+        { model: editInput.model, async: true, prompt: '参考图1' },
+        'sk-kling',
+        new AbortController().signal,
+      );
+      expect(posts[4]?.body.prompt).toBe('参考图1');
+      expect(posts[4]?.body).not.toHaveProperty('image_list');
 
       const queried = await omniProto.queryAsync(editInput, 'sk-kling', 'kling_omni_1', 1);
       expect(queried.state).toBe('returned');

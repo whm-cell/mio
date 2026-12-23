@@ -1,3 +1,4 @@
+import { legacyVideoInputs } from '../../src/assets/media-formats.ts';
 import {
   SEEDANCE_ARK_V2_MODEL_IDS,
   SEEDANCE_ARK_V25_MODEL_ID,
@@ -26,7 +27,7 @@ function seconds(first: number, last: number): number[] {
 }
 
 function limits(overrides: Partial<VideoParameterSpec>): VideoParameterSpec {
-  return {
+  const parameters = {
     ratios: RATIOS,
     resolutions: ['720p', '1080p'],
     durations: seconds(3, 15),
@@ -46,6 +47,7 @@ function limits(overrides: Partial<VideoParameterSpec>): VideoParameterSpec {
     referenceDurations: [],
     ...overrides,
   };
+  return { ...parameters, allowedInputMedia: legacyVideoInputs(parameters) };
 }
 
 interface LegacyVideoEntry {

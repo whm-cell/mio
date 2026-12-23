@@ -5,6 +5,11 @@
       "identity": "docs/tasks/unified-asset-library/prd.md",
       "kind": "prd",
       "path": "docs/tasks/unified-asset-library/prd.md"
+    },
+    {
+      "identity": "docs/tasks/unified-asset-library/changes/v25-history-preview/change.md",
+      "kind": "change",
+      "path": "docs/tasks/unified-asset-library/changes/v25-history-preview/change.md"
     }
   ]
 }

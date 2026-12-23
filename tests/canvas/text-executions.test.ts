@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { HttpError } from '@mio/foundation/errors';
 import type { PoolClient } from 'pg';
 import { afterEach, expect, it, vi } from 'vitest';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
@@ -58,6 +59,94 @@ function setupText(
     },
   };
 }
+
+it.each(['provider', 'binding', 'sensitive'] as const)(
+  'stores only a public text failure from %s outside the observation',
+  async (source) => {
+    const f = await canvasFixture();
+    const message = '内容涉及版权，请修改后重试';
+    const text = setupText(() =>
+      Response.json(
+        {
+          error: { message: source === 'sensitive' ? 'Bearer private' : message },
+        },
+        { status: 400 },
+      ),
+    );
+    const api = await serveCanvas(
+      f.database.url,
+      f.actor,
+      f.otherId,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      {
+        ports: text.ports,
+        start: false,
+      },
+    );
+    const { firstCanvasId } = await api.project();
+    const canvas = 'canvases/' + firstCanvasId;
+    const path = canvas + '/executions';
+    expect(
+      (
+        await api.request(canvas, 'PATCH', {
+          requestId: randomUUID(),
+          baseRevision: 0,
+          document: document([node('text', 'text')]),
+        })
+      ).status,
+    ).toBe(200);
+    const response = await api.request(path, 'POST', {
+      operation: 'text.generate',
+      nodeId: 'text',
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      requestId: randomUUID(),
+      parameters: { prompt: 'text' },
+    });
+    expect(response.status).toBe(202);
+    const { executionId } = await response.json();
+    if (source === 'binding')
+      vi.spyOn(text.ports.provider, 'resolveChat').mockRejectedValueOnce(
+        new HttpError(409, 'BINDING_REQUIRED', 'private', { publicMessage: message }),
+      );
+    vi.stubGlobal('fetch', text.transport);
+    const worker = startCanvasTextExecutions(api.store, text.ports);
+    try {
+      const read = async () => (await api.request(path + '/' + executionId)).json();
+      await expect.poll(async () => (await read()).status).toBe('failed');
+      const detail = await read();
+      const fields = {
+        errorCode: source === 'binding' ? 'BINDING_REQUIRED' : 'MODEL_UPSTREAM_ERROR',
+        errorMessage: source === 'sensitive' ? null : message,
+      };
+      expect(detail).toMatchObject(fields);
+      expect((await (await api.request(path)).json()).items).toMatchObject([fields]);
+      const { rows } = await f.pool.query(
+        'SELECT error_message,model_observation FROM mio_canvas_executions WHERE id=$1',
+        [executionId],
+      );
+      expect(rows[0].error_message).toBe(fields.errorMessage);
+      expect(JSON.stringify(rows[0].model_observation)).not.toMatch(
+        /版权|private|publicErrorMessage/,
+      );
+      expect(text.transport).toHaveBeenCalledTimes(source === 'binding' ? 0 : 1);
+      const { token } = await (
+        await api.request(canvas + '/share', 'PUT', { requestId: randomUUID(), enabled: true })
+      ).json();
+      const shared = await api.request('canvas-shares/' + token, 'GET', undefined, '');
+      expect(shared.status).toBe(200);
+      expect(await shared.text()).not.toMatch(
+        /版权|errorMessage|MODEL_UPSTREAM_ERROR|BINDING_REQUIRED/,
+      );
+    } finally {
+      await worker.close();
+      await text.runtime.close();
+    }
+  },
+);
 
 it('keeps each admitted platform fallback and sends a bounded text request for both large windows', async () => {
   const [a, b] = ['canvas-default-a', 'canvas-default-b'] as const;
@@ -440,6 +529,7 @@ it('reports zero observations before dispatch, aborts after dispatch and on comm
     }
     await expect.poll(async () => (await get(unknown.executionId)).status).toBe('unknown');
     expect((await get(unknown.executionId)).modelObservation).toMatchObject({ finish: 'unknown' });
+    expect((await get(unknown.executionId)).errorMessage).toBeNull();
     expect(
       (
         await api.request(path + '/' + unknown.executionId + '/recover', 'POST', {
@@ -581,9 +671,20 @@ it('applies the admitted context budget and will not rebind a queued text execut
       requestId: randomUUID(),
       parameters: { prompt: 'a'.repeat(2048) },
     };
+    const empty = await api.request(path, 'POST', { ...req, parameters: { prompt: '  ' } });
+    expect(empty.status).toBe(400);
+    expect(await empty.json()).toMatchObject({
+      error: { code: 'BODY_INVALID', message: '请输入文本提示词或连接包含内容的上游文本节点' },
+    });
     const oversized = await api.request(path, 'POST', req);
     expect(oversized.status).toBe(400);
-    expect((await oversized.json()).error.code).toBe('CANVAS_TEXT_BUDGET_EXCEEDED');
+    expect(await oversized.json()).toMatchObject({
+      error: {
+        code: 'CANVAS_TEXT_BUDGET_EXCEEDED',
+        message:
+          '输入内容（含上游文本）预计约 512 tokens，超出当前模型剩余上下文上限（约 47 tokens），请精简后重试',
+      },
+    });
     const smaller = await api.request(path, 'POST', { ...req, parameters: { prompt: 'new text' } });
     const accepted = await smaller.json();
     expect(smaller.status).toBe(202);

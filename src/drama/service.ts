@@ -5,7 +5,7 @@ import type { CopyInput } from './contracts.ts';
 import type { DramaStore } from './store.ts';
 import type { PromptRuntime } from '../prompts/runner.ts';
 import type { ProviderPrincipal } from '../providers/contracts.ts';
-import type { SceneRouteProvider } from '../providers/service.ts';
+import type { ProviderService, SceneRouteProvider } from '../providers/service.ts';
 import type { DramaProviders } from './tasks.ts';
 import type {
   AdoptionInput,
@@ -48,6 +48,8 @@ import type {
   CandidateEditInput,
 } from './subject-contracts.ts';
 import type { AssetLibraryService } from '../asset-library/service.ts';
+import type { OverviewMediaQuery } from './contracts.ts';
+import type { createAudioStore } from '../audio/jobs/store.ts';
 import type { DramaImportKind } from '../asset-library/project-files.ts';
 import type { ScriptImportInput } from './script-imports.ts';
 import type { HistoryQuery } from '../asset-library/contracts.ts';
@@ -61,11 +63,13 @@ import type {
 /** Tracks admitted local work so plugin retirement never closes its pool under a request. */
 export interface DramaPorts {
   readonly runtime?: PromptRuntime;
-  readonly providers?: DramaProviders & Partial<SceneRouteProvider>;
+  readonly providers?: DramaProviders &
+    Partial<SceneRouteProvider & Pick<ProviderService, 'snapshotImage'>>;
   readonly conversations?: () => DramaConversations | undefined;
   readonly images?: () => DramaImages | undefined;
   readonly subjectImageConcurrency?: () => number;
   readonly audio?: () => DramaAudio | undefined;
+  readonly speechRecords?: () => ReturnType<typeof createAudioStore>['speechRecords'] | undefined;
   readonly voiceReferenceAssets?: () => VoiceReferenceAssetLookup | undefined;
   readonly videos?: () => DramaVideos | undefined;
   readonly media?: () => DramaMedia | undefined;
@@ -235,6 +239,27 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
   wake();
   return {
     run,
+    overviewMedia(ownerId: string, id: string, input: OverviewMediaQuery) {
+      return run(async (current) => {
+        const page = await current.projects.overviewMedia(ownerId, id, input);
+        const recordIds = page.items.flatMap((item) =>
+          'recordId' in item && item.recordId ? [item.recordId] : [],
+        );
+        const records = recordIds.length
+          ? await ports.speechRecords?.()?.(ownerId, recordIds)
+          : undefined;
+        const items = page.items.map((item) => {
+          if (!('recordId' in item)) return item;
+          const { recordId, ...clip } = item;
+          const record = recordId && records?.get(recordId);
+          if (!record || record.assetId !== clip.assetId || record.voiceRef !== clip.voiceRef)
+            return clip;
+          const { voiceSnapshot, modelRef, parameters, completedAt } = record;
+          return { ...clip, voiceSnapshot, modelRef, parameters, completedAt };
+        });
+        return { items, nextCursor: page.nextCursor };
+      });
+    },
     wake,
     resolveContext,
     dialogue(actor: ProviderPrincipal, projectId: string, modelRef?: string) {
@@ -307,8 +332,9 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
     ) {
       if (ports.images?.() === undefined)
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
+      const snapshotImage = ports.providers?.snapshotImage;
       return runAndWake('dispatch', (current) =>
-        current.subjectImages.create(actor.userId, id, input),
+        current.subjectImages.create(actor.userId, id, input, snapshotImage && { snapshotImage }),
       );
     },
     editCandidate(actor: ProviderPrincipal, id: string, input: CandidateEditInput) {
@@ -345,8 +371,9 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
     createShotImages(ownerId: string, scope: ShotMediaScope, input: ShotImageGenerationInput) {
       if (ports.images?.() === undefined)
         throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
+      const snapshotImage = ports.providers?.snapshotImage;
       return runAndWake('dispatch', (current) =>
-        current.shotMedia.createImages(ownerId, scope, input),
+        current.shotMedia.createImages(ownerId, scope, input, snapshotImage && { snapshotImage }),
       );
     },
     createShotAudios(ownerId: string, scope: ShotMediaScope, input: ShotAudioGenerationInput) {

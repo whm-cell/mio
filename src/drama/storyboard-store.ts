@@ -1,12 +1,14 @@
 import type { PoolClient } from 'pg';
 import { createId } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import type { MediaType } from '../asset-library/contracts.ts';
 import { DramaError } from './contracts.ts';
 import type { EpisodeRow } from './contracts.ts';
+import { publicDialogues, retainDialogueAudio } from './storyboard-contracts.ts';
 import type { DramaDatabase } from './database.ts';
 import type {
   ShotAudioClipRow,
-  ShotCandidateRow,
+  ShotCandidate,
   ShotContext,
   ShotFields,
   ShotRow,
@@ -25,8 +27,14 @@ import type { ExistingShotParameters, StoryboardTaskChange } from './storyboard-
 import { syncCreationForm } from './storyboard-references.ts';
 import { syncDramaReferences } from './references.ts';
 
+type ShotCandidateDraft = Omit<ShotCandidate, 'id' | 'shotId' | 'createdAt' | 'generation'> & {
+  readonly generation?: ShotCandidate['generation'];
+};
+
 export const shotCandidateColumns = `id,shot_id AS "shotId",asset_id AS "assetId",
-  media_type AS "mediaType",source,display_prompt AS "displayPrompt",task_id AS "taskId",output_index AS "outputIndex"`;
+  media_type AS "mediaType",source,display_prompt AS "displayPrompt",task_id AS "taskId",output_index AS "outputIndex",
+  to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "createdAt",
+  generation_snapshot AS generation`;
 export const shotAudioColumns = `clip.id,clip.shot_id AS "shotId",clip.asset_id AS "assetId",
   clip.task_id AS "taskId",clip.output_index AS "outputIndex",clip.dialogue_index AS "dialogueIndex",
   clip.voice_ref AS "voiceRef",clip.transcript,clip.duration_ms AS "durationMs",clip.speed,
@@ -177,8 +185,8 @@ export class StoryboardStore {
       [finalImageCandidateId, finalVideoCandidateId].filter((id) => id !== null),
     );
     const candidates = (
-      await client.query<ShotCandidateRow>(
-        `SELECT ${shotCandidateColumns} FROM mio_drama_shot_candidates WHERE id=ANY($1::uuid[])`,
+      await client.query<Pick<ShotCandidate, 'id' | 'assetId'>>(
+        `SELECT id,asset_id AS "assetId" FROM mio_drama_shot_candidates WHERE id=ANY($1::uuid[])`,
         [finals],
       )
     ).rows;
@@ -205,6 +213,7 @@ export class StoryboardStore {
     const audio = Map.groupBy(clips, (clip) => clip.shotId);
     return finals.map((shot) => ({
       ...shot,
+      dialogues: publicDialogues(shot.dialogues),
       audioClips: audio.get(shot.id) ?? [],
     }));
   }
@@ -281,7 +290,15 @@ export class StoryboardStore {
       const shot = byId.get(shotId);
       if (shot === undefined || shot.episodeId !== episode.id)
         throw new DramaError(HTTP_STATUS.NOT_FOUND, 'SHOT_NOT_FOUND');
-      return { ...shot, ...changes, sourceRow: shot.sourceRow ?? sourceRow ?? null };
+      return {
+        ...shot,
+        ...changes,
+        dialogues:
+          changes.dialogues === undefined
+            ? shot.dialogues
+            : retainDialogueAudio(shot.dialogues, changes.dialogues),
+        sourceRow: shot.sourceRow ?? sourceRow ?? null,
+      };
     });
     await writeShotFields(client, ownerId, episode.projectId, edits);
     return touchStoryboardSet(client, current.id);
@@ -302,8 +319,8 @@ export class StoryboardStore {
     client: PoolClient,
     ownerId: string,
     shot: ShotIdentity,
-    input: Omit<ShotCandidateRow, 'id' | 'shotId'>,
-  ): Promise<ShotCandidateRow> {
+    input: ShotCandidateDraft,
+  ): Promise<ShotCandidate> {
     return (await this.appendCandidates(client, ownerId, shot, [input]))[0]!;
   }
 
@@ -311,17 +328,17 @@ export class StoryboardStore {
     client: PoolClient,
     ownerId: string,
     shot: ShotIdentity,
-    inputs: readonly Omit<ShotCandidateRow, 'id' | 'shotId'>[],
-  ): Promise<ShotCandidateRow[]> {
+    inputs: readonly ShotCandidateDraft[],
+  ): Promise<ShotCandidate[]> {
     if (inputs.length === 0) return [];
     const drafts = inputs.map((input) => ({ ...input, id: createId() }));
     const saved = (
-      await client.query<ShotCandidateRow>(
+      await client.query<ShotCandidate>(
         `INSERT INTO mio_drama_shot_candidates(id,owner_id,project_id,shot_id,asset_id,media_type,
-          source,display_prompt,task_id,output_index)
-        SELECT id,$1,$2,$3,"assetId","mediaType",source,"displayPrompt","taskId","outputIndex"
+          source,display_prompt,task_id,output_index,generation_snapshot)
+        SELECT id,$1,$2,$3,"assetId","mediaType",source,"displayPrompt","taskId","outputIndex",generation
         FROM jsonb_to_recordset($4::jsonb) AS c(id uuid,"assetId" uuid,"mediaType" text,source text,
-          "displayPrompt" text,"taskId" uuid,"outputIndex" integer)
+          "displayPrompt" text,"taskId" uuid,"outputIndex" integer,generation jsonb)
         RETURNING ${shotCandidateColumns}`,
         [ownerId, shot.projectId, shot.id, JSON.stringify(drafts)],
       )
@@ -332,12 +349,15 @@ export class StoryboardStore {
   }
 
   async syncCandidates(client: PoolClient, ownerId: string, shot: ShotIdentity): Promise<void> {
-    const assets = (
-      await client.query<Pick<ShotCandidateRow, 'assetId' | 'mediaType'>>(
-        'SELECT asset_id AS "assetId",media_type AS "mediaType" FROM mio_drama_shot_candidates WHERE shot_id=$1',
-        [shot.id],
-      )
-    ).rows;
+    // Distinct pairs preserve media checks even if an upload claims a different type for a held ID.
+    const { rows: assets } = await client.query<{ assetId: string; mediaType: MediaType }>(
+      `SELECT asset_id AS "assetId",media_type AS "mediaType" FROM mio_drama_shot_candidates WHERE shot_id=$1
+       UNION SELECT (ref->>'assetId')::uuid,COALESCE(ref->>'mediaType','image')
+         FROM mio_drama_shot_candidates c
+         CROSS JOIN LATERAL jsonb_array_elements(c.generation_snapshot->'references') ref
+         WHERE c.shot_id=$1 AND ref ? 'assetId'`,
+      [shot.id],
+    );
     await syncDramaReferences(
       client,
       ownerId,
@@ -345,7 +365,7 @@ export class StoryboardStore {
       [
         {
           position: { kind: 'shot-candidate', id: shot.id, episodeId: shot.episodeId },
-          assetIds: assets.map(({ assetId }) => assetId),
+          assetIds: [...new Set(assets.map(({ assetId }) => assetId))],
         },
       ],
       assets,

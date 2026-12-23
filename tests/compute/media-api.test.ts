@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { Server } from 'node:http';
 import { Pool } from 'pg';
+import sharp from 'sharp';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { MEDIA_PROFILE, MEDIA_MAX_MANIFEST_BYTES, mediaObjectPrefix } from '@mio/compute-contracts';
 import type {
@@ -55,7 +56,15 @@ const read = vi.fn(async (objectKey: string, etag: string, size: number, signal:
     throw new Error('changed object');
   return bytes;
 });
+const wakeDerivatives = vi.fn<() => void>();
+const readImage = vi.fn<NonNullable<AssetObjectStore['readImage']>>((...args) => read(...args));
+const putImage = vi.fn<NonNullable<AssetObjectStore['putImage']>>(async (key, bytes, format) => ({
+  ...put(key, bytes),
+  contentType: 'image/' + format,
+}));
 const objects: AssetObjectStore = {
+  readImage,
+  putImage,
   uploadUrl: () => '',
   downloadUrl: (objectKey) => `https://objects.invalid/${objectKey}?expires=300&signature=test`,
   head,
@@ -63,7 +72,7 @@ const objects: AssetObjectStore = {
   copy: async () => {},
   delete: async () => {},
 };
-function put(objectKey: string, text: string) {
+function put(objectKey: string, text: string | Uint8Array) {
   const bytes = Buffer.from(text),
     sha256 = createHash('sha256').update(bytes).digest('hex');
   const meta = { size: bytes.length, etag: 'etag-' + sha256, sha256 };
@@ -162,6 +171,9 @@ beforeEach(async () => {
   metadata.clear();
   head.mockClear();
   read.mockClear();
+  readImage.mockClear();
+  putImage.mockClear();
+  wakeDerivatives.mockClear();
   publish.mockReset();
   publish.mockResolvedValue();
   brokerClose.mockReset();
@@ -186,7 +198,12 @@ beforeEach(async () => {
     "INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at) VALUES($1,$2,'source.mp4','video/mp4',3,$3,$4,'ready',now()+interval '1 day')",
     [assetId, actor.userId, `mio/staging/${assetId}`, key],
   );
-  store = new MediaStore(new Pool({ connectionString: database.url }));
+  store = new MediaStore(
+    new Pool({ connectionString: database.url }),
+    undefined,
+    true,
+    wakeDerivatives,
+  );
   service = createMediaService(store, objects, config);
   server = createServer((request, response) => {
     void createMediaHandler(service, identity, [origin])(request, response);
@@ -232,6 +249,70 @@ it('serves owner scoped create/get/list, canonical idempotency and frozen snapsh
   expect(publish.mock.calls[0]![0]).toMatchObject({
     inputs: [{ key, sizeBytes: 3, etag: expect.stringContaining('etag-') }],
   });
+});
+it('commits workbench admission once with the media outbox and rolls back failures on either side', async () => {
+  const request = { ...body(), operation: 'video.trim' as const };
+  const business = {
+    context: { contextType: 'workbench' },
+    output: { role: 'primary' },
+    sourceLabel: '剪辑',
+    sourceSnapshot: { operation: 'video.trim' },
+  } as const;
+  const submit = (fail: boolean) =>
+    service.createForBusiness(actor, request, business, async (client, jobId) => {
+      expect(head).toHaveBeenCalled();
+      const { rows } = await client.query(
+        "SELECT mode FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory' AND granted",
+      );
+      expect(rows).toEqual([{ mode: 'ExclusiveLock' }]);
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended('mio:creation:'||$1,0))", [
+        actor.userId,
+      ]);
+      await client.query(
+        "INSERT INTO mio_creation_sessions(id,owner_id,title,last_accepted_at) VALUES ($1,$2,'剪辑',now())",
+        [jobId, actor.userId],
+      );
+      if (fail) throw new Error('rejected admission');
+    });
+  await expect(submit(true)).rejects.toThrow('rejected admission');
+  await observer.query(
+    'ALTER TABLE mio_media_outbox ADD CONSTRAINT reject_workbench CHECK(false) NOT VALID',
+  );
+  try {
+    await expect(submit(false)).rejects.toMatchObject({ code: '23514' });
+  } finally {
+    await observer.query('ALTER TABLE mio_media_outbox DROP CONSTRAINT reject_workbench');
+  }
+  expect(
+    (
+      await observer.query(
+        'SELECT id FROM mio_creation_sessions UNION ALL SELECT id FROM mio_media_jobs',
+      )
+    ).rows,
+  ).toEqual([]);
+  expect(publish).not.toHaveBeenCalled();
+  const results = await Promise.all([submit(false), submit(false)]);
+  const jobId = results[0]!.job.jobId;
+  expect(results.filter((result) => result.created)).toHaveLength(1);
+  expect(results[1]!.job.jobId).toBe(jobId);
+  expect(
+    (
+      await observer.query(
+        'SELECT j.id FROM mio_creation_sessions s JOIN mio_media_jobs j USING(id) JOIN mio_media_outbox o ON o.job_id=s.id',
+      )
+    ).rows,
+  ).toEqual([{ id: jobId }]);
+  await expect(
+    service.createForBusiness(
+      actor,
+      { ...request, parameters: { startSeconds: 0, endSeconds: 1 } },
+      business,
+      async () => {
+        throw new Error('should not persist');
+      },
+    ),
+  ).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+  expect((await call('/' + jobId)).status).toBe(404);
 });
 it('returns empty-output mutation snapshots for cancellation and retry without reading file views', async () => {
   const ownerViews = vi.spyOn(store, 'ownerView');
@@ -346,6 +427,155 @@ it('checks the session once before admitting media work and rejects oversized JS
   expect(identity).toHaveBeenCalledOnce();
   expect(job.owner_id).toBe(actor.userId);
 });
+it('commits trim and split content with both profiles, never re-enqueues internal outputs', async () => {
+  const trim = await create();
+  const { event } = output(trim);
+  await receive(event);
+  await receive(event);
+  expect(wakeDerivatives).toHaveBeenCalledTimes(1);
+
+  const split = await service.create(actor, {
+    ...body(),
+    operation: 'video.split',
+    parameters: { boundaries: [1] },
+  });
+  const splitJob = (await store.ownerView(split.job.jobId, actor.userId))!;
+  const splitPrefix = mediaObjectPrefix(splitJob.id, splitJob.attempt_id);
+  const pieces = ['a.mp4', 'b.mp4'].map((name) => ({
+    ...put(splitPrefix + name, name),
+    name,
+    role: 'segment' as const,
+    contentType: 'video/mp4',
+  }));
+  await receive(output(splitJob, pieces).event);
+  expect(wakeDerivatives).toHaveBeenCalledTimes(2);
+  const derived = await service.create(actor, {
+    ...body(),
+    operation: 'video.derivatives',
+    parameters: { profile: 'ordinary' },
+  });
+  const job = (await store.ownerView(derived.job.jobId, actor.userId))!;
+  const prefix = mediaObjectPrefix(job.id, job.attempt_id);
+  const internal = [
+    ['preview.mp4', 'preview', 'video/mp4'],
+    ['poster.jpg', 'poster', 'image/jpeg'],
+    ['master.m3u8', 'hls', 'application/vnd.apple.mpegurl'],
+    ['seg.ts', 'segment', 'video/mp2t'],
+  ] as const;
+  await receive(
+    output(
+      job,
+      internal.map(([name, role, contentType]) => ({
+        ...put(prefix + name, name),
+        name,
+        role,
+        contentType,
+      })),
+    ).event,
+  );
+  expect((await store.ownerView(job.id, actor.userId))?.state).toBe('succeeded');
+  expect(wakeDerivatives).toHaveBeenCalledTimes(2);
+  expect(readImage).not.toHaveBeenCalled();
+  const rows = await observer.query(
+    `SELECT a.filename,a.storage_class, array_agg(i.profile ORDER BY i.profile)
+        FILTER (WHERE i.profile IS NOT NULL) AS profiles
+      FROM mio_assets a LEFT JOIN mio_asset_derivative_intents i
+        ON i.asset_id=a.id AND i.owner_id=a.owner_id
+      WHERE a.owner_id=$1 AND a.asset_kind='derived' GROUP BY a.id`,
+    [actor.userId],
+  );
+  expect(rows.rows).toHaveLength(7);
+  expect(rows.rows).toEqual(
+    expect.arrayContaining([
+      ...['result.mp4', 'a.mp4', 'b.mp4'].map((filename) => ({
+        filename,
+        storage_class: 'content',
+        profiles: ['ordinary', 'poster'],
+      })),
+      ...internal.map(([filename]) => ({ filename, storage_class: 'internal', profiles: null })),
+    ]),
+  );
+});
+
+it('ACKs frames before thumbnail IO, registers once and keeps failed thumbnails out of publication', async () => {
+  const created = await service.create(actor, {
+    ...body(),
+    operation: 'frames.extract',
+    parameters: { mode: 'first_last' },
+  });
+  const job = (await store.ownerView(created.job.jobId, actor.userId))!;
+  const prefix = mediaObjectPrefix(job.id, job.attempt_id);
+  const bytes = await sharp({
+    create: { width: 1024, height: 512, channels: 3, background: 'blue' },
+  })
+    .jpeg()
+    .toBuffer();
+  const frames = ['first.jpg', 'last.jpg'].map((name) => ({
+    ...put(prefix + name, bytes),
+    name,
+    role: 'frame' as const,
+    contentType: 'image/jpeg',
+  }));
+  const { event } = output(job, frames);
+  const release = Promise.withResolvers<void>();
+  readImage.mockImplementationOnce(async (...args) => {
+    await release.promise;
+    return read(...args);
+  });
+  putImage.mockRejectedValueOnce(new Error('THUMBNAIL_PUT_FAILED'));
+  const ack = vi.fn();
+  const result = receive(event).then(ack);
+  try {
+    await vi.waitFor(() => expect(ack).toHaveBeenCalledTimes(1));
+    expect(await store.ownerView(job.id, actor.userId)).toMatchObject({
+      state: 'succeeded',
+      outputs: [{ name: 'first.jpg' }, { name: 'last.jpg' }],
+    });
+    await receive(event);
+    expect(readImage).toHaveBeenCalledTimes(1);
+    expect(putImage).not.toHaveBeenCalled();
+  } finally {
+    release.resolve();
+    await result;
+  }
+  await service.close();
+  expect(readImage).toHaveBeenCalledTimes(2);
+  expect(putImage).toHaveBeenCalledTimes(2);
+  expect(wakeDerivatives).not.toHaveBeenCalled();
+  const { rows } = await observer.query(
+    `SELECT j.state,a.filename,a.storage_class,t.thumbnail_key,t.content_type,t.width,t.height,g.state AS gc
+       FROM mio_media_jobs j JOIN mio_media_files f ON f.job_id=j.id
+       JOIN mio_assets a ON a.id=f.asset_id
+       LEFT JOIN mio_asset_thumbnails t ON t.asset_id=a.id AND t.owner_id=a.owner_id
+       JOIN mio_asset_gc_objects g ON g.object_key='mio/thumbnails/'||a.id||'.webp' AND g.owner_id=j.owner_id
+       WHERE j.id=$1 ORDER BY f.ordinal`,
+    [job.id],
+  );
+  expect(rows).toMatchObject([
+    {
+      state: 'succeeded',
+      filename: 'first.jpg',
+      storage_class: 'content',
+      thumbnail_key: null,
+      gc: 'pending',
+    },
+    {
+      state: 'succeeded',
+      filename: 'last.jpg',
+      storage_class: 'content',
+      content_type: 'image/webp',
+      width: 480,
+      height: 240,
+      gc: 'held',
+    },
+  ]);
+  expect(await sharp(blobs.get(rows[1].thumbnail_key)!).metadata()).toMatchObject({
+    format: 'webp',
+    width: 480,
+    height: 240,
+  });
+});
+
 it.each(['manifest', 'file'] as const)(
   'ACKs %s digest conflicts durably and recovers the original result on the same attempt',
   async (target) => {

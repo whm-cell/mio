@@ -1,3 +1,5 @@
+import { imageRecoverableSQL } from '../generations/image/recovery.ts';
+import { videoRecoverableSQL } from '../generations/video/recovery.ts';
 import { createId, isUuidV4 } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
 import { monotonicMs, utcISOString } from '@mio/foundation/time';
@@ -86,11 +88,15 @@ export async function enqueueAssetGc(
     throw new Error('ASSET_GC_KEY_INVALID');
   const unique = [...new Set(keys)].sort();
   if (!unique.length) return;
-  const ownerProof = unique.filter((key) => !/^[A-Za-z0-9/_ .-]+$/.test(key) || key.includes('..'));
+  const ownerProof = unique.filter(
+    (key) =>
+      key.startsWith('mio/thumbnails/') || !/^[A-Za-z0-9/_ .-]+$/.test(key) || key.includes('..'),
+  );
   if (
     unique.some(
       (key) =>
-        !/^mio\/(raw|derived|media)\//.test(key) ||
+        (!/^mio\/(raw|derived|media)\//.test(key) &&
+          !isUuidV4(key.match(/^mio\/thumbnails\/(.+)\.webp$/)?.[1] ?? '')) ||
         key.split('/').some((segment) => ['', '.', '..'].includes(segment)),
     ) ||
     (ownerProof.length && (manifest || closedAttemptReplay))
@@ -112,9 +118,14 @@ export async function enqueueAssetGc(
        FROM unnest($1::text[]) k
        LEFT JOIN mio_assets a ON a.raw_key=k
        LEFT JOIN mio_asset_gc_objects g ON g.object_key=k
-       WHERE (a.owner_id=$2 AND a.asset_kind='derived' AND a.storage_class='internal'
+       LEFT JOIN mio_asset_thumbnails t ON t.thumbnail_key=k
+       WHERE CASE WHEN k LIKE 'mio/thumbnails/%' THEN
+         a.id IS NULL AND EXISTS(SELECT 1 FROM mio_closed_accounts WHERE user_id=$2)
+         AND ((t.owner_id=$2 AND k='mio/thumbnails/'||t.asset_id::text||'.webp')
+           OR (t.asset_id IS NULL AND g.owner_id=$2 AND g.state='held'))
+       ELSE (a.owner_id=$2 AND a.asset_kind='derived' AND a.storage_class='internal'
           AND a.raw_key LIKE 'mio/raw/%')
-         OR (a.id IS NULL AND g.owner_id=$2)`,
+         OR (a.id IS NULL AND g.owner_id=$2) END`,
       [ownerProof, owner],
     );
     if (
@@ -469,8 +480,17 @@ interface MediaPackFile {
 const liveGeneration = "'accepted','submitted','processing','materializing'";
 function liveHolderConditions(tables: ReadonlySet<string>, audioSource: boolean): string {
   const conditions = [
-    "h.holder_type IN ('avatar','conversation','provider_voice','audio_record','audio_job')",
+    "h.holder_type IN ('avatar','conversation','provider_voice','audio_record','audio_job','home_example_cover')",
+    "h.holder_type='upload_lease' AND a.expires_at>statement_timestamp()",
+    `h.holder_type IN ('canvas_video_poster','canvas_video_thumbnail','canvas_video_preview') AND EXISTS(
+      SELECT 1 FROM mio_asset_holders v WHERE v.owner_id=h.owner_id AND v.asset_id::text=h.holder_id
+        AND (v.holder_type LIKE 'canvas:%' OR v.holder_type LIKE 'canvas-shared:%'))`,
     "h.holder_type LIKE 'canvas:%' OR h.holder_type LIKE 'drama_project:%'",
+    `h.holder_type='creation_turn_input' AND EXISTS(
+      SELECT 1 FROM mio_creation_turns t
+      JOIN mio_creation_sessions s ON s.id=t.session_id AND s.owner_id=t.owner_id
+      WHERE t.owner_id=a.owner_id AND s.deleted_at IS NULL AND t.deleted_at IS NULL
+        AND t.id=CASE WHEN h.holder_type='creation_turn_input' THEN h.holder_id::uuid END)`,
     `h.holder_type='history_input' AND EXISTS(
       SELECT 1 FROM mio_asset_history history
       LEFT JOIN mio_recycle_batches b ON b.owner_id=history.owner_id AND b.id=history.recycle_batch_id
@@ -524,28 +544,14 @@ function liveHolderConditions(tables: ReadonlySet<string>, audioSource: boolean)
   job(
     'mio_image_jobs',
     "'image_input','image_output'",
-    `j.state IN (${liveGeneration}) OR
-    (j.state IN ('failed','unknown') AND j.upstream_task_id IS NOT NULL
-      AND j.query_attempt<j.async_max_queries AND j.async_deadline>statement_timestamp()
-      AND to_timestamp((j.command->>'expiresAt')::double precision/1000)>statement_timestamp()) OR
-    (j.state='materialization_failed' AND j.active_recovery_seq<2147483647 AND EXISTS(SELECT 1 FROM mio_image_executions e WHERE e.job_id=j.id
-      AND e.phase='done' AND e.checkpoint IS NOT NULL AND e.checkpoint->>'cleaned' IS DISTINCT FROM 'true'))`,
+    `j.state IN (${liveGeneration}) OR EXISTS(SELECT 1 FROM mio_image_executions e
+      WHERE e.job_id=j.id AND ${imageRecoverableSQL})`,
   );
   job(
     'mio_video_jobs',
     "'video_input','video_output'",
     `j.state IN (${liveGeneration}) OR EXISTS(SELECT 1 FROM mio_video_executions e
-      WHERE e.job_id=j.id AND e.phase='done' AND (
-        (j.state='unknown' AND j.error_code='VIDEO_SUBMISSION_UNKNOWN' AND e.checkpoint IS NULL
-          AND e.query_attempt<e.async_max_queries AND e.async_deadline>statement_timestamp())
-        OR (j.state IN ('partial','materialization_failed') AND e.checkpoint->>'cleaned' IS DISTINCT FROM 'true'
-          AND CASE WHEN jsonb_typeof(e.checkpoint->'videos')='array' THEN
-            jsonb_array_length(e.checkpoint->'videos')<=16 AND EXISTS(
-              SELECT 1 FROM jsonb_array_elements(e.checkpoint->'videos') WITH ORDINALITY v(value,idx)
-              WHERE jsonb_typeof(v.value->'url')='string' AND NOT EXISTS(
-                SELECT 1 FROM mio_video_outputs o WHERE o.job_id=j.id AND o.output_index=v.idx-1
-                  AND o.phase='registered')) ELSE false END)
-      ))`,
+      WHERE e.job_id=j.id AND ${videoRecoverableSQL})`,
   );
   return conditions.map((condition) => `(${condition})`).join(' OR ');
 }
@@ -575,6 +581,9 @@ async function hasLiveHolders(
   return Boolean(rowCount);
 }
 
+const companionSourceJoin = `LEFT JOIN mio_media_files src ON j.operation<>'video.derivatives'
+  AND f.role='poster' AND src.job_id=j.id AND src.role='primary'`;
+
 /** Look up exact persisted media members, including worker-owned playlists, segments and receipt key. */
 async function packFiles(
   client: PoolClient,
@@ -593,7 +602,7 @@ async function packFiles(
       SELECT jsonb_build_array(jsonb_build_object('assetId',input.id,'key',input.raw_key)) AS needle
       FROM linked l JOIN mio_assets input ON input.id=l.id AND input.owner_id=$1
     ), relevant AS MATERIALIZED (
-      SELECT j.id,j.attempt_id,j.command_id,j.inputs,
+      SELECT j.id,j.attempt_id,j.command_id,j.inputs,j.operation,
         CASE WHEN j.operation='video.derivatives' THEN j.inputs->0->>'assetId' END AS source_id
       FROM mio_media_jobs j WHERE j.owner_id=$1 AND j.state='succeeded'
         AND (j.id=(SELECT job_id FROM mio_media_files WHERE asset_id=$2)
@@ -608,11 +617,13 @@ async function packFiles(
           ORDER BY i.created_at,i.id LIMIT 1
       ) receipt ON true
     ) SELECT f.asset_id AS id,f.object_key AS raw_key,COALESCE(a.state='ready',false) AS ready,
-      j.id AS job_id,j.attempt_id,j.source_id,j.manifest_key,a.id IS NOT NULL AS registered,
+      j.id AS job_id,j.attempt_id,COALESCE(src.asset_id::text,j.source_id) AS source_id,
+      j.manifest_key,a.id IS NOT NULL AS registered,
       ARRAY(SELECT input.id FROM jsonb_array_elements(j.inputs) source JOIN mio_assets input
         ON input.owner_id=$1 AND input.id::text=source->>'assetId' AND input.raw_key=source->>'key'
         WHERE f.asset_id IS NULL AND input.state='ready') AS ready_inputs
       FROM manifests j LEFT JOIN mio_media_files f ON f.job_id=j.id
+      ${companionSourceJoin}
       LEFT JOIN mio_assets a ON a.owner_id=$1 AND a.id=f.asset_id AND a.raw_key=f.object_key
       ORDER BY j.id,f.ordinal,f.asset_id`,
       [ownerId, id],
@@ -716,15 +727,17 @@ async function freezeMediaAsset(
     crossDatabaseHolds.has(id) ||
     (await hasLiveHolders(client, ownerId, [id], tables, audioSource))
   ) {
-    // A registered derivative still belongs to its ready source. Look up only that attachment.
+    // A held derivative or companion poster still belongs to its ready source.
     const related =
       tables.has('mio_media_files') &&
       (
         await client.query(
           `SELECT 1 FROM mio_media_files f JOIN mio_media_jobs j ON j.id=f.job_id
-          JOIN mio_assets source ON source.id=NULLIF(j.inputs->0->>'assetId','')::uuid
+          ${companionSourceJoin}
+          JOIN mio_assets source ON source.id=CASE WHEN j.operation='video.derivatives'
+            THEN NULLIF(j.inputs->0->>'assetId','')::uuid ELSE src.asset_id END
           WHERE f.asset_id=$2 AND j.owner_id=$1 AND j.state='succeeded'
-            AND j.operation='video.derivatives' AND source.owner_id=$1 AND source.state='ready'`,
+            AND source.owner_id=$1 AND source.state='ready'`,
           [ownerId, id],
         )
       ).rowCount;
@@ -750,10 +763,17 @@ async function freezeMediaAsset(
       ),
     ]),
   ];
+  // A lost thumbnail PUT acknowledgement leaves just its exact write-ahead locator.
   const assets = (
-    await client.query<RegisteredObject>(
-      `SELECT id,raw_key,asset_kind,storage_class,filename FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND state='ready'
-      AND raw_key IS NOT NULL ORDER BY id FOR UPDATE`,
+    await client.query<RegisteredObject & { thumbnail_key: string | null }>(
+      `SELECT a.id,a.raw_key,a.asset_kind,a.storage_class,a.filename,
+        COALESCE(t.thumbnail_key,g.object_key) AS thumbnail_key
+      FROM mio_assets a
+      LEFT JOIN mio_asset_thumbnails t ON t.asset_id=a.id AND t.owner_id=a.owner_id
+      LEFT JOIN mio_asset_gc_objects g ON g.object_key='mio/thumbnails/'||a.id::text||'.webp'
+        AND g.owner_id=a.owner_id AND g.state='held'
+      WHERE a.owner_id=$1 AND a.id=ANY($2::uuid[]) AND a.state='ready'
+      AND a.raw_key IS NOT NULL ORDER BY a.id FOR UPDATE OF a`,
       [ownerId, ids],
     )
   ).rows;
@@ -766,12 +786,18 @@ async function freezeMediaAsset(
   const manifests = freezePacks(files, new Set(ids));
   if (
     manifests === null ||
-    assets.some((asset) => !mediaKeys.has(asset.raw_key) && !originalKey(asset))
+    assets.some(
+      (asset) =>
+        (!mediaKeys.has(asset.raw_key) && !originalKey(asset)) ||
+        (asset.thumbnail_key !== null &&
+          asset.thumbnail_key !== 'mio/thumbnails/' + asset.id + '.webp'),
+    )
   )
     return { outcome: 'unverified' };
-  const exactObjectKeys = [
-    ...new Set([...assets.map((asset) => asset.raw_key), ...manifests]),
-  ].sort();
+  const keys = assets.flatMap(({ raw_key, thumbnail_key }) =>
+    thumbnail_key ? [raw_key, thumbnail_key] : [raw_key],
+  );
+  const exactObjectKeys = [...new Set([...keys, ...manifests])].sort();
   // Share the exact-key protocol with account erasure before examining or changing its journal rows.
   if (deleteEnabled)
     await client.query(
@@ -798,7 +824,12 @@ async function freezeMediaAsset(
       [ownerId, ids],
     );
     await client.query(
-      `DELETE FROM mio_asset_holders WHERE owner_id=$1 AND asset_id=ANY($2::uuid[])`,
+      `WITH thumbnails AS (
+         DELETE FROM mio_asset_thumbnails WHERE owner_id=$1 AND asset_id=ANY($2::uuid[])
+       ), intents AS (
+         DELETE FROM mio_asset_derivative_intents WHERE owner_id=$1 AND asset_id=ANY($2::uuid[])
+       )
+       DELETE FROM mio_asset_holders WHERE owner_id=$1 AND asset_id=ANY($2::uuid[])`,
       [ownerId, ids],
     );
   }

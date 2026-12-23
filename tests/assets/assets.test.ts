@@ -13,6 +13,7 @@ import * as Mio from '../../src/plugin.ts';
 import * as AssetServices from '../../src/assets/service.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { registerAssetHistory } from '../../src/asset-library/history.ts';
+import { serveCanvas } from '../canvas/fixture.ts';
 import { computeSchemaSQL } from '../../src/compute/schema.ts';
 import { authDatabase } from '../support/auth-database.ts';
 
@@ -34,8 +35,9 @@ vi.mock('../../src/integrations/cos.ts', () => ({
       cloud.sizes.set(key, size);
       return `${cloud.origin}/${key}`;
     },
-    downloadUrl: (key: string) => `${cloud.origin}/${key}`,
+    downloadUrl: (key: string) => `${cloud.origin}/${key}?response-content-disposition=attachment`,
     originalUrl: (key: string) => `${cloud.origin}/${key}`,
+    audioPlaybackUrl: (key: string) => `${cloud.origin}/${key}?audio`,
     async head(key: string, signal?: AbortSignal) {
       if (cloud.failNextHead) {
         cloud.failNextHead = false;
@@ -100,10 +102,15 @@ const cookies = (response: Response) =>
     .getSetCookie()
     .map((item) => item.split(';')[0])
     .join('; ');
-async function create(bytes = Buffer.from('example video')) {
+async function create(
+  bytes = Buffer.from('example video'),
+  contentType = 'video/mp4',
+  canvasId?: string,
+) {
   const response = await call('/api/v1/assets/uploads', {
-    filename: 'video.mp4',
-    contentType: 'video/mp4',
+    filename: contentType.replace('/', '.'),
+    contentType,
+    canvasId,
     size: bytes.length,
   });
   expect(response.status, await response.clone().text()).toBe(201);
@@ -132,7 +139,7 @@ async function create(bytes = Buffer.from('example video')) {
 
 beforeAll(async () => {
   server = createServer(async (request, response) => {
-    const key = decodeURIComponent((request.url ?? '').slice(1));
+    const key = decodeURIComponent(new URL(request.url!, cloud.origin).pathname.slice(1));
     if (request.method === 'PUT') {
       const chunks: Buffer[] = [];
       for await (const chunk of request) chunks.push(Buffer.from(chunk));
@@ -217,6 +224,28 @@ afterAll(async () => {
   }
 }, 30000);
 
+it('rejects a scoped upload through the registered plugin when canvas tables are absent', async () => {
+  const count = async () =>
+    (
+      await observer.query(
+        "SELECT count(*)::int AS n FROM mio_assets WHERE filename='no-canvas.png'",
+      )
+    ).rows[0].n;
+  expect((await observer.query("SELECT to_regclass('mio_canvases') AS installed")).rows).toEqual([
+    { installed: null },
+  ]);
+  const before = await count();
+  const response = await call('/api/v1/assets/uploads', {
+    filename: 'no-canvas.png',
+    contentType: 'image/png',
+    size: 42,
+    canvasId: randomUUID(),
+  });
+  expect(response.status).toBe(404);
+  expect(await response.json()).toMatchObject({ error: { code: 'ASSET_NOT_FOUND' } });
+  expect(await count()).toBe(before);
+});
+
 it('enforces cookie, Origin, ownership and input boundaries through the registered plugin', async () => {
   const value = { filename: 'video.mp4', contentType: 'video/mp4', size: 4 };
   expect((await call('/api/v1/assets/uploads', value, '')).status).toBe(401);
@@ -245,14 +274,77 @@ it('enforces cookie, Origin, ownership and input boundaries through the register
   expect((await call(`/api/v1/assets/${asset.assetId}/complete`, {}, otherCookie)).status).toBe(
     404,
   );
+});
+
+it('signs direct video playback separately on complete, replay and read until GC claims it', async () => {
+  const asset = await create();
+  const pending = await call(`/api/v1/assets/${asset.assetId}`);
+  expect(pending.status).toBe(200);
+  expect(await pending.json()).not.toHaveProperty('playbackUrl');
   const done = await call(`/api/v1/assets/${asset.assetId}/complete`, {});
   expect(done.status, await done.clone().text()).toBe(200);
-  const result = (await done.json()) as { status: string; downloadUrl: string };
-  expect(result.status).toBe('ready');
+  const result = (await done.json()) as { downloadUrl: string; playbackUrl: string };
+  expect(result).toMatchObject({
+    status: 'ready',
+    playbackUrl: `${cloud.origin}/${asset.key}`,
+    downloadUrl: `${cloud.origin}/${asset.key}?response-content-disposition=attachment`,
+  });
   expect(await (await fetch(result.downloadUrl)).text()).toBe('example video');
+  expect(await (await fetch(result.playbackUrl)).text()).toBe('example video');
   const repeated = await call(`/api/v1/assets/${asset.assetId}/complete`, {});
-  expect((await repeated.json()) as object).toEqual(result);
-  expect((await call(`/api/v1/assets/${asset.assetId}`)).status).toBe(200);
+  expect(repeated.status).toBe(200);
+  expect(await repeated.json()).toEqual(result);
+  const read = await call(`/api/v1/assets/${asset.assetId}`);
+  expect(read.status).toBe(200);
+  expect(await read.json()).toEqual(result);
+  expect((await call(`/api/v1/assets/${asset.assetId}`, undefined, otherCookie)).status).toBe(404);
+  await observer.query(
+    `INSERT INTO mio_asset_gc_objects(object_key,owner_id,state)
+     SELECT raw_key,owner_id,'pending' FROM mio_assets WHERE id=$1`,
+    [asset.assetId],
+  );
+  expect((await call(`/api/v1/assets/${asset.assetId}`)).status).toBe(404);
+  expect((await call(`/api/v1/assets/${asset.assetId}/complete`, {})).status).toBe(404);
+});
+
+it('keeps audio playback separate and images download-only', async () => {
+  for (const type of ['audio/mpeg', 'audio/aac', 'audio/ogg', 'audio/x-wav']) {
+    const audio = await create(Buffer.from('audio'), type);
+    const sound = await call(`/api/v1/assets/${audio.assetId}/complete`, {});
+    expect(await sound.json()).toMatchObject({
+      status: 'ready',
+      playbackUrl: `${cloud.origin}/${audio.key}?audio`,
+    });
+  }
+  const image = await create(Buffer.from('image'), 'image/png');
+  const picture = await call(`/api/v1/assets/${image.assetId}/complete`, {});
+  expect(picture.status).toBe(200);
+  expect(await picture.json()).not.toHaveProperty('playbackUrl');
+});
+
+it('does not sign generated raw videos or private HLS files for original playback', async () => {
+  await observer.query(computeSchemaSQL);
+  const source = await create();
+  for (const [name, contentType] of [
+    ['generated.mp4', 'video/mp4'],
+    ['master.m3u8', 'application/vnd.apple.mpegurl'],
+    ['segment.ts', 'video/mp2t'],
+  ] as const) {
+    const id = randomUUID();
+    const generated = name === 'generated.mp4';
+    const key = generated ? `mio/raw/${id}/${randomUUID()}` : `mio/media/${id}/${name}`;
+    await observer.query(
+      `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,raw_key,state,expires_at,asset_kind)
+       SELECT $1,owner_id,$2,$3,1,$4,'ready',now(),'derived' FROM mio_assets WHERE id=$5`,
+      [id, name, contentType, key, source.assetId],
+    );
+    const response = await call(`/api/v1/assets/${id}`);
+    expect(response.status).toBe(200);
+    const asset = await response.json();
+    expect(asset).not.toHaveProperty('playbackUrl');
+    if (generated) expect(asset.downloadUrl).toContain(key);
+    else expect(asset).not.toHaveProperty('downloadUrl');
+  }
 });
 
 it('registers U1 history, deletion and resolve before the generic assets/API fallback', async () => {
@@ -621,6 +713,68 @@ it('bounds shutdown of a stalled HEAD without publishing a late result', async (
   await plugin;
   expect((await call(`/api/v1/assets/${asset.assetId}/complete`, {})).status).toBe(200);
 }, 12000);
+
+it('wires scoped issue and confirmation when the plugin detects the canvas installation', async () => {
+  await plugin.dispose();
+  const api = await serveCanvas(
+    database.url,
+    { userId: randomUUID(), sessionId: randomUUID() },
+    randomUUID(),
+    false,
+  );
+  await api.store.operations.close();
+  const pending = await api.project();
+  const copy = await api.request('canvases/' + pending.firstCanvasId + '/copies', 'POST', {
+    requestId: randomUUID(),
+  });
+  expect(copy.status).toBe(202);
+  const { operationId } = await copy.json();
+  const state = async () =>
+    (await observer.query('SELECT status FROM mio_canvas_operations WHERE id=$1', [operationId]))
+      .rows[0].status;
+  expect(await state()).toBe('queued');
+
+  // Both startup paths must wait on this connection. Opening the canvas pool first
+  // would start consuming pending copies before the asset schema is known to be usable.
+  const gate = await observer.connect();
+  let first: string | undefined;
+  try {
+    await gate.query('BEGIN');
+    await gate.query('LOCK TABLE mio_storage_setup,mio_canvas_operations IN ACCESS EXCLUSIVE MODE');
+    plugin = ctx.plugin(Mio, { tokenEnv: 'MIO_API_TOKEN', allowedOrigins: [] });
+    await expect
+      .poll(async () => {
+        const { rows } = await gate.query(`SELECT relation::regclass::text AS name FROM pg_locks
+        WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))
+          AND relation IN ('mio_storage_setup'::regclass,'mio_canvas_operations'::regclass)`);
+        first = rows[0]?.name;
+        return first;
+      })
+      .toBeDefined();
+  } finally {
+    await gate.query('ROLLBACK');
+    gate.release();
+  }
+  await plugin;
+  expect(first).toBe('mio_storage_setup');
+  await expect.poll(state).toBe('succeeded');
+  const project = await call('/api/v1/canvas-projects', {
+    requestId: randomUUID(),
+    name: '限定上传',
+  });
+  expect(project.status).toBe(201);
+  const { firstCanvasId } = await project.json();
+  const upload = await create(Buffer.from('canvas clip'), 'video/mp4', firstCanvasId);
+  expect((await call(`/api/v1/assets/${upload.assetId}/complete`, {})).status).toBe(200);
+  expect(
+    (
+      await observer.query(
+        'SELECT holder_type,holder_id FROM mio_asset_holders WHERE asset_id=$1',
+        [upload.assetId],
+      )
+    ).rows,
+  ).toEqual([{ holder_type: 'upload_lease', holder_id: firstCanvasId }]);
+});
 
 it('drains an in-flight HEAD before closing the plugin and its metadata pool', async () => {
   const asset = await create();

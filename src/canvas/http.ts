@@ -32,7 +32,10 @@ import {
 } from './document.ts';
 import {
   IMAGE_GEOMETRY_EDGES,
+  diagnoseImageGeometry,
   imagePromptWithinBudget,
+  DUPLICATE_IMAGE_REFERENCE_MESSAGE,
+  SMART_UPSCALE_SIZES,
   isSmartUpscaleSize,
   validImageGeometry,
 } from '../generations/image/contracts.ts';
@@ -50,12 +53,17 @@ import type { CanvasService } from './service.ts';
 
 type Body = Readonly<Record<string, unknown>>;
 const MAX_PROJECT_IMPORT_REQUEST_BYTES = 32 * 1024;
+const MAX_RESULT_REQUEST_BYTES = 256 * 1024;
 type Route =
   | { kind: 'projects' | 'canvases'; methods: readonly ['GET', 'POST'] }
   | { kind: 'project' | 'canvas'; id: string; methods: readonly ['GET', 'PATCH', 'DELETE'] }
   | { kind: 'history' | 'operation'; id: string; methods: readonly ['GET'] }
   | { kind: 'projectImport'; methods: readonly ['POST'] }
-  | { kind: 'projectCopy' | 'canvasCopy'; id: string; methods: readonly ['POST'] }
+  | {
+      kind: 'projectCopy' | 'canvasCopy' | 'projectPurge' | 'canvasPurge';
+      id: string;
+      methods: readonly ['POST'];
+    }
   | { kind: 'canvasOrder'; id: string; methods: readonly ['PUT'] }
   | { kind: 'share'; id: string; methods: readonly ['GET', 'PUT'] }
   | { kind: 'sharedCanvas'; token: string; methods: readonly ['GET'] }
@@ -100,6 +108,12 @@ function route(path: string): Route | undefined {
     if (resource === 'canvas-operations') return { kind: 'operation', id, methods: ['GET'] };
   }
   if (parts.length === 6) {
+    if (area === 'purge' && (resource === 'canvas-projects' || resource === 'canvases'))
+      return {
+        kind: resource === 'canvas-projects' ? 'projectPurge' : 'canvasPurge',
+        id,
+        methods: ['POST'],
+      };
     if (resource === 'canvas-projects' && area === 'copies')
       return { kind: 'projectCopy', id, methods: ['POST'] };
     if (resource === 'canvas-projects' && area === 'canvas-order')
@@ -343,11 +357,16 @@ function executionInput(body: Body): ExecutionInput {
     if (
       Object.hasOwn(body, 'modelRef') ||
       Object.keys(other).length > 0 ||
-      !isSmartUpscaleSize(size) ||
       (prompt !== undefined && !isStorableText(prompt)) ||
       (aspectRatio !== undefined && !isStorableText(aspectRatio))
     )
       invalidBody();
+    if (!isSmartUpscaleSize(size))
+      invalidBody(
+        typeof size === 'string'
+          ? `请选择有效的超分档位（${SMART_UPSCALE_SIZES.join('、')}）`
+          : undefined,
+      );
     return {
       ...identity,
       operation: body.operation,
@@ -362,14 +381,12 @@ function executionInput(body: Body): ExecutionInput {
   }
   if (body.operation === 'image.outpaint') {
     const { imageAssetId, geometry, prompt, ...other } = parameters;
-    if (
-      Object.hasOwn(body, 'modelRef') ||
-      Object.keys(other).length > 0 ||
-      !validImageGeometry(geometry) ||
-      !isStorableText(prompt) ||
-      !imagePromptWithinBudget(prompt)
-    )
-      invalidBody();
+    if (Object.hasOwn(body, 'modelRef') || Object.keys(other).length > 0) invalidBody();
+    if (!validImageGeometry(geometry)) invalidBody(diagnoseImageGeometry(geometry) ?? undefined);
+    if (prompt === undefined) invalidBody('请输入图片提示词');
+    if (!isStorableText(prompt)) invalidBody();
+    if (!imagePromptWithinBudget(prompt))
+      invalidBody(prompt.trim() ? undefined : '请输入图片提示词');
     return {
       ...identity,
       operation: body.operation,
@@ -423,14 +440,16 @@ function executionInput(body: Body): ExecutionInput {
       Object.keys(geometry).length !== IMAGE_GEOMETRY_EDGES.length ||
       IMAGE_GEOMETRY_EDGES.some((key) => !Number.isInteger((geometry as Body)[key]))
     )
-      invalidBody();
+      invalidBody(diagnoseImageGeometry(geometry) ?? undefined);
   }
-  if (imageAssetId !== undefined && imageAssetIds !== undefined) invalidBody();
+  if (imageAssetId !== undefined && imageAssetIds !== undefined)
+    invalidBody('单张参考图和参考图列表只能选择一种输入方式');
   let references: string[] | undefined;
   if (imageAssetIds !== undefined) {
     if (!Array.isArray(imageAssetIds)) invalidBody();
     references = imageAssetIds.map(uuid);
-    if (new Set(references).size !== references.length) invalidBody();
+    if (new Set(references).size !== references.length)
+      invalidBody(DUPLICATE_IMAGE_REFERENCE_MESSAGE);
   }
   return {
     ...identity,
@@ -464,25 +483,32 @@ function read(
       canvasHistoryQuery(params, owner, target.id),
       library,
     );
-  if (target.kind === 'projects') {
-    queryFields(params, ['q', 'cursor', 'limit']);
-    const search = params.get('q')?.trim() ?? null;
-    if (search !== null && (!isStorableText(search) || search.length === 0 || search.length > 128))
-      queryError();
-    return service.projects(
-      owner,
-      pagination(params, sha256Utf8(JSON.stringify([owner, 'projects', search]))),
-      search,
-    );
-  }
-  if (target.kind === 'canvases') {
-    queryFields(params, ['projectId', 'cursor', 'limit']);
+  if (target.kind === 'projects' || target.kind === 'canvases') {
+    const status = params.get('status') ?? 'active';
+    if (status !== 'active' && status !== 'archived') queryError();
+    if (target.kind === 'projects') {
+      queryFields(params, ['q', 'cursor', 'limit', 'status']);
+      const search = params.get('q')?.trim() ?? null;
+      if (
+        search !== null &&
+        (!isStorableText(search) || search.length === 0 || search.length > 128)
+      )
+        queryError();
+      return service.projects(
+        owner,
+        pagination(params, sha256Utf8(JSON.stringify([owner, 'projects', search, status]))),
+        search,
+        status === 'archived',
+      );
+    }
+    queryFields(params, ['projectId', 'cursor', 'limit', 'status']);
     const projectId = params.get('projectId');
     if (projectId === null || !isUuidV4(projectId)) queryError();
     return service.canvases(
       owner,
       projectId,
-      pagination(params, sha256Utf8(JSON.stringify([owner, 'canvases', projectId])), true),
+      pagination(params, sha256Utf8(JSON.stringify([owner, 'canvases', projectId, status])), true),
+      status === 'archived',
     );
   }
   if (target.kind === 'executions') {
@@ -540,6 +566,9 @@ function write(service: CanvasService, owner: string, method: string, target: Ro
         uuid(body.projectId),
         label(body.title),
       );
+    case 'projectPurge':
+    case 'canvasPurge':
+      return service.purge(owner, target.kind, target.id, requestBody(body, []));
     case 'project':
       return method === 'DELETE'
         ? service.archiveProject(owner, target.id, requestBody(body, []))
@@ -572,8 +601,9 @@ export function createCanvasHandler(
   const allowed = new Set(origins);
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const requestId = startHttpResponse(response);
-    const fail = (status: number, code: string) =>
-      writeApiError(response, status, { code, message: code, requestId }, 'application/json');
+    const fail = (status: number, code: string, message = code) =>
+      writeApiError(response, status, { code, message, requestId }, 'application/json');
+    let actor: AssetPrincipal | null = null;
     try {
       if (!applyAllowedOrigin(request, response, allowed, fail)) return;
       const url = new URL(request.url ?? '', 'http://mio.invalid');
@@ -599,7 +629,7 @@ export function createCanvasHandler(
         if (!allowJsonWrite(request, fail)) return;
       }
       const headers = requestCookieHeaders(request);
-      const actor = await identity(headers);
+      actor = await identity(headers);
       if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
       let result: unknown;
       if (reading) result = await read(service, actor, url.searchParams, target, library);
@@ -609,12 +639,14 @@ export function createCanvasHandler(
             ? MAX_PROJECT_IMPORT_REQUEST_BYTES
             : target.kind === 'canvasOrder' || (target.kind === 'canvas' && method === 'PATCH')
               ? MAX_DOCUMENT_REQUEST_BYTES
-              : 8192;
+              : target.kind === 'results' && method === 'POST'
+                ? MAX_RESULT_REQUEST_BYTES
+                : 8192;
         const body = await readJsonBody(request, limit, true);
         result = await write(service, actor.userId, method, target, body);
       }
       const status =
-        method !== 'POST'
+        method !== 'POST' || target.kind === 'projectPurge' || target.kind === 'canvasPurge'
           ? HTTP_STATUS.OK
           : target.kind === 'executions' ||
               target.kind === 'recovery' ||
@@ -629,7 +661,11 @@ export function createCanvasHandler(
       });
       response.end(JSON.stringify(result));
     } catch (error) {
-      if (error instanceof HttpError) return fail(error.status, error.code);
+      if (error instanceof HttpError) {
+        if (!actor) return fail(error.status, error.code);
+        const { code, message } = error.toPublicError();
+        return fail(error.status, code, message);
+      }
       if (
         error instanceof Error &&
         'code' in error &&

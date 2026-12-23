@@ -216,6 +216,7 @@ interface ScriptTaskRow {
   readonly observations: readonly ModelObservation[];
   readonly scriptCheckpoint?: ScriptEpisodeProgress | null;
   readonly errorCode: string | null;
+  readonly errorMessage: string | null;
   readonly settledRevision: number | null;
 }
 export type ScriptTaskPlan =

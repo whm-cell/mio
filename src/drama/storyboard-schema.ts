@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS mio_drama_shot_candidates (
   FOREIGN KEY(owner_id,asset_id) REFERENCES mio_assets(owner_id,id) DEFERRABLE INITIALLY DEFERRED,
   UNIQUE(shot_id,id), UNIQUE(shot_id,task_id,output_index)
 );
+ALTER TABLE mio_drama_shot_candidates ADD COLUMN IF NOT EXISTS generation_snapshot jsonb;
 CREATE INDEX IF NOT EXISTS mio_drama_shot_candidates_owner ON mio_drama_shot_candidates(owner_id,id);
 CREATE INDEX IF NOT EXISTS mio_drama_shot_candidates_asset ON mio_drama_shot_candidates(owner_id,asset_id);
 ALTER TABLE mio_drama_shots DROP CONSTRAINT IF EXISTS mio_drama_shot_image_final;

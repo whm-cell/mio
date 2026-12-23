@@ -250,7 +250,7 @@ export function liveRouteDeclaration(selectedScenario: Scenario, modelId: string
         ...base.paramSpec!,
         maxN: 1,
         ...(selectedScenario === 'kling-async'
-          ? { maxReferenceImages: 0, allowGenerateReferences: false }
+          ? { maxReferenceImages: 0, allowedInputImageTypes: [], allowGenerateReferences: false }
           : {}),
         async: { operations: ['generate'], maxQueries: 8, maxAgeSeconds: 600 },
       },
@@ -289,6 +289,7 @@ export function liveRouteDeclaration(selectedScenario: Scenario, modelId: string
             ...base.paramSpec!,
             supportedOperations: ['generate'],
             maxReferenceImages: 0,
+            allowedInputImageTypes: [],
             allowMaskPng: false,
           },
         }),

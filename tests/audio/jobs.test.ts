@@ -6,27 +6,37 @@ import { tmpdir } from 'node:os';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { Pool } from 'pg';
 import { authDatabase } from '../support/auth-database.ts';
-import { providerSchemaSQL } from '../../src/providers/schema.ts';
+import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
+import { createOwnerWork } from '../../src/account-deletion/owner-work.ts';
+import { audioSchemaSQL, checkAudioSchema } from '../../src/audio/jobs/schema.ts';
+import { checkProviderSchema, providerSchemaSQL } from '../../src/providers/schema.ts';
+import {
+  deleteProviderAccount,
+  revokeDeletedAccount,
+} from '../../src/providers/account-deletion.ts';
+import { createAssetGc } from '../../src/assets/gc.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
 import { createProviderService } from '../../src/providers/service.ts';
-import { createAudioJobService } from '../../src/audio/jobs/service.ts';
+import * as execution from '../../src/audio/jobs/execution.ts';
+import { createAudioJobService, decodeAudioCreate } from '../../src/audio/jobs/service.ts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import { submitAudio } from '../../src/integrations/onelink/audio.ts';
 import type { downloadAudio } from '../../src/integrations/onelink/audio.ts';
 import type { AudioJobRow } from '../../src/audio/jobs/store.ts';
-import { AudioError } from '../../src/audio/contracts.ts';
+import { AudioError, audioText } from '../../src/audio/contracts.ts';
 import { VoiceError } from '../../src/audio/voices/contracts.ts';
 import { ProviderError } from '../../src/providers/contracts.ts';
 import { AUDIO_INSPECT_PROFILE } from '@mio/compute-contracts';
 import type { AudioInspectionInput, AudioInspection } from '@mio/compute-contracts';
-import { AudioMediaError } from '../../src/audio/media.ts';
+import { AudioMediaError, createAudioMediaClient } from '../../src/audio/media.ts';
 import { enqueueAudioAssetEvent } from '../../src/audio/jobs/asset-outbox.ts';
 import { createAudioHandler } from '../../src/audio/http.ts';
 import { VOICE_PREVIEW_TEXT } from '../../src/audio/workbench.ts';
 import { inspectAudio, paths } from '../../compute/src/adapters/media.ts';
 import { listenLoopback } from '../support/http-server.ts';
+import { withLocalTestBroker } from '../support/local-broker-fixture.ts';
 
 const parameters = { speed: 1, volume: 1, pitch: 0, format: 'wav' as const };
 const capabilities = {
@@ -64,7 +74,21 @@ afterAll(async () => {
   await database?.close();
   await assetDatabase?.close();
 });
-async function fixture(modelId = 'audio-job-' + randomUUID()) {
+it('requires the audio error column and its text OID before accepting the provider schema', async () => {
+  await pool.query('ALTER TABLE mio_audio_jobs DROP COLUMN error_message');
+  await expect(checkAudioSchema(pool)).rejects.toThrow('error_message');
+  await pool.query(audioSchemaSQL);
+  await checkAudioSchema(pool);
+  await pool.query('ALTER TABLE mio_audio_jobs ALTER COLUMN error_message TYPE varchar');
+  await expect(checkAudioSchema(pool)).rejects.toThrow('incompatible audio task columns');
+  await pool.query('ALTER TABLE mio_audio_jobs ALTER COLUMN error_message TYPE text');
+  await checkAudioSchema(pool);
+});
+
+async function providerFixture(
+  modelId: string,
+  allowedSampleTypes = ['audio/mpeg', 'audio/wav', 'audio/mp4'],
+) {
   const otherModelId = 'audio-other-' + randomUUID(),
     config = { databaseURL: database.url, masterKey: randomBytes(32), masterKeyId: 'audio-test' };
   const store = await createProviderStore(config),
@@ -109,7 +133,7 @@ async function fixture(modelId = 'audio-job-' + randomUUID()) {
       operation: 'audio.clone',
       driver: 'minimax-clone',
       submitPath: '/minimax/v1/t2a_pro/voice_clone',
-      paramSpec: capabilities,
+      paramSpec: { ...capabilities, allowedSampleTypes },
     },
   ]);
   const models = await providers.listAudioModels(actor, 'tts');
@@ -124,6 +148,501 @@ async function fixture(modelId = 'audio-job-' + randomUUID()) {
   );
   const voiceRef = (await providers.voices.list(actor.userId, new URLSearchParams())).items[0]!
     .voiceRef;
+  return { actor, providers, modelRef, otherModelRef, voiceRef, config };
+}
+
+async function expireAudioLease(job: AudioJobRow) {
+  const expired = await pool.query(
+    "UPDATE mio_audio_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1 AND lease_id=$2",
+    [job.id, job.lease_id],
+  );
+  expect(expired.rowCount).toBe(1);
+}
+
+it('migrates a queued d0e344b0 workbench job twice without rewriting it or authorizing segments', async () => {
+  const { actor, providers, modelRef, voiceRef, config } = await providerFixture(
+    'audio-legacy-' + randomUUID(),
+  );
+  cleanup.push(() => providers.close());
+  const store = providers.audioStore;
+  const admission = await providers.snapshotAudio(actor, modelRef, 'tts');
+  expect(admission.capabilities).toEqual({
+    ...capabilities,
+    voiceModify: null,
+    emotions: [],
+    textMarkers: { pause: false, interjections: [], segmentedEmotion: false },
+  });
+  const id = randomUUID(),
+    requestId = randomUUID(),
+    assetId = randomUUID(),
+    text = '旧版整段。';
+  // d0e344b0 createTts froze the defaults but hashed the caller's sorted, parameterless body.
+  const digest = createHash('sha256')
+    .update(JSON.stringify(['tts', { mode: 'standard', modelRef, requestId, text, voiceRef }]))
+    .digest('hex');
+  const input = {
+    modelRef,
+    voiceRef,
+    upstreamVoiceId: 'fixture-voice',
+    voiceName: '测试音色',
+    voiceSource: 'system',
+    text,
+    mode: 'standard',
+    parameters,
+    source: 'workbench',
+  };
+  await pool.query('ALTER TABLE mio_audio_jobs DROP COLUMN segment_progress');
+  const {
+    rows: [old],
+  } = await pool.query<{ version: string }>(
+    `INSERT INTO mio_audio_jobs(id,owner_id,request_id,digest,kind,status,input,admission,output_asset_id,output_key,voice_ref)
+     VALUES($1,$2,$3,$4,'tts','queued',$5,$6,$7,$8,NULL) RETURNING xmin::text AS version`,
+    [
+      id,
+      actor.userId,
+      requestId,
+      digest,
+      input,
+      admission,
+      assetId,
+      `mio/raw/${assetId}/${randomUUID()}`,
+    ],
+  );
+  await expect(createProviderStore(config).then((candidate) => candidate.close())).rejects.toThrow(
+    'PROVIDER_SCHEMA: run providers:migrate',
+  );
+  await expect(checkProviderSchema(pool)).rejects.toThrow('segment_progress');
+  for (let pass = 0; pass < 2; pass++) {
+    await pool.query(providerSchemaSQL);
+    await checkProviderSchema(pool);
+    expect(
+      (
+        await pool.query(
+          'SELECT xmin::text AS version,segment_progress IS NULL AS untouched FROM mio_audio_jobs WHERE id=$1',
+          [id],
+        )
+      ).rows,
+    ).toEqual([{ version: old!.version, untouched: true }]);
+  }
+  expect(
+    (
+      await pool.query(
+        `SELECT data_type,is_nullable,column_default FROM information_schema.columns
+       WHERE table_schema=current_schema() AND table_name='mio_audio_jobs' AND column_name='segment_progress'`,
+      )
+    ).rows,
+  ).toEqual([{ data_type: 'jsonb', is_nullable: 'YES', column_default: null }]);
+  const receipt = await store.request(actor.userId, requestId);
+  expect(receipt).toMatchObject({ id, digest, status: 'queued', input: { text, parameters } });
+  expect(receipt!.capabilities).not.toHaveProperty('maxSegmentRequests');
+  const job = (await store.claim())!;
+  expect(job.id).toBe(id);
+  expect(job.input).toEqual(input);
+  expect(job.segment_progress).toBeNull();
+  await store.beginSubmission(job);
+  await expireAudioLease(job);
+  expect(await store.claim()).toBeUndefined();
+  expect(await store.owned(actor.userId, id)).toMatchObject({
+    status: 'unknown',
+    error_code: 'AUDIO_SUBMIT_UNKNOWN',
+    has_output: false,
+  });
+});
+
+it('rejects a segment progress column with the wrong JSON OID', async () => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(
+      'ALTER TABLE mio_audio_jobs ALTER COLUMN segment_progress TYPE json USING segment_progress::json',
+    );
+    await expect(checkProviderSchema(client)).rejects.toThrow('incompatible audio task columns');
+  } finally {
+    await client.query('ROLLBACK');
+    client.release();
+  }
+});
+
+function segmentedInput(modelRef: string, voiceRef: string) {
+  return {
+    requestId: randomUUID(),
+    modelRef,
+    voiceRef,
+    mode: 'standard' as const,
+    segments: [
+      { text: '你好', emotion: 'happy' },
+      { text: '再见', emotion: 'sad' },
+    ],
+    parameters: { ...parameters, format: 'mp3' as const },
+  };
+}
+
+it('rejects segments from the legacy tool and an unsupported workbench model before admission', async () => {
+  await withLocalTestBroker(async ({ appBrokerUrl, userA, userB }) => {
+    for (const [modelId, origin, code] of [
+      ['speech-2.8-turbo', undefined, 'BODY_INVALID'],
+      ['audio-basic-' + randomUUID(), { source: 'workbench' }, 'AUDIO_PARAMETERS_INVALID'],
+    ] as const) {
+      const { actor, providers, modelRef, voiceRef } = await providerFixture(modelId);
+      cleanup.push(() => providers.close());
+      const gateway = vi.fn<typeof fetch>(async () => new Response(null, { status: 400 }));
+      const unexpected = () => {
+        throw new Error('Unexpected storage I/O before admission');
+      };
+      const jobs = createAudioJobService(
+        providers.audioStore,
+        providers,
+        {
+          uploadUrl: unexpected,
+          downloadUrl: unexpected,
+          copy: unexpected,
+          delete: unexpected,
+          head: unexpected,
+          readAudio: unexpected,
+          putAudio: unexpected,
+        },
+        createAudioMediaClient({
+          brokerURL: appBrokerUrl,
+          brokerUser: userA,
+          expectedResultUser: userB,
+        }),
+        new AssetStore(assetPool),
+        {
+          submit: (admission, key, input, signal) =>
+            submitAudio(admission, key, input, signal, gateway),
+        },
+      );
+      try {
+        const body = segmentedInput(modelRef, voiceRef);
+        await expect(jobs.create(actor, body, origin)).rejects.toMatchObject({ status: 400, code });
+        expect(
+          (await pool.query('SELECT 1 FROM mio_audio_jobs WHERE owner_id=$1', [actor.userId]))
+            .rowCount,
+        ).toBe(0);
+        expect(gateway).not.toHaveBeenCalled();
+      } finally {
+        await jobs.close();
+      }
+    }
+  });
+}, 90_000);
+
+async function claimSegmentedJob(confirmed = 0) {
+  const { actor, providers, modelRef, voiceRef } = await providerFixture('speech-2.8-turbo');
+  cleanup.push(() => providers.close());
+  const store = providers.audioStore;
+  const admission = await providers.snapshotAudio(actor, modelRef, 'tts');
+  expect(admission.capabilities.maxSegmentRequests).toBe(3);
+  const voice = await providers.resolveAudioVoice(actor.userId, voiceRef, admission);
+  const body = segmentedInput(modelRef, voiceRef);
+  const { requestId, ...input } = body;
+  const { hash, text } = decodeAudioCreate(body, 'workbench');
+  const receipt = await store.create(
+    actor.userId,
+    requestId,
+    hash,
+    'tts',
+    {
+      ...input,
+      source: 'workbench',
+      text,
+      upstreamVoiceId: voice.upstream_id!,
+      voiceName: voice.name,
+      voiceSource: voice.source,
+    },
+    admission,
+  );
+  expect(receipt.created).toBe(true);
+  expect(receipt.job).not.toHaveProperty('segment_progress');
+  const job = (await store.claim())!;
+  expect(job.id).toBe(receipt.job.id);
+  expect(job.input).toMatchObject({ ...input, text: '你好再见' });
+  expect(job.segment_progress).toEqual({
+    intent: null,
+    confirmed: 0,
+    parts: [
+      { assetId: expect.any(String), key: expect.any(String) },
+      { assetId: expect.any(String), key: expect.any(String) },
+    ],
+    outputKey: expect.any(String),
+  });
+  const keys = [
+    ...job.segment_progress!.parts.map((part) => part.key),
+    job.segment_progress!.outputKey!,
+  ];
+  expect(new Set([...keys, job.output_key]).size).toBe(4);
+  for (let index = 0; index < confirmed; index++) {
+    await store.beginSegment(job, index);
+    expect(await store.confirmSegment(job, index)).toBe(false);
+  }
+  return { store, job, keys };
+}
+
+async function segmentState(job: AudioJobRow) {
+  return (
+    await pool.query(
+      `SELECT status,segment_progress,cancel_requested,lease_id,error_code,record_id,
+       output_bytes IS NULL AND output_url IS NULL AS no_output FROM mio_audio_jobs WHERE id=$1`,
+      [job.id],
+    )
+  ).rows[0];
+}
+
+const leaseLost = { status: 409, code: 'AUDIO_LEASE_LOST' };
+it.each([0, 1])('blocks intent %i when cancellation commits first', async (index) => {
+  const { store, job } = await claimSegmentedJob(index);
+  await store.cancel(job.owner_id, job.id);
+  await expect(store.beginSegment(job, index)).rejects.toMatchObject(leaseLost);
+  if (index === 1) await expireAudioLease(job);
+  expect(await store.claim()).toBeUndefined();
+  expect(await segmentState(job)).toMatchObject({
+    status: 'cancelled',
+    cancel_requested: true,
+    lease_id: null,
+    no_output: true,
+    record_id: null,
+    segment_progress: { ...job.segment_progress, confirmed: index, intent: null },
+  });
+});
+
+it('accounts for a late success after cancellation without granting another intent', async () => {
+  const { store, job } = await claimSegmentedJob();
+  await store.beginSegment(job, 0);
+  await store.cancel(job.owner_id, job.id);
+  expect(await store.confirmSegment(job, 0)).toBe(true);
+  await expect(store.beginSegment(job, 1)).rejects.toMatchObject(leaseLost);
+  await store.defer({ ...job, status: 'submitted' }, 'failed', 'AUDIO_CANCELLED', null);
+  expect(await segmentState(job)).toMatchObject({
+    status: 'cancelled',
+    no_output: true,
+    lease_id: null,
+    segment_progress: { confirmed: 1, intent: null },
+  });
+  expect(await store.claim()).toBeUndefined();
+});
+
+it('grants one concurrent intent, requires its matching acknowledgement and stops at the plan boundary', async () => {
+  const { store, job } = await claimSegmentedJob();
+  await expect(store.beginSubmission(job)).rejects.toMatchObject(leaseLost);
+  await expect(store.beginSegment(job, 1)).rejects.toMatchObject(leaseLost);
+  await expect(store.confirmSegment(job, 0)).rejects.toMatchObject(leaseLost);
+  const race = async (index: number) => {
+    const attempts = await Promise.allSettled([
+      store.beginSegment(job, index),
+      store.beginSegment(job, index),
+    ]);
+    expect(attempts.filter((attempt) => attempt.status === 'fulfilled')).toHaveLength(1);
+    expect(attempts).toContainEqual({
+      status: 'rejected',
+      reason: expect.objectContaining(leaseLost),
+    });
+  };
+  await race(0);
+  await expect(store.confirmSegment(job, 1)).rejects.toMatchObject(leaseLost);
+  await expect(store.beginSegment(job, 1)).rejects.toMatchObject(leaseLost);
+  expect(await segmentState(job)).toMatchObject({
+    status: 'submitted',
+    segment_progress: { intent: 0, confirmed: 0 },
+    no_output: true,
+  });
+  await store.confirmSegment(job, 0);
+  await expect(store.confirmSegment(job, 0)).rejects.toMatchObject(leaseLost);
+  await expect(store.beginSegment(job, 0)).rejects.toMatchObject(leaseLost);
+  await expect(store.checkpoint(job, { bytes: Buffer.from('partial') })).rejects.toMatchObject(
+    leaseLost,
+  );
+  await race(1);
+  await store.confirmSegment(job, 1);
+  await expect(store.beginSegment(job, 2)).rejects.toMatchObject(leaseLost);
+  await store.defer(
+    { ...job, status: 'submitted' },
+    'failed',
+    'AUDIO_COMPOSITION_UNAVAILABLE',
+    null,
+  );
+  expect(await segmentState(job)).toMatchObject({
+    status: 'failed',
+    error_code: 'AUDIO_COMPOSITION_UNAVAILABLE',
+    segment_progress: { ...job.segment_progress, confirmed: 2, intent: null },
+    no_output: true,
+  });
+  expect(await store.claim()).toBeUndefined();
+});
+
+it('rejects a late checkpoint even with every segment confirmed', async () => {
+  const { store, job } = await claimSegmentedJob(2);
+  await expireAudioLease(job);
+  await expect(store.checkpoint(job, { bytes: Buffer.from('late') })).rejects.toMatchObject(
+    leaseLost,
+  );
+  expect(await store.claim()).toBeUndefined();
+  expect(await segmentState(job)).toMatchObject({
+    status: 'failed',
+    no_output: true,
+    record_id: null,
+    lease_id: null,
+    segment_progress: { confirmed: 2, intent: null },
+  });
+});
+
+it.each([0, 1])(
+  'keeps unacknowledged intent %i unknown after lease expiry and repeated recovery',
+  async (index) => {
+    const { store, job } = await claimSegmentedJob(index);
+    await store.beginSegment(job, index);
+    if (index === 1) await store.cancel(job.owner_id, job.id);
+    await expireAudioLease(job);
+    await expect(store.confirmSegment(job, index)).rejects.toMatchObject(leaseLost);
+    expect(await store.claim()).toBeUndefined();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(store.recover(job.owner_id, job.id)).rejects.toMatchObject({
+        status: 409,
+        code: 'AUDIO_SUBMIT_UNKNOWN',
+      });
+      await expect(store.beginSegment(job, index)).rejects.toMatchObject(leaseLost);
+      expect(await store.claim()).toBeUndefined();
+    }
+    expect(await segmentState(job)).toMatchObject({
+      status: 'unknown',
+      error_code: 'AUDIO_SUBMIT_UNKNOWN',
+      record_id: null,
+      no_output: true,
+      lease_id: null,
+      segment_progress: { ...job.segment_progress, confirmed: index, intent: index },
+    });
+    expect(
+      (await pool.query('SELECT 1 FROM mio_audio_creation_outbox WHERE job_id=$1', [job.id]))
+        .rowCount,
+    ).toBe(0);
+  },
+);
+
+it('fences a replaced lease, then expires a confirmed segment without retrying or publishing it', async () => {
+  const { store, job: old } = await claimSegmentedJob();
+  await expireAudioLease(old);
+  const job = (await store.claim())!;
+  expect(job.id).toBe(old.id);
+  expect(job.lease_id).not.toBe(old.lease_id);
+  await expect(store.beginSegment(old, 0)).rejects.toMatchObject(leaseLost);
+  await store.beginSegment(job, 0);
+  await expect(store.confirmSegment(old, 0)).rejects.toMatchObject(leaseLost);
+  await store.confirmSegment(job, 0);
+  await expireAudioLease(job);
+  await expect(store.beginSegment(job, 1)).rejects.toMatchObject(leaseLost);
+  await store.defer({ ...job, status: 'submitted' }, 'unknown', 'AUDIO_SUBMIT_UNKNOWN', null);
+  expect(await segmentState(job)).toMatchObject({
+    status: 'submitted',
+    lease_id: job.lease_id,
+    segment_progress: { intent: null, confirmed: 1 },
+  });
+  expect(await store.claim()).toBeUndefined();
+  expect(await segmentState(job)).toMatchObject({
+    status: 'failed',
+    error_code: 'AUDIO_PROCESSING_UNAVAILABLE',
+    lease_id: null,
+    no_output: true,
+    segment_progress: { ...job.segment_progress, confirmed: 1, intent: null },
+  });
+  expect((await store.recover(job.owner_id, job.id)).status).toBe('failed');
+  expect(await store.claim()).toBeUndefined();
+});
+
+it.each([0, 1])(
+  'does not authorize segment %i with too little time left on a live lease',
+  async (index) => {
+    const { store, job } = await claimSegmentedJob(index);
+    await pool.query(
+      "UPDATE mio_audio_jobs SET lease_until=clock_timestamp()+interval '1 minute' WHERE id=$1",
+      [job.id],
+    );
+    await expect(store.beginSegment(job, index)).rejects.toMatchObject(leaseLost);
+    await store.defer({ ...job, status: 'submitted' }, 'failed', 'AUDIO_LEASE_LOST', null);
+    expect(await segmentState(job)).toMatchObject({
+      status: 'failed',
+      error_code: 'AUDIO_PROCESSING_UNAVAILABLE',
+      no_output: true,
+      segment_progress: { confirmed: index, intent: null },
+    });
+    expect(await store.claim()).toBeUndefined();
+  },
+);
+
+it('stops a closed account between segments and reclaims an in-flight private write by exact key', async () => {
+  const { store, job, keys } = await claimSegmentedJob(1);
+  const owner = job.owner_id;
+  const providerDomain = new AccountDomainStore(pool);
+  const mediaDomain = new AccountDomainStore(assetPool);
+  const assets = new AssetStore(assetPool);
+  const work = createOwnerWork(store.accountClosed);
+  const unrelated = `mio/raw/${job.output_asset_id}/${randomUUID()}`;
+  const objects = new Set([unrelated]);
+  const deleted: string[] = [];
+  const gc = createAssetGc(
+    mediaDomain,
+    {
+      uploadUrl: () => '',
+      downloadUrl: () => '',
+      copy: async () => {},
+      hasPendingWrites: () => false,
+      head: async (key) => {
+        if (!objects.has(key)) throw Object.assign(new Error('NOT_FOUND'), { statusCode: 404 });
+        return { size: 1, etag: 'tiny' };
+      },
+      delete: async (key) => {
+        deleted.push(key);
+        objects.delete(key);
+      },
+    },
+    true,
+  );
+  const first = keys[0]!;
+  const before = (await assetPool.query('SELECT clock_timestamp() AS started')).rows[0].started;
+  await work.run(owner, () => assets.rememberObject(owner, first, { temporaryForMs: 1_800_000 }));
+  const finalizedAt = new Date();
+  await revokeDeletedAccount(providerDomain, owner, finalizedAt);
+  await mediaDomain.closeAccount(owner, finalizedAt);
+  await expect(store.beginSegment(job, 1)).rejects.toMatchObject(leaseLost);
+  expect(await segmentState(job)).toMatchObject({
+    segment_progress: { confirmed: 1, intent: null },
+  });
+  await deleteProviderAccount(providerDomain, owner, gc, () => work.drain(owner));
+  expect(await segmentState(job)).toBeUndefined();
+  const expected = [...keys, job.output_key].sort();
+  const queued = await assetPool.query<{ object_key: string }>(
+    'SELECT object_key FROM mio_asset_gc_requests WHERE owner_id=$1 ORDER BY object_key',
+    [owner],
+  );
+  expect(queued.rows.map((row) => row.object_key)).toEqual(expected);
+  expect(
+    (
+      await assetPool.query(
+        `SELECT state,next_attempt_at >= $2::timestamptz + interval '35 minutes' AS protected
+       FROM mio_asset_gc_objects WHERE object_key=$1`,
+        [first, before],
+      )
+    ).rows,
+  ).toEqual([{ state: 'pending', protected: true }]);
+
+  await gc.collect(owner, AbortSignal.timeout(5000));
+  expect(deleted).not.toContain(first);
+  objects.add(first); // The remote PUT completes after the provider row has already gone.
+  await assetPool.query(
+    "UPDATE mio_asset_gc_objects SET next_attempt_at=clock_timestamp() WHERE owner_id=$1 AND state='pending'",
+    [owner],
+  );
+  await expect(gc.collect(owner, AbortSignal.timeout(5000))).resolves.toEqual({
+    done: true,
+    remaining: 0,
+  });
+  expect(deleted.sort()).toEqual(expected);
+  expect(objects).toEqual(new Set([unrelated]));
+});
+
+async function fixture(modelId = 'audio-job-' + randomUUID(), allowedSampleTypes?: string[]) {
+  const { actor, providers, modelRef, otherModelRef, voiceRef } = await providerFixture(
+    modelId,
+    allowedSampleTypes,
+  );
   const output = Buffer.from('checkpoint-audio-fixture');
   const objects = new Map<string, { bytes: Buffer; etag: string; sha256: string }>();
   let failUpload = false,
@@ -529,12 +1048,14 @@ it('recovers upload and publication failure using the saved output without anoth
     (await pool.query('SELECT * FROM mio_audio_creation_outbox WHERE job_id=$1', [job.jobId]))
       .rowCount,
   ).toBe(0);
+  await pool.query("UPDATE mio_audio_jobs SET error_message='stale' WHERE id=$1", [job.jobId]);
   f.failUpload(false);
   f.failPublish(true);
   await f.jobs.recover(f.actor, job.jobId);
   await vi.waitFor(async () =>
     expect((await f.jobs.get(f.actor, job.jobId)).recoverable).toBe(true),
   );
+  expect((await f.jobs.get(f.actor, job.jobId)).errorMessage).toBeNull();
   const registered = f.publishAudio.mock.calls[0]![0];
   expect(await f.assets.owned(registered.assetId, f.actor.userId)).toMatchObject({
     state: 'ready',
@@ -750,6 +1271,49 @@ it.each([
   },
 );
 
+it('refills a finished audio slot immediately but waits for the timer after a failed claim', async () => {
+  const f = await fixture();
+  await f.jobs.close();
+  const first = Promise.withResolvers<void>();
+  const second = Promise.withResolvers<void>();
+  const run = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+  const execute = vi.spyOn(execution, 'createAudioExecution').mockReturnValue(run);
+  const closed = vi.spyOn(f.baseStore, 'accountClosed').mockResolvedValue(false);
+  const claimed = () => ({ id: randomUUID(), owner_id: f.actor.userId }) as AudioJobRow;
+  const claim = vi
+    .spyOn(f.baseStore, 'claim')
+    .mockResolvedValueOnce(claimed())
+    .mockResolvedValueOnce(claimed())
+    .mockRejectedValueOnce(new Error('claim failed'))
+    .mockResolvedValue(undefined);
+  vi.useFakeTimers();
+  const peer = f.startPeer();
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(run).toHaveBeenCalledTimes(2);
+    first.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(claim).toHaveBeenCalledTimes(3);
+    // This fixture uses a 5 ms interval. No recursive claim is scheduled on failure.
+    await vi.advanceTimersByTimeAsync(4);
+    expect(claim).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(claim).toHaveBeenCalledTimes(4);
+    const closing = peer.close();
+    second.resolve();
+    await closing;
+    expect(claim).toHaveBeenCalledTimes(4);
+  } finally {
+    first.resolve();
+    second.resolve();
+    await peer.close();
+    vi.useRealTimers();
+    claim.mockRestore();
+    closed.mockRestore();
+    execute.mockRestore();
+  }
+});
+
 it('releases both owner slots after deterministic output failures', async () => {
   const f = await fixture();
   for (let i = 0; i < 2; i++) {
@@ -938,7 +1502,7 @@ it('keeps committed output on lost checkpoint acknowledgement and rejects a stal
     await pool.query<AudioJobRow>('SELECT * FROM mio_audio_jobs WHERE id=$1', [f.job.jobId])
   ).rows[0]!;
   await f.baseStore.checkpoint(job, { bytes: f.output });
-  await f.baseStore.defer(job, 'unknown', 'AUDIO_SUBMIT_UNKNOWN');
+  await f.baseStore.defer(job, 'unknown', 'AUDIO_SUBMIT_UNKNOWN', null);
   expect(await f.baseStore.owned(f.actor.userId, job.id)).toMatchObject({
     status: 'materializing',
     error_code: 'AUDIO_CHECKPOINT_UNAVAILABLE',
@@ -950,11 +1514,34 @@ it('keeps committed output on lost checkpoint acknowledgement and rejects a stal
     [job.id, randomUUID()],
   );
   const before = (await pool.query('SELECT * FROM mio_audio_jobs WHERE id=$1', [job.id])).rows[0];
-  await f.baseStore.defer(job, 'failed', 'AUDIO_OUTPUT_INVALID');
+  await f.baseStore.defer(job, 'failed', 'AUDIO_OUTPUT_INVALID', null);
   expect((await pool.query('SELECT * FROM mio_audio_jobs WHERE id=$1', [job.id])).rows[0]).toEqual(
     before,
   );
   expect(f.submit).toHaveBeenCalledOnce();
+});
+it('uses the advertised clone formats for conversation samples and direct jobs before storage I/O', async () => {
+  const f = await fixture(undefined, ['audio/mp4']);
+  const [clone] = await f.jobs.listModels(f.actor, 'clone');
+  expect(clone?.parameters.allowedSampleTypes).toEqual(['audio/mp4']);
+  for (const tts of await f.jobs.listModels(f.actor, 'tts'))
+    expect(tts.parameters).not.toHaveProperty('allowedSampleTypes');
+  const sampleAssetId = await f.sample();
+  const sample = { assetId: sampleAssetId, authorized: true, name: '声音', auditionText: '试听' };
+  const invalid = {
+    status: 400,
+    code: 'AUDIO_SAMPLE_FORMAT_INVALID',
+    publicMessage: '参考音频格式不受当前模型支持，请更换合规音频文件',
+  };
+  await expect(
+    f.jobs.freezeContext(f.actor, { modelRef: f.modelRef, sample }),
+  ).rejects.toMatchObject(invalid);
+  const body = f.cloneBody(sampleAssetId);
+  await expect(f.jobs.cloneFromTool(f.actor, body)).rejects.toMatchObject(invalid);
+  expect(await f.baseStore.request(f.actor.userId, body.requestId)).toBeFalsy();
+  expect(f.head).not.toHaveBeenCalled();
+  expect(f.inspect).not.toHaveBeenCalled();
+  expect(f.submit).not.toHaveBeenCalled();
 });
 it("rejects another owner's sample in the separate asset database before supplier submission", async () => {
   const f = await fixture(),
@@ -1003,7 +1590,19 @@ it('checks ownership and rejects undeclared parameters, oversized text and missi
   ).rejects.toBeInstanceOf(AudioError);
   await expect(
     f.jobs.create(f.actor, { ...f.body, text: '字'.repeat(10001) }),
-  ).rejects.toMatchObject({ code: 'AUDIO_TEXT_INVALID' });
+  ).rejects.toMatchObject({
+    code: 'AUDIO_TEXT_INVALID',
+    publicMessage: '配音文案共 10001 字，超出当前模型 10000 字上限，请精简后重试',
+  });
+  await expect(
+    f.jobs.cloneFromTool(f.actor, {
+      ...f.cloneBody(randomUUID()),
+      auditionText: '🎧'.repeat(1001),
+    }),
+  ).rejects.toMatchObject({
+    code: 'AUDIO_TEXT_INVALID',
+    publicMessage: '试听文本共 1001 字，超出当前模型 1000 字上限，请精简后重试',
+  });
   await expect(
     f.jobs.cloneFromTool(f.actor, {
       requestId: randomUUID(),
@@ -1292,6 +1891,17 @@ it('clones an authorized ready sample then reuses its stable voice reference for
   );
   const tts = await f.jobs.create(f.actor, { ...f.body, voiceRef: ready.voiceRef });
   await f.settled(tts.job.jobId, 'ready');
+  expect(
+    (
+      await pool.query(
+        'SELECT kind,segment_progress IS NULL AS untouched FROM mio_audio_jobs WHERE id=ANY($1::uuid[]) ORDER BY kind',
+        [[job.jobId, tts.job.jobId]],
+      )
+    ).rows,
+  ).toEqual([
+    { kind: 'clone', untouched: true },
+    { kind: 'tts', untouched: true },
+  ]);
   expect(f.submit).toHaveBeenCalledTimes(2);
 });
 
@@ -1379,6 +1989,7 @@ it('rejects a changed sample after a completed inspection and keeps the supplier
   resume.resolve();
   expect(await f.settled(job.jobId, 'failed')).toMatchObject({
     errorCode: 'AUDIO_SAMPLE_CHANGED',
+    errorMessage: '录音样本已变更，请重新上传并确认样本',
     recordId: null,
   });
   expect(f.submit).not.toHaveBeenCalled();
@@ -1408,28 +2019,47 @@ it('preserves a confirmed clone without an audition as terminal, without publish
   expect(f.submit).toHaveBeenCalledOnce();
 });
 
-it('classifies a business error in HTTP 200 as a known supplier rejection', async () => {
-  const f = await fixture();
-  const once = vi.fn(async () => Response.json({ base_resp: { status_code: 1001 } }));
-  f.submit.mockImplementationOnce((admission, key, input, signal) =>
-    submitAudio(admission, key, input, signal, once),
-  );
-  const { job } = await f.jobs.create(f.actor, f.body);
-  expect(await f.settled(job.jobId, 'failed')).toMatchObject({
-    errorCode: 'AUDIO_UPSTREAM_REJECTED',
-    recordId: null,
-    recoverable: false,
-  });
-  expect(
-    (
-      await pool.query('SELECT event_kind FROM mio_audio_creation_outbox WHERE job_id=$1', [
-        job.jobId,
-      ])
-    ).rows,
-  ).toEqual([{ event_kind: 'failed' }]);
-  expect(once).toHaveBeenCalledOnce();
-  expect(f.publishAudio).not.toHaveBeenCalled();
-});
+it.each([
+  [200, '  声音\n不可用 ', '声音 不可用'],
+  [200, 'Bearer credential', null],
+  [202, 'not a final acknowledgement', null],
+  [401, 'synthetic-audio-key', null],
+  [400, '配音内容不符合规范', '配音内容不符合规范'],
+  [422, '?token=private', null],
+] as const)(
+  'persists only the public reason for a confirmed audio rejection %s %#',
+  async (status, message, expected) => {
+    const f = await fixture();
+    const once = vi.fn(async () =>
+      Response.json(
+        status < 300
+          ? { base_resp: { status_code: 1001, status_msg: message } }
+          : { error: { message } },
+        { status },
+      ),
+    );
+    f.submit.mockImplementationOnce((admission, key, input, signal) =>
+      submitAudio(admission, key, input, signal, once),
+    );
+    const { job } = await f.jobs.create(f.actor, f.body);
+    expect(await f.settled(job.jobId, 'failed')).toMatchObject({
+      errorCode: 'AUDIO_UPSTREAM_REJECTED',
+      errorMessage: expected,
+      recordId: null,
+      recoverable: false,
+    });
+    expect(
+      (
+        await pool.query('SELECT event_kind FROM mio_audio_creation_outbox WHERE job_id=$1', [
+          job.jobId,
+        ])
+      ).rows,
+    ).toEqual([{ event_kind: 'failed' }]);
+    expect((await f.baseStore.owned(f.actor.userId, job.jobId)).error_message).toBe(expected);
+    expect(once).toHaveBeenCalledOnce();
+    expect(f.publishAudio).not.toHaveBeenCalled();
+  },
+);
 
 it('closes fresh clone admission when the exact route is disabled during asset HEAD', async () => {
   const f = await fixture();
@@ -1771,25 +2401,139 @@ async function workbenchHttp(f: Awaited<ReturnType<typeof fixture>>, jobs = f.jo
   return { call, cloneInput };
 }
 
+it('distinguishes text, parameter and protocol errors at the authenticated audio endpoint', async () => {
+  const f = await fixture();
+  const { call } = await workbenchHttp(f);
+  for (const [patch, code, message] of [
+    [{ text: '  ' }, 'AUDIO_TEXT_INVALID', '请输入配音文案'],
+    [{ text: '语\u0001音' }, 'AUDIO_TEXT_INVALID', '配音文案包含不支持的控制字符，请清理后重试'],
+    [
+      { parameters: { speed: 3 } },
+      'AUDIO_PARAMETERS_INVALID',
+      '语速超出当前模型允许范围（0.5 ~ 2）',
+    ],
+    [
+      { parameters: { volume: 0 } },
+      'AUDIO_PARAMETERS_INVALID',
+      '音量超出当前模型允许范围（0.01 ~ 10）',
+    ],
+    [
+      { parameters: { pitch: 13 } },
+      'AUDIO_PARAMETERS_INVALID',
+      '音调超出当前模型允许范围（-12 ~ 12）',
+    ],
+    [
+      { parameters: { pitch: 0.5 } },
+      'AUDIO_PARAMETERS_INVALID',
+      '音调需为当前模型允许范围内的整数（-12 ~ 12）',
+    ],
+    [
+      { parameters: { format: 'ogg' } },
+      'AUDIO_FORMAT_INVALID',
+      '当前配音模型不支持输出格式 ogg（可选：wav、mp3）',
+    ],
+    [
+      { parameters: { voiceModify: { pitch: 0 } } },
+      'AUDIO_PARAMETERS_INVALID',
+      '当前配音模型或输出格式不支持音色调节',
+    ],
+    [{ text: true }, 'AUDIO_TEXT_INVALID'],
+    [{ text: '\ud800' }, 'AUDIO_TEXT_INVALID'],
+    [{ parameters: { speed: '3' } }, 'AUDIO_PARAMETERS_INVALID', '语速需要填写有效数字'],
+    [
+      { parameters: { voiceModify: {} } },
+      'AUDIO_PARAMETERS_INVALID',
+      '请至少设置一项音色调节参数或关闭音色调节',
+    ],
+    [
+      { parameters: { voiceModify: { soundEffects: 3 } } },
+      'AUDIO_PARAMETERS_INVALID',
+      '请重新选择音效',
+    ],
+    [{ parameters: { format: 1 } }, 'AUDIO_FORMAT_INVALID'],
+    [{ parameters: { voiceModify: { unknown: 1 } } }, 'AUDIO_PARAMETERS_INVALID'],
+    [{ parameters: { unknown: true } }, 'BODY_INVALID'],
+    [{ voiceRef: 'bad' }, 'AUDIO_ID_INVALID'],
+  ] as const) {
+    const denied = await call('/jobs', 'POST', { ...f.body, ...patch });
+    expect(denied.status).toBe(400);
+    expect(await denied.json()).toEqual({
+      error: { code, message: message ?? code, requestId: denied.headers.get('x-request-id') },
+    });
+  }
+  expect(() => audioText('中文', 2, 5)).toThrow(
+    expect.objectContaining({
+      code: 'AUDIO_TEXT_INVALID',
+      publicMessage: '配音文案体积超出当前模型上限，请精简后重试',
+    }),
+  );
+  expect(f.submit).not.toHaveBeenCalled();
+});
+
+it('retains the clone sample duration error on a queued job without submitting it', async () => {
+  const f = await fixture();
+  const id = await f.sample();
+  f.inspect.mockRejectedValueOnce(new AudioMediaError('AUDIO_DURATION_INVALID'));
+  const { job } = await f.jobs.cloneFromTool(f.actor, f.cloneBody(id));
+  expect(await f.settled(job.jobId, 'failed')).toMatchObject({
+    errorCode: 'AUDIO_SAMPLE_DURATION_INVALID',
+    errorMessage: '参考音频时长需在 10 至 300 秒之间',
+  });
+  expect(f.submit).not.toHaveBeenCalled();
+});
+
 it('rejects unversioned clone text, metadata bounds and spoofed or oversized samples through HTTP', async () => {
   const f = await fixture();
   const { call, cloneInput } = await workbenchHttp(f);
   const id = await f.sample(Buffer.from('RIFFnot-a-verified-WAV'));
   const request = cloneInput(id);
-  for (const [patch, code] of [
-    [{ scriptId: 'S11' }, 'AUDIO_CLONE_SCRIPT_INVALID'],
-    [{ scriptVersion: 'recording_zh_v2' }, 'AUDIO_CLONE_SCRIPT_INVALID'],
+  const longName = await call('/voices/clone', 'POST', { ...request, name: '😀'.repeat(101) });
+  expect(longName.status).toBe(400);
+  expect(await longName.json()).toMatchObject({
+    error: {
+      code: 'AUDIO_TEXT_INVALID',
+      message: '音色名称共 101 字，超出当前模型 100 字上限，请精简后重试',
+    },
+  });
+  for (const [patch, code, message] of [
+    [
+      { sampleAuthorization: false },
+      'AUDIO_SAMPLE_AUTHORIZATION_REQUIRED',
+      '请确认已获得录音样本的使用授权',
+    ],
+    [
+      { scriptId: 'S11' },
+      'AUDIO_CLONE_SCRIPT_INVALID',
+      '录音脚本或版本无效，请刷新后重新选择录音脚本',
+    ],
+    [
+      { sampleAuthorization: 'true' },
+      'AUDIO_SAMPLE_AUTHORIZATION_REQUIRED',
+      'AUDIO_SAMPLE_AUTHORIZATION_REQUIRED',
+    ],
+    [{ scriptVersion: 2 }, 'AUDIO_CLONE_SCRIPT_INVALID', 'AUDIO_CLONE_SCRIPT_INVALID'],
+    [
+      { scriptVersion: 'recording_zh_v2' },
+      'AUDIO_CLONE_SCRIPT_INVALID',
+      '录音脚本或版本无效，请刷新后重新选择录音脚本',
+    ],
     [{ previewTextVersion: 'voice_preview_zh_v2' }, 'AUDIO_CLONE_SCRIPT_INVALID'],
-    [{ tags: Array.from({ length: 9 }, (_, index) => '标签' + index) }, 'AUDIO_CLONE_TAGS_INVALID'],
-    [{ tags: ['😀'.repeat(13)] }, 'AUDIO_CLONE_TAGS_INVALID'],
+    [
+      { tags: Array.from({ length: 9 }, (_, index) => '标签' + index) },
+      'AUDIO_CLONE_TAGS_INVALID',
+      '自定义音色标签不能超过 8 个',
+    ],
+    [{ tags: ['😀'.repeat(13)] }, 'AUDIO_CLONE_TAGS_INVALID', '每个音色标签不能超过 12 字'],
     [{ tags: [' '] }, 'AUDIO_CLONE_TAGS_INVALID'],
-    [{ notes: '😀'.repeat(201) }, 'AUDIO_CLONE_NOTES_INVALID'],
+    [{ notes: '😀'.repeat(201) }, 'AUDIO_CLONE_NOTES_INVALID', '音色备注不能超过 200 字'],
     [{ recordingText: '替换正文' }, 'BODY_INVALID'],
     [{ auditionText: '替换试听' }, 'BODY_INVALID'],
   ] as const) {
     const rejected = await call('/voices/clone', 'POST', { ...request, ...patch });
     expect(rejected.status).toBe(400);
-    expect(await rejected.json()).toMatchObject({ error: { code } });
+    expect(await rejected.json()).toMatchObject({
+      error: { code, ...(message ? { message } : {}) },
+    });
   }
   expect(f.inspect).not.toHaveBeenCalled();
   const directory = await mkdtemp(join(tmpdir(), 'mio-workbench-clone-sample-'));
@@ -1816,7 +2560,12 @@ it('rejects unversioned clone text, metadata bounds and spoofed or oversized sam
   });
   const spoofed = await call('/voices/clone', 'POST', request);
   expect(spoofed.status).toBe(400);
-  expect(await spoofed.json()).toMatchObject({ error: { code: 'AUDIO_SAMPLE_FORMAT_INVALID' } });
+  expect(await spoofed.json()).toMatchObject({
+    error: {
+      code: 'AUDIO_SAMPLE_FORMAT_INVALID',
+      message: '参考音频格式不受当前模型支持，请更换合规音频文件',
+    },
+  });
 
   for (const durationMs of [9999, 300001]) {
     f.inspect.mockImplementationOnce(async (input) => ({
@@ -1826,7 +2575,10 @@ it('rejects unversioned clone text, metadata bounds and spoofed or oversized sam
     const rejected = await call('/voices/clone', 'POST', request);
     expect(rejected.status).toBe(400);
     expect(await rejected.json()).toMatchObject({
-      error: { code: 'AUDIO_SAMPLE_DURATION_INVALID' },
+      error: {
+        code: 'AUDIO_SAMPLE_DURATION_INVALID',
+        message: '参考音频时长需在 10 至 300 秒之间',
+      },
     });
   }
   await assetPool.query('UPDATE mio_assets SET size_bytes=$2 WHERE id=$1', [
@@ -1835,7 +2587,9 @@ it('rejects unversioned clone text, metadata bounds and spoofed or oversized sam
   ]);
   const oversized = await call('/voices/clone', 'POST', request);
   expect(oversized.status).toBe(400);
-  expect(await oversized.json()).toMatchObject({ error: { code: 'AUDIO_SAMPLE_INVALID' } });
+  expect(await oversized.json()).toMatchObject({
+    error: { code: 'AUDIO_SAMPLE_INVALID', message: '参考音频文件过大，请控制在 20MB 以内' },
+  });
   expect(f.submit).not.toHaveBeenCalled();
   expect(
     (await pool.query('SELECT 1 FROM mio_audio_jobs WHERE owner_id=$1', [f.actor.userId])).rowCount,
@@ -2065,7 +2819,9 @@ it('checks existing clone receipts before refusing over-capacity admission witho
 it('keeps failure metadata and exposes a non-generating failed clone after a provider rejection', async () => {
   const f = await fixture();
   const { call, cloneInput } = await workbenchHttp(f);
-  f.submit.mockRejectedValueOnce(new AudioError(503, 'AUDIO_UPSTREAM_REJECTED'));
+  f.submit.mockRejectedValueOnce(
+    new AudioError(503, 'AUDIO_UPSTREAM_REJECTED', undefined, { publicMessage: '请更换录音样本' }),
+  );
   const response = await call('/voices/clone', 'POST', cloneInput(await f.sample()));
   expect(response.status).toBe(202);
   const accepted = await response.json();
@@ -2077,7 +2833,10 @@ it('keeps failure metadata and exposes a non-generating failed clone after a pro
     tags: ['影视配音', '配音练习'],
     notes: '授权样本',
     errorCode: 'AUDIO_UPSTREAM_REJECTED',
+    errorMessage: '请更换录音样本',
   };
+  const tool = await f.jobs.listVoices(f.actor, new URLSearchParams('source=voice_cloning'));
+  expect(tool.items[0]).not.toHaveProperty('errorMessage');
   expect(await (await call('/voices/' + accepted.voiceRef)).json()).toMatchObject(expected);
   expect(await (await call('/voices?source=voice_cloning')).json()).toMatchObject({
     items: [expected],
@@ -2388,8 +3147,29 @@ it('rejects unsupported text markers and effect combinations without altering or
   expect(items.find((item: { modelRef: string }) => item.modelRef === f.modelRef)).toMatchObject({
     parameters: {
       voiceModify: { formats: ['mp3'] },
-      emotions: ['happy'],
-      textMarkers: { pause: true, interjections: ['laughs'], segmentedEmotion: false },
+      emotions: ['calm', 'fearful', 'happy', 'sad', 'fluent', 'angry', 'surprised', 'disgusted'],
+      textMarkers: {
+        pause: true,
+        interjections: [
+          'laughs',
+          'chuckle',
+          'coughs',
+          'clear-throat',
+          'groans',
+          'breath',
+          'pant',
+          'inhale',
+          'exhale',
+          'gasps',
+          'sniffs',
+          'sighs',
+          'snorts',
+          'burps',
+          'lip-smacking',
+          'hissing',
+        ],
+        segmentedEmotion: false,
+      },
     },
   });
   expect(
@@ -2404,22 +3184,34 @@ it('rejects unsupported text markers and effect combinations without altering or
     '你好<#0#>再见',
     '你好<#1.001#>再见',
     '你好<#1#><#2#>再见',
-    '你好(lip-smacking)再见',
+    '你好(humming)再见',
+    '你好(emm)再见',
+    '你好(sneezes)再见',
   ]) {
     const denied = await call('/jobs', 'POST', { ...f.body, text });
     expect(denied.status).toBe(400);
-    expect(await denied.json()).toMatchObject({ error: { code: 'AUDIO_TEXT_MARKER_INVALID' } });
+    expect(await denied.json()).toMatchObject({
+      error: {
+        code: 'AUDIO_TEXT_MARKER_INVALID',
+        message: '配音文案包含当前模型不支持的标记语法（花括号、停顿或语气词标记），请检查后重试',
+      },
+    });
   }
-  for (const parameters of [
-    { format: 'wav', voiceModify: { pitch: 0 } },
-    { format: 'mp3', voiceModify: { pitch: 101 } },
-    { format: 'mp3', voiceModify: { pitch: 0.5 } },
-    { format: 'mp3', voiceModify: { soundEffects: 'robotic' } },
-    { format: 'mp3', emotion: 'unverified' },
-  ]) {
+  for (const [parameters, message] of [
+    [{ format: 'wav', voiceModify: { pitch: 0 } }, '当前配音模型或输出格式不支持音色调节'],
+    [{ format: 'mp3', voiceModify: { pitch: 101 } }, '音色调节参数超出当前模型允许范围'],
+    [{ format: 'mp3', voiceModify: { pitch: 0.5 } }, '音色调节参数超出当前模型允许范围'],
+    [
+      { format: 'mp3', voiceModify: { soundEffects: 'unverified' } },
+      '音色调节参数超出当前模型允许范围',
+    ],
+    [{ format: 'mp3', emotion: 'unverified' }, '当前配音模型不支持所选情绪'],
+  ] as const) {
     const denied = await call('/jobs', 'POST', { ...f.body, parameters });
     expect(denied.status).toBe(400);
-    expect(await denied.json()).toMatchObject({ error: { code: 'AUDIO_PARAMETERS_INVALID' } });
+    expect(await denied.json()).toMatchObject({
+      error: { code: 'AUDIO_PARAMETERS_INVALID', message },
+    });
   }
   expect(f.submit).not.toHaveBeenCalled();
   f.inspect.mockImplementationOnce(async (input) => ({
@@ -2428,15 +3220,15 @@ it('rejects unsupported text markers and effect combinations without altering or
     mimeType: 'audio/mpeg',
     codec: 'mp3',
   }));
-  const text = '你好(laughs)<#0.10#>她说(he2)平。';
+  const text = '你好(lip-smacking)<#0.10#>她说(he2)平。';
   const payload = {
     ...f.body,
     text,
     parameters: {
       format: 'mp3',
-      emotion: 'happy',
+      emotion: 'fluent',
       pitch: 0,
-      voiceModify: { pitch: 0, intensity: 0, timbre: 0, soundEffects: 'lofi_telephone' },
+      voiceModify: { pitch: 0, intensity: 0, timbre: 0, soundEffects: 'robotic' },
     },
   };
   const accepted = await call('/jobs', 'POST', payload);
@@ -2450,8 +3242,8 @@ it('rejects unsupported text markers and effect combinations without altering or
   await submitAudio(admission, key, input, signal, wire);
   expect(JSON.parse(String(wire.mock.calls[0]![1]?.body))).toMatchObject({
     text,
-    voice_setting: { speed: 1, vol: 1, pitch: 0, emotion: 'happy' },
-    voice_modify: { pitch: 0, intensity: 0, timbre: 0, sound_effects: 'lofi_telephone' },
+    voice_setting: { speed: 1, vol: 1, pitch: 0, emotion: 'fluent' },
+    voice_modify: { pitch: 0, intensity: 0, timbre: 0, sound_effects: 'robotic' },
   });
   const replayed = await call('/jobs', 'POST', payload);
   expect(replayed.status).toBe(200);

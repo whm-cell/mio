@@ -8,7 +8,7 @@ import {
 import { observeMediaDispatch, outputUnavailable } from './media-dispatch.ts';
 import { withDramaTaskLock } from './media-task-lock.ts';
 import type { DramaTaskClient } from './media-task-lock.ts';
-import type { SubjectImageStore, DramaImages } from './subject-images.ts';
+import type { SubjectImageStore, DramaImages, DramaImageReceipt } from './subject-images.ts';
 import type { SubjectImageResult, SubjectImageTaskRow } from './subject-contracts.ts';
 import { taskColumns } from './tasks.ts';
 
@@ -103,6 +103,7 @@ export class SubjectImageRunner {
         status: 'pending',
         candidateIds: [],
         errorCode: null,
+        errorMessage: null,
       }));
     if (progress.length === 0) {
       await this.store.saveProgress(client, task, progress);
@@ -146,7 +147,7 @@ export class SubjectImageRunner {
       }
 
       const wasProcessing = start || current.status === 'processing';
-      const result = await observeMediaDispatch(
+      const result = await observeMediaDispatch<DramaImageReceipt>(
         start
           ? () =>
               images.createBusinessImage(
@@ -160,24 +161,28 @@ export class SubjectImageRunner {
         () =>
           current.jobId === null
             ? images.findImage(actor, target.requestId)
-            : images.getImage(actor, current.jobId),
+            : images.getBusinessImage(actor, current.jobId),
         'IMAGE_ADMISSION_UNKNOWN',
       );
       const { job } = result;
       let errorCode: string | null;
+      let errorMessage: string | null = null;
       let status: SubjectImageResult['status'];
       let releaseTarget: string | undefined;
       if (job === null) {
-        ({ status, errorCode } = result);
+        ({ status, errorCode, errorMessage } = result);
       } else if (finished.has(job.status)) {
         try {
-          progress = await this.store.finishTarget(client, task, target, job, progress);
+          const receipt =
+            'execution' in job ? job : await images.getBusinessImage(actor, job.jobId);
+          progress = await this.store.finishTarget(client, task, target, receipt, progress);
           if (wasProcessing) processing--;
           continue;
         } catch (error) {
           if (!outputUnavailable(error)) throw error;
           status = 'failed';
           errorCode = error.code;
+          errorMessage = error.publicMessage ?? null;
           releaseTarget = target.subjectId;
         }
       } else {
@@ -193,13 +198,16 @@ export class SubjectImageRunner {
         !start &&
         current.status === status &&
         current.jobId === jobId &&
-        current.errorCode === errorCode
+        current.errorCode === errorCode &&
+        (current.errorMessage ?? null) === errorMessage
       )
         continue;
       if (wasProcessing) processing--;
       if (status === 'processing') processing++;
       progress = progress.map((item) =>
-        item.subjectId === target.subjectId ? { ...item, jobId, status, errorCode } : item,
+        item.subjectId === target.subjectId
+          ? { ...item, jobId, status, errorCode, errorMessage }
+          : item,
       );
       await this.store.saveProgress(client, task, progress, releaseTarget);
     }

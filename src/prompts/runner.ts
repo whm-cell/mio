@@ -49,6 +49,7 @@ export type PromptResult<T> = (
   | {
       readonly status: 'failed';
       readonly error: PromptFailure;
+      readonly errorMessage?: string;
       readonly issues?: readonly ValidationIssue[];
       readonly initialIssues?: readonly ValidationIssue[];
     }

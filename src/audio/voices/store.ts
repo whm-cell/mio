@@ -1,9 +1,11 @@
+import type { Recording } from './contracts.ts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { VoiceError } from './contracts.ts';
+import { linkOfficialVoices, unlinkedOfficialVoices } from './official.ts';
 import { AUDIO_ROUTES } from '../../providers/onelink/audio.ts';
 import { VOICE_DRIVER, VOICE_OPERATION, VOICE_PATH } from '../../providers/onelink/voices.ts';
 import type { AudioAdmission } from '../contracts.ts';
-import type { VoiceFilters, VoiceRow } from './contracts.ts';
+import type { VoiceFilterOptions, VoiceFilters, VoiceRow } from './contracts.ts';
 
 /** Narrow access to the existing provider-owned pool/transaction, without a second pool or pg adapter. */
 type VoiceQuery = <Row extends object>(sql: string, values?: unknown[]) => Promise<{ rows: Row[] }>;
@@ -39,11 +41,12 @@ function routeReadiness(whitelist: boolean, exact = '') {
     SELECT id,owner_id,provider_type,enabled,credential_auth_state,catalog_credential_version,
       credential_version,catalog_version FROM mio_provider_configs WHERE owner_id=$1
   ), tts_models AS MATERIALIZED (
-    SELECT m.provider_id,m.model_key FROM owned_provider c
+    SELECT m.provider_id,array_agg(m.model_key ORDER BY m.model_key) AS keys FROM owned_provider c
     JOIN mio_provider_models m ON m.provider_id=c.id ${routeJoin}
-    WHERE ${currentModelRoute(whitelist)} ${exact}
+    WHERE ${currentProvider} AND ${currentModelRoute(whitelist)} ${exact}
       AND r.operation='${AUDIO_ROUTES.tts.operation}' AND r.driver='${AUDIO_ROUTES.tts.driver}'
       AND r.submit_path='${AUDIO_ROUTES.tts.path}'
+    GROUP BY m.provider_id
   ), dynamic_catalog_ready AS MATERIALIZED (
     SELECT s.provider_id,s.succeeded_seq FROM owned_provider c
     JOIN mio_provider_voice_catalogs s ON s.provider_id=c.id
@@ -57,12 +60,36 @@ function routeReadiness(whitelist: boolean, exact = '') {
   )`;
 }
 
+const admittedShotJoin = `LEFT JOIN mio_official_voices o ON o.id=v.official_voice_id
+    LEFT JOIN tts_models compatible ON compatible.provider_id=v.provider_id`;
+const officialJoin = `${admittedShotJoin} AND (v.official_voice_id IS NULL OR o.published)`;
+
+// The list, preview and all new video-reference uses share the exact same owner
+// and model predicates. $1 is the owner, $2 the requested local voice UUIDs.
+export function eligibleOfficialVoices(whitelist: boolean, exact = false) {
+  return `${routeReadiness(whitelist, exact ? 'AND m.model_key=$3::uuid' : '')},
+    eligible_official AS (
+      SELECT v.id,v.official_voice_id FROM mio_provider_voices v
+      JOIN tts_models m ON m.provider_id=v.provider_id
+      JOIN mio_official_voices o ON o.id=v.official_voice_id AND o.published
+      WHERE v.id=ANY($2::uuid[]) AND v.present AND v.deleted_at IS NULL AND v.clone_status='ready'
+    )`;
+}
+
 function voiceColumns() {
-  const tts = `(${currentProvider} AND EXISTS(SELECT 1 FROM tts_models m
-    WHERE m.provider_id=c.id
-      AND (v.registration_model_key IS NULL OR m.model_key=v.registration_model_key)))`;
-  return `v.id,v.upstream_id,v.source,v.name,v.descriptions,v.favorite,v.preview_asset_id,v.registration_model_key,
-    v.clone_status,v.tags,v.notes,v.error_code,
+  const tts = `(compatible.keys IS NOT NULL AND (v.official_voice_id IS NOT NULL
+    OR v.registration_model_key IS NULL OR v.registration_model_key=ANY(compatible.keys)))`;
+  return `v.id,v.upstream_id,v.source,COALESCE(o.name,v.name) AS name,
+    CASE WHEN o.id IS NULL THEN v.descriptions WHEN o.description IS NULL THEN '[]'::jsonb
+       ELSE jsonb_build_array(o.description) END AS descriptions,
+    v.favorite,v.preview_asset_id,v.registration_model_key,v.official_voice_id,
+    o.language,o.accent,o.gender,o.age,o.style,compatible.keys AS model_keys,
+    (o.preview_version IS NOT NULL AND o.published) AS has_preview,
+    v.clone_status,coalesce(o.tags,v.tags) AS tags,v.notes,v.error_code,
+    CASE WHEN v.source='voice_cloning' AND v.clone_status='failed' THEN
+      (SELECT j.error_message FROM mio_audio_jobs j WHERE j.id=v.local_clone_job_id
+        AND j.owner_id=c.owner_id AND j.kind='clone' AND j.status='failed')
+    END AS error_message,
     (v.clone_status='ready' AND ${tts}) AS generation_available,
     COALESCE(v.present AND v.clone_status='ready' AND ${currentProvider} AND (CASE WHEN v.source='system' THEN ${tts}
       ELSE EXISTS(SELECT 1 FROM mio_audio_jobs cj WHERE cj.id=v.local_clone_job_id
@@ -84,6 +111,8 @@ export function createVoiceStore(query: VoiceQuery, whitelist = false) {
         await query<{ count: number }>(
           `SELECT count(v.id)::integer AS count FROM mio_provider_configs c
            LEFT JOIN mio_provider_voices v ON v.provider_id=c.id AND v.present AND v.deleted_at IS NULL
+             AND (v.official_voice_id IS NULL OR EXISTS(SELECT 1 FROM mio_official_voices o
+               WHERE o.id=v.official_voice_id AND o.published))
            WHERE c.owner_id=$1`,
           [owner],
         )
@@ -94,31 +123,71 @@ export function createVoiceStore(query: VoiceQuery, whitelist = false) {
       const { search, source, favorite, limit, before } = filters;
       const escaped = search.replace(/[\\%_]/g, '\\$&');
       // Page and freshness come from one MVCC statement; no window of cross-credential readiness.
-      const row = (
-        await query<{ catalog: VoiceCatalogState; items: VoiceRow[]; total: number }>(
-          `${readiness}
-         SELECT jsonb_build_object('status',CASE WHEN tally.catalog_total>0 THEN 'connected' ELSE 'empty' END,
-          'errorCode',NULL,'succeededAt',tally.updated_at,'current',tally.catalog_total>0,
-          'stale',false) AS catalog,
-          COALESCE(page.items,'[]'::jsonb) AS items
-          ,tally.total
-         FROM owned_provider c
-         LEFT JOIN LATERAL (SELECT count(*)::integer AS catalog_total,max(v.updated_at) AS updated_at,
-           count(*) FILTER (WHERE ($2::text='' OR v.name ILIKE '%'||$2||'%' OR v.upstream_id ILIKE '%'||$2||'%'
-               OR EXISTS(SELECT 1 FROM jsonb_array_elements_text(v.descriptions) d WHERE d ILIKE '%'||$2||'%'))
-             AND ($3::text IS NULL OR v.source=$3) AND ($4::boolean IS NULL OR v.favorite=$4))::integer AS total
-           FROM mio_provider_voices v WHERE v.provider_id=c.id AND v.present AND v.deleted_at IS NULL) tally ON true
-         LEFT JOIN LATERAL (SELECT jsonb_agg(item ORDER BY item.created_at DESC,item.id DESC) AS items
-           FROM (SELECT ${columns} FROM mio_provider_voices v WHERE v.provider_id=c.id
-             AND v.present AND v.deleted_at IS NULL
-             AND ($2::text='' OR v.name ILIKE '%'||$2||'%' OR v.upstream_id ILIKE '%'||$2||'%'
-               OR EXISTS(SELECT 1 FROM jsonb_array_elements_text(v.descriptions) d WHERE d ILIKE '%'||$2||'%'))
-             AND ($3::text IS NULL OR v.source=$3) AND ($4::boolean IS NULL OR v.favorite=$4)
-             AND ($5::timestamptz IS NULL OR (v.created_at,v.id)<($5::timestamptz,$6::uuid))
-             ORDER BY v.created_at DESC,v.id DESC LIMIT $7) item) page ON true WHERE c.owner_id=$1`,
-          [owner, escaped, source, favorite, before?.time ?? null, before?.id ?? null, limit + 1],
-        )
-      ).rows[0];
+      const readPage = () =>
+        query<{
+          catalog: VoiceCatalogState;
+          items: VoiceRow[];
+          total: number;
+          filterOptions?: VoiceFilterOptions;
+          pendingProviderId?: string;
+        }>(
+          `${readiness}, visible AS MATERIALIZED (
+            SELECT ${columns},greatest(v.updated_at,o.updated_at) AS modified
+            FROM owned_provider c JOIN mio_provider_voices v ON v.provider_id=c.id
+            ${officialJoin}
+            WHERE v.present AND v.deleted_at IS NULL AND (v.official_voice_id IS NULL OR o.published)
+          ), scoped AS MATERIALIZED (
+            SELECT * FROM visible v WHERE ($3::text IS NULL OR v.source=$3)
+              AND ($8::uuid IS NULL OR CASE WHEN v.official_voice_id IS NULL
+                  THEN v.registration_model_key IS NULL OR v.registration_model_key=$8
+                  ELSE $8=ANY(v.model_keys) END)
+          ), matching AS MATERIALIZED (
+            SELECT * FROM scoped v WHERE ($2::text='' OR v.name ILIKE '%'||$2||'%' OR v.upstream_id ILIKE '%'||$2||'%'
+              OR EXISTS(SELECT 1 FROM jsonb_array_elements_text(v.descriptions) d WHERE d ILIKE '%'||$2||'%'))
+              AND ($4::boolean IS NULL OR v.favorite=$4)
+              AND ($9::text IS NULL OR v.language=$9) AND ($10::text IS NULL OR v.accent=$10)
+              AND ($11::text IS NULL OR v.gender=$11) AND ($12::text IS NULL OR v.age=$12)
+          )
+          SELECT jsonb_build_object('status',CASE WHEN count(*)>0 THEN 'connected' ELSE 'empty' END,
+            'errorCode',NULL,'succeededAt',max(modified),'current',count(*)>0,'stale',false) AS catalog,
+            CASE WHEN $5::timestamptz IS NULL AND ($3::text IS NULL OR $3='system') THEN (
+              SELECT p.id ${unlinkedOfficialVoices} AND p.owner_id=$1
+                AND EXISTS(SELECT 1 FROM tts_models t WHERE t.provider_id=p.id) LIMIT 1
+            ) END AS "pendingProviderId",
+            (SELECT count(*)::int FROM matching) AS total,
+            CASE WHEN $5::timestamptz IS NULL THEN (
+              SELECT jsonb_build_object(
+                'languages',COALESCE(array_agg(DISTINCT language ORDER BY language) FILTER(WHERE language IS NOT NULL),'{}'),
+                'accents',COALESCE(array_agg(DISTINCT accent ORDER BY accent) FILTER(WHERE accent IS NOT NULL),'{}'),
+                'genders',COALESCE(array_agg(DISTINCT gender ORDER BY gender) FILTER(WHERE gender IS NOT NULL),'{}'),
+                'ages',COALESCE(array_agg(DISTINCT age ORDER BY age) FILTER(WHERE age IS NOT NULL),'{}'))
+              FROM scoped
+            ) END AS "filterOptions",
+            COALESCE((SELECT jsonb_agg(item ORDER BY item.cursor_time DESC,item.id DESC) FROM
+              (SELECT * FROM matching v WHERE $5::timestamptz IS NULL OR (v.cursor_time::timestamptz,v.id)<($5::timestamptz,$6::uuid)
+               ORDER BY v.cursor_time DESC,v.id DESC LIMIT $7) item),'[]'::jsonb) AS items
+          FROM visible`,
+          [
+            owner,
+            escaped,
+            source,
+            favorite,
+            before?.time ?? null,
+            before?.id ?? null,
+            limit + 1,
+            filters.modelKey ?? null,
+            filters.language ?? null,
+            filters.accent ?? null,
+            filters.gender ?? null,
+            filters.age ?? null,
+          ],
+        );
+      let row = (await readPage()).rows[0];
+      // Discovery and publication may overlap, or the first TTS route may be enabled later.
+      if (row?.pendingProviderId) {
+        await linkOfficialVoices({ query }, { providerId: row.pendingProviderId });
+        row = (await readPage()).rows[0];
+      }
       return (
         row ?? {
           catalog: {
@@ -133,7 +202,7 @@ export function createVoiceStore(query: VoiceQuery, whitelist = false) {
         }
       );
     },
-    async owned(owner: string, id: string, admission?: AudioAdmission) {
+    async owned(owner: string, id: string, admission?: AudioAdmission, use?: 'admitted-shot') {
       const values: unknown[] = [owner, id];
       const bind = (value: unknown) => `$${values.push(value)}`;
       const exact = admission
@@ -145,11 +214,14 @@ export function createVoiceStore(query: VoiceQuery, whitelist = false) {
            AND c.credential_version=${bind(admission.credentialVersion)}::integer
            AND c.catalog_version=${bind(admission.catalogVersion)}::integer`
         : '';
+      // Only a previously accepted, server-frozen shot may finish after unpublishing.
+      const join = use === 'admitted-shot' && admission ? admittedShotJoin : officialJoin;
       const row = (
         await query<VoiceRow>(
           `${routeReadiness(whitelist, exact)}
          SELECT ${columns}
          FROM mio_provider_voices v JOIN owned_provider c ON c.id=v.provider_id
+         ${join}
          WHERE c.owner_id=$1 AND v.id=$2 AND v.deleted_at IS NULL ${provider}`,
           values,
         )
@@ -161,6 +233,18 @@ export function createVoiceStore(query: VoiceQuery, whitelist = false) {
         if (!row.available || !row.generation_available || !row.upstream_id)
           throw new VoiceError(HTTP_STATUS.NOT_FOUND, 'VOICE_NOT_FOUND');
       }
+      return row;
+    },
+    async preview(owner: string, id: string) {
+      const row = (
+        await query<Recording>(
+          `${eligibleOfficialVoices(whitelist)}
+          SELECT o.preview_key AS key,o.preview_etag AS etag,o.preview_sha256 AS sha256,o.preview_size AS "sizeBytes" FROM eligible_official v
+          JOIN mio_official_voices o ON o.id=v.official_voice_id WHERE o.preview_version IS NOT NULL`,
+          [owner, [id]],
+        )
+      ).rows[0];
+      if (!row) throw new VoiceError(404, 'VOICE_NOT_FOUND');
       return row;
     },
     async favorite(owner: string, id: string, favorite: boolean) {

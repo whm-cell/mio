@@ -1,10 +1,23 @@
+import { IMAGE_INPUT_TYPES, isFormatList } from '../../assets/media-formats.ts';
+import { GEMINI_IMAGE_SUBMIT_PATH, geminiImageLimits } from './gemini.ts';
+
 export const IMAGE_OPERATIONS = ['generate', 'edit', 'outpaint'] as const;
 export const IMAGE_MAX_PROMPT_CHARACTERS = 32_000;
 export const IMAGE_MAX_QUERIES = 200;
 
 export function imagePromptWithinBudget(prompt: string): boolean {
-  return prompt.trim().length > 0 && prompt.length <= IMAGE_MAX_PROMPT_CHARACTERS;
+  return prompt.length <= IMAGE_MAX_PROMPT_CHARACTERS && prompt.trim().length > 0;
 }
+
+/** Null accepts the input. An empty diagnostic rejects malformed protocol data privately. */
+export function diagnoseImagePrompt(prompt: unknown): string | null {
+  if (typeof prompt !== 'string') return '';
+  if (imagePromptWithinBudget(prompt)) return null;
+  return prompt.length > IMAGE_MAX_PROMPT_CHARACTERS && prompt.trim()
+    ? `图片提示词共 ${prompt.length} 字，超出最高 ${IMAGE_MAX_PROMPT_CHARACTERS} 字上限，请精简后重试`
+    : '请输入图片提示词';
+}
+
 export type ImageOperation = (typeof IMAGE_OPERATIONS)[number];
 
 export const IMAGE_GEOMETRY_EDGES = ['left', 'top', 'right', 'bottom'] as const;
@@ -23,7 +36,7 @@ export interface ImageAssetRef {
   key: string;
   sizeBytes: number;
   etag: string;
-  contentType: 'image/png' | 'image/jpeg' | 'image/webp';
+  contentType: (typeof IMAGE_INPUT_TYPES)[number];
 }
 
 export interface ImageRequestParameters {
@@ -53,6 +66,7 @@ export interface ImageInput {
   image?: ImageAssetRef;
   images?: ImageAssetRef[];
   mask?: ImageAssetRef;
+  input_fidelity?: 'high' | 'low';
   geometry?: ImageGeometry;
   n?: number;
   background?: 'transparent' | 'opaque' | 'auto';
@@ -91,6 +105,7 @@ export const IMAGE_DRIVERS = [
   'volcengine-ark-images',
   'vidu-images',
   'kling-images',
+  'gemini-images',
 ] as const;
 export type ImageDriver = (typeof IMAGE_DRIVERS)[number];
 export type ImageProviderKind = 'onelink' | 'custom';
@@ -104,6 +119,7 @@ export const IMAGE_DRIVER_PATH_PREFIX = {
   'volcengine-ark-images': '/volc/',
   'vidu-images': '/vidu/',
   'kling-images': '/kling/',
+  'gemini-images': '/v1beta/models/',
 } as const satisfies Record<ImageDriver, string>;
 
 const customKlingExpandPath = '/images/editing/expand';
@@ -141,6 +157,8 @@ export interface ImageRouteParamSpec {
   readonly resolutionSizeMap?: ImageResolutionSizeMap | null;
   readonly allowCustomDimensions: boolean;
   readonly maxReferenceImages: number;
+  /** Required on platform declarations. Custom templates have their own fixed protocol. */
+  readonly allowedInputImageTypes?: readonly ImageAssetRef['contentType'][];
   readonly allowGenerateReferences: boolean;
   readonly allowMaskPng: boolean;
   readonly allowOutpaintGeometry: boolean;
@@ -186,6 +204,10 @@ export interface ImageRouteConfig {
 const routePathPattern = /^\/[A-Za-z0-9._/{}-]+$/;
 const uuidText = '[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}';
 const uuidPattern = new RegExp(`^${uuidText}$`);
+// frames.extract writes zero-based JPEGs for at most 256 frames.
+const extractedFrameKeyPattern = new RegExp(
+  `^mio/media/${uuidText}/${uuidText}/frame-(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.jpg$`,
+);
 const derivedImageKeyPattern = new RegExp(
   `^mio/derived/${uuidText}/images/(?:[0-9]|1[0-5])-${uuidText}\\.(png|jpeg|webp)$`,
 );
@@ -212,6 +234,7 @@ const paramSpecFields = new Set([
   'resolutionSizeMap',
   'allowCustomDimensions',
   'maxReferenceImages',
+  'allowedInputImageTypes',
   'allowGenerateReferences',
   'allowMaskPng',
   'allowOutpaintGeometry',
@@ -269,6 +292,8 @@ export function isValidImageRoutePath(
   template = false,
   providerKind: ImageProviderKind = 'onelink',
 ): path is string {
+  if (driver === 'gemini-images')
+    return providerKind === 'onelink' && !template && path === GEMINI_IMAGE_SUBMIT_PATH;
   if (typeof path !== 'string' || path.length < 2 || path.length > 256) return false;
   if (!routePathPattern.test(path) || path.includes('..') || path.includes('//')) return false;
   if (
@@ -388,6 +413,7 @@ function validParamSpec(
   driver: ImageDriver,
   editPath: unknown,
   queryPathTemplate: unknown,
+  providerKind: ImageProviderKind,
 ): value is ImageRouteParamSpec {
   if (!isRecord(value) || !hasOnlyFields(value, paramSpecFields)) return false;
   if (
@@ -419,8 +445,14 @@ function validParamSpec(
 
   const ops = value.supportedOperations as readonly ImageOperation[];
   const maxRef = Number(value.maxReferenceImages);
-  if (value.allowGenerateReferences && maxRef < 1) return false;
-  if ((ops.includes('edit') || ops.includes('outpaint')) && maxRef < 1) return false;
+  const usesReferences =
+    value.allowGenerateReferences || ops.includes('edit') || ops.includes('outpaint');
+  if (usesReferences && maxRef < 1) return false;
+  if (
+    (providerKind === 'onelink' || value.allowedInputImageTypes !== undefined) &&
+    !isFormatList(value.allowedInputImageTypes, IMAGE_INPUT_TYPES, usesReferences)
+  )
+    return false;
   if (ops.includes('outpaint') && !value.allowOutpaintGeometry) return false;
   if (
     driver === 'openai-images' &&
@@ -543,9 +575,16 @@ export function isKlingExpandRoute(
 export function validateImageRouteConfig(
   value: unknown,
   providerKind: ImageProviderKind = 'onelink',
+  modelId?: string,
 ): value is ImageRouteConfig {
   if (!isRecord(value) || !hasOnlyFields(value, routeFields)) return false;
   if (!isImageDriver(value.driver) || !isSafeRouteIdentifier(value.vendor)) return false;
+  if (
+    providerKind === 'onelink' &&
+    modelId !== undefined &&
+    (value.driver === 'gemini-images') !== Boolean(geminiImageLimits(modelId))
+  )
+    return false;
   if (!isValidImageRoutePath(value.submitPath, value.driver, false, providerKind)) return false;
   if (
     value.editPath !== undefined &&
@@ -567,7 +606,13 @@ export function validateImageRouteConfig(
   )
     return false;
   if (
-    !validParamSpec(value.paramSpec, value.driver, value.editPath, value.queryPathTemplate) ||
+    !validParamSpec(
+      value.paramSpec,
+      value.driver,
+      value.editPath,
+      value.queryPathTemplate,
+      providerKind,
+    ) ||
     value.paramSpec.requiresAsync !== value.requiresAsync ||
     !validRequestDefaults(value.requestDefaults) ||
     !validDriverRequestDefaults(value.driver, value.paramSpec, value.requestDefaults) ||
@@ -583,6 +628,39 @@ export function validateImageRouteConfig(
     paramSpec,
     requestDefaults,
   } = value;
+  if (driver === 'gemini-images') {
+    // A reusable template has no model yet. Validate the specific ceiling again on binding.
+    const limit = geminiImageLimits(modelId ?? 'gemini-3.1-flash-image-preview');
+    return Boolean(
+      limit &&
+      editPath == null &&
+      queryPathTemplate == null &&
+      !requiresAsync &&
+      paramSpec.async === null &&
+      paramSpec.supportedOperations.includes('generate') &&
+      !paramSpec.allowOutpaintGeometry &&
+      !paramSpec.allowMaskPng &&
+      !paramSpec.allowWatermarkOverride &&
+      value.effectiveWatermark == null &&
+      !paramSpec.allowCustomDimensions &&
+      !paramSpec.allowOutputCompression &&
+      !paramSpec.allowUserField &&
+      !paramSpec.allowedQualities.length &&
+      !paramSpec.allowedBackgrounds.length &&
+      !paramSpec.allowedModerations.length &&
+      !paramSpec.allowedOutputFormats.length &&
+      value.outputSpec.fixedOutputFormat === null &&
+      Object.entries(requestDefaults).every(
+        ([field, item]) => field === 'defaultSize' || item == null,
+      ) &&
+      (requestDefaults.defaultSize == null ||
+        limit.allowedSizes.includes(requestDefaults.defaultSize)) &&
+      paramSpec.maxN === 1 &&
+      paramSpec.maxReferenceImages <= limit.maxReferenceImages &&
+      (paramSpec.allowedSizes ?? []).every((size) => limit.allowedSizes.includes(size)) &&
+      paramSpec.allowedAspectRatios.every((ratio) => limit.allowedAspectRatios.includes(ratio)),
+    );
+  }
   const expandPaths = KLING_EXPAND_PATHS[providerKind];
   if (
     driver === 'kling-images' &&
@@ -611,16 +689,17 @@ export function isValidImageAssetObjectKey(
   contentType: string,
 ): boolean {
   if (!uuidPattern.test(assetId)) return false;
-  if (!['image/png', 'image/jpeg', 'image/webp'].includes(contentType)) return false;
+  if (!IMAGE_INPUT_TYPES.some((mime) => mime === contentType)) return false;
   const rawPrefix = `mio/raw/${assetId}/`;
   if (key.startsWith(rawPrefix)) {
     return uuidPattern.test(key.slice(rawPrefix.length));
   }
+  if (contentType === 'image/jpeg' && extractedFrameKeyPattern.test(key)) return true;
   const derivedMatch = derivedImageKeyPattern.exec(key);
   return derivedMatch !== null && contentType === `image/${derivedMatch[1]}`;
 }
 
-function validImageAssetRef(value: unknown, mask = false): value is ImageAssetRef {
+function validImageAssetRef(value: unknown): value is ImageAssetRef {
   if (!isRecord(value) || Object.keys(value).length !== 5) return false;
   return (
     typeof value.assetId === 'string' &&
@@ -632,19 +711,34 @@ function validImageAssetRef(value: unknown, mask = false): value is ImageAssetRe
     typeof value.etag === 'string' &&
     value.etag.length > 0 &&
     value.etag.length <= 256 &&
-    !/[\x00-\x1f\x7f]/.test(value.etag) &&
-    (!mask || value.contentType === 'image/png')
+    !/[\x00-\x1f\x7f]/.test(value.etag)
+  );
+}
+
+function imageMargins(value: unknown) {
+  if (!isRecord(value) || Object.keys(value).length !== IMAGE_GEOMETRY_EDGES.length) return;
+  const margins = IMAGE_GEOMETRY_EDGES.map((edge) =>
+    Object.hasOwn(value, edge) ? value[edge] : undefined,
+  );
+  return margins.every((item) => typeof item === 'number') ? margins : undefined;
+}
+
+function validMargins(margins: readonly number[]): boolean {
+  return (
+    margins.every((item) => Number.isSafeInteger(item) && item >= 0) &&
+    margins.some((item) => item > 0)
   );
 }
 
 export function validImageGeometry(value: unknown): value is ImageGeometry {
-  if (!isRecord(value) || Object.keys(value).length !== IMAGE_GEOMETRY_EDGES.length) return false;
-  if (IMAGE_GEOMETRY_EDGES.some((edge) => !Object.hasOwn(value, edge))) return false;
-  const values = IMAGE_GEOMETRY_EDGES.map((edge) => value[edge]);
-  return (
-    values.every((item) => Number.isSafeInteger(item) && Number(item) >= 0) &&
-    values.some((item) => Number(item) > 0)
-  );
+  const margins = imageMargins(value);
+  return margins !== undefined && validMargins(margins);
+}
+
+export function diagnoseImageGeometry(value: unknown): string | null {
+  const margins = imageMargins(value);
+  if (!margins) return '';
+  return validMargins(margins) ? null : IMAGE_GEOMETRY_INVALID_MESSAGE;
 }
 
 function validCustomImageDimensions(size: string): boolean {
@@ -664,106 +758,166 @@ function validCustomImageDimensions(size: string): boolean {
   );
 }
 
-export function validateImageInputByRoute(input: ImageInput, route: ImageRouteConfig): boolean {
-  if (!isImageDriver(route.driver)) return false;
-  if (
-    !isRecord(input) ||
-    !hasOnlyFields(input as unknown as Record<string, unknown>, IMAGE_INPUT_FIELDS)
-  )
-    return false;
+export const DUPLICATE_IMAGE_REFERENCE_MESSAGE = '参考图片不能重复选择同一素材';
+export const IMAGE_REFERENCE_UNSUPPORTED_MESSAGE =
+  '当前图片模型不支持带参考图生图，请切换模型或移除参考图';
+export const IMAGE_SOURCE_REQUIRED_MESSAGE = '图片编辑至少需要 1 张原图';
+export const IMAGE_MASK_UNSUPPORTED_MESSAGE = '当前图片模型不支持蒙版局部重绘';
+export const IMAGE_MASK_PNG_REQUIRED_MESSAGE = '局部重绘蒙版必须为 PNG 格式';
+export const IMAGE_GEOMETRY_INVALID_MESSAGE = '当前图片模型不支持扩图或扩图边距设置无效';
+export const IMAGE_OPERATION_UNSUPPORTED_MESSAGE = '当前图片模型不支持所选操作类型';
+export const SINGLE_IMAGE_ONLY_MESSAGE = '当前图片模型仅支持单次生成 1 张图片';
+
+export function diagnoseImageReferenceCount(count: number, maximum: number): string | null {
+  return count > maximum
+    ? `参考图片数量（${count} 张）超出当前模型上限（最多 ${maximum} 张）`
+    : null;
+}
+
+/** A complete input may not have gone through request decoding or owner-scoped asset resolution. */
+export function diagnoseImageInputByRoute(
+  input: ImageInput,
+  route: ImageRouteConfig,
+): string | null {
+  if (!isImageDriver(route.driver) || !isRecord(input) || !hasOnlyFields(input, IMAGE_INPUT_FIELDS))
+    return '';
+  if (input.image !== undefined && input.images !== undefined) return '';
+  if (input.image !== undefined && !validImageAssetRef(input.image)) return '';
+  if (input.images !== undefined) {
+    if (
+      !Array.isArray(input.images) ||
+      (!input.images.length && input.operation !== 'edit' && input.operation !== 'outpaint') ||
+      input.images.some((item) => !validImageAssetRef(item))
+    )
+      return '';
+    if (new Set(input.images.map((item) => item.assetId)).size !== input.images.length)
+      return DUPLICATE_IMAGE_REFERENCE_MESSAGE;
+  }
+  if (input.mask !== undefined && !validImageAssetRef(input.mask)) return '';
+  if (input.geometry !== undefined) {
+    const issue = diagnoseImageGeometry(input.geometry);
+    if (issue !== null) return issue;
+  }
+  const promptError = diagnoseImagePrompt(input.prompt);
+  if (promptError !== null) return promptError;
+  const count = input.images?.length ?? (input.image ? 1 : 0);
+  return (
+    diagnoseImageReferenceCount(count, route.paramSpec.maxReferenceImages) ??
+    diagnoseImageRouteParameters(input, route)
+  );
+}
+
+/** Admission has already checked the prompt, reference identities, limits and geometry. */
+export function diagnoseImageRouteParameters(
+  input: ImageInput,
+  route: ImageRouteConfig,
+): string | null {
   if (
     typeof input.model !== 'string' ||
     !input.model.trim() ||
     input.model.length > 256 ||
-    /[\x00-\x1f\x7f]/.test(input.model) ||
-    typeof input.prompt !== 'string' ||
-    !imagePromptWithinBudget(input.prompt)
+    /[\x00-\x1f\x7f]/.test(input.model)
   )
-    return false;
-  if (input.async !== undefined && typeof input.async !== 'boolean') return false;
+    return '';
   const operation = input.operation ?? 'generate';
   const spec = route.paramSpec;
-  if (!spec.supportedOperations.includes(operation)) return false;
-  if (route.requiresAsync && input.async !== true) return false;
-  if (!route.requiresAsync && input.async !== undefined) {
-    if (spec.async === null) return false;
-    if (input.async === true && !spec.async.operations.includes(operation)) return false;
+  const hasImages = Boolean(input.image || input.images?.length);
+  if (route.driver === 'gemini-images') {
+    if (!validateImageRouteConfig(route, 'onelink', input.model)) return '';
+    const refs = input.images ?? (input.image ? [input.image] : []);
+    if (refs.some((ref) => !spec.allowedInputImageTypes?.includes(ref.contentType)))
+      return '当前模型不支持此参考图片格式';
   }
-  if (input.image !== undefined && input.images !== undefined) return false;
-  if (input.image !== undefined && !validImageAssetRef(input.image)) return false;
-  if (
-    input.images !== undefined &&
-    (!Array.isArray(input.images) ||
-      input.images.length < 1 ||
-      input.images.some((item) => !validImageAssetRef(item)) ||
-      new Set(input.images.map((item) => item.assetId)).size !== input.images.length)
-  )
-    return false;
-  const refs = input.images ?? (input.image ? [input.image] : []);
-  if (refs.length > spec.maxReferenceImages) return false;
   if (
     operation === 'generate' &&
     (input.image !== undefined ||
-      input.mask !== undefined ||
-      input.geometry !== undefined ||
-      (refs.length > 0 && (route.driver === 'openai-images' || !spec.allowGenerateReferences)))
+      (hasImages && (route.driver === 'openai-images' || !spec.allowGenerateReferences)))
   )
-    return false;
-  if ((operation === 'edit' || operation === 'outpaint') && refs.length < 1) return false;
-  if (
-    input.mask !== undefined &&
-    (operation === 'generate' || !spec.allowMaskPng || !validImageAssetRef(input.mask, true))
-  )
-    return false;
-  if (
-    operation === 'outpaint' &&
-    (!spec.allowOutpaintGeometry ||
-      input.geometry === undefined ||
-      !validImageGeometry(input.geometry))
-  )
-    return false;
-  if (operation !== 'outpaint' && input.geometry !== undefined) return false;
-  if (
-    input.n !== undefined &&
-    (spec.allowExplicitN === false ||
-      !Number.isInteger(input.n) ||
-      input.n < 1 ||
-      input.n > spec.maxN)
-  )
-    return false;
-  const resolutionMap = spec.resolutionSizeMap ?? null;
-  if (input.size !== undefined) {
-    if (typeof input.size !== 'string') return false;
-    const inEnum = spec.allowedSizes !== null && spec.allowedSizes.includes(input.size);
-    const inCustom = spec.allowCustomDimensions && validCustomImageDimensions(input.size);
-    if (!inEnum && !inCustom) return false;
-    if (resolutionMap && !inEnum && inCustom && input.aspect_ratio !== undefined) return false;
+    return IMAGE_REFERENCE_UNSUPPORTED_MESSAGE;
+  if ((operation === 'edit' || operation === 'outpaint') && !hasImages)
+    return IMAGE_SOURCE_REQUIRED_MESSAGE;
+  if (input.mask !== undefined) {
+    if (operation === 'generate' || !spec.allowMaskPng) return IMAGE_MASK_UNSUPPORTED_MESSAGE;
+    if (input.mask.contentType !== 'image/png') return IMAGE_MASK_PNG_REQUIRED_MESSAGE;
   }
   if (
-    input.aspect_ratio !== undefined &&
-    (typeof input.aspect_ratio !== 'string' ||
-      !spec.allowedAspectRatios.includes(input.aspect_ratio))
+    operation === 'outpaint'
+      ? !spec.allowOutpaintGeometry || input.geometry === undefined
+      : input.geometry !== undefined
   )
-    return false;
+    return IMAGE_GEOMETRY_INVALID_MESSAGE;
+  return diagnoseImageScalarParameters(input, route);
+}
+
+export function diagnoseImageScalarParameters(
+  input: Omit<ImageInput, 'model' | 'prompt'>,
+  route: ImageRouteConfig,
+): string | null {
+  if (!isRecord(input)) return '';
+  const spec = route.paramSpec;
+  if (
+    (input.async !== undefined && typeof input.async !== 'boolean') ||
+    (input.operation !== undefined && typeof input.operation !== 'string') ||
+    (input.n !== undefined && typeof input.n !== 'number') ||
+    (input.output_compression !== undefined && typeof input.output_compression !== 'number') ||
+    (input.size !== undefined && typeof input.size !== 'string') ||
+    (input.aspect_ratio !== undefined && typeof input.aspect_ratio !== 'string') ||
+    (input.quality !== undefined && typeof input.quality !== 'string') ||
+    (input.background !== undefined && typeof input.background !== 'string') ||
+    (input.moderation !== undefined && typeof input.moderation !== 'string') ||
+    (input.output_format !== undefined && typeof input.output_format !== 'string') ||
+    (input.user !== undefined &&
+      (!spec.allowUserField ||
+        typeof input.user !== 'string' ||
+        input.user.length > 256 ||
+        /[\x00-\x1f\x7f]/.test(input.user)))
+  )
+    return '';
+  const operation = input.operation ?? 'generate';
+  if (!spec.supportedOperations.includes(operation)) return IMAGE_OPERATION_UNSUPPORTED_MESSAGE;
+  if (route.requiresAsync && input.async !== true) return '';
+  if (!route.requiresAsync && input.async !== undefined) {
+    if (spec.async === null) return '';
+    if (input.async === true && !spec.async.operations.includes(operation)) return '';
+  }
+  if (input.n !== undefined) {
+    if (spec.allowExplicitN === false) return SINGLE_IMAGE_ONLY_MESSAGE;
+    if (!Number.isInteger(input.n) || input.n < 1 || input.n > spec.maxN)
+      return `生成张数需在 1 至 ${spec.maxN} 张之间`;
+  }
+  const resolutionMap = spec.resolutionSizeMap;
+  const incompatibleResolution = '当前图片模型不支持该分辨率与比例组合';
+  if (input.size !== undefined) {
+    const inEnum = spec.allowedSizes?.includes(input.size);
+    const inCustom = spec.allowCustomDimensions && validCustomImageDimensions(input.size);
+    if (!inEnum && !inCustom) return `当前图片模型不支持尺寸 ${input.size}`;
+    if (resolutionMap && !inEnum && inCustom && input.aspect_ratio !== undefined)
+      return incompatibleResolution;
+  }
+  if (input.aspect_ratio !== undefined && !spec.allowedAspectRatios.includes(input.aspect_ratio))
+    return `当前图片模型不支持画面比例 ${input.aspect_ratio}`;
   if (resolutionMap) {
     if (input.size !== undefined && Object.hasOwn(resolutionMap, input.size)) {
       if (input.aspect_ratio !== undefined) {
-        if (!Object.hasOwn(resolutionMap[input.size]!, input.aspect_ratio)) return false;
+        if (!Object.hasOwn(resolutionMap[input.size]!, input.aspect_ratio))
+          return incompatibleResolution;
       } else if (route.driver !== 'volcengine-ark-images') {
-        return false;
+        return incompatibleResolution;
       }
     } else if (input.size === undefined && input.aspect_ratio !== undefined) {
-      return false;
+      return incompatibleResolution;
     }
   }
-  if (input.quality !== undefined && !spec.allowedQualities.includes(input.quality)) return false;
+  if (input.quality !== undefined && !spec.allowedQualities.includes(input.quality))
+    return `当前图片模型不支持画质 ${input.quality}`;
   if (input.background !== undefined && !spec.allowedBackgrounds.includes(input.background))
-    return false;
+    return `当前图片模型不支持背景设置 ${input.background}`;
   if (input.moderation !== undefined && !spec.allowedModerations.includes(input.moderation))
-    return false;
+    return `当前图片模型不支持内容审查级别 ${input.moderation}`;
   if (input.output_format !== undefined && !spec.allowedOutputFormats.includes(input.output_format))
-    return false;
-  if (input.background === 'transparent' && input.output_format === 'jpeg') return false;
+    return `当前图片模型不支持输出格式 ${input.output_format}`;
+  if (input.background === 'transparent' && input.output_format === 'jpeg')
+    return '透明背景不支持 JPEG 输出格式，请改选 PNG 或 WebP';
   if (
     input.output_compression !== undefined &&
     (!spec.allowOutputCompression ||
@@ -772,14 +926,8 @@ export function validateImageInputByRoute(input: ImageInput, route: ImageRouteCo
       input.output_compression > 100 ||
       !['jpeg', 'webp'].includes(input.output_format ?? 'png'))
   )
-    return false;
-  return (
-    input.user === undefined ||
-    (Boolean(spec.allowUserField) &&
-      typeof input.user === 'string' &&
-      input.user.length <= 256 &&
-      !/[\x00-\x1f\x7f]/.test(input.user))
-  );
+    return '当前图片模型或输出格式不支持设置压缩率（仅 JPEG/WebP 支持 0–100）';
+  return null;
 }
 
 export function canonicalImageValue(value: unknown): unknown {

@@ -3,8 +3,7 @@ import { getMigrations } from 'better-auth/db/migration';
 import { authOptions, readAuthConfig } from '../../src/auth/config.ts';
 import { migrateSmsBudget, previewSmsBudgetMigration } from './migrate-auth-sms-budget.ts';
 import { accountDeletionSchemaSQL } from '../../src/account-deletion/schema.ts';
-import { authDeletionGuardsSQL } from '../../src/auth/deletion-schema.ts';
-import { trialSchemaSQL } from '../../src/auth/trial-schema.ts';
+import { authDeletionGuardsSQL, trialSchemaCurrent } from '../../src/auth/deletion-schema.ts';
 
 const args = process.argv.slice(2);
 if (args.some((arg) => !['--apply', '--rollback-sms-budget'].includes(arg)))
@@ -31,6 +30,7 @@ try {
   const baseChanges = Boolean(
     plan.toBeCreated.length || plan.toBeAdded.length || plan.toBeAddedIndexes.length,
   );
+  const trialCurrent = !rollback && (await trialSchemaCurrent(pool));
   if (rollback) {
     const smsPlan = await previewSmsBudgetMigration(pool, true);
     if (smsPlan) {
@@ -47,7 +47,8 @@ try {
     await migrateSmsBudget(pool, false);
     await pool.query(accountDeletionSchemaSQL);
     await pool.query(authDeletionGuardsSQL);
-    await pool.query(trialSchemaSQL);
+    if (!(await trialSchemaCurrent(pool)))
+      throw new Error('AUTH_SCHEMA: manual trial schema repair required');
     console.log('Authentication schema migration completed.');
   } else {
     const smsPlan = await previewSmsBudgetMigration(pool, false);
@@ -55,8 +56,7 @@ try {
     if (smsPlan) console.log(smsPlan);
     console.log(accountDeletionSchemaSQL);
     console.log(authDeletionGuardsSQL);
-    console.log(trialSchemaSQL);
-    if (!baseChanges && !smsPlan) console.log('Authentication schema is current.');
+    if (!baseChanges && !smsPlan && trialCurrent) console.log('Authentication schema is current.');
   }
 } finally {
   await pool.end();

@@ -7,15 +7,22 @@ export const MAX_EXPANDED_BYTES = 32 * 1024 * 1024;
 export const MAX_SCRIPT_BYTES = 256 * 1024;
 
 export function invalidImport(message: string): never {
-  throw new DramaError(HTTP_STATUS.BAD_REQUEST, 'IMPORT_INVALID', message);
+  throw new DramaError(HTTP_STATUS.BAD_REQUEST, 'IMPORT_INVALID', message, {
+    publicMessage: message,
+  });
 }
 
 export function importTooLarge(message: string): never {
-  throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'IMPORT_TOO_LARGE', message);
+  throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'IMPORT_TOO_LARGE', message, {
+    publicMessage: message,
+  });
 }
 
 export function scriptTooLarge(): never {
-  throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'SCRIPT_TOO_LARGE', '剧本正文超过 256 KiB');
+  const message = '剧本正文超过 256 KiB';
+  throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'SCRIPT_TOO_LARGE', message, {
+    publicMessage: message,
+  });
 }
 
 export function inflatePart(bytes: Buffer, remaining: number, raw = false): Buffer {

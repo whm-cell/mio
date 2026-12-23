@@ -449,6 +449,37 @@ QR 创建按直接连接 IP 共享额度，不额外消费内部复用的普通 
 
 副作用：只校验身份，不刷新会话或 cookie，也不授予项目/资产访问权。
 
+## GET /api/v1/me/trial
+
+身份：本人 Cookie 会话。
+
+输入：无正文。
+
+成功：200 `{status}`，仅返回[新用户试用](../tasks/new-user-trial/prd.md)状态。服务端按下表从上到下取首个匹配项，只有 `eligible` 展示试用提醒。
+
+| 条件               | status       | 可联系客服领取 |
+| ------------------ | ------------ | -------------- |
+| 已有首次领取记录   | `claimed`    | 否             |
+| 新用户标记关闭     | `ineligible` | 否             |
+| 本人已选择不再提醒 | `dismissed`  | 是             |
+| 其余新用户         | `eligible`   | 是             |
+
+错误：无有效会话、禁用或注销返回 401 `UNAUTHORIZED`，数据库故障返回 503 `AUTH_UNAVAILABLE`。
+
+副作用：只读。手机号仅在[管理员登记](admin.md#post-apiv1adminusersuseridtrial-claim)时核验。响应不含标记、核验号码或经办人。两个试用接口都使用 `Cache-Control: no-store`。
+
+## POST /api/v1/me/trial/dismiss-reminder
+
+身份：本人 Cookie 会话及允许的精确 Origin。
+
+输入：严格 JSON `{}`。
+
+成功：200 `{status}`，有资格时为 `dismissed`，标记暂时关闭时为 `ineligible`，已领时为 `claimed`。
+
+错误：非 JSON 返回 415 `JSON_REQUIRED`，非法 JSON、非对象或多余字段返回 400 `INVALID_INPUT`。无有效会话、禁用或注销返回 401 `UNAUTHORIZED`，保存失败返回 503 `AUTH_UNAVAILABLE`。
+
+副作用：在认证库事务中锁定用户行并复核禁用和注销状态。未领账号保存本人偏好，即使标记暂时关闭，重新开启后仍不提醒。重复提交幂等，已领账号只读。操作不改变领取资格，不创建领取记录。
+
 ## POST /api/auth/account-deletion/send-otp
 
 身份：数据库权威的本人 Cookie 会话，原会话创建距今不足 10 分钟；不通过刷新会话更新时间绕过原创建时间。
@@ -511,7 +542,7 @@ QR 创建按直接连接 IP 共享额度，不额外消费内部复用的普通 
 
 副作用：只读取当前用户资料与微信、万联绑定状态，不刷新会话或写入数据。
 
-指定 `?view=display` 时，成功回执仅为 `{userId,displayId,name,avatarAssetId,avatarUrl,maskedPhoneNumber,phoneNumberVerified,wechatBound,wechatNickname,onelinkBound}`。`displayId` 为旧账号缺失时回落到 `userId`；未绑手机时 `maskedPhoneNumber=null`，大陆号形如 `+86138****8000`，不含原始手机号；微信未绑时 `wechatNickname=null`，已绑但缺已核实展示名时为“已绑定”。微信展示名只取服务端已核验的微信授权资料，旧数据不自动回填。`avatarUrl` 为本人 ready 静态头像的 300 秒 HTTPS inline 地址；头像缺失、资产库或签名暂不可用时仍返回 200，保留 `avatarAssetId` 并返回 `avatarUrl=null`。URL 不写入认证数据库，过期后重新 GET。
+指定 `?view=display` 时，成功回执仅为 `{userId,displayId,name,avatarAssetId,avatarUrl,maskedPhoneNumber,phoneNumberVerified,wechatBound,wechatNickname,onelinkBound}`。`displayId` 为旧账号缺失时回落到 `userId`；未绑手机时 `maskedPhoneNumber=null`，大陆号形如 `+86138****8000`，不含原始手机号；微信未绑时 `wechatNickname=null`，已绑但缺已核实展示名时为“已绑定”。微信展示名只取服务端已核验的微信授权资料，旧数据不自动回填。`avatarUrl` 为本人 ready 静态头像的 HTTPS inline 地址（600 秒时间桶、1200 秒签名窗）；头像缺失、资产库或签名暂不可用时仍返回 200，保留 `avatarAssetId` 并返回 `avatarUrl=null`。URL 不写入认证数据库，过期后重新 GET。
 
 ## PATCH /api/v1/me/profile
 
@@ -541,26 +572,3 @@ QR 创建按直接连接 IP 共享额度，不额外消费内部复用的普通 
 
 错误：400 `INVALID_INPUT`/`ASSET_INPUT_INVALID`（包含格式、像素、尺寸或解码失败）；401 `UNAUTHORIZED`；403 `ORIGIN_DENIED`/`ORIGIN_REQUIRED`；404 `ASSET_NOT_FOUND`；409 `ASSET_NOT_READY`/`ASSET_SIZE_MISMATCH`/`ASSET_SOURCE_CHANGED`；503 `ASSET_BUSY`/`ASSET_UNAVAILABLE`/`ASSET_STORAGE_UNAVAILABLE`。正文和方法错误沿认证共同约定。无 RabbitMQ、计算 Worker、自动重试或外部供应商调用。
 
-## GET /api/v1/me/trial-eligibility
-
-身份：Cookie 经数据库校验后的未禁用可信身份；服务 token 和管理员 Cookie 不能替代。
-
-输入：无正文、无查询参数。不接受用户 ID。
-
-成功：200 `{isNewUser}`。`isNewUser` 只能是布尔值。新注册账号为 `true`。迁移时没有标记的存量账号为 `false`。供应商 Key 是否配置不参与结果。
-
-错误：未登录、会话失效或账号已禁用返回 401 `UNAUTHORIZED`；附带查询参数返回 400 `INVALID_INPUT`；标记缺失、类型不可读或数据库故障返回 503 `AUTH_UNAVAILABLE`，不得返回 `true`。来源和方法错误沿共同约定。
-
-副作用：只读取当前用户标记。不刷新会话，不修改标记，不写领取记录，不读取供应商 Key。响应沿用 `Cache-Control: no-store`。
-
-## POST /api/v1/me/trial-reminder/dismiss
-
-身份：当前有效 Cookie 会话。只能关闭本人的营销提醒，不能提交用户 ID 修改他人。
-
-输入：精确 Origin、`application/json`，正文上限 16 KiB、10 秒。严格对象 `{}`，拒绝任何字段。
-
-成功：200 `{isNewUser:false}`。标记从真改为假时，在同一认证库事务写入一条本人变更事件。已经为假时仍返回 200 和 `false`，不新增事件。两种情况都不插入领取记录，不填写领取时间或管理员，也不改已有领取记录。
-
-错误：未登录或账号已禁用返回 401 `UNAUTHORIZED`；多余字段返回 400 `INVALID_INPUT`；正文、来源和数据库故障沿共同约定，读取失败返回 503 `AUTH_UNAVAILABLE`。
-
-副作用：只把本人标记设为假。不发放 Key、不扣额度、不发送微信。其他设备在下次读取时看到假。响应沿用 `Cache-Control: no-store`。

@@ -1,4 +1,5 @@
 import type { AccountDomainStore } from '../account-deletion/domain-store.ts';
+import type { SegmentProgress } from '../audio/jobs/store.ts';
 import type { AssetGc } from '../assets/gc.ts';
 
 /** Revoke reusable credentials before any bulk cleanup; encrypted job snapshots are also destroyed. */
@@ -40,8 +41,12 @@ export async function deleteProviderAccount(
   drain: () => Promise<void>,
 ) {
   await drain();
-  const jobs = await store.read<{ id: string; output_key: string }>(
-    'SELECT id,output_key FROM mio_audio_jobs WHERE owner_id=$1 ORDER BY id LIMIT 25',
+  const jobs = await store.read<{
+    id: string;
+    output_key: string;
+    segment_progress: SegmentProgress | null;
+  }>(
+    'SELECT id,output_key,segment_progress FROM mio_audio_jobs WHERE owner_id=$1 ORDER BY id LIMIT 25',
     [userId],
   );
   if (jobs.length && !gc) throw new Error('ASSET_GC_NOT_READY');
@@ -49,7 +54,11 @@ export async function deleteProviderAccount(
   if (jobs.length)
     await gc!.enqueue(
       userId,
-      jobs.map((row) => row.output_key),
+      jobs.flatMap(({ output_key, segment_progress }) => [
+        output_key,
+        ...(segment_progress?.parts.map((part) => part.key) ?? []),
+        ...(segment_progress?.outputKey ? [segment_progress.outputKey] : []),
+      ]),
     );
   return store.batch(userId, 'providers', async (client) => {
     await client.query(

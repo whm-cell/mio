@@ -221,6 +221,12 @@ async function workerSuccess(command: MediaCommand) {
               role: 'primary',
               contentType: 'video/mp4',
             },
+            {
+              ...object(prefix + 'poster.jpg', `accepted JPEG receipt for ${command.jobId}`),
+              name: 'poster.jpg',
+              role: 'poster',
+              contentType: 'image/jpeg',
+            },
           ],
           data: {},
         }),
@@ -241,6 +247,18 @@ it('freezes portrait geometry and detached original audio, then retains independ
   const input = { ...request(), baseRevision: composition.revision };
   const first = await json<Render>(await call(renders(composition.id), input), 202);
   expect(first).toMatchObject({ version: 1, state: 'pending', assetId: null });
+  const renderInputs = async () =>
+    (
+      await f.pool.query(
+        'SELECT asset_id FROM mio_asset_holders WHERE owner_id=$1 AND holder_type=$2 AND holder_id=$3',
+        [
+          f.owner.userId,
+          'drama_project:' + project.id,
+          `episode/${episode.id}/render/${first.id}/task/inputs`,
+        ],
+      )
+    ).rows;
+  expect(await renderInputs()).toEqual([{ asset_id: source }]);
   expect(await json(await call(renders(composition.id), input), 202)).toEqual(first);
   expect(
     await json(
@@ -275,6 +293,7 @@ it('freezes portrait geometry and detached original audio, then retains independ
   await f.receiveMedia(firstReceipt);
   await advance();
   const savedOne = await json<Render>(await call(`${renders(composition.id)}/${first.id}`));
+  expect(await renderInputs()).toEqual([]);
   expect(savedOne).toMatchObject({ version: 1, state: 'succeeded', assetId: expect.any(String) });
 
   const second = await json<Render>(
@@ -432,6 +451,54 @@ it('accepts native results after draft deletion, and keeps only history after ep
   ).toEqual([]);
 });
 
+it('rebinds an unexpired upload to the draft while only automatic video inputs remain', async () => {
+  const { project, episode } = await scene();
+  const clip = 'leased composition clip';
+  const { assetId, uploadUrl } = await json<{ assetId: string; uploadUrl: string }>(
+    await call('/assets/uploads', {
+      filename: 'clip.mp4',
+      contentType: 'video/mp4',
+      size: Buffer.byteLength(clip),
+      uploadLease: true,
+    }),
+    201,
+  );
+  object(new URL(uploadUrl).pathname.slice(1), clip);
+  const before = (await f.pool.query('SELECT statement_timestamp()::text AS at')).rows[0].at;
+  const complete = () =>
+    call('/assets/' + assetId + '/complete', {}).then((response) => json(response));
+  const expiry = async () =>
+    (
+      await f.pool.query(
+        `SELECT expires_at::text AS deadline,
+      expires_at - interval '24 hours' BETWEEN $2::timestamptz AND statement_timestamp() AS timely
+    FROM mio_assets WHERE id=$1`,
+        [assetId, before],
+      )
+    ).rows[0];
+  await complete();
+  const original = await expiry();
+  expect(original.timely).toBe(true);
+  await complete();
+  expect(await expiry()).toEqual(original);
+  const holders = async () =>
+    (
+      await f.pool.query<{ holder_type: string }>(
+        'SELECT holder_type FROM mio_asset_holders WHERE owner_id=$1 AND asset_id=$2 ORDER BY holder_type',
+        [f.owner.userId, assetId],
+      )
+    ).rows.map((row) => row.holder_type);
+  await f.automaticCommands(assetId);
+  expect(await holders()).toEqual(['media:input', 'media:input', 'upload_lease']);
+  const library = { libraryAssetIds: [assetId] };
+  const draft = await save(await newComposition(episode), library);
+  const cleared = await save(draft, { libraryAssetIds: [] });
+  expect(await holders()).toEqual(['media:input', 'media:input']);
+  expect((await save(cleared, library)).libraryAssetIds).toEqual([assetId]);
+  await f.settleAutoDerivatives(assetId);
+  expect(await holders()).toEqual(['drama_project:' + project.id]);
+});
+
 it('returns waveform peaks and duration from the same private data-only job for currently held media', async () => {
   const { project, episode } = await scene();
   const video = await f.uploadOriginal(
@@ -439,6 +506,7 @@ it('returns waveform peaks and duration from the same private data-only job for 
     'video/mp4',
     Buffer.from('fixture containing original audio'),
   );
+  const silent = await f.uploadOriginal('silent.mp4', 'video/mp4', Buffer.from('no audio'));
   const foreign = await f.uploadOriginal(
     'foreign.mp4',
     'video/mp4',
@@ -446,7 +514,7 @@ it('returns waveform peaks and duration from the same private data-only job for 
   );
   const image = await f.asset();
   const composition = await save(await newComposition(episode), {
-    libraryAssetIds: [video, image],
+    libraryAssetIds: [video, silent, image],
   });
   const wave = `/drama-projects/${project.id}/media-waveforms`;
   expect(await json(await call(wave, { ...request(), assetId: foreign }), 404)).toMatchObject({
@@ -486,7 +554,7 @@ it('returns waveform peaks and duration from the same private data-only job for 
       .rows,
   ).toEqual([]);
   offset = f.mediaCommands.length;
-  const unvoiced = { ...request(), assetId: video };
+  const unvoiced = { ...request(), assetId: silent };
   await json(await call(wave, unvoiced), 202);
   const failed = await nextCommand('audio.waveform', offset);
   await f.receiveMedia({ ...eventBase(failed), state: 'failed', errorCode: 'INPUT_INVALID' });
@@ -495,6 +563,16 @@ it('returns waveform peaks and duration from the same private data-only job for 
     errorCode: 'INPUT_INVALID',
     peaks: null,
     durationSeconds: null,
+  });
+  offset = f.mediaCommands.length;
+  const retry = await json<Waveform>(await call(wave, { ...request(), assetId: silent }), 202);
+  expect(retry.jobId).not.toBe(failed.jobId);
+  const retried = await nextCommand('audio.waveform', offset);
+  expect(retried.jobId).toBe(retry.jobId);
+  await workerSuccess(retried);
+  expect(await json(await call(wave, unvoiced))).toMatchObject({
+    jobId: failed.jobId,
+    state: 'failed',
   });
 
   await save(composition, { libraryAssetIds: [] });
@@ -509,4 +587,44 @@ it('returns waveform peaks and duration from the same private data-only job for 
   expect(await json(await call(wave, input), 404)).toMatchObject({
     error: { code: 'ASSET_NOT_FOUND' },
   });
+});
+
+it('reuses a completed waveform on refresh and only replays accepted requests after archive', async () => {
+  const { project, episode } = await scene();
+  const assetId = await f.uploadOriginal('clip.mp4', 'video/mp4', Buffer.from('clip with audio'));
+  await save(await newComposition(episode), { libraryAssetIds: [assetId] });
+  const wave = `/drama-projects/${project.id}/media-waveforms`;
+  const input = { ...request(), assetId };
+  const offset = f.mediaCommands.length;
+  const admitted = await json<Waveform>(await call(wave, input), 202);
+  await workerSuccess(await nextCommand('audio.waveform', offset));
+  const ready = await json<Waveform>(await call(wave, input));
+  expect(ready).toMatchObject({
+    jobId: admitted.jobId,
+    state: 'succeeded',
+    peaks: [0, 0.25, 0.8],
+    durationSeconds: 2,
+  });
+  const refresh = { ...request(), assetId };
+  const afterSuccess = f.mediaCommands.length;
+  expect(await json(await call(wave, refresh), 200)).toEqual(ready);
+  await json(
+    await call(`/drama-projects/${project.id}`, { baseRevision: project.revision }, 'DELETE'),
+  );
+  expect(await json(await call(wave, { ...request(), assetId }), 409)).toMatchObject({
+    error: { code: 'PROJECT_ARCHIVED' },
+  });
+  expect(await json(await call(wave, input))).toEqual(ready);
+  expect(await json(await call(wave, refresh))).toEqual(ready);
+  expect(
+    f.mediaCommands.slice(afterSuccess).filter((c) => c.operation === 'audio.waveform'),
+  ).toHaveLength(0);
+  expect(
+    (
+      await f.pool.query(
+        `SELECT id FROM mio_media_jobs WHERE operation='audio.waveform' AND inputs->0->>'assetId'=$1`,
+        [assetId],
+      )
+    ).rows,
+  ).toEqual([{ id: ready.jobId }]);
 });

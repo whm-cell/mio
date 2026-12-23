@@ -2,7 +2,21 @@
 
 仓库内开发、人工测试优先使用[常驻环境](../docs/local-environments.md)的 `compute:init:dev/test` 与 `compute:start:dev/test`；初始化只做一次，启动在前台运行，使用该环境独立的 broker 身份和 journal。`start:dev/test` 启动主服务 A，不会同时启动 B。MQ 权限与部署边界见 [RabbitMQ 契约](../docs/integrations/rabbitmq.md)；下列原始入口仍用于独立部署产物。
 
-本进程使用受限 B 身份消费视频转码、`audio.inspect.v1` 及通用媒体命令并发送结果。需要 Node 24、`ffmpeg` 和 `ffprobe`。通用媒体启动检查 x264、AAC、VP9、Opus、MP3、PCM、JPEG、PNG、GIF 编码及实际使用的滤镜。缺少能力时通用媒体返回 `CAPABILITY_UNAVAILABLE`。先用仓库根 `pnpm build` 构建共享基础库、协议和 Worker，独立产物须提供这两个工作区运行时依赖，并准备由运行身份拥有、其他用户不可访问的独占持久目录。环境提供 `MIO_COMPUTE_DIRECTORY`、持久不变的 `MIO_COMPUTE_INSTANCE_ID`、B 专用 `RABBITMQ_URL` 和 `MIO_COMPUTE_BROKER_USER`、A 专用发送身份 `MIO_COMPUTE_EXPECTED_COMMAND_USER`，以及 `MIO_COS_BUCKET`、`MIO_COS_REGION`、`MIO_COS_SECRET_ID`、`MIO_COS_SECRET_KEY`；临时凭据还需 `MIO_COS_SESSION_TOKEN`。不要把凭据写入日志或仓库。非回环 RabbitMQ 连接须使用 TLS。
+本进程使用受限 B 身份消费视频转码、视频探测、音频检测及通用媒体命令并发送结果。部署基线为 Node 24 和 FFmpeg 8.x，`ffmpeg` 和 `ffprobe` 均须在 PATH 上。
+
+## 媒体预检与启动
+
+在仓库根运行 `pnpm build` 后执行 `node compute/dist/main.js check`，独立产物目录内执行 `node dist/main.js check`。预检不需要实例目录、RabbitMQ 或 COS 环境变量，不打开 journal、不连接外部服务。通过时退出码为 0。缺少必需能力时，查看本地 `CAPABILITY_UNAVAILABLE` 错误日志中的 `missing` 清单，进程以 1 退出。
+
+预检按实际能力判断，检查 x264、AAC、VP9、Opus、MP3、PCM、JPEG、PNG、GIF 编码器，含 libass 在内的滤镜，HLS、MPEG-TS、segment 封装器、concat 解封装器、noise 位流滤镜和随包的 Noto CJK 字体。`ffprobe -v error -sections` 必须列出 `stream_side_data` 和 `packet_side_data` 两项。FFmpeg 还要用 `-fps_mode passthrough` 实际处理一帧 16×16 黑画面并成功输出到 null。
+
+`start` 在打开 SQLite journal 和连接 RabbitMQ 前执行同一项 30 秒预检。失败时整个 Worker 退出，不消费任何队列。`init`、`resolve-no-pid` 和 `resolve-media-no-pid` 保持独立。运行中遇到未知或不支持的媒体操作，仍按任务返回 `CAPABILITY_UNAVAILABLE`。
+
+在仓库根执行 `docker build -f deploy/compute-worker/Dockerfile .` 构建 Linux x86_64 镜像。[Dockerfile](../deploy/compute-worker/Dockerfile) 使用 Node 24.22.2 和 [FFmpeg 8.1 GPL 静态包的固定发布标签](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-30-12-45)。更新时同时核对 `FFMPEG_URL` 和 `FFMPEG_SHA256`。构建时先校验压缩包 SHA-256，再只提取 `ffmpeg`、`ffprobe`，最后以非 root 用户 `node` 执行 `node dist/main.js check`。镜像默认运行 `start`，也可将命令换成 `check` 单独预检。
+
+## 实例配置与持久目录
+
+独立产物须包含共享基础库和计算协议。准备由运行身份拥有、其他用户不可访问的独占持久目录。启动环境提供 `MIO_COMPUTE_DIRECTORY`、持久不变的 `MIO_COMPUTE_INSTANCE_ID`、B 专用 `RABBITMQ_URL` 和 `MIO_COMPUTE_BROKER_USER`、A 专用发送身份 `MIO_COMPUTE_EXPECTED_COMMAND_USER`，以及 `MIO_COS_BUCKET`、`MIO_COS_REGION`、`MIO_COS_SECRET_ID`、`MIO_COS_SECRET_KEY`；临时凭据还需 `MIO_COS_SESSION_TOKEN`。不要把凭据写入日志或仓库。非回环 RabbitMQ 连接须使用 TLS。
 
 首次新建卷时显式运行 `node compute/dist/main.js init`，其后运行 `node compute/dist/main.js start`。已有卷丢失、损坏或实例身份不一致时，停止消费并调查；不要对已有卷重新初始化。journal、WAL、SHM 和未确认的输入/输出都须保留在一起。目录是单实例独占的；SQLite 的锁在进程退出后释放，各事件和状态独立提交。
 
@@ -43,6 +57,8 @@
 ## Worker 观测与调限
 
 转码和独立 `video.probe.v1` 分别有自己的命令消费通道，使用 encode 与 probe 槽。编码暂停或占满原通道的预取时，探测仍可用空闲的总槽和探测槽。探测在本地有界下载并执行 ffprobe，下载前把并发探测中待下载的字节计入预留。B 在结果获发布确认后 ACK 并收尾释放占槽。已有部署按[绑定迁移](../docs/integrations/rabbitmq.md#独立视频探测队列迁移)切换，旧视频队列继续排空原先接收的探测。
+
+视频探测子进程因退出码或输出异常被判为 `SOURCE_INVALID` 时，B 在本地记录一条 `VIDEO_PROBE_SOURCE_INVALID` 警告。`binary`、`exitCode` 和 `stderrBytes` 标明工具、退出码和实际错误输出字节数。`stderrPreview` 只取开头至多 512 字节，合并为单行并将输入路径替换为 `<input>`。这些诊断字段不进入 `video.probe.result`。
 
 部署先在 A 侧迁移 PostgreSQL 并预置实例队列。B 的 `MIO_COMPUTE_INSTANCE_ID` 需在部署允许清单 `MIO_COMPUTE_WORKER_INSTANCE_IDS` 内才接入观测与动态控制。沿用旧 SQLite 就地升级，复用稳定卷和实例身份。B 的 `MIO_COMPUTE_HARD_MAX_TOTAL`、`MIO_COMPUTE_HARD_MAX_ENCODE`、`MIO_COMPUTE_HARD_MAX_PROBE` 默认为 2/1/1，也是最低部署值。已有保存配置在重启时夹到当前硬限，revision 保留；默认运行限额从 2/1/1 起始。各计算通道使用有限的本地待槽，HOLD 优先于调高，降限不终止运行任务。
 

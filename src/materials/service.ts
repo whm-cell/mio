@@ -1,3 +1,4 @@
+import { HttpError } from '@mio/foundation/errors';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
@@ -163,6 +164,7 @@ export function createMaterialService(
       !attempted && !(error instanceof MaterialError) && !(error instanceof ProviderError)
         ? 'MATERIAL_UNAVAILABLE'
         : errorCode(error),
+      !uncertain && error instanceof HttpError ? (error.publicMessage ?? null) : null,
       knownCreate,
     );
   };
@@ -511,7 +513,7 @@ export function createMaterialService(
           const row = await store.removeLocal(owner, kind, id, revision);
           // Group tombstones are committed only once all members have been removed.
           return 'group_type' in row
-            ? { group: groupView({ ...row, material_count: 0 }) }
+            ? { group: groupView({ ...row, material_count: 0, cover_materials: [] }) }
             : { material: materialView(row) };
         }
         if (kind === 'group')

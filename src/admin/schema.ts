@@ -1,3 +1,9 @@
+import { mediaTemplateSeeds } from './media-protocols.ts';
+import {
+  IMAGE_INPUT_TYPES,
+  SAMPLE_INPUT_TYPES,
+  legacyVideoInputs,
+} from '../assets/media-formats.ts';
 import type { Pool } from 'pg';
 import {
   KLING_EXPAND_QUERY_PATH,
@@ -120,6 +126,9 @@ const GPT_IMAGE_2_RESOLUTION_MAP = {
 
 const COMMON_IMAGE_RATIOS = ['1:1', '4:3', '3:4', '16:9', '9:16', '3:2', '2:3', '21:9'] as const;
 
+const klingOmniReferenceLimit = 10;
+const klingOmniDescription = `适用于 Kling Omni 专属端点，支持 1K/2K 分辨率和最多 ${klingOmniReferenceLimit} 张有序参考图（image_list）`;
+
 const imageRouteTemplatesSeedEntries = [
   {
     template_key: 'seedream-5',
@@ -143,7 +152,7 @@ const imageRouteTemplatesSeedEntries = [
       paramSpec: {
         supportedOperations: ['generate'],
         requiresAsync: false,
-        maxN: 15,
+        maxN: 4,
         allowExplicitN: true,
         allowedSizes: ['2K', '3K', '4K'],
         resolutionSizeMap: SEEDREAM_5_LITE_RESOLUTION_MAP,
@@ -238,7 +247,7 @@ const imageRouteTemplatesSeedEntries = [
   {
     template_key: 'kling-omni',
     label: '可灵 Kling Omni 异步模板',
-    description: '适用于 Kling Omni 专属端点，支持 1K/2K 分辨率与单参考图 image_list 协议',
+    description: klingOmniDescription,
     operation: 'image.generate',
     vendor: 'kling',
     driver: 'kling-images',
@@ -262,7 +271,7 @@ const imageRouteTemplatesSeedEntries = [
         allowExplicitN: true,
         allowedSizes: ['1K', '2K'],
         allowCustomDimensions: false,
-        maxReferenceImages: 1,
+        maxReferenceImages: klingOmniReferenceLimit,
         allowGenerateReferences: true,
         allowMaskPng: false,
         allowOutpaintGeometry: false,
@@ -1064,6 +1073,10 @@ const videoAndVoiceRouteTemplatesSeedJson = JSON.stringify([
   },
 ]).replaceAll("'", "''");
 
+const mediaSeedsJson = JSON.stringify(mediaTemplateSeeds).replaceAll("'", "''");
+
+const legacyInputs = legacyVideoInputs({ maxImages: 1, maxVideos: 1, maxAudios: 1 });
+
 /** Explicit migration only. Startup runs checkAdminSchema when MIO_ADMIN_ENABLED=true. */
 export const adminSchemaSQL = `
 CREATE TABLE IF NOT EXISTS mio_admin_accounts (
@@ -1317,6 +1330,20 @@ BEGIN
     ON CONFLICT (template_key) DO NOTHING;
     INSERT INTO mio_admin_seed_history (seed_key) VALUES ('route_templates_video_voice_v1');
   END IF;
+  INSERT INTO mio_admin_seed_history(seed_key) VALUES('media_wan_avatar_gemini_horse_v1')
+  ON CONFLICT DO NOTHING;
+  IF FOUND THEN
+    INSERT INTO mio_admin_route_templates (
+      id,template_key,label,description,operation,vendor,driver,route_template,ui_hints,sort_order,updated_by
+    )
+    SELECT gen_random_uuid(),t.template_key,t.label,t.description,t.operation,t.vendor,t.driver,
+      t.route_template,t.ui_hints,t.sort_order,'system-seed'
+    FROM jsonb_to_recordset('${mediaSeedsJson}'::jsonb) AS t(
+      template_key text,label text,description text,operation text,vendor text,driver text,
+      route_template jsonb,ui_hints jsonb,sort_order integer
+    )
+    ON CONFLICT (template_key) DO NOTHING;
+  END IF;
   IF NOT EXISTS (SELECT 1 FROM mio_admin_seed_history WHERE seed_key = 'route_templates_image_resolution_matrix_v2') THEN
     UPDATE mio_admin_route_templates AS target
     SET
@@ -1402,6 +1429,42 @@ BEGIN
       AND updated_by='system-seed'
       AND route_template->'requestDefaults' ?| ARRAY['sequentialImageGeneration','stream','responseFormat'];
   END IF;
+  INSERT INTO mio_admin_seed_history (seed_key) VALUES ('kling_omni_multi_reference_v1')
+    ON CONFLICT DO NOTHING;
+  IF FOUND THEN
+    UPDATE mio_admin_route_templates
+    SET route_template=jsonb_set(route_template,'{paramSpec,maxReferenceImages}','${klingOmniReferenceLimit}'::jsonb,false),
+      description='${klingOmniDescription}',
+      updated_at=now()
+    WHERE template_key='kling-omni' AND operation='image.generate' AND updated_by='system-seed'
+      AND route_template#>>'{requestDefaults,referenceFormat}'='image_list'
+      AND route_template#>>'{paramSpec,maxReferenceImages}'='1';
+  END IF;
+  INSERT INTO mio_admin_seed_history (seed_key) VALUES ('route_template_input_formats_v1')
+    ON CONFLICT DO NOTHING;
+  IF FOUND THEN
+    UPDATE mio_admin_route_templates
+    SET route_template=jsonb_set(route_template,'{capabilityMetadata,allowedInputImageTypes}','${JSON.stringify(IMAGE_INPUT_TYPES)}'),updated_at=now()
+    WHERE operation='chat' AND route_template#>'{capabilityMetadata,inputModalities}' ? 'image'
+      AND route_template#>'{capabilityMetadata,allowedInputImageTypes}' IS NULL;
+    UPDATE mio_admin_route_templates
+    SET route_template=jsonb_set(route_template,'{paramSpec,allowedInputImageTypes}',
+      CASE WHEN (route_template#>>'{paramSpec,allowGenerateReferences}')::boolean
+        OR route_template#>'{paramSpec,supportedOperations}' ?| ARRAY['edit','outpaint']
+        THEN '${JSON.stringify(IMAGE_INPUT_TYPES)}'::jsonb ELSE '[]'::jsonb END),updated_at=now()
+    WHERE operation='image.generate' AND route_template#>'{paramSpec,allowedInputImageTypes}' IS NULL;
+    UPDATE mio_admin_route_templates
+    SET route_template=jsonb_set(route_template,'{paramSpec,parameters,allowedInputMedia}', jsonb_build_object(
+      'image', CASE WHEN (route_template#>>'{paramSpec,parameters,maxImages}')::int > 0 THEN '${JSON.stringify(legacyInputs.image)}'::jsonb ELSE '[]'::jsonb END,
+      'video', CASE WHEN (route_template#>>'{paramSpec,parameters,maxVideos}')::int > 0 THEN '${JSON.stringify(legacyInputs.video)}'::jsonb ELSE '[]'::jsonb END,
+      'audio', CASE WHEN (route_template#>>'{paramSpec,parameters,maxAudios}')::int > 0 THEN '${JSON.stringify(legacyInputs.audio)}'::jsonb ELSE '[]'::jsonb END
+    )),updated_at=now()
+    WHERE operation='video.generate' AND route_template#>'{paramSpec,parameters}' IS NOT NULL
+      AND route_template#>'{paramSpec,parameters,allowedInputMedia}' IS NULL;
+    UPDATE mio_admin_route_templates
+    SET route_template=jsonb_set(route_template,'{paramSpec,allowedSampleTypes}','${JSON.stringify(SAMPLE_INPUT_TYPES)}'),updated_at=now()
+    WHERE operation='audio.clone' AND route_template#>'{paramSpec,allowedSampleTypes}' IS NULL;
+  END IF;
   IF NOT EXISTS (SELECT 1 FROM mio_admin_seed_history WHERE seed_key = 'catalog_backfill_v1') THEN
     IF to_regclass('mio_provider_catalog_models') IS NOT NULL THEN
       INSERT INTO mio_provider_catalog_models (
@@ -1413,6 +1476,23 @@ BEGIN
       ON CONFLICT (provider_type, raw_model_id) DO NOTHING;
     END IF;
     INSERT INTO mio_admin_seed_history (seed_key) VALUES ('catalog_backfill_v1');
+  END IF;
+  INSERT INTO mio_admin_seed_history (seed_key) VALUES ('volcengine_ark_independent_draw_max_n_v1')
+    ON CONFLICT DO NOTHING;
+  IF FOUND THEN
+    UPDATE mio_admin_route_templates
+    SET route_template=jsonb_set(route_template,'{paramSpec,maxN}','4'::jsonb,false),
+      updated_at=now()
+    WHERE template_key='seedream-5' AND operation='image.generate' AND driver='volcengine-ark-images'
+      AND updated_by='system-seed' AND route_template#>>'{paramSpec,maxN}'='15';
+    IF to_regclass('mio_provider_model_routes') IS NOT NULL THEN
+      UPDATE mio_provider_model_routes
+      SET param_spec=jsonb_set(param_spec,'{maxN}','4'::jsonb,false),
+        capability_metadata=jsonb_set(capability_metadata,'{image,maxN}','4'::jsonb,false),
+        updated_at=now()
+      WHERE operation='image.generate' AND driver='volcengine-ark-images'
+        AND param_spec#>>'{maxN}'='15';
+    END IF;
   END IF;
 END $$;
 `;

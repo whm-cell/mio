@@ -14,6 +14,7 @@ import { checkComputeSchema } from '../schema.ts';
 import { ComputeError } from '../errors.ts';
 import { checkComputeCapacity, lockComputeCapacity } from '../capacity.ts';
 import { computeTransaction } from '../database.ts';
+import { enqueueVideoDerivativeIntents } from '../../assets/media-ready.ts';
 import { isAssetGcUnavailable } from '../../assets/gc.ts';
 import { registerAssetHistory } from '../../asset-library/history.ts';
 import {
@@ -69,8 +70,12 @@ const retryable = new Set([
 
 export class ComputeStore {
   private readonly pool: Pool;
-  constructor(pool: Pool) {
+  private readonly derivativesEnabled: boolean;
+  private readonly onVideoReady: (() => void) | undefined;
+  constructor(pool: Pool, derivativesEnabled = false, onVideoReady?: () => void) {
     this.pool = pool;
+    this.derivativesEnabled = derivativesEnabled;
+    this.onVideoReady = onVideoReady;
   }
 
   async owned(id: string, owner: string): Promise<JobRow | undefined> {
@@ -219,7 +224,7 @@ export class ComputeStore {
   }
 
   async accept(result: ComputeResultV1): Promise<void> {
-    return computeTransaction(this.pool, async (client) => {
+    const intentCreated = await computeTransaction(this.pool, async (client) => {
       if (await guardDeletedResult(client, 'transcode', result.jobId))
         throw new AccountResultClosed();
       const recorded = await client.query(
@@ -262,11 +267,6 @@ export class ComputeStore {
             [job.id, asset],
           )
         ).rows[0]!;
-        await client.query(
-          `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
-            VALUES($1,$2,'compute:result',$3)`,
-          [job.owner_id, asset, job.id],
-        );
         await registerAssetHistory(client, {
           ownerId: job.owner_id,
           producerKind: 'compute.transcode',
@@ -286,6 +286,15 @@ export class ComputeStore {
           durationSeconds: null,
         });
         await handoffAssetBootstrap(client, job.owner_id, [asset]);
+        await replaceAssetHolders(client, job.owner_id, [
+          { type: 'compute:input', id: job.id, assetIds: [] },
+        ]);
+        return enqueueVideoDerivativeIntents(
+          client,
+          job.owner_id,
+          [asset],
+          this.derivativesEnabled,
+        );
       } else if (result.state === 'failed' && retryable.has(result.errorCode) && job.attempt < 3) {
         const next = (
           await client.query<JobRow>(
@@ -303,6 +312,9 @@ export class ComputeStore {
           "UPDATE mio_compute_jobs SET state='failed',error_code=$2,updated_at=now() WHERE id=$1",
           [job.id, result.errorCode],
         );
+        await replaceAssetHolders(client, job.owner_id, [
+          { type: 'compute:input', id: job.id, assetIds: [] },
+        ]);
       } else {
         await client.query(
           "UPDATE mio_compute_jobs SET state='running',error_code=$2,updated_at=now() WHERE id=$1",
@@ -310,13 +322,18 @@ export class ComputeStore {
         );
       }
     });
+    if (intentCreated) this.onVideoReady?.();
   }
   close(): Promise<void> {
     return this.pool.end();
   }
 }
 
-export async function createComputeStore(databaseURL: string) {
+export async function createComputeStore(
+  databaseURL: string,
+  derivativesEnabled = false,
+  onVideoReady?: () => void,
+) {
   const pool = new Pool({
     connectionString: databaseURL,
     max: 5,
@@ -328,7 +345,7 @@ export async function createComputeStore(databaseURL: string) {
   pool.on('error', () => log.error('COMPUTE_DATABASE_CONNECTION_ERROR'));
   try {
     await checkComputeSchema(pool);
-    return new ComputeStore(pool);
+    return new ComputeStore(pool, derivativesEnabled, onVideoReady);
   } catch {
     await pool.end();
     throw new Error('COMPUTE_SCHEMA: run compute:migrate and check database access');

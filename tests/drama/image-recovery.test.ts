@@ -34,7 +34,11 @@ beforeAll(async () => {
     queries.push(id);
     await heldQuery.get(id);
     if (!ready.has(id))
-      return Response.json({ code: 0, data: { task_id: id, task_status: 'failed' } });
+      return Response.json({
+        code: 0,
+        message: 'success',
+        data: { task_id: id, task_status: 'failed', task_status_msg: '当前参数无法生成图片' },
+      });
     return Response.json({
       code: 0,
       data: {
@@ -169,6 +173,22 @@ function startImage(path: string, baseRevision: number) {
   return api(path, { ...request(), baseRevision, modelRef, parameters: { async: true } });
 }
 
+async function recoveredGeneration(jobId: string) {
+  const { rows } = await f.pool.query<{ created_at: Date }>(
+    `SELECT a.created_at FROM mio_image_outputs o JOIN mio_assets a ON a.id=o.asset_id
+     WHERE o.job_id=$1 AND o.output_index=0`,
+    [jobId],
+  );
+  return {
+    modelRef,
+    modelName: 'image-kling-v3',
+    ratio: null,
+    resolution: null,
+    references: [],
+    completedAt: rows[0]!.created_at.toISOString(),
+  };
+}
+
 async function historyFor(jobId: string) {
   const { rows } = await f.pool.query(
     `SELECT asset_id,output_index,source_deleted,context_type FROM mio_asset_history
@@ -187,42 +207,67 @@ function createSubject(projectId: string) {
   });
 }
 
-it('attaches a recovered image to the original failed shot task without a second generation or history', async () => {
-  const { project, episode } = await scene();
-  const initial = await shot(episode.id);
-  const path = '/drama-shots/' + initial.id;
-  const accepted = await json<Task>(
-    await startImage(path + '/image-generations', initial.revision),
-    202,
-  );
-  const failed = await readTask(project.id, accepted.id, 'failed');
-  expect(failed.output).toEqual([
-    expect.objectContaining({
-      status: 'failed',
-      errorCode: 'IMAGE_QUERY_FAILED',
-      candidateIds: [],
-    }),
-  ]);
-  const jobId = failed.output![0]!.jobId!;
-  const assetId = await recover(jobId);
-  const attached = await readTask(project.id, accepted.id, 'succeeded');
-  const candidates = await json<{ items: ShotCandidateRow[] }>(await api(path + '/candidates'));
-  expect(attached.output).toEqual([
-    expect.objectContaining({
-      status: 'succeeded',
-      jobId,
-      candidateIds: [candidates.items[0]!.id],
-    }),
-  ]);
-  expect(candidates.items).toEqual([
-    expect.objectContaining({ assetId, taskId: accepted.id, outputIndex: 0, source: 'generated' }),
-  ]);
-  const history = await json<{ items: unknown[] }>(await api(path + '/generation-history'));
-  expect(history.items).toHaveLength(1);
-  expect(await historyFor(jobId)).toEqual([
-    { asset_id: assetId, output_index: 0, source_deleted: false, context_type: 'drama_shot' },
-  ]);
-}, 30_000);
+it.each(['unchanged', 'edited'] as const)(
+  'attaches one recovered image without a second generation or history when its shot was %s',
+  async (change) => {
+    const { project, episode } = await scene();
+    const initial = await shot(episode.id);
+    const path = '/drama-shots/' + initial.id;
+    const accepted = await json<Task>(
+      await startImage(path + '/image-generations', initial.revision),
+      202,
+    );
+    const failed = await readTask(project.id, accepted.id, 'failed');
+    expect(failed).toMatchObject({ errorMessage: '当前参数无法生成图片' });
+    expect(failed.output).toEqual([
+      expect.objectContaining({
+        status: 'failed',
+        errorCode: 'IMAGE_QUERY_FAILED',
+        errorMessage: '当前参数无法生成图片',
+        candidateIds: [],
+      }),
+    ]);
+    const jobId = failed.output![0]!.jobId!;
+    if (change === 'edited')
+      await json(
+        await api(
+          path,
+          { ...request(), baseRevision: initial.revision, description: '修订' },
+          'PATCH',
+        ),
+      );
+    const assetId = await recover(jobId);
+    const attached = await readTask(project.id, accepted.id, 'succeeded');
+    const candidates = await json<{ revision: number; items: ShotCandidateRow[] }>(
+      await api(path + '/candidates'),
+    );
+    expect(candidates.revision).toBe(initial.revision + (change === 'edited' ? 2 : 1));
+    expect(attached).toMatchObject({ errorMessage: null });
+    expect(attached.output).toEqual([
+      expect.objectContaining({
+        status: 'succeeded',
+        errorMessage: null,
+        jobId,
+        candidateIds: [candidates.items[0]!.id],
+      }),
+    ]);
+    expect(candidates.items).toEqual([
+      expect.objectContaining({
+        assetId,
+        taskId: accepted.id,
+        outputIndex: 0,
+        source: 'generated',
+        generation: await recoveredGeneration(jobId),
+      }),
+    ]);
+    const history = await json<{ items: unknown[] }>(await api(path + '/generation-history'));
+    expect(history.items).toHaveLength(1);
+    expect(await historyFor(jobId)).toEqual([
+      { asset_id: assetId, output_index: 0, source_deleted: false, context_type: 'drama_shot' },
+    ]);
+  },
+  30_000,
+);
 
 it('updates only the recovered target of a partially failed episode image batch', async () => {
   const { project, episode } = await scene();
@@ -283,7 +328,12 @@ it('updates only the recovered target of a partially failed episode image batch'
     await api(`/drama-shots/${second.id}/candidates`),
   );
   expect(secondCandidates.items).toEqual([
-    expect.objectContaining({ assetId, taskId: accepted.id, outputIndex: 0 }),
+    expect.objectContaining({
+      assetId,
+      taskId: accepted.id,
+      outputIndex: 0,
+      generation: await recoveredGeneration(secondJob),
+    }),
   ]);
   expect(attached.output![1]!.candidateIds).toEqual([secondCandidates.items[0]!.id]);
   expect(await historyFor(output![0]!.jobId!)).toHaveLength(1);
@@ -298,7 +348,11 @@ it('attaches the same original job to a failed subject task and produces one U1 
   const accepted = await json<Task>(await startImage(path + '/generations', subject.revision), 202);
   const { output } = await readTask(project.id, accepted.id, 'failed');
   expect(wake).toHaveBeenCalledWith('dispatch');
-  expect(output![0]).toMatchObject({ errorCode: 'IMAGE_QUERY_FAILED', candidateIds: [] });
+  expect(output![0]).toMatchObject({
+    errorCode: 'IMAGE_QUERY_FAILED',
+    errorMessage: '当前参数无法生成图片',
+    candidateIds: [],
+  });
   const jobId = output![0]!.jobId!;
   const finish = SubjectImageStore.prototype.finishTarget;
   const interrupted = vi
@@ -318,6 +372,7 @@ it('attaches the same original job to a failed subject task and produces one U1 
         taskId: accepted.id,
         outputIndex: 0,
         displayPrompt: '蓝色长衫',
+        generation: { ...(await recoveredGeneration(jobId)), generationMode: 'single' },
       }),
     ]);
     expect(attached.output![0]).toMatchObject({ jobId, candidateIds: [candidates.items[0]!.id] });
@@ -371,7 +426,7 @@ it('marks the late U1 history when the subject was deleted before its first nati
   expect(settled.output![0]).toMatchObject({ jobId, candidateIds: [] });
 }, 30_000);
 
-it.each(['edited', 'deleted', 'switched', 'archived'] as const)(
+it.each(['deleted', 'switched', 'archived'] as const)(
   'retains the original history without attaching a recovered image when its shot was %s',
   async (change) => {
     const { project, episode } = await scene();
@@ -385,14 +440,6 @@ it.each(['edited', 'deleted', 'switched', 'archived'] as const)(
     const { output } = await readTask(project.id, accepted.id, 'failed');
     expect(wake).toHaveBeenCalledWith('dispatch');
     const jobId = output![0]!.jobId!;
-    if (change === 'edited')
-      await json(
-        await api(
-          path,
-          { ...request(), baseRevision: initial.revision, description: '修订' },
-          'PATCH',
-        ),
-      );
     if (change === 'deleted')
       await json(await api(path, { baseRevision: initial.revision }, 'DELETE'));
     if (change === 'switched') {

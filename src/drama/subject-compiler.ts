@@ -37,9 +37,9 @@ function compact(text: string): string {
   return text.trim().replace(/\s+/gu, ' ');
 }
 
-function styleSections(style: readonly string[], visible: string): readonly string[] {
+export function styleSections(style: readonly string[], visible: string): readonly string[] {
   const features = new Set<string>();
-  const facts = visible.toLowerCase();
+  const facts = compact(visible).toLowerCase();
   return style.map(compact).filter((segment) => {
     const feature = /^.{1,16}/u.exec(segment)?.[0]?.toLowerCase();
     if (!feature || features.has(feature) || facts.includes(feature)) return false;

@@ -1,3 +1,4 @@
+import type { AdmissionTransaction } from '../transaction.ts';
 import type { Pool, PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
@@ -28,6 +29,7 @@ interface VideoJobRow {
   command: VideoJobCommand;
   state: VideoJobView['state'];
   error_code: string | null;
+  error_message: string | null;
   cancellation_requested: boolean;
   cancellation_supported: boolean;
   cancellation_status: VideoJobView['cancellation']['status'];
@@ -55,7 +57,7 @@ export interface VideoJobCursor {
   id: string;
 }
 
-function canRecoverResult(
+export function canRecoverResult(
   { state, phase, checkpoint }: Pick<VideoJobRow, 'state' | 'phase' | 'checkpoint'>,
   registered: number[],
 ): boolean {
@@ -89,9 +91,20 @@ export class VideoGenerationStore {
   private readonly pool: Pool;
   private readonly execution: VideoExecutionStore;
 
-  constructor(pool: Pool, wakeCanvas?: (downstreamId: string) => Promise<void>) {
+  constructor(
+    pool: Pool,
+    wakeCanvas?: (downstreamId: string) => Promise<void>,
+    derivativesEnabled = false,
+    onVideoReady?: () => void,
+  ) {
     this.pool = pool;
-    this.execution = new VideoExecutionStore(pool, capacity, wakeCanvas);
+    this.execution = new VideoExecutionStore(
+      pool,
+      capacity,
+      wakeCanvas,
+      derivativesEnabled,
+      onVideoReady,
+    );
   }
 
   executorStore() {
@@ -158,7 +171,7 @@ export class VideoGenerationStore {
         );
         signal?.throwIfAborted();
         await client.query(
-          `UPDATE mio_video_jobs SET state='materializing',error_code=NULL,
+          `UPDATE mio_video_jobs SET state='materializing',error_code=NULL,error_message=NULL,
           completed_at=NULL,updated_at=now() WHERE id=$1`,
           [jobId],
         );
@@ -177,71 +190,75 @@ export class VideoGenerationStore {
     routeSnapshot: Record<string, unknown>,
     signal?: AbortSignal,
     attached?: readonly VideoMaterialReference[],
+    persist: AdmissionTransaction<{ jobId: string; created: boolean }> = (write, abort) =>
+      transaction(this.pool, write, abort),
   ): Promise<{ jobId: string; created: boolean }> {
-    return transaction(
-      this.pool,
-      async (client) => {
-        await client.query('SELECT pg_advisory_xact_lock($1)', [VIDEO_QUOTA_LOCK]);
-        signal?.throwIfAborted();
-        const existing = await client.query<{ id: string; input_hash: string }>(
-          'SELECT id,input_hash FROM mio_video_jobs WHERE owner_id=$1 AND request_id=$2',
-          [ownerId, request.requestId],
+    return persist(async (client) => {
+      await client.query('SELECT pg_advisory_xact_lock($1)', [VIDEO_QUOTA_LOCK]);
+      signal?.throwIfAborted();
+      const existing = await client.query<{ id: string; input_hash: string }>(
+        'SELECT id,input_hash FROM mio_video_jobs WHERE owner_id=$1 AND request_id=$2',
+        [ownerId, request.requestId],
+      );
+      signal?.throwIfAborted();
+      if (existing.rows[0]) {
+        if (existing.rows[0].input_hash !== inputHash)
+          throw new GenerationError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
+        return { jobId: existing.rows[0].id, created: false };
+      }
+      await capacity(client, ownerId);
+      signal?.throwIfAborted();
+      const jobId = createId();
+      if (attached)
+        await insertAttachedVideoMaterials(client, ownerId, request.requestId, jobId, attached);
+      else if (command.certifiedImages?.length)
+        await attachVideoMaterials(
+          client,
+          ownerId,
+          request.requestId,
+          jobId,
+          command.certifiedImages,
         );
-        signal?.throwIfAborted();
-        if (existing.rows[0]) {
-          if (existing.rows[0].input_hash !== inputHash)
-            throw new GenerationError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
-          return { jobId: existing.rows[0].id, created: false };
-        }
-        await capacity(client, ownerId);
-        signal?.throwIfAborted();
-        const jobId = createId();
-        if (attached)
-          await insertAttachedVideoMaterials(client, ownerId, request.requestId, jobId, attached);
-        else if (command.certifiedImages?.length)
-          await attachVideoMaterials(
-            client,
-            ownerId,
-            request.requestId,
-            jobId,
-            command.certifiedImages,
-          );
-        await client.query(
-          `INSERT INTO mio_video_jobs
+      await client.query(
+        `INSERT INTO mio_video_jobs
           (id,owner_id,request_id,input_hash,command,admitted,route_snapshot,state)
          VALUES($1,$2,$3,$4,$5,$6,$7,'accepted')`,
-          [
-            jobId,
-            ownerId,
-            request.requestId,
-            inputHash,
-            JSON.stringify(command),
-            JSON.stringify(admitted),
-            JSON.stringify(routeSnapshot),
-          ],
-        );
+        [
+          jobId,
+          ownerId,
+          request.requestId,
+          inputHash,
+          JSON.stringify(command),
+          JSON.stringify(admitted),
+          JSON.stringify(routeSnapshot),
+        ],
+      );
+      signal?.throwIfAborted();
+      await client.query(
+        "INSERT INTO mio_video_executions(job_id,phase,snapshot) VALUES($1,'ready',$2)",
+        [jobId, JSON.stringify(snapshot)],
+      );
+      const inputIds = command.inputSnapshot.map((input) => input.assetId);
+      if (inputIds.length) {
         signal?.throwIfAborted();
-        await client.query(
-          "INSERT INTO mio_video_executions(job_id,phase,snapshot) VALUES($1,'ready',$2)",
-          [jobId, JSON.stringify(snapshot)],
+        await replaceAssetHolders(
+          client,
+          ownerId,
+          [{ type: 'video_input', id: jobId, assetIds: inputIds }],
+          undefined,
+          command.history?.context.contextType === 'canvas'
+            ? { source: `canvas_execution:${request.requestId}` }
+            : undefined,
         );
-        const inputIds = command.inputSnapshot.map((input) => input.assetId);
-        if (inputIds.length) {
-          signal?.throwIfAborted();
-          await replaceAssetHolders(client, ownerId, [
-            { type: 'video_input', id: jobId, assetIds: inputIds },
-          ]);
-        }
-        return { jobId, created: true };
-      },
-      signal,
-    );
+      }
+      return { jobId, created: true };
+    }, signal);
   }
 
   async get(ownerId: string, jobId: string): Promise<VideoJobView> {
     const row = (
       await this.pool.query<VideoJobRow>(
-        `SELECT j.id,j.request_id,j.command,j.state,j.error_code,
+        `SELECT j.id,j.request_id,j.command,j.state,j.error_code,j.error_message,
           j.cancellation_requested,j.cancellation_supported,j.cancellation_status,
           e.phase,e.checkpoint,
           j.created_at,j.updated_at,j.completed_at,
@@ -299,7 +316,7 @@ export class VideoGenerationStore {
         durationSeconds: output.durationMs === null ? null : output.durationMs / 1000,
         hasAudio: output.hasAudio,
       })),
-      error: row.error_code ? { code: row.error_code } : null,
+      error: row.error_code ? { code: row.error_code, message: row.error_message } : null,
       cancellation: {
         requested: row.cancellation_requested,
         supported: row.cancellation_supported,

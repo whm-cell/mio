@@ -230,6 +230,14 @@ test('writes runtime-readable account, provider, canvas and U1 rows without revi
   });
   const targets = { ...f.targets, modelTransport };
   const first = await runMigration(safePlan, targets);
+  const trialFlags = async () =>
+    (
+      await f.targets.auth.query(
+        'SELECT "isNewUser","trialReminderDismissed" FROM "user" WHERE id=$1',
+        [user.id],
+      )
+    ).rows[0];
+  expect(await trialFlags()).toEqual({ isNewUser: false, trialReminderDismissed: false });
   expect(first.media).toEqual({ uploaded: 1, reused: 0 });
   expect(first.discovery.map(({ state }) => state)).toEqual(['connected', 'rejected']);
   const report = JSON.stringify(first);
@@ -298,7 +306,12 @@ test('writes runtime-readable account, provider, canvas and U1 rows without revi
   expect(reopened.originalUrl).not.toBe(original.originalUrl);
   expect(f.cos.bytes(reopened.originalUrl)).toEqual(f.cos.bytes(original.originalUrl));
 
+  await f.targets.auth.query(
+    'UPDATE "user" SET "isNewUser"=true,"trialReminderDismissed"=true WHERE id=$1',
+    [user.id],
+  );
   const repeat = await runMigration(safePlan, targets);
+  expect(await trialFlags()).toEqual({ isNewUser: true, trialReminderDismissed: true });
   expect(repeat.media).toEqual({ uploaded: 0, reused: 1 });
   expect(Object.values(repeat.writes)).toEqual(Object.keys(repeat.writes).map(() => 0));
   expect(modelTransport).toHaveBeenCalledTimes(2);

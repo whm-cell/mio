@@ -86,10 +86,10 @@ async function asset(owner: string) {
   });
   return id;
 }
-async function job(kind: 'tts' | 'clone' = 'tts', owner = randomUUID()) {
+async function job(kind: 'tts' | 'clone' = 'tts', owner = randomUUID(), uploaded?: string) {
   const id = randomUUID();
   const output = await asset(owner);
-  const sample = kind === 'clone' ? await asset(owner) : undefined;
+  const sample = kind === 'clone' ? (uploaded ?? (await asset(owner))) : undefined;
   const lease = randomUUID();
   const providerId = randomUUID();
   if (kind === 'clone') {
@@ -128,6 +128,7 @@ async function job(kind: 'tts' | 'clone' = 'tts', owner = randomUUID()) {
     ],
   );
   const row: AudioJobRow = {
+    segment_progress: null,
     id,
     owner_id: owner,
     kind,
@@ -373,8 +374,16 @@ it('replays an ambiguous media commit once without changing completion time, cou
   expect((await holders(f.owner)).map((holder) => holder.holder_type)).toEqual(['audio_record']);
 });
 
-it('pins clone samples before execution and transfers preview plus original sample before releasing the job pin', async () => {
-  const f = await job('clone');
+it.each([false, true])('hands off clone and preview (leased sample %s)', async (leased) => {
+  const owner = randomUUID(),
+    sample = randomUUID();
+  if (leased) {
+    const ticket = await assets.create(sample, owner, 'sample.wav', 'audio/wav', 6, 'upload');
+    const claim = randomUUID();
+    await assets.claim(sample, owner, 'etag', claim);
+    await assets.commit(sample, owner, claim, ticket.staging_key!);
+  }
+  const f = await job('clone', owner, leased ? sample : undefined);
   await providers.query(
     `UPDATE mio_audio_jobs SET status='queued',output_bytes=NULL,upstream_voice_id=NULL,
       lease_id=NULL,lease_until=NULL WHERE id=$1`,
@@ -395,6 +404,11 @@ it('pins clone samples before execution and transfers preview plus original samp
     holder_type: 'audio_job',
     holder_id: f.row.id,
   });
+  if (leased)
+    await media.query(
+      "UPDATE mio_assets SET created_at=now()-interval '25 hours',expires_at=now()-interval '1 hour' WHERE id=$1",
+      [sample],
+    );
   const claimed = (await audio.claim())!;
   expect(claimed.id).toBe(f.row.id);
   expect(claimed.input).not.toHaveProperty('cloneMetadata');
@@ -437,10 +451,22 @@ it('pins clone samples before execution and transfers preview plus original samp
     ]),
   );
   expect((await holders(f.owner)).some((holder) => holder.holder_type === 'audio_job')).toBe(false);
+  if (leased) expect(pins.map((p) => p.holder_type)).not.toContain('upload_lease');
+  else
+    expect(pins).toContainEqual({
+      asset_id: f.sample,
+      holder_type: 'asset',
+      holder_id: f.sample,
+    });
+  const newJob = randomUUID();
+  await receive(newJob, {
+    ownerId: f.owner,
+    holders: [{ holderType: 'audio_job', holderId: newJob, assetIds: [f.sample] }],
+  });
   expect(await holders(f.owner)).toContainEqual({
     asset_id: f.sample,
-    holder_type: 'asset',
-    holder_id: f.sample,
+    holder_type: 'audio_job',
+    holder_id: newJob,
   });
   const replacement = await asset(f.owner);
   await providers.query('UPDATE mio_provider_voices SET preview_asset_id=$2 WHERE id=$1', [
@@ -544,6 +570,7 @@ it('releases cancelled and definitive failed clone pins, while an uncertain subm
         f.row,
         outcome,
         outcome === 'unknown' ? 'AUDIO_SUBMIT_UNKNOWN' : 'AUDIO_UPSTREAM_REJECTED',
+        null,
       );
     await audio.assetOutbox.deliver(receive);
     expect((await holders(f.owner)).some((holder) => holder.holder_type === 'audio_job')).toBe(
@@ -945,7 +972,7 @@ it('protects audio through the providers commit and outbox gap and releases a kn
   );
   expect(await audio.gcAssetIds(ok.owner)).toEqual(expect.arrayContaining([ok.output, ok.sample]));
   expect(await gc.inspect(ok.owner, ok.output)).toBeNull();
-  await audio.defer(failed.row, 'failed', 'AUDIO_OUTPUT_INVALID');
+  await audio.defer(failed.row, 'failed', 'AUDIO_OUTPUT_INVALID', null);
   expect(await audio.gcAssetIds(failed.owner)).toEqual([]);
   expect(await gc.inspect(failed.owner, failed.output)).toMatchObject({ assetId: failed.output });
 });
@@ -964,7 +991,10 @@ it('returns ASSET_NOT_FOUND when a clone sample is claimed between metadata read
     },
     {
       async snapshotAudio() {
-        return { modelRef: 'fixture-model', capabilities: { sampleMaxBytes: 4096 } };
+        return {
+          modelRef: 'fixture-model',
+          capabilities: { sampleMaxBytes: 4096, allowedSampleTypes: ['audio/wav'] },
+        };
       },
     } as unknown as ProviderService,
     {

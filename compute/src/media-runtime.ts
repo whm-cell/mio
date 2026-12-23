@@ -13,6 +13,7 @@ export interface MediaRuntimeConfig {
   userId: string;
   expectedUserId: string;
   directory: string;
+  ffmpegThreads?: number;
 }
 const log = createLogger('worker', 'media');
 
@@ -77,6 +78,7 @@ async function runConnection(
       round,
       slots,
       fail,
+      config.ffmpegThreads,
     ));
     // Cancellation stays admissible even while encoding/probing waits on a HOLD.
     await Promise.race([

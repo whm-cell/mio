@@ -40,7 +40,7 @@ function reportedProbe(videoEnd: number, hasAudio = false): MediaProbe {
   };
 }
 
-function setup() {
+function setup(hasAudio = false) {
   const shotId = randomUUID();
   const jobId = randomUUID();
   const postprocessRequestId = randomUUID();
@@ -82,7 +82,7 @@ function setup() {
         postprocessRequestId,
         ratios: ['9:16'],
         durations: [7, 8],
-        source: { durationSeconds: 7, postprocess: null },
+        source: { durationSeconds: 7, postprocess: hasAudio ? 'audio.remux' : null },
       },
     },
     output,
@@ -177,7 +177,7 @@ function setup() {
 
 afterEach(() => vi.restoreAllMocks());
 
-it.each([6, 7, 8])(
+it.each([6, 6.69, 6.7, 6.95, 7, 7.2, 7.21, 8])(
   'checks the first video stream at %s seconds on a 7-second silent route',
   async (duration) => {
     const s = setup();
@@ -200,7 +200,7 @@ it.each([6, 7, 8])(
       data: { probe: reportedProbe(duration) },
     });
     await s.runner.round();
-    if (duration === 6) {
+    if (duration < 6.7) {
       expect(s.attach).not.toHaveBeenCalled();
       expect(s.save.mock.lastCall?.[3]).toMatchObject({
         status: 'failed',
@@ -208,8 +208,11 @@ it.each([6, 7, 8])(
         errorCode: 'SHOT_VIDEO_EDIT_OUTPUT_INVALID',
       });
       expect(s.createMedia).toHaveBeenCalledTimes(1);
-    } else if (duration === 7) {
-      expect(s.attach.mock.lastCall?.[5].outputs[0]?.assetId).toBe(generatedAssetId);
+    } else if (duration <= 7.2) {
+      expect(s.attach.mock.lastCall?.[5].outputs[0]).toMatchObject({
+        assetId: generatedAssetId,
+        durationSeconds: duration,
+      });
       expect(s.attach.mock.lastCall?.[6]).toBe(true);
       expect(s.createMedia).toHaveBeenCalledTimes(1);
     } else {
@@ -274,5 +277,25 @@ it('reopens the same probe receipt and refuses new audio on a silent original', 
   });
   expect(s.attach).not.toHaveBeenCalled();
   expect(s.createMedia).toHaveBeenCalledTimes(1);
+  expect(s.submitVideo).not.toHaveBeenCalled();
+});
+
+it('remuxes an already queued voiced edit within the measured video stream', async () => {
+  const s = setup(true);
+  await s.runner.round();
+  const probeJob = s.mediaJobs.get(s.request.requestId)!;
+  s.mediaJobs.set(s.request.requestId, {
+    ...probeJob,
+    status: 'succeeded',
+    data: { probe: reportedProbe(6.95) },
+  });
+  await s.runner.round();
+  expect(s.createMedia.mock.lastCall?.[1]).toEqual({
+    requestId: s.postprocessRequestId,
+    operation: 'audio.remux',
+    inputs: [{ assetId: generatedAssetId }, { assetId: originalAssetId }],
+    parameters: { sourceDurationSeconds: 6.95 },
+  });
+  expect(s.attach).not.toHaveBeenCalled();
   expect(s.submitVideo).not.toHaveBeenCalled();
 });

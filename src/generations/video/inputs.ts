@@ -1,6 +1,8 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { AssetError, MAX_ASSET_BYTES, waitForObjectHead } from '../../assets/contracts.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
+import { canonicalStoredMime } from '../../assets/media-formats.ts';
+import type { InputMediaFormats } from '../../assets/media-formats.ts';
 import type { AssetStore } from '../../assets/store.ts';
 import { GenerationError } from '../errors.ts';
 import { readGenerationReferences } from '../reference-reads.ts';
@@ -44,6 +46,7 @@ export function createVideoInputResolver(
     ownerId: string,
     references: readonly VideoAssetReference[],
     signal: AbortSignal,
+    allowedInputMedia: InputMediaFormats | null,
     expected?: VideoJobCommand['inputObjects'],
   ): Promise<NonNullable<VideoJobCommand['inputObjects']>> => {
     if (!references.length) return {};
@@ -54,13 +57,14 @@ export function createVideoInputResolver(
     const byId = new Map(
       assets.map((asset) => [
         asset.id,
-        { ...asset, content_type: asset.content_type.toLowerCase() },
+        { ...asset, content_type: canonicalStoredMime(asset.content_type) },
       ]),
     );
     const reads: {
       id: string;
       key: string;
       contentType: string;
+      mediaLabel: string;
       size: number;
       etag: string | null;
     }[] = [];
@@ -68,8 +72,16 @@ export function createVideoInputResolver(
     for (const reference of references) {
       const asset = byId.get(reference.assetId);
       if (!asset) throw new GenerationError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
-      if (!asset.content_type.startsWith(`${reference.mediaType ?? 'image'}/`))
-        throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
+      const mediaType = reference.mediaType ?? 'image';
+      const mediaLabel = mediaType === 'image' ? '图片' : mediaType === 'video' ? '视频' : '音频';
+      if (
+        allowedInputMedia === null
+          ? !asset.content_type.startsWith(`${mediaType}/`)
+          : !allowedInputMedia[mediaType].includes(asset.content_type)
+      )
+        throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID', undefined, {
+          publicMessage: `参考${mediaLabel}格式（${asset.content_type}）不受当前模型支持`,
+        });
       if (!ids.delete(asset.id)) continue;
       const frozen = expected?.[asset.id];
       const size = Number(asset.size_bytes);
@@ -84,6 +96,7 @@ export function createVideoInputResolver(
         id: asset.id,
         key: asset.raw_key,
         contentType: asset.content_type,
+        mediaLabel,
         size,
         etag: expected ? frozen!.etag : asset.raw_etag,
       });
@@ -92,7 +105,7 @@ export function createVideoInputResolver(
       throw new GenerationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VIDEO_UNAVAILABLE');
     const identities = await readGenerationReferences(
       reads,
-      async ({ id, key, size, etag: known, contentType }) => {
+      async ({ id, key, size, etag: known, contentType, mediaLabel }) => {
         signal.throwIfAborted();
         let etag = known;
         const stillAvailable = async () => (await store.readyOwned(ownerId, [id])).length !== 0;
@@ -103,15 +116,19 @@ export function createVideoInputResolver(
           signal.throwIfAborted();
           if (head.size !== size || !head.etag || (etag && etag !== head.etag))
             throw new GenerationError(HTTP_STATUS.CONFLICT, 'VIDEO_INPUT_CHANGED');
-          if (size < 2) throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
           etag = head.etag;
         }
-        const bytes = await objects.readPrefix!(key, etag, size, MAX_SIGNATURE_BYTES, signal).catch(
-          (error: unknown) => objectReadFailure(error, signal, stillAvailable, true),
-        );
+        const bytes =
+          size < 2
+            ? undefined
+            : await objects.readPrefix!(key, etag, size, MAX_SIGNATURE_BYTES, signal).catch(
+                (error: unknown) => objectReadFailure(error, signal, stillAvailable, true),
+              );
         signal.throwIfAborted();
-        if (!matchesVideoInputFormat(bytes, contentType))
-          throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
+        if (!bytes || !matchesVideoInputFormat(bytes, contentType))
+          throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID', undefined, {
+            publicMessage: `参考${mediaLabel}文件内容与格式不匹配或已损坏，请重新上传`,
+          });
         return [id, { key, etag }] as const;
       },
     );
@@ -125,7 +142,8 @@ export function createVideoInputResolver(
       signal: AbortSignal,
       expected?: VideoJobCommand['inputObjects'],
     ) {
-      const identities = await inspect(ownerId, references, signal, expected);
+      // Dispatch verifies frozen identities and signatures without re-applying live admission policy.
+      const identities = await inspect(ownerId, references, signal, null, expected);
       signal.throwIfAborted();
       return Object.fromEntries(
         Object.entries(identities).map(([id, { key }]) => [id, objects.materialUrl!(key)]),

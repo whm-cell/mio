@@ -2,9 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
-import { onTestFinished } from 'vitest';
+import { expect, onTestFinished } from 'vitest';
 import { authDatabase } from '../support/auth-database.ts';
 import { listenLoopback } from '../support/http-server.ts';
+import { AssetStore } from '../../src/assets/store.ts';
+import { dramaSchemaSQL } from '../../src/drama/schema.ts';
+import { generationSchemaSQL } from '../../src/generations/schema.ts';
 import { assetSchemaSQL, checkAssetSchema } from '../../src/assets/schema.ts';
 import { materialSchemaSQL } from '../../src/materials/schema.ts';
 import { migrateCanvasSchema } from '../../src/canvas/schema.ts';
@@ -16,10 +19,9 @@ import { registerAssetHistory } from '../../src/asset-library/history.ts';
 import type { HistoryRegistration } from '../../src/asset-library/contracts.ts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 
-export async function libraryFixture(derivatives = false) {
+export async function libraryFixture(derivatives = false, ownerId: string = randomUUID()) {
   const database = await authDatabase();
   const pool = new Pool({ connectionString: database.url });
-  const ownerId = randomUUID();
   const otherId = randomUUID();
   const actor = { userId: ownerId, sessionId: randomUUID() };
   await pool.query(assetSchemaSQL);
@@ -79,6 +81,20 @@ export async function libraryFixture(derivatives = false) {
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
+  const waitForBlocked = async (pid: number) => {
+    let waiter: number | undefined;
+    await expect
+      .poll(async () => {
+        const { rows } = await pool.query<{ pid: number }>(
+          'SELECT pid FROM pg_stat_activity WHERE $1::int=ANY(pg_blocking_pids(pid))',
+          [pid],
+        );
+        waiter = rows[0]?.pid;
+        return waiter;
+      })
+      .toBeDefined();
+    return waiter!;
+  };
   async function transaction<T>(run: (client: PoolClient) => Promise<T>): Promise<T> {
     const client = await pool.connect();
     try {
@@ -102,17 +118,37 @@ export async function libraryFixture(derivatives = false) {
     );
     return id;
   }
-  async function canvas() {
+  async function upload(contentType = 'image/png') {
+    const store = new AssetStore(pool);
+    const id = randomUUID(),
+      claim = randomUUID();
+    const ticket = await store.create(id, ownerId, 'source.png', contentType, 42, 'upload');
+    await store.claim(id, ownerId, 'etag', claim);
+    const ready = await store.commit(id, ownerId, claim, ticket.staging_key!);
+    return ready!.id;
+  }
+  async function drama(owner: string = ownerId) {
+    await pool.query(generationSchemaSQL);
+    await pool.query(dramaSchemaSQL);
+    const id = randomUUID();
+    await pool.query(
+      `INSERT INTO mio_drama_projects(id,owner_id,name,aspect_ratio,creation_mode,visual_style,language)
+      VALUES($1,$2,'作品','16:9','narration','自定义','zh-CN')`,
+      [id, owner],
+    );
+    return { type: 'drama_project' as const, id };
+  }
+  async function canvas(owner: string = ownerId) {
     await migrateCanvasSchema(database.url);
     const projectId = randomUUID(),
       id = randomUUID();
     await pool.query("INSERT INTO mio_canvas_projects(id,owner_id,name) VALUES($1,$2,'demo')", [
       projectId,
-      ownerId,
+      owner,
     ]);
     await pool.query(
       "INSERT INTO mio_canvases(id,owner_id,project_id,title,document) VALUES($1,$2,$3,'canvas','{}')",
-      [id, ownerId, projectId],
+      [id, owner, projectId],
     );
     return { type: 'canvas' as const, id };
   }
@@ -148,7 +184,10 @@ export async function libraryFixture(derivatives = false) {
     service,
     call,
     transaction,
+    waitForBlocked,
     asset,
+    upload,
+    drama,
     canvas,
     history,
   };

@@ -73,9 +73,22 @@ const accountSchema = {
       disabled: { type: 'boolean', required: false, defaultValue: false, input: false },
       disabledAt: { type: 'date', required: false, input: false },
       deletedAt: { type: 'date', required: false, input: false },
+      isNewUser: {
+        type: 'boolean',
+        required: true,
+        defaultValue: false,
+        input: false,
+        returned: false,
+      },
+      trialReminderDismissed: {
+        type: 'boolean',
+        required: true,
+        defaultValue: false,
+        input: false,
+        returned: false,
+      },
       displayId: { type: 'string', required: false, unique: true, input: false },
       avatarAssetId: { type: 'string', required: false, input: false },
-      isNewUser: { type: 'boolean', required: false, input: false },
     },
   },
 } as const;
@@ -125,15 +138,14 @@ export function accountPlugin(): BetterAuthPlugin {
                       ),
                     ));
                   const disabled = isUserDisabled(user);
-                  const requestedFlag = (user as { isNewUser?: unknown }).isNewUser;
                   return {
                     data: {
                       ...user,
                       displayId,
+                      isNewUser: true,
+                      trialReminderDismissed: false,
                       disabled,
                       disabledAt: disabled ? (user.disabledAt ?? new Date(epochMs())) : null,
-                      // Create-only. Login uses the session hook and must not rewrite this flag.
-                      isNewUser: typeof requestedFlag === 'boolean' ? requestedFlag : true,
                     },
                   };
                 },
@@ -393,9 +405,24 @@ export async function listAdminUsers(pool: Pool, { q, status, page, pageSize }: 
   return { items, total, page, pageSize, hasMore: page * pageSize < total };
 }
 
-export async function readAdminUser(pool: Pool, userId: string) {
+export interface TrialClaim {
+  claimedAt: string;
+  claimedByAdminId: string;
+  claimedByAdminName: string;
+  claimedPhoneNumber: string;
+}
+
+type AdminTrial = { isNewUser: boolean; reminderDismissed: boolean } & (
+  { status: 'claimed'; claim: TrialClaim } | { status: 'eligible' | 'ineligible'; claim: null }
+);
+
+export async function readAdminUser(pool: Pool | PoolClient, userId: string) {
   const { rows } = await pool.query<
     AdminUserRow & {
+      phoneNumberVerified: boolean;
+      isNewUser: boolean;
+      reminderDismissed: boolean;
+      claim: TrialClaim | null;
       wechatNickname: string | null;
       disabledAt: Date | null;
       deletedAt: Date | null;
@@ -405,6 +432,12 @@ export async function readAdminUser(pool: Pool, userId: string) {
     }
   >(
     `SELECT ${ADMIN_USER_FIELDS}, ${USER_PROVIDERS},
+            u."phoneNumberVerified" IS TRUE AS "phoneNumberVerified",
+            u."isNewUser", u."trialReminderDismissed" AS "reminderDismissed",
+            (SELECT row_to_json(c) FROM (
+               SELECT "claimedAt", "claimedByAdminId", "claimedByAdminName", "claimedPhoneNumber"
+               FROM "mioNewUserTrialClaim" WHERE "userId"=u.id
+             ) c) AS claim,
             u."disabledAt", u."deletedAt", u."updatedAt",
             (SELECT a."wechatNickname" FROM "account" a
              WHERE a."userId" = u.id AND a."providerId" = 'wechat') AS "wechatNickname",
@@ -417,8 +450,19 @@ export async function readAdminUser(pool: Pool, userId: string) {
   );
   const row = rows[0];
   if (!row) return null;
+  const { isNewUser, reminderDismissed, claim } = row;
+  const trial: AdminTrial = claim
+    ? {
+        status: 'claimed',
+        isNewUser,
+        reminderDismissed,
+        claim: { ...claim, claimedAt: new Date(claim.claimedAt).toISOString() },
+      }
+    : { status: isNewUser ? 'eligible' : 'ineligible', isNewUser, reminderDismissed, claim: null };
   return {
     ...adminUser(row),
+    phoneNumberVerified: row.phoneNumberVerified,
+    trial,
     wechatNickname: row.wechatNickname,
     disabledAt: row.disabledAt?.toISOString() ?? null,
     deletedAt: row.deletedAt?.toISOString() ?? null,
@@ -432,6 +476,8 @@ export type AdminUserMutation =
   { readonly action: 'rename'; readonly name: string } | { readonly action: 'disable' | 'enable' };
 
 export type UserAudit =
+  | { action: 'user.trial.set_flag'; before: { isNewUser: boolean }; after: { isNewUser: boolean } }
+  | { action: 'user.trial.claim'; before: null; after: { claimedAt: string; phoneLast4: string } }
   | { action: 'user.rename'; before: { name: string }; after: { name: string } }
   | {
       action: 'user.disable';

@@ -39,9 +39,13 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 撤销回环权限后，回环卡的对话、图片、视频和语音模型退出 `items` 与有效默认。未装配视频执行器时，自定义视频模型也不参与目录和默认选择。卡内已保存的声明和偏好继续可读。
 
-`scenes` 独立于 `category` 筛选。智能超清、局部涂抹重绘和扩图须先启用场景，再按 OneLink 配置判断资格，OneLink 无法承担且自定义总开关开启时，扩图先选首个启用且能力合格的专用扩图模型，无专用模型才检查当前生效的图片默认；局部涂抹重绘和智能超清仅检查该默认。自定义候选不匹配后台槽位名称，每次只有一个模型，不跨模型降级。可用时返回 `{available:true,resolvedSource}`。OneLink 的 `resolvedSource` 为 `{providerKind:'onelink',providerName:'OneLinkAI'}`，自定义卡为 `{providerKind:'custom',providerName,modelName}`，其中 `modelName` 为选中模型的展示名。智能超清另返回按 `2K`、`3K`、`4K` 排序的 `supportedSizes`，OneLink 取合格绑定候选的档位并集，自定义取唯一选中模型的档位。
+`scenes` 独立于 `category` 筛选。视频智能超清 1080P、4K 和去字幕沿用下文 `GET /api/v1/providers/onelink/models` 的可用状态和错误原因。视频场景只使用 OneLink，忽略自定义卡和图片默认模型。
 
-场景不可用时返回 `{available:false,reason}`。自定义总开关已开且本人有启用的自定义卡时，未启用或未配置的场景统一使用 `SCENE_NOT_ENABLED`，同名合格模型也不能绕过；场景已启用、OneLink 无法承担且按上述规则未选出合格模型时，`reason` 为 `SCENE_CUSTOM_PROVIDER_UNSUPPORTED`。新建场景请求返回同码的 409。无启用自定义卡或总开关关闭时按原 OneLink 原因及优先顺序判定。场景档位与来源为本地资格投影，具体请求仍须通过图片参数和资产校验。[图片场景选模](../providers.md#图片场景选模)
+图片智能超清、局部涂抹重绘和扩图须先启用场景。本人 OneLink 账号就绪，且至少一个主备模型有已启用且合法的 `image.generate` 路由时，场景可用，优先选择 OneLink。OneLink 未满足上述条件且自定义总开关开启时，扩图先选首个启用且能力合格的专用扩图模型，无专用模型才检查当前生效的图片默认；局部涂抹重绘和智能超清仅检查该默认。自定义候选不匹配后台槽位名称，每次只有一个模型，不跨模型降级。可用时返回 `{available:true,resolvedSource}`。OneLink 的 `resolvedSource` 为 `{providerKind:'onelink',providerName:'OneLinkAI'}`，自定义卡为 `{providerKind:'custom',providerName,modelName}`，其中 `modelName` 为选中模型的展示名。智能超清另返回 `supportedSizes`。OneLink 固定返回 `["2K","3K","4K"]`，自定义卡仅返回所选模型支持的档位。
+
+`available:true` 表示已选出来源。提交时逐个判断候选能否传递本次场景参数，全部不支持则返回 409 `IMAGE_OPERATION_UNSUPPORTED`，不发起生成，也不切换供应商。上游 400 或 422 以任务错误 `IMAGE_REJECTED` 返回，不切换模型。
+
+图片场景不可用时返回 `{available:false,reason}`。自定义总开关已开且本人有启用的自定义卡时，未启用或未配置的场景统一使用 `SCENE_NOT_ENABLED`，同名合格模型也不能绕过；场景已启用、OneLink 无法承担且按上述规则未选出合格模型时，`reason` 为 `SCENE_CUSTOM_PROVIDER_UNSUPPORTED`。新建场景请求返回同码的 409。无启用自定义卡或总开关关闭时按原 OneLink 原因及优先顺序判定。场景档位与来源为本地资格投影，具体请求仍须通过图片参数和资产校验。[图片场景选模](../providers.md#图片场景选模)
 
 错误：无可选默认时，对应用途返回 `unavailableReason=MODEL_DEFAULT_NOT_SET`。请求错误见本域共同约定。
 
@@ -255,19 +259,28 @@ OpenAI Images 模板默认 `1K`，声明 `generate`、`edit` 和同步 `outpaint
 
 平台对话默认额外要求路由声明有效的 `contextWindow` 和 `maxOutputTokens`。对话、图片、视频和可见音乐的 `platformModelRef` 使用平台模型的稳定引用。账号从未发现可见的语音平台目标时，使用平台引用，`effective=false`，原因是 `MODEL_CATALOG_NOT_DISCOVERED`。发现记录存在时，语音默认和 `platformModelRef` 使用本人发现条目的引用，与语音目录条目和对应 TTS 执行模型的 `modelRef` 一致。轮换 Key 或上游移除目标后，仍保留该发现引用，按当前资格返回失效原因。
 
-`scenes` 按场景键返回完整注册表的可用状态，独立于 `category` 筛选。局部涂抹重绘 `image.inpaint` 可用时返回 `{available:true}`。智能超清 `image.smart_upscale` 可用时额外返回 `supportedSizes`，取所有就绪绑定路由声明的超清档位并集，按 `2K`、`3K`、`4K` 的次序返回。
+`scenes` 按场景键返回完整注册表的可用状态，独立于 `category` 筛选。本人账号就绪、场景启用且至少一个绑定模型有已启用且合法的 `image.generate` 路由时，局部涂抹重绘 `image.inpaint` 和智能扩图 `image.outpaint` 返回 `{available:true}`。智能超清 `image.smart_upscale` 可用时固定返回 `{available:true,supportedSizes:["2K","3K","4K"]}`，不按路由的 `allowedSizes` 过滤。
 
-不可用场景返回 `{available:false,reason}`，依次按 `PROVIDER_NOT_CONFIGURED`、`PROVIDER_DISABLED`、`PROVIDER_AUTH_REJECTED`、`SCENE_NOT_ENABLED`、`SCENE_MODEL_UNAVAILABLE` 判定。场景视图省略模型标识和绑定顺序。可用状态表示存在合格路由，具体请求仍须通过图片参数及资产校验。[智能超清](../providers.md#智能超清) · [局部涂抹重绘](../providers.md#局部涂抹重绘)
+视频智能超清 `video.smart_upscale_1080p`、`video.smart_upscale_4k` 和去字幕 `video.subtitle_remove` 分别返回 `{available:true}` 或 `{available:false,reason}`。场景视图省略模型标识和绑定顺序，隐藏模型仍可用于场景。模型目录与提交入口共用以下顺序。
+
+1. 依次检查 `PROVIDER_NOT_CONFIGURED`、`PROVIDER_DISABLED`、`PROVIDER_AUTH_REJECTED`、`SCENE_NOT_ENABLED`。
+2. 按绑定优先级升序选取已启用、可解析且运行时就绪的 `video.generate` 路由。没有就绪路由或视频执行器未装配时返回 `SCENE_MODEL_UNAVAILABLE`。
+3. 首个就绪路由必须声明 `parameters`，其中 `maxVideos` 和 `maxInputs` 均至少为 1。超清场景还要求 `resolutions` 包含目标清晰度（忽略大小写）。`supportedModes` 须含 `video_edit` 或 `video_ref`，同时支持时优先编辑。`ratios` 非空时须有 `adaptive` 或由两个正数组成的 `w:h`。`durations` 非空时须有正整数秒档，若 `referenceDurations` 也非空，该档须同时出现在两个列表中。去字幕场景要求 HappyHorse 路由声明 `video_edit` 和 `audioSettings` 中的 `origin`，沿用原片画幅和时长。清晰度优先选声明中的 1080p，否则使用声明的首档。若无可选档位，仅在 `requiresResolution=false` 时省略清晰度。未满足对应场景要求时不可用，原因为 `SCENE_MODEL_CAPABILITY_MISMATCH`。即使有匹配的备选，提交也返回同码的 409 和对应场景的中文提示，不向供应商发起生成。
+4. 首个就绪路由匹配后，按相同能力条件筛选后续备选。提交时从同一次读取冻结有序候选、账号凭据和默认视频水印。生成前仍须校验[输入、参数和降级条件](compute.md#post-apiv1computevideos)。去字幕仅从[创作轮次](creation.md)提交，优先处理框选区域，框外字幕也可能被清除。
+
+[智能超清](../providers.md#智能超清) · [局部涂抹重绘](../providers.md#局部涂抹重绘)
 
 未显式选模且尚未绑定的聊天先检查账号。供应商未配置返回 404 `PROVIDER_NOT_CONFIGURED`，已禁用返回 409 `PROVIDER_DISABLED`，凭据被拒返回 409 `PROVIDER_AUTH_REJECTED`。账号可用后使用同一默认解析，两类默认均未设置返回 409 `MODEL_DEFAULT_NOT_SET`，所选默认失效返回 409 `MODEL_DEFAULT_INVALID`。目录仍返回各用途的具体原因。
 
-chat `adaptation.metadata.inputModalities` 是部署声明的输入类型，缺省为纯文本；只有明确包含 `text` 和 `image` 才允许对话图片。可选图片预算及缺省值见[供应商规范](../providers.md)。现有 chat `verification.status` 不区分文本和视觉，文本成功不能作为视觉调用证据。
+chat `adaptation.metadata.inputModalities` 是部署声明的输入类型，缺省为纯文本；只有明确包含 `text` 和 `image` 才允许对话图片。平台视觉模型通过 `adaptation.metadata.allowedInputImageTypes` 下发允许的原图 MIME，纯文本模型省略该字段。可选图片预算及缺省值见[供应商规范](../providers.md)。现有 chat `verification.status` 不区分文本和视觉，文本成功不能作为视觉调用证据。
 
 分类为 `chat` 的条目返回 `reasoning`。平台未开放推理时值为 `{supported: false}`，已开放时为 `{supported: true, efforts?}`，`efforts` 由管理员路由声明从 `low`、`medium`、`high` 中选择。省略 `efforts` 表示可展示上游产生的实时思考，客户端没有可选档位。有效路由可能在 `adaptation.metadata` 同时提供显式能力和 `streamIdleTimeoutMs`。[供应商规范](../providers.md#受控适配声明与实际验证)
 
-图片候选以 `image: {adaptation,parameters,enabled,runnable,unavailableReason}` 返回，生效驱动由 `image.adaptation.profile` 标识。原有顶层 `adaptation`、`protocol` 和 `runnable` 描述对话能力。已适配且就绪的图片路由在同一次只读查询内派生 `image.parameters`，其字段为 `allowedAspectRatios: string[]`、`allowedSizes: string[] | null`、`defaultSize: string | null`、`maxN: number` 和 `maxReferenceImages: number`。缺少就绪生图路由时，`image.parameters` 为 null。配置为 `allowExplicitN=false` 的路由，工作台目录的 `maxN` 为 1。`defaultSize` 取生效路由中的 `requestDefaults.defaultSize`，未配置时为 null。路由的像素矩阵用于服务端把档位和画幅组合转换为供应商尺寸。
+图片候选以 `image: {adaptation,parameters,enabled,runnable,unavailableReason}` 返回，生效驱动由 `image.adaptation.profile` 标识。原有顶层 `adaptation`、`protocol` 和 `runnable` 描述对话能力。已适配且就绪的图片路由在同一次只读查询内派生 `image.parameters`，其字段为 `allowedAspectRatios: string[]`、`allowedSizes: string[] | null`、`defaultSize: string | null`、`maxN: number` 和 `maxReferenceImages: number`。平台模型还返回 `image.parameters.allowedInputImageTypes`，仅文生图时为空数组。缺少就绪生图路由时，`image.parameters` 为 null。配置为 `allowExplicitN=false` 的路由，工作台目录的 `maxN` 为 1。`defaultSize` 取生效路由中的 `requestDefaults.defaultSize`，未配置时为 null。路由的像素矩阵用于服务端把档位和画幅组合转换为供应商尺寸。
 
 `image.adaptation.metadata.image.modes` 来自生效路由的 `supportedOperations`。普通生图和普通图片默认要求 `generate`。可灵纯扩图路由的 `modes` 为 `["outpaint"]`，通过 `image.outpaint` 场景使用。已上架的纯扩图路由可展示在普通目录，`image.runnable` 为 false，账号和用途可用时的原因是 `MODEL_USAGE_UNSUPPORTED`。其他可选字段为 `mask:{format:"png"}`、`references:{maxImages}`、`geometry:{unit:"pixels",edges:["left","top","right","bottom"]}` 和 `async:{operations,maxQueries,maxAgeSeconds}`。异步路由须声明对应操作的查询规格与合法查询模板。对话生图工具独立派生其模型清单。字段反映本地声明和准入状态。[图片提交与实测](compute.md#post-apiv1computeimages)
+
+视频模型在有完整参数的 `video.modes[].parameters.allowedInputMedia` 下发 `{image,video,audio}` 三组规范 MIME。没有对应输入名额时该组为空数组。详见[视频能力](compute.md#post-apiv1computevideos)。
 
 语音的标准配音、复刻与目录模型由[音频 API](audio.md)按操作读取。普通模型目录中的 `category=voice` 可用于分类浏览。语音默认要求本人当前凭据实际发现、`audio.tts` 路由启用且声明有效，并且本人未禁用该用途。
 

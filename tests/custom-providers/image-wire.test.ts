@@ -62,7 +62,7 @@ const expand: ImageRouteConfig = {
 };
 const syncReply = { data: [{ b64_json: 'YWJj' }] };
 
-async function serveRelay(replies: readonly unknown[]) {
+async function serveRelay(replies: readonly unknown[], status = 200) {
   const requests: Request[] = [];
   const server = createServer(async (incoming, outgoing) => {
     const chunks: Buffer[] = [];
@@ -82,7 +82,7 @@ async function serveRelay(replies: readonly unknown[]) {
       }),
     );
     const reply = replies[requests.length - 1];
-    outgoing.writeHead(reply === undefined ? 500 : 200, { 'content-type': 'application/json' });
+    outgoing.writeHead(reply === undefined ? 500 : status, { 'content-type': 'application/json' });
     outgoing.end(JSON.stringify(reply ?? {}));
   });
   const { port } = await listenLoopback(server);
@@ -177,24 +177,32 @@ it('dispatches native OpenAI generate and multipart edit under the configured ve
 });
 
 it('uses the native Ark generation path and sends only the configured API key header', async () => {
-  const relay = await serveRelay([syncReply]);
+  const relay = await serveRelay([syncReply, syncReply]);
   const endpoint = {
     baseUrl: relay.origin + '/api/v3',
     authMode: 'x-api-key',
     allowLoopback: true,
   } as const;
   expect(validateImageRouteConfig(ark, 'custom')).toBe(true);
-  await expect(protocol(ark, 'generate', endpoint).submit(input, key)).resolves.toMatchObject({
+  await expect(
+    protocol(ark, 'generate', endpoint).submit({ ...input, n: 2 }, key),
+  ).resolves.toMatchObject({
     state: 'returned',
-    images: [{ base64: 'YWJj' }],
+    images: [{ base64: 'YWJj' }, { base64: 'YWJj' }],
   });
-  expect(relay.requests).toHaveLength(1);
-  const [request] = relay.requests;
-  expect(request!.url).toBe(endpoint.baseUrl + '/images/generations');
-  expect(request!.method).toBe('POST');
-  expect(request!.headers.get('x-api-key')).toBe(key);
-  expect(request!.headers.has('authorization')).toBe(false);
-  expect(await request!.json()).toMatchObject(input);
+  expect(relay.requests).toHaveLength(2);
+  for (const request of relay.requests) {
+    expect(request.url).toBe(endpoint.baseUrl + '/images/generations');
+    expect(request.method).toBe('POST');
+    expect(request.headers.get('x-api-key')).toBe(key);
+    expect(request.headers.has('authorization')).toBe(false);
+    expect(await request.json()).toEqual({
+      ...input,
+      size: '2K',
+      response_format: 'b64_json',
+      watermark: false,
+    });
+  }
 });
 
 it.each([
@@ -305,6 +313,119 @@ const publicEndpoint = {
   authMode: 'bearer',
   allowLoopback: false,
 } as const;
+
+it.each([openAi, ark, kling, vidu])(
+  'reads only bounded public refusals for $driver submissions',
+  async (route) => {
+    const relay = await serveRelay(
+      [
+        { error: { message: '  版权限制\n请更换图片  ' } },
+        { error: { message: 'invalid ' + key }, message: 'must not fall back' },
+        { message: 'oversized', padding: 'x'.repeat(16384) },
+      ],
+      422,
+    );
+    const image = protocol(route, 'generate', {
+      ...publicEndpoint,
+      baseUrl: relay.origin,
+      allowLoopback: true,
+    });
+    const submit = () =>
+      route === kling || route === vidu
+        ? image.submitAsync({ ...input, async: true }, key)
+        : image.submit(input, key);
+    await expect(submit()).resolves.toMatchObject({
+      state: 'rejected',
+      code: 'IMAGE_REJECTED',
+      publicMessage: '版权限制 请更换图片',
+    });
+    for (const refusal of [await submit(), await submit()]) {
+      expect(refusal).toMatchObject({ state: 'rejected', code: 'IMAGE_REJECTED' });
+      expect(refusal).not.toHaveProperty('publicMessage');
+    }
+    expect(relay.requests).toHaveLength(3);
+  },
+);
+
+it.each([kling, vidu])(
+  'uses only the matched terminal task message on $driver queries',
+  async (route) => {
+    const failure = (message: string | null | undefined, id = taskId) =>
+      route === kling
+        ? {
+            code: 0,
+            data: { task_id: id, task_status: 'failed', task_status_msg: message },
+            message: 'SUCCEED',
+          }
+        : { task_id: id, state: 'failed', message };
+    const relay = await serveRelay([
+      failure('内容不合规'),
+      failure('unsafe ' + key),
+      failure('wrong task', 'other'),
+      ...(route === kling
+        ? [failure(undefined), failure(null)]
+        : [{ task_id: taskId, state: 'processing', message: 'in flight' }]),
+    ]);
+    const image = protocol(route, 'generate', {
+      ...publicEndpoint,
+      baseUrl: relay.origin,
+      allowLoopback: true,
+    });
+    const query = (attempt: number) =>
+      image.queryAsync({ ...input, async: true }, key, taskId, attempt);
+    await expect(query(1)).resolves.toMatchObject({
+      state: 'failed',
+      code: 'IMAGE_QUERY_FAILED',
+      publicMessage: '内容不合规',
+    });
+    const sensitive = await query(2);
+    expect(sensitive.state).toBe('failed');
+    expect(sensitive).not.toHaveProperty('publicMessage');
+    const mismatch = await query(3);
+    expect(mismatch.state).toBe('unknown');
+    expect(mismatch).not.toHaveProperty('publicMessage');
+    if (route === kling) {
+      for (const attempt of [4, 5]) {
+        const failed = await query(attempt);
+        expect(failed).toMatchObject({ state: 'failed', code: 'IMAGE_QUERY_FAILED' });
+        expect(failed).not.toHaveProperty('publicMessage');
+      }
+    } else {
+      const last = await query(4);
+      expect(last.state).toBe('processing');
+      expect(last).not.toHaveProperty('publicMessage');
+    }
+    expect(relay.requests.map(({ method }) => method)).toEqual(
+      Array(route === kling ? 5 : 4).fill('GET'),
+    );
+  },
+);
+
+it('selects the first Ark refusal and omits per-slot reasons when partial or uncertain', async () => {
+  const first = () =>
+    Response.json({ ResponseMetadata: { Error: { Message: 'first' } } }, { status: 400 });
+  const transport = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(first())
+    .mockResolvedValueOnce(Response.json({ message: 'later' }, { status: 429 }))
+    .mockResolvedValueOnce(first())
+    .mockResolvedValueOnce(Response.json(syncReply))
+    .mockResolvedValueOnce(first())
+    .mockResolvedValueOnce(Response.json({ message: 'unconfirmed' }, { status: 503 }));
+  const image = protocol(ark, 'generate', publicEndpoint, transport);
+  const submit = () => image.submit({ ...input, n: 2 }, key);
+  await expect(submit()).resolves.toEqual({
+    state: 'rejected',
+    code: 'IMAGE_REJECTED',
+    publicMessage: 'first',
+  });
+  await expect(submit()).resolves.toEqual({
+    state: 'returned',
+    images: [null, { base64: 'YWJj' }],
+  });
+  await expect(submit()).resolves.toEqual({ state: 'unknown', code: 'IMAGE_SUBMISSION_UNKNOWN' });
+  expect(transport).toHaveBeenCalledTimes(6);
+});
 
 it.each(['onelink', 'custom'] as const)(
   'prefers safe OpenAI base64 and downloads URL-only or unusable-base64 results for %s',

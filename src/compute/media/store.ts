@@ -23,6 +23,8 @@ import type {
 } from '@mio/compute-contracts';
 import { checkComputeCapacity, lockComputeCapacity } from '../capacity.ts';
 import { computeTransaction } from '../database.ts';
+import { enqueueVideoDerivativeIntents } from '../../assets/media-ready.ts';
+import { finishedDerivativeInputs } from '../../assets/storage-store.ts';
 import { isAssetGcUnavailable } from '../../assets/gc.ts';
 import { AssetLibraryError } from '../../asset-library/contracts.ts';
 import { registerAssetHistory } from '../../asset-library/history.ts';
@@ -30,6 +32,7 @@ import {
   handoffAssetBootstrap,
   lockAssetBinding,
   lockAssetOwner,
+  nativeInputTypesSQL,
   replaceAssetHolders,
 } from '../../asset-library/references.ts';
 import {
@@ -50,10 +53,62 @@ import type {
 } from './model.ts';
 
 const log = createLogger('app', 'media-store');
+
+// Inspect the server intent under the owner lock after HEAD. A superseded scheduler
+// request must not fall through to a public admission.
+async function automaticDerivative(
+  client: PoolClient,
+  owner: string,
+  request: Extract<MediaRequest, { operation: 'video.derivatives' }>,
+  fromCanvas: boolean,
+) {
+  const canvas = request.parameters.profile === 'canvas';
+  if (
+    canvas &&
+    !fromCanvas &&
+    !(await client.query("SELECT to_regclass('mio_canvas_derivatives') IS NOT NULL AS installed"))
+      .rows[0].installed
+  )
+    return false;
+  const intent = await client.query<{ held: boolean }>(
+    `SELECT EXISTS(SELECT 1 FROM mio_asset_holders h JOIN mio_assets a ON a.id=h.asset_id AND a.owner_id=h.owner_id
+        WHERE h.owner_id=$1 AND h.asset_id=$3
+          AND (h.holder_type<>'upload_lease' OR a.expires_at>statement_timestamp())
+          AND h.holder_type NOT IN (${nativeInputTypesSQL},'canvas_execution')
+          ${canvas ? "AND h.holder_type LIKE 'canvas:%'" : ''}) AS held
+      FROM ${canvas ? 'mio_canvas_derivatives' : 'mio_asset_derivative_intents'}
+      WHERE owner_id=$1 AND request_id=$2 AND asset_id=$3 AND job_id IS NULL AND error_code IS NULL
+      ${canvas ? '' : 'AND profile=$4'}`,
+    [
+      owner,
+      request.requestId,
+      request.inputs[0]!.assetId,
+      ...(canvas ? [] : [request.parameters.profile]),
+    ],
+  );
+  if (fromCanvas && !intent.rowCount)
+    throw new MediaError(HTTP_STATUS.CONFLICT, 'CANVAS_DERIVATIVE_SUPERSEDED');
+  // An upload can lose its last position while admission verifies the source in object storage.
+  if (intent.rows[0]?.held === false) {
+    if (canvas) throw new MediaError(HTTP_STATUS.CONFLICT, 'CANVAS_POSITION_REMOVED');
+    throw new MediaError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+  }
+  return Boolean(intent.rowCount);
+}
+
+export async function releaseDerivativeInput(client: PoolClient, owner: string, jobId: string) {
+  // Linkers lock the owner before the intent. Retry rebinds under that same owner lock.
+  // Do not take the job lock after the owner fence (inbox and outbox use the opposite order).
+  if ((await finishedDerivativeInputs(client, owner, [jobId])).length)
+    await replaceAssetHolders(client, owner, [{ type: 'media:input', id: jobId, assetIds: [] }]);
+}
+
 const historySources: Readonly<Record<MediaOperation, string | null>> = {
   'video.trim': '剪辑',
   'frames.extract': '抽帧',
   'video.split': '视频分段',
+  'audio.trim': null,
+  'audio.speed': null,
   'audio.extract': '提取音频',
   'audio.remux': '音频封装',
   'audio.concat': '音频合成',
@@ -81,11 +136,28 @@ const ownerViewSQL = `
   FROM selected j LEFT JOIN output_groups g ON g.job_id=j.id
   ORDER BY j.created_at DESC,j.id DESC`;
 
+interface ReadyImage {
+  ownerId: string;
+  assetId: string;
+  file: MediaManifest['files'][number];
+}
+
+export type MediaPersistence = (client: PoolClient, jobId: string) => Promise<void>;
+
 export class MediaStore {
   private readonly pool: Pool;
+  private readonly derivativesEnabled: boolean;
+  private readonly onVideoReady: (() => void) | undefined;
   private readonly wakeCanvas: ((downstreamId: string) => Promise<void>) | undefined;
-  constructor(pool: Pool, wakeCanvas?: (downstreamId: string) => Promise<void>) {
+  constructor(
+    pool: Pool,
+    wakeCanvas?: (downstreamId: string) => Promise<void>,
+    derivativesEnabled = false,
+    onVideoReady?: () => void,
+  ) {
     this.pool = pool;
+    this.derivativesEnabled = derivativesEnabled;
+    this.onVideoReady = onVideoReady;
     this.wakeCanvas = wakeCanvas;
   }
   async sourceProbes(
@@ -118,6 +190,17 @@ export class MediaStore {
       [ownerId, JSON.stringify(targets)],
     );
     return rows;
+  }
+
+  async findSucceededWaveform(ownerId: string, assetId: string, key: string) {
+    const { rows } = await this.pool.query<MediaJobRow>(
+      `SELECT * FROM mio_media_jobs
+       WHERE owner_id=$1 AND operation='audio.waveform' AND business_context IS NOT NULL
+         AND state='succeeded' AND inputs->0->>'assetId'=$2 AND inputs->0->>'key'=$3
+       ORDER BY created_at ASC,id ASC LIMIT 1`,
+      [ownerId, assetId, key],
+    );
+    return rows[0];
   }
 
   async ownerView(id: string, owner: string): Promise<MediaJobViewRow | undefined> {
@@ -226,6 +309,8 @@ export class MediaStore {
     request: MediaRequest,
     inputs: MediaInputSnapshot[],
     business?: MediaBusinessContext,
+    persist?: MediaPersistence,
+    origin?: 'canvas',
   ) {
     const hash = mediaRequestHash(request, business);
     return computeTransaction(this.pool, async (client) => {
@@ -238,7 +323,10 @@ export class MediaStore {
       ).rows[0];
       if (previous) {
         if (previous.request_hash !== hash)
-          throw new MediaError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
+          throw new MediaError(
+            HTTP_STATUS.CONFLICT,
+            persist ? 'IDEMPOTENCY_CONFLICT' : 'REQUEST_CONFLICT',
+          );
         return { created: false, job: previous };
       }
       await checkComputeCapacity(client, owner);
@@ -249,7 +337,7 @@ export class MediaStore {
         throw new MediaError(HTTP_STATUS.BAD_REQUEST, 'MEDIA_INPUT_INVALID');
       return {
         created: true,
-        job: await insertMedia(client, owner, request, hash, inputs, business),
+        job: await insertMedia(client, owner, request, hash, inputs, business, persist, origin),
       };
     });
   }
@@ -269,6 +357,8 @@ export class MediaStore {
           ? Boolean(await recoveryMediaResult(client, job))
           : false;
       const updated = await controlMedia(client, job, action, settledResult);
+      if (updated !== job && updated.state === 'cancelled')
+        await replaceAssetHolders(client, owner, [{ type: 'media:input', id, assetIds: [] }]);
       return { updated, cancelled: action === 'cancel' && updated !== job };
     });
     if (cancelled) void this.wakeCanvas?.(id).catch(() => {});
@@ -299,9 +389,13 @@ export class MediaStore {
         throw new MediaError(HTTP_STATUS.CONFLICT, 'MEDIA_RETRY_NOT_ALLOWED');
       await checkComputeCapacity(client, owner);
       // A new manual attempt must reacquire the original inputs before publishing its command.
-      await replaceAssetHolders(client, owner, [
-        { type: 'media:input', id, assetIds: job.inputs.map(({ assetId }) => assetId) },
-      ]);
+      await replaceAssetHolders(
+        client,
+        owner,
+        [{ type: 'media:input', id, assetIds: job.inputs.map(({ assetId }) => assetId) }],
+        undefined,
+        { source: 'frozen-media' },
+      );
       const next = await nextMediaAttempt(client, job);
       await client.query(
         'INSERT INTO mio_media_retries(owner_id,request_id,job_id,attempt_id) VALUES($1,$2,$3,$4)',
@@ -329,11 +423,16 @@ export class MediaStore {
     result: MediaResult,
     manifest?: MediaManifest,
     verificationError?: string,
+    onImagesReady?: (pool: Pool, images: ReadyImage[]) => void,
   ): Promise<void> {
     const settled = await computeTransaction(this.pool, (client) =>
-      acceptMedia(client, result, manifest, verificationError),
+      acceptMedia(client, result, this.derivativesEnabled, manifest, verificationError),
     );
     if (settled) void this.wakeCanvas?.(result.jobId).catch(() => {});
+    if (typeof settled === 'object') {
+      if (settled.intentCreated) this.onVideoReady?.();
+      if (settled.images.length) onImagesReady?.(this.pool, settled.images);
+    }
   }
   async claim(
     lane: MediaCommandLane,
@@ -384,6 +483,8 @@ export class MediaStore {
 export async function createMediaStore(
   databaseURL: string,
   wakeCanvas?: (downstreamId: string) => Promise<void>,
+  derivativesEnabled = false,
+  onVideoReady?: () => void,
 ): Promise<MediaStore> {
   const pool = new Pool({
     connectionString: databaseURL,
@@ -396,7 +497,7 @@ export async function createMediaStore(
   pool.on('error', () => log.error('MEDIA_DATABASE_CONNECTION_ERROR'));
   try {
     await checkMediaSchema(pool);
-    return new MediaStore(pool, wakeCanvas);
+    return new MediaStore(pool, wakeCanvas, derivativesEnabled, onVideoReady);
   } catch {
     await pool.end();
     throw new Error('MEDIA_SCHEMA: run compute:migrate and check database access');
@@ -423,8 +524,17 @@ async function insertMedia(
   hash: string,
   inputs: MediaInputSnapshot[],
   business: MediaBusinessContext | undefined,
+  persist: MediaPersistence | undefined,
+  origin?: 'canvas',
 ) {
+  // Capacity → creation owner → asset owner. Roll back the turn if any job write fails.
+  const id = createId();
+  if (persist) await persist(client, id);
   await lockAssetOwner(client, owner);
+  const automatic =
+    request.operation === 'video.derivatives' && !business && !persist
+      ? await automaticDerivative(client, owner, request, origin === 'canvas')
+      : false;
   // Lock assets in stable order without changing the order of the input snapshot.
   const ids = inputs.map((input) => input.assetId).sort();
   const assets = (
@@ -444,10 +554,10 @@ async function insertMedia(
   }
   const job = (
     await client.query<MediaJobRow>(
-      `INSERT INTO mio_media_jobs(id,owner_id,request_id,request_hash,operation,parameters,inputs,profile,state,attempt,attempt_id,command_id,business_context)
-     VALUES($1,$2,$3,$4,$5,$6,$7,$8,'accepted',1,$9,$10,$11) RETURNING *`,
+      `INSERT INTO mio_media_jobs(id,owner_id,request_id,request_hash,operation,parameters,inputs,profile,state,attempt,attempt_id,command_id,business_context,automatic_derivative)
+     VALUES($1,$2,$3,$4,$5,$6,$7,$8,'accepted',1,$9,$10,$11,$12) RETURNING *`,
       [
-        createId(),
+        id,
         owner,
         request.requestId,
         hash,
@@ -458,10 +568,24 @@ async function insertMedia(
         createId(),
         createId(),
         business === undefined ? null : JSON.stringify(business),
+        automatic,
       ],
     )
   ).rows[0]!;
-  await replaceAssetHolders(client, owner, [{ type: 'media:input', id: job.id, assetIds: ids }]);
+  await replaceAssetHolders(
+    client,
+    owner,
+    [{ type: 'media:input', id: job.id, assetIds: ids }],
+    undefined,
+    {
+      ownerLocked: true,
+      source: automatic
+        ? 'frozen-media'
+        : business?.context?.contextType === 'canvas'
+          ? `canvas_execution:${request.requestId}`
+          : undefined,
+    },
+  );
   await enqueueMedia(client, job);
   return job;
 }
@@ -544,34 +668,56 @@ async function registerFiles(
   client: PoolClient,
   job: MediaJobRow,
   manifest: MediaManifest,
-): Promise<void> {
+  derivativesEnabled: boolean,
+) {
   await lockAssetOwner(client, job.owner_id);
   const ids = manifest.files.map(() => createId());
+  const business = job.business_context;
+  const published = business?.output && !('publish' in business) ? business : undefined;
+  const sourceLabel =
+    business === null ? historySources[job.operation] : (published?.sourceLabel ?? null);
+  const historyIndexes: number[] = [];
+  const retainedIds: string[] = [];
+  const discardedIds: string[] = [];
+  const videoIds: string[] = [];
+  const images: ReadyImage[] = [];
   if (manifest.files.length) {
     const names = manifest.files.map((f) => f.name),
       keys = manifest.files.map((f) => f.key);
     const sizes = manifest.files.map((f) => f.sizeBytes),
       etags = manifest.files.map((f) => f.etag);
     const types = manifest.files.map((f) => f.contentType);
+    const storageClasses = manifest.files.map((f) =>
+      ['preview', 'poster', 'hls'].includes(f.role) ||
+      (f.role === 'segment' && job.operation !== 'video.split')
+        ? 'internal'
+        : 'content',
+    );
+    for (const [index, file] of manifest.files.entries()) {
+      const assetId = ids[index]!;
+      if (storageClasses[index] === 'internal') {
+        retainedIds.push(assetId);
+        continue;
+      }
+      const publish = business
+        ? businessOutput(file, business)
+        : ['primary', 'frame', 'audio'].includes(file.role) ||
+          (job.operation === 'video.split' && file.role === 'segment');
+      if (sourceLabel !== null && publish) historyIndexes.push(index);
+      else if (published) {
+        // A shot requesting only the last frame also produces an unused first frame.
+        discardedIds.push(assetId);
+        continue;
+      } else retainedIds.push(assetId);
+      if (file.contentType.startsWith('video/')) videoIds.push(assetId);
+      if (file.contentType.startsWith('image/'))
+        images.push({ ownerId: job.owner_id, assetId, file });
+    }
     await client.query(
       `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,expires_at,staging_deleted_at,asset_kind,storage_class)
        SELECT id,$1,name,type,size,NULL,key,'ready',etag,now(),now(),'derived',storage_class
        FROM unnest($2::uuid[],$3::text[],$4::text[],$5::bigint[],$6::text[],$7::text[],$8::text[]) AS f(id,name,type,size,key,etag,storage_class)`,
-      [
-        job.owner_id,
-        ids,
-        names,
-        types,
-        sizes,
-        keys,
-        etags,
-        manifest.files.map((f) =>
-          ['preview', 'poster', 'hls'].includes(f.role) ||
-          (f.role === 'segment' && job.operation !== 'video.split')
-            ? 'internal'
-            : 'content',
-        ),
-      ],
+      [job.owner_id, ids, names, types, sizes, keys, etags, storageClasses],
     );
     await client.query(
       `INSERT INTO mio_media_files(asset_id,job_id,name,role,object_key,size_bytes,etag,sha256,content_type,ordinal)
@@ -590,11 +736,6 @@ async function registerFiles(
         types,
       ],
     );
-    await client.query(
-      `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
-        SELECT $1,id,'media:result',$2 FROM unnest($3::uuid[]) id`,
-      [job.owner_id, job.id, ids],
-    );
   }
   const completed = (
     await client.query<{ completed_at: string }>(
@@ -603,18 +744,10 @@ async function registerFiles(
       [job.id, JSON.stringify(manifest.data)],
     )
   ).rows[0]!;
-  const business = job.business_context;
-  const published = business?.output ? business : undefined;
-  const sourceLabel =
-    business === null ? historySources[job.operation] : (published?.sourceLabel ?? null);
   if (sourceLabel !== null) {
-    // Keep the manifest ordinal, including gaps left by internal files, as output identity.
-    for (const [outputIndex, file] of manifest.files.entries()) {
-      const publish = business
-        ? businessOutput(file, business)
-        : ['primary', 'frame', 'audio'].includes(file.role) ||
-          (job.operation === 'video.split' && file.role === 'segment');
-      if (!publish) continue;
+    // One workbench card per turn. Other callers retain the manifest ordinal including gaps.
+    for (const outputIndex of historyIndexes) {
+      const file = manifest.files[outputIndex]!;
       const mediaType = file.contentType.split('/')[0];
       if (mediaType !== 'image' && mediaType !== 'video' && mediaType !== 'audio')
         throw new MediaError(HTTP_STATUS.CONFLICT, 'MEDIA_MANIFEST_MISMATCH');
@@ -622,7 +755,7 @@ async function registerFiles(
         ownerId: job.owner_id,
         producerKind: 'compute.media',
         businessTaskId: job.id,
-        outputIndex,
+        outputIndex: published?.context.contextType === 'workbench' ? 0 : outputIndex,
         assetId: ids[outputIndex]!,
         mediaType,
         completedAt: completed.completed_at,
@@ -643,14 +776,44 @@ async function registerFiles(
       });
     }
   }
+  if (retainedIds.length)
+    await client.query(
+      `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+        SELECT $1,id,'media:result',$2 FROM unnest($3::uuid[]) id`,
+      [job.owner_id, job.id, retainedIds],
+    );
+  if (discardedIds.length)
+    await replaceAssetHolders(
+      client,
+      job.owner_id,
+      discardedIds.map((id) => ({ type: 'asset', id, assetIds: [] })),
+      undefined,
+      { ownerLocked: true },
+    );
   await handoffAssetBootstrap(client, job.owner_id, ids);
+  const hasCompanionPoster =
+    job.operation !== 'video.derivatives' &&
+    videoIds.length === 1 &&
+    manifest.files.some(
+      (file) => file.role === 'primary' && file.contentType.startsWith('video/'),
+    ) &&
+    manifest.files.some((file) => file.role === 'poster');
+  const intentCreated = await enqueueVideoDerivativeIntents(
+    client,
+    job.owner_id,
+    videoIds,
+    derivativesEnabled,
+    hasCompanionPoster ? ['ordinary'] : undefined,
+  );
+  return { intentCreated, images };
 }
 async function acceptMedia(
   client: PoolClient,
   result: MediaResult,
+  derivativesEnabled: boolean,
   manifest?: MediaManifest,
   verificationError?: string,
-): Promise<boolean | undefined> {
+) {
   if (await guardDeletedResult(client, 'media', result.jobId)) throw new AccountResultClosed();
   const inserted = await client.query(
     'INSERT INTO mio_media_inbox(id,payload) VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING id',
@@ -715,7 +878,11 @@ async function acceptMedia(
       manifest.profile !== job.profile
     )
       throw new MediaError(HTTP_STATUS.CONFLICT, 'MEDIA_MANIFEST_MISMATCH');
-    await registerFiles(client, job, manifest);
+    const published = await registerFiles(client, job, manifest, derivativesEnabled);
+    await replaceAssetHolders(client, job.owner_id, [
+      { type: 'media:input', id: job.id, assetIds: [] },
+    ]);
+    return published;
   } else if (result.state === 'failed') {
     if (job.attempt < 3 && retryable.has(result.errorCode)) {
       await nextMediaAttempt(client, job);
@@ -742,5 +909,9 @@ async function acceptMedia(
       [job.id, result.stage, result.progress],
     );
   }
+  if (result.state !== 'running')
+    await replaceAssetHolders(client, job.owner_id, [
+      { type: 'media:input', id: job.id, assetIds: [] },
+    ]);
   return result.state !== 'running';
 }

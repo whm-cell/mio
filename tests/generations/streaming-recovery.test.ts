@@ -86,7 +86,14 @@ it.each([1, 4])(
       expect(peakPuts).toBe(concurrency);
       expect(await readFile(f.directory, 'utf8')).toBe('disk fault fixture');
       expect(f.objects.head).not.toHaveBeenCalled();
-      expect(f.objects.putImage).toHaveBeenCalledTimes(requested);
+      expect(f.objects.putImage).toHaveBeenCalledTimes(requested * 2);
+      expect(f.objects.readImage).not.toHaveBeenCalled();
+      const thumbnails = await f.pool.query(
+        `SELECT t.width,t.height FROM mio_asset_thumbnails t JOIN mio_image_outputs o ON t.asset_id=o.asset_id
+         WHERE o.job_id=$1 AND t.thumbnail_key='mio/thumbnails/'||o.asset_id||'.webp' ORDER BY o.output_index`,
+        [job.jobId],
+      );
+      expect(thumbnails.rows).toEqual(sizes);
       for (const [, , , , , acl] of vi.mocked(f.objects.putImage!).mock.calls)
         expect(acl).toBe('private');
       expect(f.asyncTransport.submit).toHaveBeenCalledOnce();
@@ -121,7 +128,11 @@ it.each([1, 4])(
           ]);
         });
       }
-      expect([...f.stored.values()].map((image) => image.bytes)).toEqual(bytes);
+      expect(
+        [...f.stored]
+          .filter(([key]) => key.startsWith('mio/derived/'))
+          .map(([, image]) => image.bytes),
+      ).toEqual(bytes);
     } finally {
       downloadGate.resolve();
       putGate.resolve();
@@ -308,7 +319,11 @@ it.each(['download', 'upload'] as const)(
       expect(transport.mock.calls.filter(([, options]) => options?.method === 'POST')).toHaveLength(
         1,
       );
-      expect([...f.stored.values()].map((image) => image.bytes)).toEqual([f.bytes, f.bytes]);
+      expect(
+        [...f.stored]
+          .filter(([key]) => key.startsWith('mio/derived/'))
+          .map(([, image]) => image.bytes),
+      ).toEqual([f.bytes, f.bytes]);
       expect(await readdir(f.directory)).toEqual([]);
       expect(f.objects.head).not.toHaveBeenCalled();
     } finally {
@@ -379,7 +394,8 @@ it.each(['image-kling-v3', 'image-vidu-q2'] as const)(
         'https://cdn.example/invalid.png',
         'https://cdn.example/valid.png',
       ]);
-      expect(f.objects.putImage).toHaveBeenCalledOnce();
+      expect(f.objects.putImage).toHaveBeenCalledTimes(2);
+      expect([...f.stored.keys()].filter((key) => key.startsWith('mio/derived/'))).toHaveLength(1);
       expect(f.objects.head).not.toHaveBeenCalled();
       expect(await readdir(f.directory)).toEqual([]);
     } finally {
@@ -415,15 +431,20 @@ it.each(['PUT receipt', 'PG registration'] as const)(
       expect(f.asyncTransport.submit).toHaveBeenCalledOnce();
       expect(f.asyncTransport.query).toHaveBeenCalledOnce();
       const [key] = f.stored.keys();
-      expect(f.stored.size).toBe(1);
+      expect(f.stored.size).toBe(fault === 'PUT receipt' ? 1 : 2);
+      const unregistered = [...f.stored.keys()].filter((k) => k.startsWith('mio/thumbnails/'));
+      expect(unregistered).toHaveLength(fault === 'PG registration' ? 1 : 0);
       expect(
         (
           await f.pool.query(
-            'SELECT object_key,state FROM mio_asset_gc_objects WHERE owner_id=$1',
+            'SELECT object_key,state FROM mio_asset_gc_objects WHERE owner_id=$1 ORDER BY object_key',
             [f.actor.userId],
           )
         ).rows,
-      ).toEqual([{ object_key: key, state: 'held' }]);
+      ).toEqual([
+        { object_key: key, state: 'held' },
+        ...unregistered.map((object_key) => ({ object_key, state: 'pending' })),
+      ]);
       const finalized = new Date();
       await f.pool.query('INSERT INTO mio_closed_accounts(user_id,finalized_at) VALUES($1,$2)', [
         f.actor.userId,

@@ -1,4 +1,10 @@
-import { randomUUID } from 'node:crypto';
+import { HistoryStore, RecycleStore } from '../../src/asset-library/history-store.ts';
+import { StorageAccounting } from '../../src/assets/storage-store.ts';
+import { defaultStoragePolicy } from '../../src/assets/storage.ts';
+import { AssetStore } from '../../src/assets/store.ts';
+import { checkUploadCanvas } from '../../src/canvas/media-bindings.ts';
+import { createHash, randomUUID } from 'node:crypto';
+import sharp from 'sharp';
 import { expect, it, vi } from 'vitest';
 import { startCanvasExecutions } from '../../src/canvas/execution-worker.ts';
 import { sha256Utf8 } from '@mio/foundation/hash';
@@ -20,15 +26,87 @@ const bound = (fromId: string, toId: string, role: 'prompt' | 'reference', order
   enabled: true,
 });
 
+it('charges a canvas image once until the project and the recycled history are permanently removed', async () => {
+  const f = await generationFixture();
+  let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
+  try {
+    const owner = f.actor.userId;
+    const storage = new StorageAccounting(f.pool, () => defaultStoragePolicy);
+    const history = new HistoryStore(f.pool);
+    const key = () => ({ requestId: randomUUID() });
+    api = await serveCanvas(
+      f.database.url,
+      f.actor,
+      randomUUID(),
+      false,
+      undefined,
+      await f.start(),
+    );
+    const { projectId, firstCanvasId } = await api.project();
+    const canvas = 'canvases/' + firstCanvasId;
+    const root = 'canvas-projects/' + projectId;
+    const initial = await api.request(canvas, 'PATCH', {
+      ...key(),
+      baseRevision: 0,
+      document: document([node('picture', 'image')]),
+    });
+    expect(initial.status).toBe(200);
+    const created = await api.request(canvas + '/executions', 'POST', {
+      ...key(),
+      nodeId: 'picture',
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      operation: 'image.generate',
+      modelRef: f.modelRef,
+      parameters: { prompt: 'at the lake' },
+    });
+    expect(created.status).toBe(202);
+    const { executionId } = await created.json();
+    const read = async () => (await api!.request(canvas + '/executions/' + executionId)).json();
+    await expect.poll(read, { timeout: 7000 }).toMatchObject({ status: 'succeeded' });
+    const charged = { usedBytes: f.bytes.length, objectCount: 1 };
+    expect(await storage.usage(owner)).toMatchObject(charged);
+    const removed = await api.request(canvas, 'PATCH', {
+      ...key(),
+      baseRevision: 1,
+      document: document(),
+    });
+    expect(removed.status, await removed.clone().text()).toBe(200);
+    expect(await storage.usage(owner)).toMatchObject(charged);
+    expect((await api.request(root, 'DELETE', key())).status).toBe(200);
+    expect((await api.request(root + '/purge', 'POST', key())).status).toBe(200);
+    expect(await storage.usage(owner)).toMatchObject(charged);
+    const items = await history.list(owner, { mediaType: 'image', cursor: null, limit: 10 });
+    expect(items).toHaveLength(1);
+    await history.delete(owner, { ...key(), historyIds: [items[0]!.id] });
+    expect(await storage.usage(owner)).toMatchObject(charged);
+    expect(await new RecycleStore(f.pool).empty(owner, randomUUID())).toEqual({
+      purgedBatchCount: 1,
+    });
+    expect(await storage.usage(owner)).toMatchObject({ usedBytes: 0, objectCount: 0 });
+  } finally {
+    await api?.stopExecutions();
+    await f.close();
+  }
+});
+
 it('upscales only the explicit source while freezing the linked text and output version', async () => {
   const f = await generationFixture();
   let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
   try {
     const images = await f.start({ transport: f.transport });
     const sceneKey = 'image.smart_upscale';
+    const base = findFixtureRoute('doubao-seedream-5.0-lite', 'image.generate');
     const route = {
-      ...findFixtureRoute('doubao-seedream-5.0-lite', 'image.generate'),
+      ...base,
       rawModelId: 'canvas-upscale-private',
+      paramSpec: {
+        ...base.paramSpec,
+        allowedSizes: null,
+        maxReferenceImages: 0,
+        allowedInputImageTypes: [],
+        allowGenerateReferences: false,
+      },
     };
     await bindImageSceneFixture(f.pool, f.provider, sceneKey, [route]);
     api = await serveCanvas(
@@ -102,6 +180,10 @@ it('upscales only the explicit source while freezing the linked text and output 
       expect(rejected.status).toBe(400);
       expect(await rejected.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
     }
+    const invalidSize = await submit({ ...body, parameters: { ...body.parameters, size: '1K' } });
+    expect(await invalidSize.json()).toMatchObject({
+      error: { code: 'BODY_INVALID', message: '请选择有效的超分档位（2K、3K、4K）' },
+    });
     const wrongVersion = await submit({ ...body, expectedOutputVersion: 1 });
     expect(wrongVersion.status).toBe(409);
     expect(await wrongVersion.json()).toMatchObject({ error: { code: 'OUTPUT_VERSION_CONFLICT' } });
@@ -210,6 +292,33 @@ it('preflights outpaint and dispatches only the explicit source and frozen pixel
       expect(rejected.status).toBe(400);
       expect(await rejected.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
     }
+    for (const [prompt, message] of [
+      [undefined, '请输入图片提示词'],
+      ['  ', '请输入图片提示词'],
+      [123, 'BODY_INVALID'],
+    ] as const) {
+      const response = await submit({ ...body, parameters: { ...body.parameters, prompt } });
+      expect(await response.json()).toMatchObject({ error: { code: 'BODY_INVALID', message } });
+    }
+    const oversized = await submit({
+      ...body,
+      parameters: { ...body.parameters, prompt: '图'.repeat(32001) },
+    });
+    expect(await oversized.json()).toMatchObject({
+      error: { code: 'BODY_TOO_LARGE', message: 'BODY_TOO_LARGE' },
+    });
+    for (const [geometryInput, message] of [
+      [{ ...geometry, left: -1 }, '当前图片模型不支持扩图或扩图边距设置无效'],
+      [{ ...geometry, top: 'bad' }, 'BODY_INVALID'],
+    ] as const) {
+      const invalidGeometry = await submit({
+        ...body,
+        parameters: { ...body.parameters, geometry: geometryInput },
+      });
+      expect(await invalidGeometry.json()).toMatchObject({
+        error: { code: 'BODY_INVALID', message },
+      });
+    }
     const unavailable = await submit(body);
     expect(unavailable.status).toBe(409);
     expect(await unavailable.json()).toMatchObject({ error: { code: 'SCENE_NOT_ENABLED' } });
@@ -245,6 +354,116 @@ it('preflights outpaint and dispatches only the explicit source and frozen pixel
     await f.close();
   }
 }, 15000);
+
+it('never reuses a displayed or selected output on redraw and sends the selected history only downstream', async () => {
+  const f = await generationFixture('doubao-seedream-5.0-lite');
+  let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
+  try {
+    const images = await f.start();
+    api = await serveCanvas(f.database.url, f.actor, randomUUID(), false, undefined, images);
+    const { firstCanvasId } = await api.project();
+    const path = 'canvases/' + firstCanvasId;
+    const { assetId } = await f.addImageSource();
+    await f.pool.query("UPDATE mio_assets SET staging_key='mio/staging/'||id WHERE id=$1", [
+      assetId,
+    ]);
+    const saved = await api.request(path, 'PATCH', {
+      requestId: randomUUID(),
+      baseRevision: 0,
+      document: {
+        ...document([node('source', 'image', { assetId }), node('linked', 'image', { assetId })]),
+        businessBindings: [bound('source', 'linked', 'reference', 0)],
+      },
+    });
+    expect(saved.status, await saved.clone().text()).toBe(200);
+
+    for (const [parameters, message] of [
+      [{ prompt: ' ' }, '请填写图片提示词或连接包含文本的上游节点'],
+      [
+        { prompt: '海边', imageAssetId: assetId, imageAssetIds: [assetId] },
+        '单张参考图和参考图列表只能选择一种输入方式',
+      ],
+      [{ prompt: '海边', imageAssetIds: [assetId, assetId] }, '参考图片不能重复选择同一素材'],
+      [{ prompt: '海边', imageAssetIds: ['invalid'] }, 'BODY_INVALID'],
+    ] as const) {
+      const response = await api.request(path + '/executions', 'POST', {
+        requestId: randomUUID(),
+        baseRevision: 1,
+        nodeId: 'source',
+        expectedOutputVersion: 0,
+        operation: 'image.generate',
+        modelRef: f.asyncModelRef,
+        parameters,
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: { code: 'BODY_INVALID', message } });
+    }
+    const generate = async (
+      nodeId: string,
+      expectedOutputVersion: number,
+      references: string[],
+      n = 1,
+    ) => {
+      const response = await api!.request(path + '/executions', 'POST', {
+        requestId: randomUUID(),
+        baseRevision: 1,
+        nodeId,
+        expectedOutputVersion,
+        operation: 'image.generate',
+        modelRef: f.asyncModelRef,
+        parameters: { prompt: '海边的小屋', n },
+      });
+      expect(response.status, await response.clone().text()).toBe(202);
+      const { executionId } = await response.json();
+      const { rows } = await f.pool.query(
+        'SELECT prepared FROM mio_canvas_executions WHERE id=$1',
+        [executionId],
+      );
+      const { prepared } = rows[0];
+      expect(prepared.operation).toBe('image.generate');
+      expect(prepared.inputAssetIds).toEqual(references);
+      expect(prepared.parameters).toEqual({
+        operation: 'generate',
+        n,
+        ...(references.length ? { imageAssetIds: references } : {}),
+      });
+      const read = async () => (await api!.request(path + '/executions/' + executionId)).json();
+      await expect.poll(async () => (await read()).status, { timeout: 7000 }).toBe('succeeded');
+      const result = await read();
+      expect(result.outputs).toHaveLength(n);
+      return result;
+    };
+    const select = async (resultId: string, expectedOutputVersion: number) => {
+      const response = await api!.request(path + '/nodes/source/current-result', 'PUT', {
+        requestId: randomUUID(),
+        expectedOutputVersion,
+        resultId,
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        currentResultId: resultId,
+        outputVersion: expectedOutputVersion + 1,
+      });
+    };
+
+    const first = (await generate('source', 0, [])).outputs[0];
+    const second = (await generate('source', 1, [])).outputs[0];
+    await generate('source', 2, []);
+    await select(first.resultId, 3);
+    await generate('source', 4, [], 4);
+
+    await select(second.resultId, 5);
+    for (const version of [0, 1, 2]) {
+      const result = await generate('linked', version, [second.assetId]);
+      expect(result.usedInputs).toEqual([
+        { nodeId: 'source', resultId: second.resultId, outputVersion: 6 },
+      ]);
+    }
+  } finally {
+    await api?.stopExecutions();
+    await f.close();
+  }
+}, 20000);
 
 it('freezes ordered selected sources, materializes four outputs, and preserves a manual selection on late settlement', async () => {
   const f = await generationFixture();
@@ -446,6 +665,58 @@ it('freezes ordered selected sources, materializes four outputs, and preserves a
   }
 }, 20000);
 
+it('keeps independent Ark draws in one partial canvas batch and preserves their history indexes', async () => {
+  const f = await generationFixture('doubao-seedream-5.0-lite');
+  let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
+  try {
+    const images = await f.start();
+    api = await serveCanvas(f.database.url, f.actor, randomUUID(), false, undefined, images);
+    const { firstCanvasId } = await api.project();
+    const canvas = 'canvases/' + firstCanvasId;
+    const patch = await api.request(canvas, 'PATCH', {
+      requestId: randomUUID(),
+      baseRevision: 0,
+      document: document([node('image', 'image')]),
+    });
+    expect(patch.status).toBe(200);
+    f.transport
+      .mockResolvedValueOnce(Response.json({ data: [{ b64_json: f.bytes.toString('base64') }] }))
+      .mockRejectedValueOnce(new Error('connection lost'));
+    const body = {
+      requestId: randomUUID(),
+      nodeId: 'image',
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      operation: 'image.generate',
+      modelRef: f.asyncModelRef,
+      parameters: { prompt: 'independent portraits', n: 3 },
+    };
+    const accepted = await api.request(canvas + '/executions', 'POST', body);
+    expect(accepted.status, await accepted.clone().text()).toBe(202);
+    const { executionId } = await accepted.json();
+    const read = async () => (await api!.request(canvas + '/executions/' + executionId)).json();
+    await expect.poll(read, { timeout: 7500 }).toMatchObject({
+      status: 'partial',
+      outputs: [{ index: 0 }, { index: 2 }],
+    });
+    const { outputs } = await read();
+    const results = await (await api.request(canvas + '/nodes/image/results')).json();
+    expect(results).toMatchObject({ batches: [{ outputs }] });
+    expect(
+      (await (await api.request(canvas + '/executions', 'POST', body)).json()).executionId,
+    ).toBe(executionId);
+    expect(f.transport).toHaveBeenCalledTimes(3);
+    const { rows } = await f.pool.query(
+      'SELECT output_index FROM mio_asset_history WHERE context_id=$1 ORDER BY output_index',
+      [firstCanvasId],
+    );
+    expect(rows).toEqual([{ output_index: 0 }, { output_index: 2 }]);
+  } finally {
+    await api?.stopExecutions();
+    await f.close();
+  }
+});
+
 it('keeps sparse output indexes, uses the checkpoint recovery path, and does not resend a submission-unknown job', async () => {
   const f = await generationFixture();
   try {
@@ -493,6 +764,7 @@ it('keeps sparse output indexes, uses the checkpoint recovery path, and does not
     expect(await get(unknown.executionId)).toMatchObject({
       canRecover: false,
       errorCode: 'IMAGE_SUBMISSION_UNKNOWN',
+      errorMessage: null,
     });
     expect(
       (
@@ -511,6 +783,7 @@ it('keeps sparse output indexes, uses the checkpoint recovery path, and does not
     expect(await get(empty.executionId)).toMatchObject({
       outputs: [],
       errorCode: 'IMAGE_NO_OUTPUTS',
+      errorMessage: null,
     });
 
     f.transport.mockResolvedValueOnce(
@@ -611,6 +884,147 @@ it('keeps sparse output indexes, uses the checkpoint recovery path, and does not
   }
 }, 35000);
 
+async function canvasMask() {
+  return sharp(Buffer.from([1, 2, 3, 255, 4, 5, 6, 0, 7, 8, 9, 255]), {
+    raw: { width: 3, height: 1, channels: 4 },
+  })
+    .png()
+    .toBuffer();
+}
+
+it.each([false, true])('repaints selected pixels (leased mask %s)', async (leased) => {
+  const f = await generationFixture();
+  let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
+  try {
+    const images = await f.start();
+    await bindImageSceneFixture(f.pool, f.provider, 'image.inpaint', [
+      { ...findFixtureRoute('gpt-image-2', 'image.generate'), rawModelId: 'canvas-repaint' },
+    ]);
+    api = await serveCanvas(
+      f.database.url,
+      f.actor,
+      randomUUID(),
+      false,
+      undefined,
+      images,
+      f.objects,
+      undefined,
+      undefined,
+      f.provider,
+    );
+    const { firstCanvasId } = await api.project();
+    const path = 'canvases/' + firstCanvasId;
+    const source = await f.addImageSource();
+    const displayed = await f.addImageSource();
+    await f.pool.query("UPDATE mio_assets SET staging_key='mio/staging/'||id WHERE owner_id=$1", [
+      f.actor.userId,
+    ]);
+    const bytes = await canvasMask();
+    const mask = leased ? { assetId: randomUUID() } : await f.addImageSource(bytes);
+    if (leased) {
+      const store = new AssetStore(f.pool, false, checkUploadCanvas);
+      const ticket = await store.create(
+        mask.assetId,
+        f.actor.userId,
+        'mask.png',
+        'image/png',
+        bytes.length,
+        firstCanvasId,
+      );
+      const key = ticket.staging_key!;
+      f.stored.set(key, {
+        bytes,
+        etag: 'mask',
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+      });
+      const claim = randomUUID();
+      await store.claim(mask.assetId, f.actor.userId, 'mask', claim);
+      expect((await store.commit(mask.assetId, f.actor.userId, claim, key))?.state).toBe('ready');
+    } else {
+      await f.pool.query("UPDATE mio_assets SET staging_key='mio/staging/'||id WHERE id=$1", [
+        mask.assetId,
+      ]);
+    }
+    const updated = await api.request(path, 'PATCH', {
+      requestId: randomUUID(),
+      baseRevision: 0,
+      document: document([
+        node('paint', 'image', { references: [{ assetId: source.assetId }] }),
+        node('explicit', 'image', { assetId: displayed.assetId }),
+      ]),
+    });
+    expect(updated.status, await updated.clone().text()).toBe(200);
+    const red = await sharp({
+      create: { width: 3, height: 2, channels: 4, background: '#ff0000' },
+    })
+      .png()
+      .toBuffer();
+    f.transport.mockResolvedValueOnce(
+      Response.json({ data: [{ b64_json: red.toString('base64') }] }),
+    );
+    const response = await api.request(path + '/executions', 'POST', {
+      requestId: randomUUID(),
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      nodeId: 'paint',
+      operation: 'image.edit',
+      parameters: { prompt: '消除笔', maskAssetId: mask.assetId },
+    });
+    expect(response.status, await response.clone().text()).toBe(202);
+    const { executionId } = await response.json();
+    await expect
+      .poll(async () => (await api!.request(path + '/executions/' + executionId)).json(), {
+        timeout: 7000,
+      })
+      .toMatchObject({ status: 'succeeded' });
+    expect(f.transport).toHaveBeenCalledOnce();
+    const form = f.transport.mock.calls[0]![1]!.body as FormData;
+    expect(form.get('prompt')).toBe(
+      '消除笔\n\n严格仅在蒙版透明区域内执行上述修改，使修改内容在尺寸、透视、光影与材质上和原图自然协调；蒙版外的所有区域（包括画面的其他人物、视角与背景）必须与原图保持完全一致，不得改动。',
+    );
+    expect(form.get('input_fidelity')).toBe('high');
+    expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(f.bytes);
+    const sent = Buffer.from(await (form.get('mask') as File).arrayBuffer());
+    const maskRow = Buffer.from([0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255]);
+    expect(await sharp(sent).raw().toBuffer()).toEqual(Buffer.concat([maskRow, maskRow]));
+    const output = vi.mocked(f.objects.putImage!).mock.calls[0]![1];
+    const row = Buffer.from([119, 153, 187, 255, 255, 0, 0, 255, 119, 153, 187, 255]);
+    expect(await sharp(output).raw().toBuffer()).toEqual(Buffer.concat([row, row]));
+
+    const edit = await api.request(path + '/executions', 'POST', {
+      requestId: randomUUID(),
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      nodeId: 'explicit',
+      operation: 'image.edit',
+      parameters: { prompt: '消除笔', imageAssetId: source.assetId, maskAssetId: mask.assetId },
+    });
+    expect(edit.status, await edit.clone().text()).toBe(202);
+    const { executionId: editId } = await edit.json();
+    const { rows } = await f.pool.query('SELECT prepared FROM mio_canvas_executions WHERE id=$1', [
+      editId,
+    ]);
+    expect(rows[0].prepared).toMatchObject({
+      operation: 'image.edit',
+      inputAssetIds: [source.assetId, mask.assetId],
+      selectedSlots: [],
+      parameters: {
+        operation: 'edit',
+        imageAssetIds: [source.assetId],
+        maskAssetId: mask.assetId,
+      },
+    });
+    await expect
+      .poll(async () => (await api!.request(path + '/executions/' + editId)).json(), {
+        timeout: 7000,
+      })
+      .toMatchObject({ status: 'succeeded' });
+  } finally {
+    await api?.stopExecutions();
+    await f.close();
+  }
+});
+
 it('uses stored slot order, delegates a PNG mask, and records a client transform atomically', async () => {
   const f = await generationFixture();
   let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
@@ -651,8 +1065,12 @@ it('uses stored slot order, delegates a PNG mask, and records a client transform
     const { projectId, firstCanvasId } = await api.project();
     const path = 'canvases/' + firstCanvasId;
     const executions = path + '/executions';
+    const maskBytes = await canvasMask();
     const [left, right, mask, transformed, mislabeled, foreign, wrongType] = await Promise.all([
-      ...Array.from({ length: 4 }, () => f.addImageSource()),
+      f.addImageSource(),
+      f.addImageSource(),
+      f.addImageSource(maskBytes),
+      f.addImageSource(),
       f.addImageSource(Buffer.alloc(128, 1)),
       f.addImageSource(),
       f.addImageSource(f.bytes, 'image/jpeg'),
@@ -735,7 +1153,8 @@ it('uses stored slot order, delegates a PNG mask, and records a client transform
       expect(form.get('model')).toBe(sceneModel);
       const maskFile = form.get('mask') as File;
       expect(maskFile.type).toBe('image/png');
-      expect(Buffer.from(await maskFile.arrayBuffer())).toEqual(f.bytes);
+      expect(Buffer.from(await maskFile.arrayBuffer())).toEqual(maskBytes);
+      expect(form.has('input_fidelity')).toBe(false);
       expect(form.get('prompt')).toBe(
         '按蒙版改图\n\n<mio_material name="edit-text">局部 &lt;标记&gt;&amp;线条</mio_material>',
       );
@@ -853,81 +1272,95 @@ it('uses stored slot order, delegates a PNG mask, and records a client transform
   }
 }, 18000);
 
-it('recovers an image with a durable upstream identity through query only', async () => {
-  const f = await generationFixture();
-  let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
-  const firstQuery = Promise.withResolvers<void>();
-  try {
-    f.asyncTransport.query.mockImplementationOnce(async () => {
-      await firstQuery.promise;
-      return { state: 'failed', code: 'IMAGE_QUERY_FAILED' };
-    });
-    const images = await f.start();
-    api = await serveCanvas(f.database.url, f.actor, randomUUID(), false, undefined, images);
-    const { firstCanvasId } = await api.project();
-    const canvas = 'canvases/' + firstCanvasId;
-    const executions = canvas + '/executions';
-    const reference = await f.addImageSource();
-    await f.pool.query("UPDATE mio_assets SET staging_key='mio/staging/'||id WHERE id=$1", [
-      reference.assetId,
-    ]);
-    expect(
-      (
-        await api.request(canvas, 'PATCH', {
-          requestId: randomUUID(),
-          baseRevision: 0,
-          document: document([node('image', 'image', { assetId: reference.assetId })]),
-        })
-      ).status,
-    ).toBe(200);
-    const response = await api.request(executions, 'POST', {
-      requestId: randomUUID(),
-      nodeId: 'image',
-      baseRevision: 1,
-      expectedOutputVersion: 0,
-      operation: 'image.generate',
-      modelRef: f.asyncModelRef,
-      parameters: { prompt: '只查询原任务' },
-    });
-    expect(response.status).toBe(202);
-    const accepted = await response.json();
-    const detail = async () => (await api!.request(executions + '/' + accepted.executionId)).json();
-    await expect.poll(async () => (await detail()).status).toBe('running');
-    await expect.poll(() => f.asyncTransport.query.mock.calls.length, { timeout: 6000 }).toBe(1);
-    await api.stopExecutions();
-    firstQuery.resolve();
-    await expect
-      .poll(async () => (await f.pool.query('SELECT state FROM mio_image_jobs')).rows[0]?.state)
-      .toBe('failed');
-    // Both persisted states are recoverable when the existing upstream task and query budget survive.
-    await f.pool.query(
-      "UPDATE mio_image_jobs SET state='unknown' WHERE upstream_task_id IS NOT NULL",
-    );
-    const worker = startCanvasExecutions(api.store, images);
+it.each(['failed', 'unknown'] as const)(
+  'recovers a %s image with a durable upstream identity through query only',
+  async (state) => {
+    const f = await generationFixture();
+    let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
+    const firstQuery = Promise.withResolvers<void>();
     try {
-      await expect.poll(async () => (await detail()).status, { timeout: 6000 }).toBe('unknown');
-      expect((await detail()).canRecover).toBe(true);
-      const recovering = await api.request(
-        executions + '/' + accepted.executionId + '/recover',
-        'POST',
-        {
-          requestId: randomUUID(),
-        },
-      );
-      expect(recovering.status).toBe(202);
-      await expect.poll(async () => (await detail()).status, { timeout: 6000 }).toBe('succeeded');
-      expect(f.asyncTransport.submit).toHaveBeenCalledTimes(1);
-      expect(f.asyncTransport.query).toHaveBeenCalledTimes(2);
-      expect(f.asyncTransport.query.mock.calls[1]![2]).toBe('original-upstream-task');
+      f.asyncTransport.query.mockImplementationOnce(async () => {
+        await firstQuery.promise;
+        return { state: 'failed', code: 'IMAGE_QUERY_FAILED', publicMessage: '上游处理失败' };
+      });
+      const images = await f.start();
+      api = await serveCanvas(f.database.url, f.actor, randomUUID(), false, undefined, images);
+      const { firstCanvasId } = await api.project();
+      const canvas = 'canvases/' + firstCanvasId;
+      const executions = canvas + '/executions';
+      const reference = await f.addImageSource();
+      await f.pool.query("UPDATE mio_assets SET staging_key='mio/staging/'||id WHERE id=$1", [
+        reference.assetId,
+      ]);
+      expect(
+        (
+          await api.request(canvas, 'PATCH', {
+            requestId: randomUUID(),
+            baseRevision: 0,
+            document: document([node('image', 'image', { assetId: reference.assetId })]),
+          })
+        ).status,
+      ).toBe(200);
+      const response = await api.request(executions, 'POST', {
+        requestId: randomUUID(),
+        nodeId: 'image',
+        baseRevision: 1,
+        expectedOutputVersion: 0,
+        operation: 'image.generate',
+        modelRef: f.asyncModelRef,
+        parameters: { prompt: '只查询原任务', imageAssetIds: [reference.assetId] },
+      });
+      expect(response.status).toBe(202);
+      const accepted = await response.json();
+      const detail = async () =>
+        (await api!.request(executions + '/' + accepted.executionId)).json();
+      await expect.poll(async () => (await detail()).status).toBe('running');
+      await expect.poll(() => f.asyncTransport.query.mock.calls.length, { timeout: 6000 }).toBe(1);
+      await api.stopExecutions();
+      firstQuery.resolve();
+      await expect
+        .poll(async () => (await f.pool.query('SELECT state FROM mio_image_jobs')).rows[0]?.state)
+        .toBe('failed');
+      // Both persisted states are recoverable when the existing upstream task and query budget survive.
+      if (state === 'unknown')
+        await f.pool.query(
+          "UPDATE mio_image_jobs SET state='unknown',error_message=NULL WHERE upstream_task_id IS NOT NULL",
+        );
+      const worker = startCanvasExecutions(api.store, images);
+      try {
+        await expect.poll(async () => (await detail()).status, { timeout: 6000 }).toBe(state);
+        expect(await detail()).toMatchObject({
+          canRecover: true,
+          errorMessage: state === 'failed' ? '上游处理失败' : null,
+        });
+        const recovering = await api.request(
+          executions + '/' + accepted.executionId + '/recover',
+          'POST',
+          {
+            requestId: randomUUID(),
+          },
+        );
+        expect(recovering.status).toBe(202);
+        expect(await recovering.json()).toMatchObject({ errorCode: null, errorMessage: null });
+        await expect.poll(async () => (await detail()).status, { timeout: 6000 }).toBe('succeeded');
+        expect((await detail()).errorMessage).toBeNull();
+        expect(f.asyncTransport.submit).toHaveBeenCalledTimes(1);
+        expect(f.asyncTransport.submit.mock.calls[0]![0].images).toMatchObject([
+          { assetId: reference.assetId },
+        ]);
+        expect(f.asyncTransport.query).toHaveBeenCalledTimes(2);
+        expect(f.asyncTransport.query.mock.calls[1]![2]).toBe('original-upstream-task');
+      } finally {
+        await worker.close();
+      }
     } finally {
-      await worker.close();
+      firstQuery.resolve();
+      await api?.stopExecutions();
+      await f.close();
     }
-  } finally {
-    firstQuery.resolve();
-    await api?.stopExecutions();
-    await f.close();
-  }
-}, 18000);
+  },
+  18000,
+);
 
 it('matches a lost native image receipt by hash and rejects another request with the same key', async () => {
   const f = await generationFixture();

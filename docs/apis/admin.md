@@ -6,13 +6,19 @@
 
 管理员身份独立于普通用户会话，仅由 HttpOnly Cookie `mio.admin_session`（`SameSite=Lax; Path=/api/v1/admin`，HTTPS Origin 下附加 `Secure`）提供；普通用户登录 Cookie 与 Foundation 服务 Bearer 均不能替代管理员会话。
 
-所有 `POST`、`PUT`、`PATCH`、`DELETE` 请求必须携带允许列表内的精确 `Origin`（合并 `MIO_AUTH_ALLOWED_ORIGINS`、`MIO_AUTH_BASE_URL` 与可选 `MIO_ADMIN_ALLOWED_ORIGINS`）；携带正文的接口要求 `application/json`，常规接口上限 16384 字节，计算 Worker 动态调限写入上限 4096 字节，路由与模板写入上限 65536 字节，批量模型导入上限 262144 字节，读取期限均为 10 秒。`GET` 提供 `Origin` 时也须匹配。`OPTIONS` 预检无需登录但须匹配允许的 `Origin`。预检允许 `Content-Type`；新用户福利路径同时允许 `Idempotency-Key`。携带正文的受保护入口在读取正文前完成单次管理员会话鉴权。
+所有 `POST`、`PUT`、`PATCH`、`DELETE` 请求必须携带允许列表内的精确 `Origin`（合并 `MIO_AUTH_ALLOWED_ORIGINS`、`MIO_AUTH_BASE_URL` 与可选 `MIO_ADMIN_ALLOWED_ORIGINS`）；携带正文的接口要求 `application/json`，常规接口上限 16384 字节，计算 Worker 动态调限写入上限 4096 字节，路由与模板写入上限 65536 字节，批量模型导入上限 262144 字节，官方音色批量导入上限 1048576 字节，试听上传正文上限 6991532 字节，读取期限均为 10 秒。`GET` 提供 `Origin` 时也须匹配。`OPTIONS` 预检无需登录但须匹配允许的 `Origin`。携带正文的受保护入口在读取正文前完成单次管理员会话鉴权。
 
 计算 Worker 观测与调限接口（`/api/v1/admin/compute/*`）均为纯 JSON 管理接口，由独立管理前端 `mio-admin-web`（「计算 Worker」一级菜单）消费，本后端不托管任何静态前端页。只要配置 `MIO_COMPUTE_WORKER_INSTANCE_IDS`，A 即持续消费并落盘 Worker 遥测以防队列积压；启用 `MIO_ADMIN_ENABLED=true` 后经同一 `/api/v1/admin` 前缀开放查询与动态调限。启用管理后台但未配置计算 Worker 实例时，`/api/v1/admin/compute/*` 的 `OPTIONS` 仍返回合法 CORS 预检，其余请求先完成管理员会话鉴权（未登录严格返回 401 `ADMIN_UNAUTHORIZED`，不泄露配置状态），鉴权通过后返回 503 `COMPUTE_OPS_UNAVAILABLE`。Worker 观测跟踪最近一次观测和 A 接收时间，按 5 秒采样与轮询，超过 15 秒为过期，超过 60 秒为离线；`PUT /api/v1/admin/compute/workers/{id}/limits` 的审计操作人 `requestedBy` 记录当前管理员用户名 `admin.username`。
 
-所有响应携带 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 与 `X-Request-Id`，错误统一为 `{error:{code,message,requestId}}`，绝不返回密码哈希、会话令牌明文、API Key 明文/密文、OneLink SSO 加密密钥、监控连接密码、数据库栈或带签名的 COS URL。通用状态：400 `BODY_INVALID`/`QUERY_INVALID`/`ADMIN_INPUT_INVALID`/`ONELINK_SSO_NOT_CONFIGURED`/`WORKER_HARD_LIMIT_EXCEEDED`、401 `ADMIN_UNAUTHORIZED`/`ADMIN_INVALID_CREDENTIALS`/`ADMIN_PASSWORD_MISMATCH`、403 `ORIGIN_DENIED`/`ORIGIN_REQUIRED`、404 `NOT_FOUND`/`WORKER_NOT_FOUND`/`SCENE_NOT_FOUND`、405 `METHOD_NOT_ALLOWED`、408 `BODY_TIMEOUT`、409 `ADMIN_USERNAME_TAKEN`/`MODEL_ALREADY_EXISTS`/`TEMPLATE_KEY_TAKEN`/`SETTINGS_CONFLICT`/`SCENE_BINDING_IN_USE`/`ONELINK_REGISTER_IN_PROGRESS`/`WORKER_REVISION_CONFLICT`/`WORKER_NOT_OBSERVED`/`TRIAL_PHONE_MISMATCH`/`TRIAL_PHONE_UNBOUND`/`TRIAL_NOT_CLAIMABLE`/`IDEMPOTENCY_CONFLICT`、413 `BODY_TOO_LARGE`、415 `JSON_REQUIRED`、503 `ADMIN_UNAVAILABLE`/`ONELINK_SSO_UNAVAILABLE`/`COMPUTE_OPS_UNAVAILABLE`。
+所有响应携带 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 与 `X-Request-Id`，错误统一为 `{error:{code,message,requestId}}`，绝不返回密码哈希、会话令牌明文、API Key 明文/密文、OneLink SSO 加密密钥、监控连接密码、数据库栈。首页示例管理和卡片读取仅可在成功响应的 `coverUrl` 返回已公开的系统封面图片签名。匿名预览成功时还允许在 `media[]` 的 `url`、`thumbnailUrl`、`posterUrl` 返回已公开的冻结媒体签名。所有 COS 签名均短时只读，禁止写入错误或审计。通用状态：400 `BODY_INVALID`/`QUERY_INVALID`/`ADMIN_INPUT_INVALID`/`ONELINK_SSO_NOT_CONFIGURED`/`WORKER_HARD_LIMIT_EXCEEDED`、401 `ADMIN_UNAUTHORIZED`/`ADMIN_INVALID_CREDENTIALS`/`ADMIN_PASSWORD_MISMATCH`、403 `ORIGIN_DENIED`/`ORIGIN_REQUIRED`、404 `NOT_FOUND`/`WORKER_NOT_FOUND`/`SCENE_NOT_FOUND`、405 `METHOD_NOT_ALLOWED`、408 `BODY_TIMEOUT`、409 `ADMIN_USERNAME_TAKEN`/`MODEL_ALREADY_EXISTS`/`TEMPLATE_KEY_TAKEN`/`SETTINGS_CONFLICT`/`SCENE_BINDING_IN_USE`/`ONELINK_REGISTER_IN_PROGRESS`/`WORKER_REVISION_CONFLICT`/`WORKER_NOT_OBSERVED`、413 `BODY_TOO_LARGE`、415 `JSON_REQUIRED`、503 `ADMIN_UNAVAILABLE`/`ONELINK_SSO_UNAVAILABLE`/`COMPUTE_OPS_UNAVAILABLE`。
 
 永久注销属于认证独立终态，管理员会话与 `mio.admin_session` 仍隔离。全局认证策略和普通账号解禁均不能恢复已注销的旧 userId，不新增管理端“恢复注销”入口。全局设置写体仍仅 `{expectedRevision,auth}`，不以注销实现扩展该写体；审计不保存明文 smsBypassCode。注销任务监控与备份恢复走[认证运维规则](../auth.md#独立监控与灾备恢复)，不混入现有模型／Worker 运行期热配置。
+
+### 首页示例
+
+启用资产服务前，针对 `MIO_ASSETS_DATABASE_URL` 执行 `pnpm assets:migrate --apply`。四张表、领用记录的账号注销约束和进行中任务的部分唯一索引均在资产库内创建。服务启动只检查结构。
+
+`slot` 仅取 `canvas` 或 `drama`。管理员写入沿用管理员 Cookie、精确 Origin 和 JSON 约定。以下示例接口缺少所需会话时返回 401 `UNAUTHORIZED`。非法或重复查询参数返回 400 `QUERY_INVALID`，管理写入体非法返回 400 `ADMIN_INPUT_INVALID`。管理库先记录请求审计，再执行业务库操作。实际结果以写入响应和发布任务为准。
 
 ## POST /api/v1/admin/auth/login
 
@@ -64,7 +70,7 @@
 
 ## GET /api/v1/admin/users
 
-身份：当前登录管理员。下列五个[人员管理](../tasks/web-admin-console/changes/admin-user-management/change.md)接口共用 `mio.admin_session`。除预检外，先校验会话，再解析路径参数、查询和正文。写入要求允许列表内的精确 `Origin` 和 `application/json`。
+身份：当前登录管理员。下列[人员管理](../tasks/web-admin-console/changes/admin-user-management/change.md)接口共用 `mio.admin_session`。除预检外，先校验会话，再解析路径参数、查询和正文。写入要求允许列表内的精确 `Origin` 和 `application/json`。
 
 输入：仅接受以下可选查询参数，各键最多出现一次。
 
@@ -82,7 +88,7 @@
 - `status` 在 `deletedAt` 非空时为 `deleted`，其余账号按 `disabled` 真假分别为 `disabled` 和 `active`。
 - `loginMethods` 按 `phone`、`email`、`wechat`、`onelink` 的顺序列出并去重。手机号非空时列出 `phone`，有非占位邮箱且绑定 `credential` 时列出 `email`。微信与万联各按相应 `account.providerId` 是否存在列出。没有匹配项时返回 `[]`。
 
-错误：未知、重复或非法查询参数返回 400 `QUERY_INVALID`。五个接口均沿用共同约定，包括 401 `ADMIN_UNAUTHORIZED`、403 `ORIGIN_REQUIRED` 或 `ORIGIN_DENIED`、405 `METHOD_NOT_ALLOWED` 和 503 `ADMIN_UNAVAILABLE`。写请求非 JSON 返回 415 `JSON_REQUIRED`，非法 JSON 或非对象正文返回 400 `BODY_INVALID`。
+错误：未知、重复或非法查询参数返回 400 `QUERY_INVALID`。人员管理接口均沿用共同约定，包括 401 `ADMIN_UNAUTHORIZED`、403 `ORIGIN_REQUIRED` 或 `ORIGIN_DENIED`、405 `METHOD_NOT_ALLOWED` 和 503 `ADMIN_UNAVAILABLE`。写请求非 JSON 返回 415 `JSON_REQUIRED`，非法 JSON 或非对象正文返回 400 `BODY_INVALID`。
 
 副作用：只读。列表和下列单用户接口均不返回会话令牌、密码哈希或第三方凭据。
 
@@ -101,6 +107,10 @@
 | `updatedAt`               | 用户行最近更新时间，ISO 8601 UTC 字符串。                                      |
 | `activeSessionCount`      | 仅统计 `"expiresAt" > clock_timestamp()` 的会话数。                            |
 | `lastSessionAt`           | 上述会话中最大的 `updatedAt`，ISO 8601 UTC 字符串。没有未过期会话时为 `null`。 |
+| `phoneNumberVerified`     | 当前手机号已验证时为 `true`，其余为 `false`。                                  |
+| `trial`                   | 试用资格、本人提醒偏好与首次登记信息，结构如下。                               |
+
+`trial` 始终含布尔值 `isNewUser` 和 `reminderDismissed`。本人关闭提醒不影响资格。未领时 `claim: null`，标记开启为 `status: "eligible"`，关闭为 `status: "ineligible"`。有记录时一律为 `status: "claimed"`，`claim` 含 `claimedAt`（ISO 8601 UTC）、`claimedByAdminId`、`claimedByAdminName` 和 `claimedPhoneNumber`（登记时的 `+86` 规范号码）。四项均为字符串，后续换绑不改写首次记录。
 
 错误：有查询参数返回 400 `QUERY_INVALID`。未找到用户返回 404 `USER_NOT_FOUND`。其余见共同约定。
 
@@ -141,6 +151,33 @@
 错误：400 `QUERY_INVALID` 或 `ADMIN_INPUT_INVALID`、404 `USER_NOT_FOUND`、409 `ACCOUNT_DELETED`。其余见共同约定。
 
 副作用：设 `disabled=false` 并清空 `disabledAt`，允许重新登录，不恢复旧会话。仅状态改变时写入 `user.enable`，前态为 `{status:'disabled'}`，后态为 `{status:'active'}`。已正常时不重复审计。
+
+## PATCH /api/v1/admin/users/{userId}/trial-flag
+
+身份：当前登录管理员。
+
+输入：无查询参数，严格 JSON `{isNewUser: boolean}`。未领账号无需先绑号。
+
+成功：200 `{user}`，结构同[用户详情](#get-apiv1adminusersuserid)。同值直接返回详情，不重复审计。
+
+错误：两项试用写入均拒绝查询参数（400 `QUERY_INVALID`）。字段缺失、多余、类型或格式错误返回 400 `ADMIN_INPUT_INVALID`。认证库事务先锁定用户行，依次拒绝不存在（404 `USER_NOT_FOUND`）、已注销（409 `ACCOUNT_DELETED`）或已禁用（409 `ACCOUNT_DISABLED`）的账号，再核对最新登记。已领账号即使同值也返回 409 `TRIAL_ALREADY_CLAIMED`。
+
+副作用：只更改标记，保留[本人提醒偏好](auth.md#post-apiv1metrialdismiss-reminder)。变更时写入 `user.trial.set_flag`，前后状态各仅含 `{isNewUser}`。两项试用写入的有效变更均在提交前写入管理库 `mio_admin_audit_logs`，审计写入失败回滚认证事务并返回 503 `ADMIN_UNAVAILABLE`。两库独立提交。
+
+## POST /api/v1/admin/users/{userId}/trial-claim
+
+身份：当前登录管理员。
+
+输入：无查询参数，严格 JSON `{phoneNumber: string}`。手输 11 位大陆手机号，沿用 `normalizeMainlandPhone` 接受可选的 `+86` 前缀。
+
+成功：200 `{user}`，结构同[用户详情](#get-apiv1adminusersuserid)，含本次首次登记记录。
+
+错误：入参、账号状态、用户行锁和审计失败处理见[改标接口](#patch-apiv1adminusersuseridtrial-flag)。账号正常时按以下顺序核验。
+
+1. 已领优先返回 409 `{error:{code:"TRIAL_ALREADY_CLAIMED",message,requestId},claim}`，顶层 `claim` 与详情中的首次记录相同。并发登记仅一次成功。
+2. 标记关闭返回 409 `TRIAL_NOT_ELIGIBLE`。未绑号、未验证或当前号码与规范化输入不一致返回 409 `TRIAL_PHONE_MISMATCH`。
+
+副作用：每个账号只登记一次，保留原标记和提醒偏好。审计动作 `user.trial.claim` 的前态为 `null`，后态仅含 `{claimedAt,phoneLast4}`，其中 `phoneLast4` 为号码末四位。试用由客服人工办理。
 
 ## GET /api/v1/admin/onelink/probe
 
@@ -232,13 +269,124 @@
 
 副作用：从 `mio_admin_ignored_models` 移除指定型号，使其在候选列表恢复为待导入状态，并登记 `onelink.candidates.unignore` 审计日志。
 
+## GET /api/v1/admin/voice-library
+
+身份：当前登录管理员。
+
+输入：无查询参数，无正文。
+
+成功：200 `{items: Voice[]}`，按更新时间和 ID 倒序列出整个 MiniMax 官方目录。前端从完整结果筛选和勾选。
+
+每项包含 `id`（平台 UUID）、区分大小写的 `upstreamId`、`name`、可空的 `language`、`accent`、`gender`、`age`、`style`、`description`、字符串数组 `tags`、布尔值 `published`、`hasPreview`、`hasSample` 与 `updatedAt`。不返回账号资料、对象键或音频。上架不需要试听或指定型号。用户资格见[用户端音色契约](audio.md)。
+
+副作用：仅查询本地目录。
+
+错误：本组接口均要求管理员会话，拒绝查询参数（400 `QUERY_INVALID`）。路径中的 `{id}` 使用官方音色 UUID，目标不存在时返回 404 `VOICE_NOT_FOUND`。写入及审计在同一事务中完成，审计失败则回滚并返回 503 `ADMIN_UNAVAILABLE`。
+
+## POST /api/v1/admin/voice-library
+
+身份：当前登录管理员。
+
+输入：JSON `{upstreamId,name,language?,accent?,gender?,age?,style?,description?,tags?}`。上游 ID 和名称必填。上游 ID 最多 256 个 UTF-8 字节，名称最多 100 个字符。语言、口音、性别、年龄、风格各最多 100 个字符，描述最多 2000 个字符。这六个选填文本字段均可为 `null`。标签为最多 50 项的字符串数组，每项最多 100 个字符。文本禁止控制字符，去除首尾空白后须非空，按 Unicode 码点计数。拒绝额外字段。
+
+成功：201 [Voice](#get-apiv1adminvoice-library)。初始未上架，无试听或短样本。
+
+错误：输入非法返回 400 `ADMIN_INPUT_INVALID`，上游 ID 重复返回 409 `VOICE_ALREADY_EXISTS`。
+
+副作用：在管理与供应商共用的数据库事务内新增音色和 `voice.create` 审计。每个上游 ID 只建一条。所有音色写入都在同一事务中记录操作人和前后状态，审计写入失败则回滚并返回 503 `ADMIN_UNAVAILABLE`。
+
+## POST /api/v1/admin/voice-library/import
+
+身份：当前登录管理员。
+
+输入：仅接受 UTF-8 JSON 对象 `{items:[...],published?:boolean}`，省略状态时新增项默认未上架，1 至 1000 项，正文总计最多 1 MiB。每项与[手工录入](#post-apiv1adminvoice-library)字段相同。
+
+```json
+{
+  "items": [
+    {
+      "upstreamId": "example-news-01",
+      "name": "新闻女声",
+      "language": "普通话",
+      "tags": ["新闻"]
+    }
+  ]
+}
+```
+
+成功：200 `{items:[{index,status,reason?}]}`。按原顺序逐项返回，`index` 从 0 开始。`created` 为新增，`duplicate` 为库内或本批之前有效行已存在，`failed` 为行格式非法。后两类均有原因。坏行不占用 ID，重复行不覆盖已有资料。
+
+错误：外层结构、项目数非法返回 400 `ADMIN_INPUT_INVALID`，正文超限返回 413 `BODY_TOO_LARGE`。存储或审计失败时整批回滚，返回 503 `ADMIN_UNAVAILABLE`。
+
+副作用：仅新增行采用所选上架状态，每条写入 `voice.create` 审计。直接上架时同时关联可用账号引用。重复行不改变原状态。
+
+## PATCH /api/v1/admin/voice-library/{id}
+
+身份：当前登录管理员。
+
+输入：提交[录入字段](#post-apiv1adminvoice-library)中除 `upstreamId` 之外的任意子集或布尔值 `published`，至少提供一项。仅发 `{"published":true}` 即可上架，传 `false` 即可下架。
+
+成功：200 和更新后的 [Voice](#get-apiv1adminvoice-library)。
+
+错误：非法输入返回 400 `ADMIN_INPUT_INVALID`。
+
+副作用：上架时关联本人可用的 OneLink 系统引用。下架保留历史引用、收藏和已受理任务，停止新选用。相同状态重放不重复写入。实际变更记录 `voice.update`、`voice.publish` 或 `voice.unpublish`。
+
+## POST /api/v1/admin/voice-library/batch
+
+身份：当前登录管理员。
+
+输入：提交 `{ids:string[],published:boolean}`，正文最多 1 MiB。勾选时传所选 UUID，按筛选处理时传筛选结果全部 UUID，跨列表页生效。服务端对非空 UUID 数组去重，只锁定目标行。
+
+错误：任一目标不存在则整批返回 404，不部分写入。参数非法返回 400 `ADMIN_INPUT_INVALID`，正文超限返回 413 `BODY_TOO_LARGE`。
+
+成功：200 `{updated:number}`，仅统计状态变化的条目。
+
+副作用：每项按单条操作的规则关联引用、记录审计。重复提交相同状态返回零条变更。
+
+## POST /api/v1/admin/voice-library/{id}/preview
+
+身份：当前登录管理员。
+
+输入：仅接受 JSON `{mp3Base64}`，内容为标准 Base64 编码的 MP3，不带数据 URL 前缀，解码后至多 5 MiB、时长至多 5 分钟。
+
+成功：200 和更新后的 [Voice](#get-apiv1adminvoice-library)。
+
+副作用：服务端将原件写入项目私有 COS，实际解码后，不足 2 秒仅试听，2 至 5 秒复用原件，超过 5 秒生成 2 至 5 秒短样本。成功后事务替换元数据并记录 `voice.preview`，较短的新文件会清除原样本引用。失败保留原版本。替换后只回收目录不再引用的对象，不触碰账号资产。
+
+错误：字段或编码非法返回 400 `ADMIN_INPUT_INVALID`，文件非法返回 400 `VOICE_PREVIEW_AUDIO_INVALID`，超限返回 413 `BODY_TOO_LARGE`。处理服务未装配返回 503 `ADMIN_UNAVAILABLE`，存储或处理失败返回 503 `AUDIO_STORAGE_UNAVAILABLE`、`AUDIO_PROCESSING_UNAVAILABLE` 或 `AUDIO_INPUT_CHANGED`。
+
+## GET /api/v1/admin/voice-library/{id}/preview
+
+身份：当前登录管理员。
+
+输入：无查询参数，无正文。
+
+成功：200 `audio/mpeg` 原始 MP3，带 `Cache-Control: no-store`。
+
+错误：目标存在但尚无试听返回 404 `VOICE_PREVIEW_NOT_FOUND`。其余同[列表接口](#get-apiv1adminvoice-library)。
+
+副作用：鉴权后按当前元数据读取项目私有 COS，校验长度和摘要，不返回对象存储地址。
+
+## GET /api/v1/admin/voice-library/{id}/audit
+
+身份：当前登录管理员。
+
+输入：无查询参数，无正文。
+
+成功：200 `{items:[{actorName,action,createdAt,before,after}]}`。按时间倒序提供当前音色的变更记录。批量上下架记录前后状态，试听记录版本与试听、样本可用性。审计不包含音频或存储键。
+
+错误：同[列表接口](#get-apiv1adminvoice-library)。
+
+副作用：只读。仅按音色 ID 和音色动作读取 `mio_admin_audit_logs`，不返回同目标字符串下的其他业务日志。
+
 ## GET /api/v1/admin/dynamic-models
 
 身份：当前登录管理员。
 
 输入：无查询参数。
 
-成功：200 `{items}`。注册表包含智能超清 `image.smart_upscale`、局部涂抹重绘 `image.inpaint` 和智能扩图 `image.outpaint`。每项为 `{sceneKey,label,domain,requiredOperation,consumerStatus,description,enabled,revision,primaryModelId,fallbackModelIds,eligibleModelIds,modelStates,updatedBy,updatedAt}`。尚未保存过的场景返回 `enabled:false`、`revision:0`、`primaryModelId:null`、`fallbackModelIds:[]`。`eligibleModelIds` 包含通过该场景路由校验的全部平台型号，含隐藏型号，按精确 raw ID 的 PostgreSQL `C` 排序。`modelStates` 反映已绑定模型的来源、可见性、探测命中和路由就绪状态。
+成功：200 `{items}`。注册表包含图片智能超清 `image.smart_upscale`、局部涂抹重绘 `image.inpaint`、智能扩图 `image.outpaint`、视频智能超清 1080P `video.smart_upscale_1080p`、视频智能超清 4K `video.smart_upscale_4k` 和视频去字幕 `video.subtitle_remove`。每项为 `{sceneKey,label,domain,requiredOperation,consumerStatus,description,enabled,revision,primaryModelId,fallbackModelIds,modelStates,updatedBy,updatedAt}`。尚未保存过的场景返回 `enabled:false`、`revision:0`、`primaryModelId:null`、`fallbackModelIds:[]`。选模列表复用 `GET /api/v1/admin/models`。`modelStates` 仅按主备顺序返回已绑定模型的来源、可见性、探测命中和路由状态。图片场景要求路由启用且可解析为 `image.generate`，具体请求的协议兼容性由[图片准入](../providers.md#图片场景选模)判断。三个视频场景均为 `domain=video`、`requiredOperation=video.generate`、`consumerStatus=active`，按下方保存规则检查路由是否就绪。符合要求的模型状态为 `ready`，其余为 `unavailable` 并附 `reason`。
 
 错误：400 `QUERY_INVALID`；其余见共同约定。
 
@@ -252,7 +400,11 @@
 
 成功：200 `{item}`，结构同 `GET /api/v1/admin/dynamic-models` 单项，修订号递增。允许绑定 `userVisible=false` 的平台模型（C 端列表是否展示仍在基础模型配置与手动新增模型配置页控制）。
 
-错误：未知场景返回 404 `SCENE_NOT_FOUND`；模型不存在返回 404 `MODEL_NOT_FOUND`；修订号冲突返回 409 `SETTINGS_CONFLICT`；`enabled=true` 时任一绑定模型的目标操作路由缺失、停用或运行未就绪返回对应 409（`ADAPTER_PENDING`/`MODEL_ROUTE_DISABLED`/`MODEL_CONTEXT_WINDOW_REQUIRED`/`MODEL_MAX_OUTPUT_TOKENS_REQUIRED`）。`image.inpaint` 路由缺少[原生 PNG 蒙版编辑资格](../providers.md#局部涂抹重绘)时返回 409 `SCENE_MODEL_CAPABILITY_MISMATCH`。非法输入返回 400 `ADMIN_INPUT_INVALID`。
+启用图片场景时，主备模型均须有已启用且合法的 `image.generate` 路由。绑定时不按尺寸、参考图、蒙版、扩图路径或异步能力筛选。
+
+启用视频场景时，每个主备模型都须有已启用、可解析且运行时就绪的 `video.generate` 路由。两档超清和去字幕均可绑定满足这些条件的平台视频模型。停用场景时允许保留已停用或缺失的路由绑定。管理端的 `ready` 表示路由就绪。[模型目录](providers.md)和提交入口会继续核对视频输入及各场景的能力要求。超清需要支持目标清晰度，去字幕需要能通过 `video_edit` 原生保留音轨。
+
+错误：非法输入返回 400 `ADMIN_INPUT_INVALID`。未知场景返回 404 `SCENE_NOT_FOUND`，模型不存在返回 404 `MODEL_NOT_FOUND`。修订号冲突返回 409 `SETTINGS_CONFLICT`。启用场景时，缺少可解析的路由或视频运行时未就绪返回 409 `ADAPTER_PENDING`，路由停用返回 409 `MODEL_ROUTE_DISABLED`。
 
 副作用：在单事务内按 `catalog_models (C 序) → model_routes → scene_bindings` 锁序核验并持久化 `mio_provider_scene_bindings` 与 `mio_provider_scene_binding_models`，同步写入 `dynamic_model.update` 审计日志。
 
@@ -291,6 +443,129 @@
 错误：服务端未配置 OneLink SSO 返回 503 `ONELINK_SSO_UNAVAILABLE`，已有同进程注册请求在途返回 409 `ONELINK_REGISTER_IN_PROGRESS`；其余见共同约定。
 
 副作用：单次受控向配置的万联注册地址发送 `POST {"clientName":"<clientName>"}`（10 秒超时、32 KiB 响应上限、拒绝重定向、零重试），按结果更新配置表、刷新内存策略快照并写入 `onelink.sso.register` 或脱敏的 `onelink.sso.register_failed`（仅含 `code` 与 `traceId`）审计日志。
+
+## POST /api/v1/admin/models/fetch-input-formats
+
+身份：当前登录管理员。
+
+输入：`{targets:[{rawModelId,operation}]}`。请求不带查询参数，正文最多 65536 字节，1 到 100 个目标，同一 ID 与操作不能重复。厂商和驱动取自已有平台路由，不接收 URL、凭据或请求头覆盖。每批并发上限 4，每个目标共用 10 秒超时（含跳转和读取正文），单页最多 2 MiB，不重试。
+
+按厂商和驱动选择固定官方页面，可灵按提交接口区分普通和全能模型。火山方舟视频共用创建任务文档，基础格式适用于全部同协议模型，扩展格式按文档标明的版本门槛匹配。火山方舟和可灵读取 Markdown 正文，OpenAI 读取视觉指南和图片编辑参考。最多跟随 3 次重定向，逐跳检查 HTTPS 来源，不接受带用户名或密码的地址。各厂商独立允许以下来源。
+
+- 火山引擎允许 `https://docs.volcengine.com`、`https://www.volcengine.com`。
+- 可灵允许 `https://kling.ai`、`https://klingai.com`。
+- OpenAI 允许 `https://developers.openai.com`、`https://platform.openai.com`。
+
+成功：200 返回 `{items}`，按输入顺序逐项携带 `rawModelId`、`operation` 和以下状态。
+
+- `ok` 携带 `suggestedFormats:{image,video,audio}`、`source`（厂商）、`sourceVersion`（`sha256-` 加页面摘要）、`sourceUrl`、`ignoredUpstreamFormats`、`warnings`。三组数组仅含[路由支持的规范 MIME](../providers.md#受控适配声明与实际验证)。仅从输入说明中识别图片、视频、音频 MIME 和已知媒体格式名称。识别到的格式超出该模态执行能力时才列入忽略清单，并给出 `UPSTREAM_FORMATS_FILTERED`。
+- `unsupported_vendor` 表示未匹配到路由、无媒体输入或缺少已核实的文档映射。当前支持火山引擎、可灵和 OpenAI 的已映射接口。MiniMax 声音复刻暂未核实稳定机器可读来源，返回该状态。
+- `upstream_unreachable` 表示网络、限流、超时、重定向越界或非成功响应。可在可访问环境确认后以离线补丁导入。
+- `parse_failed` 表示正文超限、无法解析或任一必需模态未提取到可用格式。失败条目携带 `reason`，如 `INPUT_FORMATS_MISSING: video, audio`，不会把缺失的必需模态当作空列表成功返回。
+
+错误：400 `ADMIN_INPUT_INVALID` 表示目标或请求结构非法。
+
+副作用：只访问固定官方页面，不自动发布或修改路由。
+
+## POST /api/v1/admin/models/autofill
+
+身份：当前登录管理员，携带会话 Cookie 和精确允许的 `Origin`。
+
+输入：请求不带查询参数，JSON 正文上限 65536 字节。正文仅允许 `{targets:[{rawModelId,operation,draft?}]}`，含 1 至 100 项，型号 ID 和操作的组合不得重复。精确型号 ID 沿用[规格查询](#post-apiv1adminonelinkmodel-specs)的单段路径约束，`operation` 须为平台路由操作。
+
+`draft` 仅允许以下协议字段。传入时按草稿选择文档，支持未发布的模板和已修改的路由。缺省时才按型号与操作查已保存的路由。服务端只按固定映射选页，绝不接收外部 URL、凭据或自定义请求头。
+
+| 字段                | 取值                                                                                                                                                                                                       |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `vendor`、`driver`  | 必填，分别为 1 至 64 位小写英文字母、数字或连字符组成的安全标识符                                                                                                                                          |
+| `submitPath`        | 必填，以单个 `/` 开始，后接 1 至 255 个英文字母、数字或 `._:/{}-` 中的字符。允许 `/v1beta/models/{model}:generateContent` 和 `/v1beta/models/{model}:predictLongRunning`。禁止连续斜杠、`.` 和 `..` 路径段 |
+| `acceptsReferences` | 可选布尔值，表示对话草稿当前是否开启视觉，或图片生成草稿是否接受参考图。省略时按未开启处理                                                                                                                 |
+| `videoMediaKinds`   | 可选数组，给出视频草稿当前开启的 `image`、`video`、`audio` 子集，可为空，不可重复                                                                                                                          |
+
+先对每个不同型号查询一次 OneLink 详情。只为缺少上下文窗口的对话型号按批次补查至多一次列表。再按有效媒体能力查[固定官方文档](#post-apiv1adminmodelsfetch-input-formats)。两阶段各自最多并发 4 个，官网按目标共用 10 秒期限，含最多 3 次同厂商白名单内的 HTTPS 跳转和正文读取，单页上限 2 MiB，不重试。
+
+成功：HTTP 200 `{fetchedAt,items}`。`fetchedAt` 为查询完成时的 UTC 时间。`items` 保持输入顺序，逐项返回 `rawModelId`、`operation`、`status`、`fields`、`onelink`、`officialDocs`、`warnings` 及以下适用的可选信息。`status` 为 `ok` 表示有字段或视频参考上限建议，`failed` 表示无可用建议。是否实际更新以草稿前后差异为准。
+
+| 操作             | 可选的 `fields` 字段                                                                        | 规则                                                                                                |
+| ---------------- | ------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `chat`           | `contextWindow`、`maxOutputTokens`、`inputModalities`、`reasoningSupported`、`inputFormats` | 额度为正整数 token。模态仅 `['text']` 或 `['text','image']`。只返回显式的 `reasoningSupported:true` |
+| `image.generate` | `inputFormats`、`maxReferenceImages`                                                        | 接受参考图时可读取 OpenAI 编辑参考声明的 1 至 16 张上限                                             |
+| `video.generate` | `inputFormats`、`resolutions`                                                               | 另在条目顶层返回可选的 `videoReferences:{maxImages,maxVideos,maxAudios}`                            |
+| `audio.clone`    | `inputFormats`                                                                              | 只涉及音频样本。当前未核实可解析的 MiniMax 文档                                                     |
+
+- `onelink` 为 `{status:'ok'}`、`{status:'not_found'}` 或 `{status:'failed',errorCode}`。错误码沿用[规格查询](#post-apiv1adminonelinkmodel-specs)。列表补查失败时保留详情已确认的独立声明。
+- 仅 `video.generate` 且 OneLink 详情有效时返回可选的 `fields.resolutions: string[]`。它是[活跃线路定价规则](../integrations/onelink.md#管理后台公开模型规格查询)中合法清晰度的并集，按档位升序、小写去重。没有线路声明时省略。即使没有映射的官方文档，只要有清晰度建议，条目仍为 `ok`。
+- 仅当至少两条活跃线路声明的清晰度集合不同时，`warnings` 包含 `CHANNEL_RESOLUTIONS_DIVERGED`，条目顶层同时返回 `commonResolutions: string[]`。公共交集沿用并集顺序，可以是 `[]`。未声明的线路不参与比较，交集仅供提示。
+- 按模态采用「中转站未确认不扩权」。OneLink 详情明确支持时才可自动开启相应输入，明确否决时排除该模态。型号未找到、详情失败或没有有效声明（包括空 `inputMethods`）时能力未知。此时仅为原已开启的输入补 MIME 或参考图张数，视频上限仅提示。只要返回这类未确认的官网建议，`warnings` 就包含 `ONELINK_UNCONFIRMED`。只返回 OneLink 额度或未取得任何官网字段时不加此告警。
+- 仅 `chat` 透传 OneLink 额度告警 `MAX_OUTPUT_MISSING`、`CONTEXT_UNIT_SUSPECT`、`MAX_OUTPUT_EXCEEDS_CONTEXT`、`CHANNEL_LIMITS_DIVERGED`。非空的 `contextRange` 和 `maxOutputRange` 分别在条目顶层以 `[min,max]` 返回。缺失或被规格校验排除的额度不覆盖草稿。实际草稿输出超窗时保留数值并由表单提示核对。
+- 线路视觉声明优先。仅在线路没有结论时，以非空的已知 `inputMethods` 判断是否包含 `image`。确认关闭视觉时不请求官网，返回 `officialDocs:{status:'skipped',reason:'VISION_DISABLED_BY_ONELINK'}`，`warnings` 包含同名告警。确认开启时即使原路由仅支持文本也在本次请求内获取图片格式。未知时保留原开关，纯文本草稿不访问视觉页。
+- 无有效输入时，只有已识别的火山 Seedance 系列且 OneLink 明确支持至少一种媒体输入，才读取视频参考上限。其余已映射路由直接返回 `officialDocs:{status:'unsupported_vendor',reason:'NO_MEDIA_INPUT'}`。未命中参考上限且无可补格式时返回 `parse_failed`，无字段建议时条目为 `failed`。
+- 官网成功返回 `officialDocs:{status:'ok',sourceUrl,sourceVersion}`，失败返回 `{status,reason}`，状态沿用 `unsupported_vendor`、`upstream_unreachable`、`parse_failed`。必需模态缺少格式时不返回残缺的 `inputFormats`，已明确解析的数字上限可独立保留。
+- `inputFormats` 使用 `{image,video,audio}` 规范 MIME 列表。超出执行能力的格式放进非空的 `ignoredFormats` 并给出 `UPSTREAM_FORMATS_FILTERED`。仅当路由已开启该模态或命中的视频上限对它为正，且 OneLink 明确排除时，才给出对应的 `ONELINK_REJECTS_IMAGE`、`ONELINK_REJECTS_VIDEO` 或 `ONELINK_REJECTS_AUDIO`。视频建议中相应格式为空、对应上限归零。无有效格式时省略整个 `inputFormats`。
+- 火山 Seedance 按相同主次版本的精确变体或系列通用声明选取上限。仅当 `onelink.status='ok'`、无 `ONELINK_UNCONFIRMED`、收窄后三项最大值不超过 16 且已有视频参数对象时，抽屉才在整批确认后写入三项，联动提升 `maxInputs` 并同步 `allowedInputMedia`。未确认时保留所有原上限，超过 16 时提示人工换算。两种情况下，已开启模态的格式仍可独立更新。详见[字段映射](../integrations/model-autofill.md)。
+
+错误：请求结构非法返回 400 `ADMIN_INPUT_INVALID`，查询参数非法返回 400 `QUERY_INVALID`，正文超限返回 413 `BODY_TOO_LARGE`。会话和来源错误见共同约定。
+
+副作用：回填只读，不保存或发布路由，不改写草稿的 `sourceKind`、`source`、`sourceVersion`。管理员复核后沿既有发布与审计链路保存。
+
+管理端依据当前草稿在本地生成预写入预览，仅列出有变化的字段、前后值及来源。确认后整批写入草稿，取消或修改草稿即作废预览。
+
+## GET /api/v1/admin/models/input-formats/export
+
+身份：当前登录管理员。
+
+输入：无查询参数。
+
+成功：200 返回启用及停用的可配置媒体输入声明。
+
+```json
+{
+  "schemaVersion": 1,
+  "items": [
+    {
+      "rawModelId": "openai/gpt-4o",
+      "operation": "chat",
+      "vendor": "openai",
+      "driver": "openai-chat",
+      "inputFormats": { "image": ["image/png", "image/jpeg"], "video": [], "audio": [] },
+      "source": "admin-console",
+      "sourceVersion": "2026-12-16"
+    }
+  ]
+}
+```
+
+每项仅导出四个匹配键 `rawModelId`、`operation`、`vendor`、`driver` 和 `inputFormats`，以及可选的 `source`、`sourceVersion`。不导出凭据、路由路径、上架或启停状态、默认模型与数据库 UUID。支持 `openai/gpt-4o` 等带命名空间的原始模型 ID。可用的来源和版本各自原样导出，来源可以是 `admin-console` 或 `volcengine-ark-docs`，版本可使用日期、发布标签或摘要。URL、内部成员发现来源和指向本地目录的来源不进入补丁。
+
+错误：携带查询参数时返回 400 `QUERY_INVALID`。
+
+副作用：无。
+
+## POST /api/v1/admin/models/input-formats/preview
+
+身份：当前登录管理员。
+
+输入：上面的 v1 补丁，无查询参数。预览和发布请求各限 1 MiB、1 到 500 条，拒绝重复 `(rawModelId,operation)` 和未知字段。按四个键精确匹配，`rawModelId` 沿用文档查询的原始 ID 规则（允许 `/`），`vendor` 和 `driver` 沿用路由安全标识规则。
+
+可选来源和版本去除首尾空白后须非空，分别最多 500 和 200 个字符，禁止控制字符、换行、URL 及内部发现标识 `onelink-v1-models`、`legacy-complete-discovery`。来源以 `/` 开头或结尾时按路径处理。
+
+成功：200 返回 `{items:[{rawModelId,operation,status,declarationVersion,currentFormats,nextFormats}]}`，顺序与请求相同。状态为 `ready_to_update`、`unchanged`、`skipped_not_found`、`skipped_driver_mismatch` 或 `invalid_formats`。版本为当前声明版本，未匹配到 ID 和操作时为 null。`currentFormats` 为已有声明的格式，无则为 null。`nextFormats` 为补丁输入的格式，结构损坏时为 null。
+
+错误：400 `ADMIN_INPUT_INVALID` 表示版本、标识或外层结构非法。
+
+副作用：无。
+
+## POST /api/v1/admin/models/input-formats/publish
+
+身份：当前登录管理员。
+
+输入：沿用预览的匹配键、格式与来源规则，保留原始模型 ID 中的 `/`。逐项增加来自预览的正整数 `expectedDeclarationVersion`。不带查询参数。
+
+成功：200 返回 `{total,inserted,updated,unchanged,revisions}`，不创建新路由。
+
+错误：条目缺失、厂商或驱动不匹配、版本冲突整批返回 409 `ROUTE_REVISION_CONFLICT`，非法格式返回 400 `ROUTE_INVALID`。版本和补丁结构非法返回 400 `ADMIN_INPUT_INVALID`。
+
+副作用：仅合并格式和显式提交的来源字段，省略的来源、版本及其余声明保持原值。单事务内复核版本并将有变化的声明写入 `mio_provider_model_route_revisions`，无变化不产生新版本。
 
 ## POST /api/v1/admin/models/import
 
@@ -368,15 +643,29 @@
 
 成功：200 `{ok:true,rawModelId,deletedRoutesCount}`。
 
-错误：目标不存在返回 404 `MODEL_NOT_FOUND`；删除平台默认引用的型号返回 409 `PLATFORM_DEFAULT_IN_USE`；删除仍被垂直业务动态模型绑定的型号返回 409 `SCENE_BINDING_IN_USE`；其余见共同约定。
+错误：目标不存在返回 404 `MODEL_NOT_FOUND`；删除平台默认引用的型号返回 409 `PLATFORM_DEFAULT_IN_USE`；删除仍被垂直业务动态模型绑定的型号返回 409 `SCENE_BINDING_IN_USE`。其余见共同约定。
 
-副作用：级联删除该模型关联的平台路由（追加 `action='delete'` 修订快照），从 `mio_provider_catalog_models` 移除该模型，用户目录立即移除该型号并阻止新调用，可选写入 `mio_admin_ignored_models` 防止后续预览默认勾选，并记录删除审计。
+副作用：级联删除该模型关联的平台路由（追加 `action='delete'` 修订快照），从 `mio_provider_catalog_models` 移除该模型，用户目录立即移除该型号并阻止新调用，可选写入 `mio_admin_ignored_models` 防止后续预览默认勾选，并记录删除审计。音色上架状态不变，用户可配音的型号随有效路由变化。
+
+## POST /api/v1/admin/routes/preview
+
+身份：当前登录管理员。
+
+输入：`{route}`，只接受单条图片或视频路由。服务端使用所选型号执行与发布相同的结构、模式与参数校验。
+
+成功：200 `{driver,submitPath,queryPathTemplate,supportedModes,requiredInputs,runtimeAvailable}`。运行时支持情况与供应商实际开通情况分别判断。
+
+错误：路由不合法时返回 400 `ROUTE_INVALID`。其余见共同约定。
+
+副作用：不读写模型配置，不提交生成任务。发布事务仍检查版本、默认项与绑定。
 
 ## POST /api/v1/admin/routes
 
 身份：当前登录管理员。
 
 输入：`{routes,summary?,expectedDeclarationVersions?}` 或单条 `{route,summary?}`；严格复用逻辑路由器 `validateRouteImportPayload` 校验（单批 1 至 500 条，上限 65536 字节），`summary` 可选最多 500 字符。批量形态可提供 `expectedDeclarationVersions`，按原始 `routes` 次序一一对应，每项为所读现有路由的正 32 位整数 `declarationVersion`。
+
+已绑定场景的图片路由只要保持启用且合法，即可修改尺寸、参考图、驱动、路径或蒙版等声明。平台默认模型的资格单独校验。
 
 图片路由同时配置尺寸白名单和 `requestDefaults.defaultSize` 时，默认尺寸须在白名单中。未配置 `resolutionSizeMap` 且允许自定义尺寸时，也可使用符合自定义尺寸约束的像素值。
 
@@ -418,11 +707,17 @@
 
 输入：无查询参数。
 
-成功：200 `{drivers:{chat,image,video,audio},categories,items}`，返回服务端已实现的协议驱动枚举及数据库中按 `sortOrder` 排序的全部动态快捷配置模板（含 `routeTemplate` 与 `uiHints`）。
+成功：200 `{drivers:{chat,image,video,audio},categories,items,mediaProtocols}`，返回服务端已实现的协议驱动枚举及数据库中按 `sortOrder` 排序的全部动态快捷配置模板（含 `routeTemplate` 与 `uiHints`）。
+
+`mediaProtocols` 按精确型号列出 `{operation,driver,submitPath,queryPathTemplate,modelIds,supportedModes,requiredInputs,templateKey,runtimeAvailable}`。编辑器按型号和操作筛选模板、限制路径和可选模式。对应模板可由管理员删除。驱动可执行仅说明服务具备处理该协议的代码，真实验证须核对当前版本的用户验证计数。批量保存沿用一次原子发布，校验错误定位到从 1 开始的行号。
+
+增量迁移 `media_wan_avatar_gemini_horse_v1` 首次补入万相、可灵数字人、三款 Gemini 和三个 HappyHorse 专用模板。已有键不覆盖，再次迁移不恢复删除项。数字人的上传格式由专用声明指定，不抓取普通图生视频文档。
 
 图片模板的可视化表单提供分辨率档位 × 比例矩阵或直传白名单、默认尺寸、输出张数上限和参考图张数上限。打开已有模板时保留已存声明。编辑时，从矩阵或直传白名单移除默认尺寸即同步清空该值。输出张数上限接受 1 到 16 的整数。设为 2 张及以上时启用 `allowExplicitN`，设为 1 张时保留原设置，原值缺省时启用。模板摘要展示声明的 `maxN`。OpenAI 路由在参考图上限大于 0 时声明生成和编辑，并填写编辑路径。其他驱动声明生成。异步配置保留查询模板、最大轮询次数和最长等待时间。固定输出格式在 `outputSpec.fixedOutputFormat` 设置，驱动默认值由路由配置保存。
 
 `pnpm admin:migrate --apply` 以 `route_templates_image_resolution_matrix_v2` 更新 `updated_by='system-seed'` 的图片模板，并以 `route_templates_image_protocol_cleanup_v1` 清理 `seedream-5`、`seedream-5-pro`、`openai-images` 系统种子模板中不再参与设定的 `sequentialImageGeneration`、`stream` 与 `responseFormat` 键。OpenAI 系列系统模板提供 1K、2K、3K、4K 四档与 8 种画幅。仅在旧矩阵迁移键尚未登记时补种 `seedream-5-pro`，使用 `ON CONFLICT DO NOTHING`。已修改的模板按管理员保存的内容保留。已完成相应种子迁移的模板删除后仍保持删除，已发布的业务路由由管理员单独维护。
+
+`kling-omni` 系统模板以 `image_list` 接收最多 10 张参考图，输出上限仍为 1 张。迁移键 `kling_omni_multi_reference_v1` 仅对已有的 `system-seed` 生图模板执行一次更新。原参考格式为 `image_list` 且上限仍为 1 时，将 `paramSpec.maxReferenceImages` 调整为 10 并同步说明。保留管理员修改，不补建已删除模板。已发布的 `image-kling-v3-omni` 路由需在管理台单独确认和调整参考图上限。
 
 旧版升级还可清理系统种子聊天模板的历史默认输出预算，并以 `route_templates_video_voice_v1` 补充视频与语音原厂协议模板。聊天迁移仅清理 `openai-chat` 和 `anthropic-messages` 中操作为 `chat`、写入者为 `system-seed` 且值为 4096 的字段，并将结果写入种子历史。
 
@@ -474,7 +769,7 @@
 
 成功：200 `{routeRevisions,auditLogs}`，按时间倒序返回路由版本快照与模型/模板/账号/全局配置管理审计。认证配置使用脱敏 `smsBypassCodeMasked`，站点展示使用 `imageUrlSha256` 比较前后图像。
 
-人员管理可用 `GET /api/v1/admin/revisions?rawModelId=<userId>` 按 `target_id` 回查 `auditLogs`，通过 `action` 识别 `user.rename`、`user.disable` 和 `user.enable`。`beforeState` 与 `afterState` 分别对应操作前后的审计状态。
+人员管理可用 `GET /api/v1/admin/revisions?rawModelId=<userId>` 按 `target_id` 回查 `auditLogs`，通过 `action` 识别 `user.rename`、`user.disable`、`user.enable`、`user.trial.set_flag` 和 `user.trial.claim`。`beforeState` 与 `afterState` 分别对应操作前后的审计状态。
 
 错误：400 `QUERY_INVALID`；其余见共同约定。
 
@@ -868,38 +1163,121 @@ A 启动时读取一次配置。本实例保存事务提交后立即更新调度
 
 合并 main 后执行非破坏的 `pnpm admin:migrate --apply` 并重启 A，再通过 Wave 2B 管理后台实测保存与回读。
 
-## GET /api/v1/admin/new-user-benefits/lookup
+## GET /api/v1/admin/users/{userId}/example-candidates
 
-身份：当前管理员会话。任何能进入管理后台的管理员都可查询，不区分超级管理员。普通用户 Cookie 不能代替管理员会话。
+身份：管理员 Cookie 会话。
 
-输入：查询参数仅 `phone`，值为当前绑定的 11 位中国大陆手机号，例如 `13800000000`。不接受 `+86`、空格、模糊片段或其他查询参数。无正文。
+输入：先通过 `GET /api/v1/admin/users?q=` 选人。查询参数 `kind=canvas|drama` 必填。可选 `q` 按项目名作不区分大小写的子串搜索，最长 100 字。可选 `limit` 为 1 到 100 的整数，默认 20。下一页原样传回上页的 `nextCursor` 作为 `cursor`。
 
-成功：200 `{userId,nickname,phone,isNewUser,claimedAt,claimedBy}`。`userId` 为账号 ID 字符串，`nickname` 为账号昵称，`phone` 为查询使用的 11 位号码，`isNewUser` 为布尔值。尚未领取时 `claimedAt` 与 `claimedBy` 为 `null`。已领取时 `claimedAt` 为服务端 UTC 时间，`claimedBy` 为 `{userId,nickname}`，分别是确认时的管理员 ID 和用户名。标记为假且 `claimedAt` 为 `null` 表示非新用户，不是已领取。
+成功：200 `{items:[{projectId,name,updatedAt,isCurrentSourceExample}],nextCursor}`，仅含该用户未归档项目，按更新时间和项目 ID 降序排列。尾页游标为 null。
 
-错误：号码缺失、格式不符或有多余查询参数返回 400 `QUERY_INVALID`。未登录返回 401 `ADMIN_UNAUTHORIZED`。没有未注销账号返回 404 `NOT_FOUND`。手机号未验证或不唯一返回 409 `TRIAL_PHONE_UNBOUND`。数据库不可用返回 503 `ADMIN_UNAVAILABLE`。
+错误：来源用户不存在或已注销时返回 404 `USER_NOT_FOUND`。
 
-副作用：只读认证库中的当前账号、标记和领取记录。不创建账号，不修改标记，不记录完整手机号。响应沿用 `Cache-Control: no-store`。
+副作用：只读。
 
-## POST /api/v1/admin/new-user-benefits/{userId}/claim
+## GET /api/v1/admin/home-examples
 
-身份：当前管理员会话，读取正文前鉴权。`userId` 是路径中的稳定账号 ID，不从正文接受操作者或目标用户。
+身份：管理员 Cookie 会话。
 
-输入：精确 Origin、`application/json`，正文严格为 `{expectedPhone}`，值为 11 位大陆手机号。请求头 `Idempotency-Key` 为 1 至 128 位 `[A-Za-z0-9_-]`。无查询参数。预检允许 `Content-Type, Idempotency-Key`。
+输入：无查询参数。
 
-成功：200，结构同查询接口。首次确认只允许标记为真且没有领取记录。服务端锁定该账号，核对当前已验证手机号等于 `expectedPhone`，然后在同一事务写入唯一领取记录、把标记改为假，并记下管理员、服务端时间和标记从真到假的事件。已有领取记录时返回第一次的记录，不改领取时间、管理员或标记。因此管理员重新打开标记后，再次领取仍返回原记录，标记保持真。
+成功：200 `{slots:{canvas,drama},activeJobs:{canvas,drama}}`。槽位为 null 或 `{slot,revision,title,coverUrl,sourceOwnerId,sourceOwnerName,sourceProjectId,updatedBy,updatedAt}`。已注销作者名称为 null。每个槽位仅返回排队或执行中的发布任务，结构同发布任务查询，空闲时为 null。
 
-错误：幂等键或手机号非法返回 400 `ADMIN_INPUT_INVALID`，多余查询参数返回 400 `QUERY_INVALID`。未登录返回 401 `ADMIN_UNAUTHORIZED`。账号不存在或已注销返回 404 `NOT_FOUND`。当前没有已验证大陆手机号返回 409 `TRIAL_PHONE_UNBOUND`。已验证号码与 `expectedPhone` 不一致返回 409 `TRIAL_PHONE_MISMATCH`。标记为假且没有领取记录返回 409 `TRIAL_NOT_CLAIMABLE`，不补写领取记录。相同幂等键对应不同账号或不同手机号返回 409 `IDEMPOTENCY_CONFLICT`。来源错误沿共同约定。数据库故障返回 503 `ADMIN_UNAVAILABLE`，已提交的事务不回滚。
+错误：沿用共同约定。
 
-副作用：成功的首次确认只改认证库中的该账号标记、领取行、幂等行和一条标记事件。不写管理库审计，不发送微信，不保存 Key 或完整手机号。并发确认由账号行锁和领取主键保证只有一条记录。响应沿用 `Cache-Control: no-store`。
+副作用：只读。任务执行期间原示例保持可用。
 
-## PATCH /api/v1/admin/new-user-benefits/{userId}
+## PUT /api/v1/admin/home-examples/{slot}
 
-身份：当前管理员会话。用于单独打开或关闭标记，不能代替领取确认。
+身份：管理员 Cookie 会话和允许的 Origin。
 
-输入：精确 Origin、`application/json`，正文严格为 `{isNewUser}` 且值必须是布尔值。无查询参数，无幂等键。
+输入：无查询参数。正文 `{userId,projectId,expectedRevision,title?}`。空槽传 0，已有配置传当前版本。可选标题去除首尾空白后为 1 到 100 字，省略时取冻结时的项目名。
 
-成功：200，结构同查询接口。值有变化时在同一事务更新标记并写入管理员、前后值和时间；值不变时不新增事件。两种情况都不插入、删除或改写领取记录。没有已验证大陆手机号时 `phone` 为 `null`，其余字段仍返回。
+成功：202 `{jobId,slot,status:"pending"}`。随后按任务 ID 查询结果。
 
-错误：正文不是恰好一个布尔字段返回 400 `ADMIN_INPUT_INVALID`。未登录返回 401 `ADMIN_UNAUTHORIZED`。账号不存在或已注销返回 404 `NOT_FOUND`。数据库故障返回 503 `ADMIN_UNAVAILABLE`。
+错误：404 `USER_NOT_FOUND` 或 `PROJECT_NOT_FOUND`，已归档返回 409 `PROJECT_ARCHIVED`。版本冲突返回 409 `HOME_EXAMPLE_REVISION_CONFLICT`，同槽发布中返回 409 `HOME_EXAMPLE_PUBLISH_IN_PROGRESS`。
 
-副作用：只更新认证库标记和必要时的一条变更事件。不发放 Key，不把非新用户补记为已领取。响应沿用 `Cache-Control: no-store`。
+副作用：记录 `home_example.publish` 请求审计。后台在事务外复制文件到系统账号，每个任务最多同时复制 8 个对象。画布素材库输入和授权输入需有可复制的来源文件。封面只取图片或静态帧，取不到时为 null。失败保留原槽位。成功时在单事务中切换副本、递增版本并登记旧副本回收。作者随后归档、删除、改稿或注销均不影响冻结内容。
+
+## GET /api/v1/admin/home-examples/jobs/{jobId}
+
+身份：管理员 Cookie 会话。
+
+输入：发布任务 ID，无查询参数。
+
+成功：200 `{jobId,slot,status,errorCode}`。状态为 `pending`、`running`、`succeeded` 或 `failed`，失败时读取错误码，成功后重新读取槽位。
+
+错误：任务不存在或属于领用任务时返回 404 `PROJECT_NOT_FOUND`。
+
+副作用：只读。
+
+## DELETE /api/v1/admin/home-examples/{slot}
+
+身份：管理员 Cookie 会话和允许的 Origin。
+
+输入：无查询参数。正文 `{expectedRevision}`。
+
+成功：200 `{slot,cleared:true,revision}`。再次向空槽发布时传 0，成功后分配新版本，不会复用历史领用身份。
+
+错误：空槽返回 404 `HOME_EXAMPLE_NOT_CONFIGURED`，并发错误同指定接口。
+
+副作用：记录 `home_example.clear` 请求审计，清空槽位并登记回收。回收等待引用旧漫剧的领用任务结束，并保留其他用户已获授权的画布资产及持有记录。
+
+## GET /api/v1/home-examples
+
+身份：匿名可访问，来源规则同 `GET /api/v1/site-display`。
+
+输入：无查询参数。
+
+成功：200 `{canvas,drama}`。未配置的槽位为 null，已配置的卡片仅含 `{slot,revision,title,coverUrl}`，不公开来源身份或系统项目 ID。
+
+错误：非法来源返回 403 `ORIGIN_DENIED`，读取不可用返回 503 `HOME_EXAMPLES_UNAVAILABLE`。
+
+副作用：只读，不检查会话。
+
+## GET /api/v1/home-examples/{slot}/preview
+
+身份：匿名可访问，携带 Cookie 也不读取会话。
+
+输入：仅接受 `canvas`、`drama` 两个槽位，不接受查询参数。允许的来源可用 `OPTIONS` 预检，返回 204 和 `Access-Control-Allow-Methods: GET, OPTIONS`。响应均带 `Cache-Control: no-store`。
+
+成功：200 `{slot,revision,title,data,media}`。一次请求在同一可重复读的只读事务中读取当前发布版本及其系统冻结副本。源项目归档、删除或改稿不影响预览。
+
+- `canvas` 的 `data` 为 `{defaultCanvasId,canvases:[{id,title,document,nodeStates}]}`。仅显示未归档画布，按 `COALESCE(sort_order,list_order)` 排序。默认取第一张的 ID，空列表取 null。
+- `document` 为 `{schemaVersion:1,engine:"xyflow",engineVersion,viewport,records,businessBindings}`。记录仅保留公开 ID、类型、坐标、分组和尺寸、节点类型及没有选中结果时可见的直接输入 `assetId`。连线重映射端点，保留角色、顺序和启用状态。`nodeStates` 每项为 `{nodeId,currentResultId,outputs}`，只含未删除节点的当前选中批次。输出为 `{resultId,index,text}` 或 `{resultId,index,assetId,transcript?}`，保留原输出序号。沿用画布分享规则，选中结果不可见时 `currentResultId` 为 null，`outputs` 为空数组，不为该批次的其他输出签名。隐藏提示词、参数、原始结果记录、认证素材和历史批次。
+- `drama` 的 `data` 为 `{script:{text},episodes,subjects,shots}`。没有剧本工作区时 `text` 为空串。分集按集号、ID 排序，返回 `{id,episodeNumber,title,summary,text}`。主体返回 `{id,kind,name,description,attributes,episodeIds,imageId}`，仅引用主图，展示属性剔除内部引用、提示词与凭据字段。
+- 仅显示当前故事板，按分集和镜头顺序返回 `{id,episodeId,order,shotNumber,description,framing,cameraMotion,angle,composition,lighting,ambientSound,durationSeconds,subjectIds,dialogues,imageId,videoId}`。`order` 取 `sort_order`。每句台词为 `{speaker,text,subjectId,audioId}`，无关联主体时 `subjectId` 为 null。仅引用最终图、最终视频和台词已冻结的配音。隐藏其他候选、主体参考素材、音色绑定、生成表单、提示词、提取数据、上传源文件、剪辑和内部任务。
+
+实体使用预览内序号，例如 `canvas-1`、`ep-1`、`sub-1`、`shot-1`。画布内记录、连线和结果分别从 `item-1`、`edge-1`、`res-1` 编号。镜头中的主体提及同步改写为 `@[sub-1]` 等。展示文本中的 UUID 字面量、来源作者 ID 和系统账号标识替换为 `…`，含这些标识的属性名连同属性值一起省略。不公开作者、来源项目、冻结项目或业务表主键。
+
+`media` 按引用去重，每项为 `{id,type,url,thumbnailUrl,posterUrl,expiresIn:600}`，类型为 `image`、`video` 或 `audio`。各处的 `assetId`、`imageId`、`videoId`、`audioId` 与 `media[].id` 使用同一预览 UUID，符合 UUID v4 格式。同槽同版本重新请求可续签且引用稳定，版本变化时须整体替换。仅签名 URL 的对象路径可含冻结资产 UUID，客户端将 URL 作为整体使用。
+
+仅为系统冻结副本中已就绪、有原件且未进入回收的媒体签名。图片可带缩略图，视频优先用静态海报，其次用静态缩略图，不用预览视频作封面。衍生图缺失时对应 URL 为 null。单项媒体不可用时保留节点、主体和镜头，省略失效画布引用或输出，漫剧媒体引用置 null。
+
+错误：槽位非法或有查询参数返回 400 `QUERY_INVALID`。来源不允许返回 403 `ORIGIN_DENIED`，预检缺少 Origin 返回 403 `ORIGIN_REQUIRED`。未发布或已撤下返回 404 `HOME_EXAMPLE_NOT_CONFIGURED`，多余路径段返回 404 `NOT_FOUND`。其他方法返回 405 `METHOD_NOT_ALLOWED`。数据库或签名依赖不可用返回 503 `HOME_EXAMPLES_UNAVAILABLE`。
+
+副作用：只读。预览不领用项目，也不新增资产授权。
+
+## POST /api/v1/home-examples/{slot}/claim
+
+身份：普通用户会话和允许的 Origin。
+
+输入：无查询参数，可发送空正文或 JSON `{}`。
+
+成功：画布同步领用，两类项目有相同版本可用副本时均直接复用，返回 200 `{status:"ready",slot,projectId,defaultCanvasId?,reused}`。漫剧新领返回 202 `{status:"pending",slot:"drama",jobId}`，并发请求共享进行中的任务。
+
+错误：未配置时返回 404 `HOME_EXAMPLE_NOT_CONFIGURED`。
+
+副作用：创建独立项目，归档或删除后可重新领用。画布按授权共享素材。漫剧复制素材和自定义画风。官方音色匹配领用者自己的供应商记录，未匹配和私有音色清空可重新合成的绑定，保留已有的配音成品。
+
+## GET /api/v1/home-examples/claims/{jobId}
+
+身份：仅限发起领用的用户。
+
+输入：领用任务 ID，无查询参数。
+
+成功：200 `{jobId,slot,status,projectId,errorCode}`，状态同发布任务。成功后使用 `projectId` 打开副本。
+
+错误：任务不存在、属于其他用户或属于发布任务均返回 404 `PROJECT_NOT_FOUND`。排队时如发生换版且进程重启，旧音色绑定无法恢复的任务会在 30 分钟后失败，用户可重新领用当前版本。
+
+副作用：只读。

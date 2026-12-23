@@ -5,6 +5,17 @@ import { readMaterialAuthSettings, saveMaterialAuthSettings } from './material-a
 import type { MaterialAuthRuntime, validateMaterialAuthUpdate } from './material-auth-settings.ts';
 import { readDynamicScenes, saveDynamicScene } from './dynamic-models.ts';
 import type { DynamicSceneUpdateInput } from './dynamic-models.ts';
+import {
+  createVoice,
+  publishVoices,
+  insertVoices,
+  readVoiceAudit,
+  readVoiceLibrary,
+  readVoicePreview,
+  replaceVoicePreview,
+  updateVoice,
+} from './voice-library-store.ts';
+import type { VoiceInput, VoicePatch, prepareVoicePreview } from './voice-library.ts';
 import { readStorageSettings, saveStorageSettings } from './storage-store.ts';
 import type { StorageSettings } from './storage.ts';
 import type { validateStorageSettingsUpdate } from './storage-store.ts';
@@ -17,6 +28,7 @@ import { epochMs, utcISOString } from '@mio/foundation/time';
 import { Pool } from 'pg';
 import type { PoolClient } from 'pg';
 import type { UserAudit } from '../auth/account.ts';
+import type { Slot } from '../home-examples/contracts.ts';
 import type { AuthRuntimePolicy, AuthSmsMode } from '../auth/config.ts';
 import type { DiscoveredModel } from '../integrations/onelink/models.ts';
 import type { OneLinkSsoRegisterResult } from '../integrations/onelink/sso.ts';
@@ -34,7 +46,12 @@ import { checkProviderSchema } from '../providers/schema.ts';
 import type { DynamicSceneDefinition } from '../providers/scene-routing.ts';
 import { deleteProviderRoutes, readPlatformDefaultUsages } from '../providers/store.ts';
 import type { AdminConfig } from './config.ts';
-import { AdminError, SMS_BYPASS_CODE_PATTERN, isAuthSmsMode } from './contracts.ts';
+import {
+  AdminError,
+  SMS_BYPASS_CODE_PATTERN,
+  adminErrorFromProvider,
+  isAuthSmsMode,
+} from './contracts.ts';
 import type {
   AdminAccountView,
   AdminAuditLogRecord,
@@ -63,6 +80,10 @@ import type { ProbeKeyEnvelope } from './credentials.ts';
 import { checkAdminSchema } from './schema.ts';
 
 const log = createLogger('app', 'admin-store');
+
+export type HomeExampleAudit = { slot: Slot; expectedRevision: number } & (
+  { action: 'publish'; userId: string; projectId: string } | { action: 'clear' }
+);
 
 type CustomProviderPolicyUpdate = {
   expectedRevision: number;
@@ -420,6 +441,8 @@ export class AdminStore {
       'user.rename': 'Renamed user',
       'user.disable': 'Disabled user',
       'user.enable': 'Enabled user',
+      'user.trial.set_flag': 'Changed new user trial flag',
+      'user.trial.claim': 'Registered trial claim',
     }[entry.action];
     await this.pool.query(
       `INSERT INTO mio_admin_audit_logs(id,actor_id,actor_name,action,target_id,summary,before_state,after_state)
@@ -433,6 +456,26 @@ export class AdminStore {
         summary,
         entry.before,
         entry.after,
+      ],
+    );
+  }
+
+  async recordHomeExampleRequest(
+    actor: AdminAccountView,
+    { slot, action, ...requested }: HomeExampleAudit,
+  ): Promise<void> {
+    // The media database commits separately. Only the request is known at this point.
+    await this.pool.query(
+      `INSERT INTO mio_admin_audit_logs(id,actor_id,actor_name,action,target_id,summary,after_state)
+       VALUES($1,$2,$3,$4,$5,$6,$7)`,
+      [
+        createId(),
+        actor.id,
+        actor.username,
+        `home_example.${action}`,
+        slot,
+        `Requested home example ${action}`,
+        { requested },
       ],
     );
   }
@@ -478,7 +521,7 @@ export class AdminStore {
         }
       }
       if (error instanceof AdminError) throw error;
-      if (error instanceof ProviderError) throw new AdminError(error.status, error.code);
+      if (error instanceof ProviderError) throw adminErrorFromProvider(error);
       const pgErr = error as { code?: string; constraint?: string } | null;
       if (
         pgErr?.code === '23001' &&
@@ -905,6 +948,14 @@ export class AdminStore {
     });
   }
 
+  async modelRoutes() {
+    return (
+      await this.pool.query<PlatformRouteRecord & { updated_at: Date }>(
+        'SELECT * FROM mio_provider_model_routes WHERE provider_type=\'onelink\' ORDER BY raw_model_id COLLATE "C",operation',
+      )
+    ).rows;
+  }
+
   async readUnifiedModelSources(): Promise<UnifiedModelRawSources> {
     const [catalog, benchmark, userStats, routes, platformDefaults, sceneBindings] =
       await Promise.all([
@@ -993,9 +1044,7 @@ export class AdminStore {
            ORDER BY m.last_seen_at DESC NULLS LAST LIMIT 1
          ) sample ON true WHERE cat.provider_type='onelink'`,
         ),
-        this.pool.query<PlatformRouteRecord & { updated_at: Date }>(
-          "SELECT * FROM mio_provider_model_routes WHERE provider_type='onelink'",
-        ),
+        this.modelRoutes(),
         platformDefaultsView(this.pool),
         this.pool.query<{
           scene_key: string;
@@ -1015,7 +1064,7 @@ export class AdminStore {
       catalogRows: catalog.rows,
       benchmarkRows: benchmark.rows,
       userStatsRows: userStats.rows,
-      routeRows: routes.rows,
+      routeRows: routes,
       platformDefaults,
       sceneBindingRows: sceneBindings.rows,
     };
@@ -1440,6 +1489,56 @@ export class AdminStore {
       );
       return deletedRoutes.length;
     });
+  }
+
+  readVoiceLibrary() {
+    return readVoiceLibrary(this.pool);
+  }
+
+  readVoiceAudit(id: string) {
+    return readVoiceAudit(this.pool, id);
+  }
+
+  readVoicePreview(id: string) {
+    return readVoicePreview(this.pool, id);
+  }
+
+  createVoice(actor: AdminAccountView, voice: VoiceInput) {
+    return this.transaction((client) => createVoice(client, actor, voice));
+  }
+
+  publishVoices(actor: AdminAccountView, ids: string[], published: boolean) {
+    return this.transaction((client) => publishVoices(client, actor, ids, published));
+  }
+
+  insertVoices(actor: AdminAccountView, voices: VoiceInput[], published: boolean) {
+    return this.transaction((client) => insertVoices(client, actor, voices, published));
+  }
+
+  updateVoice(actor: AdminAccountView, id: string, patch: VoicePatch) {
+    return this.transaction((client) => updateVoice(client, actor, id, patch));
+  }
+
+  async assertVoiceExists(id: string) {
+    const result = await this.pool.query('SELECT 1 FROM mio_official_voices WHERE id=$1', [id]);
+    if (!result.rows.length) throw new AdminError(HTTP_STATUS.NOT_FOUND, 'VOICE_NOT_FOUND');
+  }
+
+  async unusedVoiceKeys(keys: string[]) {
+    const result = await this.pool.query<{ key: string }>(
+      `SELECT DISTINCT key FROM unnest($1::text[]) AS key
+       WHERE NOT EXISTS (SELECT 1 FROM mio_official_voices WHERE preview_key=key OR sample_key=key)`,
+      [keys],
+    );
+    return result.rows.map((row) => row.key);
+  }
+
+  replaceVoicePreview(
+    actor: AdminAccountView,
+    id: string,
+    preview: Awaited<ReturnType<typeof prepareVoicePreview>>,
+  ) {
+    return this.transaction((client) => replaceVoicePreview(client, actor, id, preview));
   }
 
   async listTemplates(): Promise<AdminRouteTemplateView[]> {

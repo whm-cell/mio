@@ -40,7 +40,7 @@ async function finalizeIdentity(client: PoolClient, userId: string, user: Deleti
     ).rows[0]!.now;
   await client.query(
     `UPDATE "user" SET disabled=true,"disabledAt"=$2,"deletedAt"=$2,
-      email=$3,"emailVerified"=false,"isNewUser"=false,
+      email=$3,"emailVerified"=false,"isNewUser"=false,"trialReminderDismissed"=false,
       "phoneNumber"=NULL,"phoneNumberVerified"=false,"updatedAt"=$2 WHERE id=$1`,
     [userId, finalizedAt, user.deletedAt ? user.email : `deleted-${createId()}@auth.mio.invalid`],
   );
@@ -117,10 +117,11 @@ export function cleanupAuthAccount(pool: Pool, userId: string) {
       )
     ).rows[0];
     if (user && !user.deletedAt) throw new Error('ACCOUNT_DELETION_NOT_FINALIZED');
+    await client.query('DELETE FROM "mioNewUserTrialClaim" WHERE "userId"=$1', [userId]);
     if (user) {
       await client.query(
         `UPDATE "user" SET name='Deleted account',image=NULL,"avatarAssetId"=NULL,"displayId"=NULL,
-        "isNewUser"=false,"createdAt"="deletedAt","updatedAt"="deletedAt" WHERE id=$1`,
+        "createdAt"="deletedAt","updatedAt"="deletedAt" WHERE id=$1`,
         [userId],
       );
       await client.query('DELETE FROM "session" WHERE "userId"=$1', [userId]);
@@ -130,9 +131,6 @@ export function cleanupAuthAccount(pool: Pool, userId: string) {
         [userId],
       );
       await client.query('DELETE FROM "verification" WHERE "scopeUserId"=$1', [userId]);
-      await client.query('DELETE FROM mio_user_trial_claims WHERE user_id=$1', [userId]);
-      await client.query('DELETE FROM mio_user_trial_idempotency WHERE user_id=$1', [userId]);
-      await client.query('DELETE FROM mio_user_trial_flag_events WHERE user_id=$1', [userId]);
     }
     return { done: true, remaining: 0 };
   });
@@ -160,8 +158,9 @@ export function replayAccountDeletion(
       user = (
         await client.query<DeletionUser>(
           `INSERT INTO "user"(id,name,email,"emailVerified",image,"createdAt","updatedAt",
-      disabled,"disabledAt","deletedAt","phoneNumber","phoneNumberVerified","displayId","avatarAssetId","isNewUser")
-      VALUES($1,'Deleted account',$2,false,NULL,$3,$3,true,$3,$3,NULL,false,NULL,NULL,false)
+      disabled,"disabledAt","deletedAt","phoneNumber","phoneNumberVerified","displayId","avatarAssetId",
+      "isNewUser","trialReminderDismissed")
+      VALUES($1,'Deleted account',$2,false,NULL,$3,$3,true,$3,$3,NULL,false,NULL,NULL,false,false)
       RETURNING email,"deletedAt","phoneNumber","phoneNumberVerified"`,
           [userId, `deleted-${createId()}@auth.mio.invalid`, at],
         )

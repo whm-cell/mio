@@ -1,5 +1,7 @@
+import { IMAGE_INPUT_TYPES, isFormatList } from '../../assets/media-formats.ts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import {
+  GEMINI_IMAGE_MODELS,
   IMAGE_GEOMETRY_EDGES,
   canonicalImageRouteConfig,
   isImageDriver,
@@ -13,10 +15,18 @@ import type {
   ImageRouteConfig,
   ImageRouteParamSpec,
 } from '../../generations/image/contracts.ts';
+import {
+  WAN_VIDEO_MODELS,
+  KLING_AVATAR_MODEL,
+} from '../../generations/video/driver-capabilities.ts';
 import type { VideoDriver, VideoMode } from '../../generations/video/contracts.ts';
-import { AUDIO_ROUTES, audioCapabilities, validAudioRoute } from './audio.ts';
+import { AUDIO_ROUTES, routeAudioCapabilities } from './audio.ts';
 import { VOICE_DRIVER, VOICE_OPERATION, VOICE_PATH, validVoiceRoute } from './voices.ts';
-import { validateLiveVideoRoute, validateVideoRouteConfig } from './video-route.ts';
+import {
+  parseLiveVideoRoute,
+  validateLiveVideoRoute,
+  validateVideoRouteConfig,
+} from './video-route.ts';
 import {
   CHAT_PROFILES,
   DEFAULT_CHAT_IMAGE_BUDGET,
@@ -45,6 +55,7 @@ import type {
 const MEMBERSHIP_SOURCES = new Set(['onelink-v1-models', 'legacy-complete-discovery']);
 const DEFAULT_CHAT_MAX_OUTPUT_TOKENS = 1024;
 const CHAT_PATH_PATTERN = /^\/[A-Za-z0-9._/-]+$/;
+const INVALID_IMAGE_ROUTE = 'Invalid image generation route configuration.';
 
 function isChatProfile(value: unknown): value is ChatProfile {
   return typeof value === 'string' && CHAT_PROFILES.some((item) => item === value);
@@ -94,6 +105,9 @@ export function deriveImageParameterView(route: ImageRouteConfig): ImageParamete
     defaultSize: requestDefaults.defaultSize ?? null,
     maxN: paramSpec.allowExplicitN === false ? 1 : paramSpec.maxN,
     maxReferenceImages: paramSpec.maxReferenceImages,
+    ...(paramSpec.allowedInputImageTypes && {
+      allowedInputImageTypes: [...paramSpec.allowedInputImageTypes],
+    }),
   };
 }
 
@@ -150,20 +164,28 @@ function validateVideoCapabilityMetadata(
     !isPlainObject(value) ||
     Object.keys(value).some((key) => key !== 'video') ||
     !isPlainObject(value.video) ||
-    Object.keys(value.video).some((key) => key !== 'modes' && key !== 'cancellation') ||
+    Object.keys(value.video).some((key) => key !== 'modes' && key !== 'cancellation')
+  )
+    invalidRoute('Video capabilityMetadata must contain only video with modes and cancellation.');
+  if (
     !Array.isArray(value.video.modes) ||
     value.video.modes.length !== modes.length ||
-    value.video.modes.some((mode, index) => mode !== modes[index]) ||
+    value.video.modes.some((mode, index) => mode !== modes[index])
+  )
+    invalidRoute('capabilityMetadata.video.modes must match supportedModes in the same order.');
+  if (
     !isPlainObject(value.video.cancellation) ||
     Object.keys(value.video.cancellation).some((key) => key !== 'supported') ||
     value.video.cancellation.supported !== false
   )
-    invalidRoute();
+    invalidRoute('capabilityMetadata.video.cancellation must contain only supported set to false.');
   return { modes: [...modes], cancellation: { supported: false } };
 }
 
-function invalidRoute(): never {
-  throw new ProviderError(HTTP_STATUS.BAD_REQUEST, 'ROUTE_INVALID');
+function invalidRoute(reason: string): never {
+  throw new ProviderError(HTTP_STATUS.BAD_REQUEST, 'ROUTE_INVALID', 'ROUTE_INVALID', {
+    publicMessage: reason,
+  });
 }
 
 function validateChatReasoning(value: unknown): ChatReasoningCapability | undefined {
@@ -172,10 +194,11 @@ function validateChatReasoning(value: unknown): ChatReasoningCapability | undefi
     !isPlainObject(value) ||
     Object.keys(value).some((key) => key !== 'supported' && key !== 'efforts')
   )
-    invalidRoute();
+    invalidRoute('Chat reasoning must be an object with only supported and optional efforts.');
   const { supported, efforts } = value;
   if (supported === false && efforts === undefined) return { supported: false };
-  if (supported !== true) invalidRoute();
+  if (supported !== true)
+    invalidRoute('Chat reasoning.supported must be boolean. Omit efforts when disabled.');
   if (efforts === undefined) return { supported };
   if (
     !Array.isArray(efforts) ||
@@ -184,13 +207,15 @@ function validateChatReasoning(value: unknown): ChatReasoningCapability | undefi
     !efforts.every(isChatReasoningEffort) ||
     new Set(efforts).size !== efforts.length
   )
-    invalidRoute();
+    invalidRoute(
+      'Chat reasoning.efforts must list one or more distinct values from low, medium and high.',
+    );
   return { supported, efforts: [...efforts] };
 }
 
 function validateChatMetadata(value: unknown): AdaptationCapabilityMetadata {
   if (value === undefined) return {};
-  if (!isPlainObject(value)) invalidRoute();
+  if (!isPlainObject(value)) invalidRoute('Chat capabilityMetadata must be an object.');
   for (const key of Object.keys(value)) {
     if (
       ![
@@ -200,28 +225,34 @@ function validateChatMetadata(value: unknown): AdaptationCapabilityMetadata {
         'reasoning',
         'streamIdleTimeoutMs',
         'inputModalities',
+        'allowedInputImageTypes',
         'maxRequestImages',
         'maxRequestImageBytes',
         'requestImagePixelBudget',
         'requestImageMaxBytes',
       ].includes(key)
     )
-      invalidRoute();
+      invalidRoute('Chat capabilityMetadata contains an unsupported field.');
   }
   const { contextWindow, maxOutputTokens } = value;
   if (
     'contextWindow' in value &&
     (typeof contextWindow !== 'number' || !Number.isSafeInteger(contextWindow) || contextWindow < 1)
   )
-    invalidRoute();
+    invalidRoute('Chat contextWindow must be a positive safe integer.');
   if (
     'maxOutputTokens' in value &&
     (typeof maxOutputTokens !== 'number' ||
       !Number.isSafeInteger(maxOutputTokens) ||
-      maxOutputTokens < 1 ||
-      (typeof contextWindow === 'number' && maxOutputTokens > contextWindow))
+      maxOutputTokens < 1)
   )
-    invalidRoute();
+    invalidRoute('Chat maxOutputTokens must be a positive safe integer.');
+  if (
+    typeof contextWindow === 'number' &&
+    typeof maxOutputTokens === 'number' &&
+    maxOutputTokens > contextWindow
+  )
+    invalidRoute('Chat maxOutputTokens cannot exceed contextWindow.');
   const { cacheRetention } = value;
   if (
     cacheRetention !== undefined &&
@@ -229,7 +260,7 @@ function validateChatMetadata(value: unknown): AdaptationCapabilityMetadata {
     cacheRetention !== 'short' &&
     cacheRetention !== 'long'
   )
-    invalidRoute();
+    invalidRoute('Chat cacheRetention must be none, short or long.');
   const reasoning = validateChatReasoning(value.reasoning);
   const { streamIdleTimeoutMs } = value;
   if (
@@ -240,7 +271,9 @@ function validateChatMetadata(value: unknown): AdaptationCapabilityMetadata {
       streamIdleTimeoutMs < 1 ||
       streamIdleTimeoutMs > 120_000)
   )
-    invalidRoute();
+    invalidRoute(
+      'Chat streamIdleTimeoutMs requires reasoning support and must be an integer from 1 to 120000.',
+    );
   if (
     value.inputModalities !== undefined &&
     (!Array.isArray(value.inputModalities) ||
@@ -248,7 +281,17 @@ function validateChatMetadata(value: unknown): AdaptationCapabilityMetadata {
       value.inputModalities.some((item: unknown) => item !== 'text' && item !== 'image') ||
       new Set(value.inputModalities).size !== value.inputModalities.length)
   )
-    invalidRoute();
+    invalidRoute(
+      'Chat inputModalities must include text and may also include image, without duplicates.',
+    );
+  const imageTypes = value.allowedInputImageTypes;
+  if (Array.isArray(value.inputModalities) && value.inputModalities.includes('image')) {
+    if (!isFormatList(imageTypes, IMAGE_INPUT_TYPES, true))
+      invalidRoute(
+        'Chat allowedInputImageTypes must list distinct supported image MIME types for image input.',
+      );
+  } else if ('allowedInputImageTypes' in value)
+    invalidRoute('Chat allowedInputImageTypes requires image in inputModalities.');
   for (const [key, maximum] of [
     ['maxRequestImages', 16],
     ['maxRequestImageBytes', 20 * 1024 * 1024],
@@ -263,7 +306,7 @@ function validateChatMetadata(value: unknown): AdaptationCapabilityMetadata {
         Number(value[key]) < 1 ||
         Number(value[key]) > maximum)
     )
-      invalidRoute();
+      invalidRoute(`Chat ${key} requires image input and must be an integer from 1 to ${maximum}.`);
   }
   return {
     ...(typeof contextWindow === 'number' ? { contextWindow } : {}),
@@ -271,6 +314,7 @@ function validateChatMetadata(value: unknown): AdaptationCapabilityMetadata {
     ...(cacheRetention !== undefined ? { cacheRetention } : {}),
     ...(reasoning !== undefined ? { reasoning } : {}),
     ...(streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs } : {}),
+    ...(Array.isArray(imageTypes) ? { allowedInputImageTypes: [...imageTypes] } : {}),
     ...(Array.isArray(value.inputModalities)
       ? { inputModalities: value.inputModalities.includes('image') ? ['text', 'image'] : ['text'] }
       : {}),
@@ -293,12 +337,12 @@ export function validateModelRouteEntry(
   value: unknown,
   context: 'model' | 'template' = 'model',
 ): ValidatedModelRoute {
-  if (!isPlainObject(value)) invalidRoute();
+  if (!isPlainObject(value)) invalidRoute('Each route must be an object.');
   for (const key of Object.keys(value)) {
-    if (!ROUTE_INPUT_FIELDS.has(key)) invalidRoute();
+    if (!ROUTE_INPUT_FIELDS.has(key)) invalidRoute('The route contains an unsupported field.');
   }
   const providerType = value.providerType ?? 'onelink';
-  if (providerType !== 'onelink') invalidRoute();
+  if (providerType !== 'onelink') invalidRoute('Route providerType must be onelink.');
   const rawModelId = value.rawModelId;
   if (
     typeof rawModelId !== 'string' ||
@@ -306,44 +350,105 @@ export function validateModelRouteEntry(
     Buffer.byteLength(rawModelId, 'utf8') > 256 ||
     /[\x00-\x1f\x7f]/.test(rawModelId)
   )
-    invalidRoute();
-  if (!isSafeRouteIdentifier(value.vendor)) invalidRoute();
-  if (!categories.includes(value.classification as Category)) invalidRoute();
+    invalidRoute('Route rawModelId must contain 1 to 256 UTF-8 bytes without control characters.');
+  if (!categories.includes(value.classification as Category))
+    invalidRoute('Route classification must be chat, image, video, voice or music.');
   if (!['protocol-reference', 'runtime-observation'].includes(String(value.sourceKind)))
-    invalidRoute();
+    invalidRoute('Route sourceKind must be protocol-reference or runtime-observation.');
   const source = typeof value.source === 'string' ? value.source.trim() : '';
   const sourceVersion = typeof value.sourceVersion === 'string' ? value.sourceVersion.trim() : '';
-  if (
-    !source ||
-    source.length > 500 ||
-    MEMBERSHIP_SOURCES.has(source) ||
-    !sourceVersion ||
-    sourceVersion.length > 200
-  )
-    invalidRoute();
-  if (value.enabled !== undefined && typeof value.enabled !== 'boolean') invalidRoute();
+  if (!source || source.length > 500)
+    invalidRoute('Route source must contain 1 to 500 characters.');
+  if (MEMBERSHIP_SOURCES.has(source))
+    invalidRoute('Route source cannot be a model discovery list.');
+  if (!sourceVersion || sourceVersion.length > 200)
+    invalidRoute('Route sourceVersion must contain 1 to 200 characters.');
+  if (value.enabled !== undefined && typeof value.enabled !== 'boolean')
+    invalidRoute('Route enabled must be a boolean.');
   const enabled = value.enabled ?? true;
+  if (context === 'model') {
+    if (GEMINI_IMAGE_MODELS.includes(rawModelId) && value.operation !== 'image.generate')
+      invalidRoute('该 Gemini 生图型号须配置图片生成协议。');
+    if (
+      (WAN_VIDEO_MODELS.includes(rawModelId) || rawModelId === KLING_AVATAR_MODEL) &&
+      value.operation !== 'video.generate'
+    )
+      invalidRoute('该型号须配置对应的视频生成协议。');
+  }
 
+  if (value.operation === 'video.generate') {
+    if (value.classification !== 'video')
+      invalidRoute('Video routes require classification video.');
+    const canonical = parseLiveVideoRoute(
+      {
+        driver: value.driver,
+        vendor: value.vendor,
+        submitPath: value.submitPath,
+        editPath: value.editPath,
+        queryPathTemplate: value.queryPathTemplate,
+        paramSpec: value.paramSpec,
+        requestDefaults: value.requestDefaults,
+        outputSpec: value.outputSpec,
+      },
+      context === 'model' ? rawModelId : undefined,
+    );
+    if (typeof canonical === 'string') invalidRoute(canonical);
+    const video = validateVideoCapabilityMetadata(
+      value.capabilityMetadata,
+      canonical.paramSpec.supportedModes,
+    );
+    return {
+      providerType: 'onelink',
+      rawModelId,
+      operation: 'video.generate',
+      vendor: canonical.vendor,
+      driver: canonical.driver,
+      classification: 'video',
+      submitPath: canonical.submitPath,
+      editPath: null,
+      queryPathTemplate: canonical.queryPathTemplate,
+      paramSpec: canonical.paramSpec as unknown as Record<string, unknown>,
+      requestDefaults: canonical.requestDefaults as Record<string, unknown>,
+      outputSpec: canonical.outputSpec as Record<string, unknown>,
+      capabilityMetadata: { video },
+      sourceKind: value.sourceKind as AdaptationSourceKind,
+      source,
+      sourceVersion,
+      enabled,
+    };
+  }
+
+  if (!isSafeRouteIdentifier(value.vendor))
+    invalidRoute('Route vendor must contain 1 to 64 lowercase letters, digits or hyphens.');
   if (value.operation === 'chat') {
-    if (value.classification !== 'chat' || !isChatProfile(value.driver)) invalidRoute();
-    if (!isValidChatSubmitPath(value.submitPath, value.driver)) invalidRoute();
-    if (value.editPath !== undefined && value.editPath !== null) invalidRoute();
-    if (value.queryPathTemplate !== undefined && value.queryPathTemplate !== null) invalidRoute();
+    if (value.classification !== 'chat') invalidRoute('Chat routes require classification chat.');
+    if (!isChatProfile(value.driver))
+      invalidRoute('Chat driver must be openai-chat or anthropic-messages.');
+    if (!isValidChatSubmitPath(value.submitPath, value.driver))
+      invalidRoute(
+        value.driver === 'anthropic-messages'
+          ? 'Anthropic chat submitPath must be /v1/messages.'
+          : 'OpenAI chat submitPath must start with /v1/ and end with /chat/completions.',
+      );
+    if (value.editPath !== undefined && value.editPath !== null)
+      invalidRoute('Chat routes do not support editPath.');
+    if (value.queryPathTemplate !== undefined && value.queryPathTemplate !== null)
+      invalidRoute('Chat routes do not support queryPathTemplate.');
     if (
       value.paramSpec !== undefined &&
       (!isPlainObject(value.paramSpec) || Object.keys(value.paramSpec).length > 0)
     )
-      invalidRoute();
+      invalidRoute('Chat paramSpec must be an empty object.');
     if (
       value.requestDefaults !== undefined &&
       (!isPlainObject(value.requestDefaults) || Object.keys(value.requestDefaults).length > 0)
     )
-      invalidRoute();
+      invalidRoute('Chat requestDefaults must be an empty object.');
     if (
       value.outputSpec !== undefined &&
       (!isPlainObject(value.outputSpec) || Object.keys(value.outputSpec).length > 0)
     )
-      invalidRoute();
+      invalidRoute('Chat outputSpec must be an empty object.');
     return {
       providerType: 'onelink',
       rawModelId,
@@ -365,57 +470,19 @@ export function validateModelRouteEntry(
     };
   }
 
-  if (value.operation === 'video.generate') {
-    if (value.classification !== 'video') invalidRoute();
-    const canonical = validateVideoRouteConfig({
-      driver: value.driver,
-      vendor: value.vendor,
-      submitPath: value.submitPath,
-      editPath: value.editPath,
-      queryPathTemplate: value.queryPathTemplate,
-      paramSpec: value.paramSpec,
-      requestDefaults: value.requestDefaults,
-      outputSpec: value.outputSpec,
-    });
-    if (
-      !canonical ||
-      !validateLiveVideoRoute(canonical, context === 'model' ? rawModelId : undefined)
-    )
-      invalidRoute();
-    validateVideoCapabilityMetadata(value.capabilityMetadata, canonical.paramSpec.supportedModes);
-    return {
-      providerType: 'onelink',
-      rawModelId,
-      operation: 'video.generate',
-      vendor: canonical.vendor,
-      driver: canonical.driver,
-      classification: 'video',
-      submitPath: canonical.submitPath,
-      editPath: null,
-      queryPathTemplate: canonical.queryPathTemplate,
-      paramSpec: canonical.paramSpec as unknown as Record<string, unknown>,
-      requestDefaults: canonical.requestDefaults as Record<string, unknown>,
-      outputSpec: canonical.outputSpec as Record<string, unknown>,
-      capabilityMetadata: {
-        video: {
-          modes: [...canonical.paramSpec.supportedModes],
-          cancellation: { supported: false },
-        },
-      },
-      sourceKind: value.sourceKind as AdaptationSourceKind,
-      source,
-      sourceVersion,
-      enabled,
-    };
-  }
-
   if (
     value.operation === 'audio.tts' ||
     value.operation === 'audio.clone' ||
     value.operation === VOICE_OPERATION
   ) {
     const listing = value.operation === VOICE_OPERATION;
-    if (listing ? !validVoiceRoute(value) : !validAudioRoute(value)) invalidRoute();
+    const capabilities = listing ? undefined : routeAudioCapabilities(value);
+    if (listing ? !validVoiceRoute(value) : !capabilities)
+      invalidRoute(
+        listing
+          ? 'Invalid voice listing route configuration.'
+          : 'Invalid audio route configuration.',
+      );
     const route = listing
       ? { driver: VOICE_DRIVER, path: VOICE_PATH }
       : AUDIO_ROUTES[value.operation === 'audio.tts' ? 'tts' : 'clone'];
@@ -429,7 +496,7 @@ export function validateModelRouteEntry(
       submitPath: route.path,
       editPath: null,
       queryPathTemplate: null,
-      paramSpec: listing ? {} : { ...audioCapabilities(value.paramSpec)! },
+      paramSpec: { ...capabilities },
       requestDefaults: {},
       outputSpec: {},
       capabilityMetadata: {},
@@ -440,8 +507,13 @@ export function validateModelRouteEntry(
     };
   }
 
-  if (value.operation !== 'image.generate' || value.classification !== 'image') invalidRoute();
-  if (!isImageDriver(value.driver) || !isPlainObject(value.paramSpec)) invalidRoute();
+  if (value.operation !== 'image.generate') invalidRoute('Unsupported route operation.');
+  if (
+    value.classification !== 'image' ||
+    !isImageDriver(value.driver) ||
+    !isPlainObject(value.paramSpec)
+  )
+    invalidRoute(INVALID_IMAGE_ROUTE);
   const editPath = value.editPath ?? null;
   const queryPathTemplate = value.queryPathTemplate ?? null;
   const requestDefaults = value.requestDefaults ?? {};
@@ -457,21 +529,28 @@ export function validateModelRouteEntry(
     requestDefaults,
     outputSpec,
   };
-  if (!validateImageRouteConfig(candidateRoute)) invalidRoute();
+  if (
+    !validateImageRouteConfig(
+      candidateRoute,
+      'onelink',
+      context === 'model' ? rawModelId : undefined,
+    )
+  )
+    invalidRoute(INVALID_IMAGE_ROUTE);
   if (candidateRoute.driver === 'openai-images' && candidateRoute.paramSpec.allowGenerateReferences)
-    invalidRoute();
+    invalidRoute(INVALID_IMAGE_ROUTE);
   if (
     candidateRoute.paramSpec.async !== null &&
     !isValidImageRoutePath(queryPathTemplate, value.driver, true)
   )
-    invalidRoute();
+    invalidRoute(INVALID_IMAGE_ROUTE);
   if (value.capabilityMetadata !== undefined && !isPlainObject(value.capabilityMetadata))
-    invalidRoute();
+    invalidRoute(INVALID_IMAGE_ROUTE);
   if (
     value.capabilityMetadata !== undefined &&
     Object.keys(value.capabilityMetadata).some((key) => key !== 'image')
   )
-    invalidRoute();
+    invalidRoute(INVALID_IMAGE_ROUTE);
   const canonical = canonicalImageRouteConfig(candidateRoute);
   const derivedImage = deriveImageCapabilityMetadata(canonical.paramSpec);
   return {
@@ -503,12 +582,20 @@ export function validateRouteImportPayload(input: unknown): ValidatedModelRoute[
       : isPlainObject(input)
         ? [input]
         : null;
-  if (!rawList || rawList.length < 1 || rawList.length > 500) invalidRoute();
+  if (!rawList || rawList.length < 1 || rawList.length > 500)
+    invalidRoute('Provide 1 to 500 routes per import.');
   const seen = new Set<string>();
-  return rawList.map((item) => {
-    const validated = validateModelRouteEntry(item);
+  return rawList.map((item, index) => {
+    let validated;
+    try {
+      validated = validateModelRouteEntry(item);
+    } catch (error) {
+      if (rawList.length > 1 && error instanceof ProviderError && error.publicMessage)
+        invalidRoute(`第 ${index + 1} 条路由校验失败。${error.publicMessage}`);
+      throw error;
+    }
     const key = `${validated.providerType}\0${validated.rawModelId}\0${validated.operation}`;
-    if (seen.has(key)) invalidRoute();
+    if (seen.has(key)) invalidRoute(`第 ${index + 1} 条路由与前面的供应商、型号和操作组合重复。`);
     seen.add(key);
     return validated;
   });
@@ -711,7 +798,7 @@ export function resolveImageRoute(row: PlatformRouteRecord): ResolvedImageRoute 
     requestDefaults: row.request_defaults ?? {},
     outputSpec: row.output_spec ?? { fixedOutputFormat: null },
   };
-  if (!validateImageRouteConfig(candidate)) return undefined;
+  if (!validateImageRouteConfig(candidate, 'onelink', row.raw_model_id)) return undefined;
   if (
     candidate.paramSpec.async !== null &&
     !isValidImageRoutePath(candidate.queryPathTemplate, row.driver, true)

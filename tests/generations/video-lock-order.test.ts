@@ -393,12 +393,12 @@ it('enforces both quotas before competing recoveries resume the original checkpo
     attempts: 1,
     reserved: true,
   });
-  await f.execution.terminal(row, 'materialization_failed', 'VIDEO_MATERIALIZATION_FAILED');
+  await f.execution.terminal(row, 'materialization_failed', 'VIDEO_MATERIALIZATION_FAILED', null);
   const failed = await f.durable();
   const freeSlot = async () => {
     const slot = await f.execution.claim();
     if (!slot) throw new Error('Expected an active job occupying quota');
-    await f.execution.terminal(slot, 'failed', 'TEST_QUOTA_RELEASE');
+    await f.execution.terminal(slot, 'failed', 'TEST_QUOTA_RELEASE', null);
   };
   for (let index = 0; index < VIDEO_USER_QUOTA; index++) await f.admit(f.ownerId);
   const recover = () => f.recovery.store.recover(f.ownerId, f.jobId);

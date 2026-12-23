@@ -1,3 +1,4 @@
+import { canonicalStoredMime, mediaFormat } from './media-formats.ts';
 import { createAvatarOperations } from './avatar.ts';
 import { createOwnerWork } from '../account-deletion/owner-work.ts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
@@ -25,16 +26,6 @@ import type {
 import type { AssetRow, AssetStore } from './store.ts';
 
 const log = createLogger('app', 'assets');
-const playableAudio = new Set([
-  'audio/mpeg',
-  'audio/mp3',
-  'audio/wav',
-  'audio/x-wav',
-  'audio/flac',
-  'audio/mp4',
-  'audio/x-m4a',
-  'audio/m4a',
-]);
 
 function view(row: AssetRow, objects: AssetObjectStore) {
   const rawKey = row.state === 'ready' ? row.raw_key : null;
@@ -49,7 +40,9 @@ function view(row: AssetRow, objects: AssetObjectStore) {
     size: Number(row.size_bytes),
     createdAt: row.created_at.toISOString(),
     ...(rawKey && !hlsObject ? { downloadUrl: objects.downloadUrl(rawKey) } : {}),
-    ...(rawKey && objects.audioPlaybackUrl && playableAudio.has(row.content_type.toLowerCase())
+    ...(rawKey &&
+    objects.audioPlaybackUrl &&
+    mediaFormat(canonicalStoredMime(row.content_type))?.previewMode === 'audio-inline'
       ? { playbackUrl: objects.audioPlaybackUrl(rawKey, row.content_type) }
       : {}),
   };
@@ -80,7 +73,13 @@ export function createAssetService(
       !row.content_type.toLowerCase().startsWith('video/')
     )
       return base;
-    return { ...base, derivatives: await store.derivativeView(row.id, row.owner_id) };
+    return {
+      ...base,
+      ...(row.asset_kind === 'original' && objects.originalUrl
+        ? { playbackUrl: objects.originalUrl(row.raw_key, row.content_type) }
+        : {}),
+      derivatives: await store.derivativeView(row.id, row.owner_id),
+    };
   };
   const active = new Set<Promise<unknown>>();
   const ownerWork = createOwnerWork((owner) => store.accountClosed(owner));
@@ -164,11 +163,8 @@ export function createAssetService(
     signal: AbortSignal,
   ): Promise<MaterialSourceIdentity & VisionSource> => {
     const { id, owner_id, raw_key } = row;
-    if (
-      row.state !== 'ready' ||
-      !raw_key ||
-      !isValidImageAssetObjectKey(id, raw_key, row.content_type)
-    )
+    const contentType = row.content_type.toLowerCase();
+    if (row.state !== 'ready' || !raw_key || !isValidImageAssetObjectKey(id, raw_key, contentType))
       throw new AssetError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
     const size = sourceSize(row, maxBytes);
     const { readImage } = objects;
@@ -202,7 +198,7 @@ export function createAssetService(
         rawEtag: head.etag,
         size,
         assetId: id,
-        contentType: row.content_type as VisionSource['contentType'],
+        contentType: contentType as VisionSource['contentType'],
         data,
         etagDigest,
         sourceDigest,
@@ -289,7 +285,13 @@ export function createAssetService(
         ownerWork.run(actor.userId, () => avatars.normalizeAvatar(actor, sourceId)),
       );
     },
-    create(actor: AssetPrincipal, filename: string, contentType: string, size: number) {
+    create(
+      actor: AssetPrincipal,
+      filename: string,
+      contentType: string,
+      size: number,
+      uploadLease?: string,
+    ) {
       return admit(async () => {
         if (
           !filename.trim() ||
@@ -303,7 +305,7 @@ export function createAssetService(
         )
           throw new AssetError(HTTP_STATUS.BAD_REQUEST, 'ASSET_INPUT_INVALID');
         const id = createId();
-        const row = await store.create(id, actor.userId, filename, contentType, size);
+        const row = await store.create(id, actor.userId, filename, contentType, size, uploadLease);
         if (!isUploadRawKey(id, row.staging_key))
           throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
         if (stop.signal.aborted)
@@ -329,11 +331,19 @@ export function createAssetService(
       id: string,
       expected: { etagDigest: string; sourceDigest: string } | undefined,
       signal: AbortSignal,
+      allowedInputImageTypes?: readonly string[],
     ): Promise<VisionSource> {
       return admit(async () => {
         const combined = sourceSignal(signal);
         combined.throwIfAborted();
         const row = await store.owned(id, ownerId);
+        // Check the original MIME before object I/O and preview normalization.
+        if (
+          row.state === 'ready' &&
+          allowedInputImageTypes &&
+          !allowedInputImageTypes.includes(row.content_type.toLowerCase())
+        )
+          throw new AssetError(HTTP_STATUS.BAD_REQUEST, 'ASSET_INPUT_INVALID');
         const {
           rawKey: _key,
           rawEtag: _etag,
@@ -456,13 +466,16 @@ export function createAssetService(
             await store.release(id, lease).catch(() => {});
             throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
           }
-          const saved = await store.commit(id, actor.userId, lease, objectKey);
+          const saved = await store.commit(id, actor.userId, lease, objectKey, onVideoReady);
           if (saved) {
-            if (saved.content_type.toLowerCase().startsWith('video/')) onVideoReady?.();
+            if (saved.content_type.toLowerCase().startsWith('image/'))
+              await store.thumbnailForUpload(objects, saved, head, stop.signal);
             return present(saved);
           }
           row = await store.owned(id, actor.userId);
           if (row.state === 'ready') return present(row);
+          if (row.state === 'expired' || row.upload_expired)
+            throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_EXPIRED');
           throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_FINALIZE_SUPERSEDED');
         }),
       );

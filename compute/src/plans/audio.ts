@@ -1,15 +1,64 @@
+import { AUDIO_INSPECTION_LIMITS } from '@mio/compute-contracts';
 import type {
   MediaCommand,
   MediaParameters,
   MediaProbe,
   SubtitleCue,
 } from '@mio/compute-contracts';
+import { encodePrivateMp3, MediaError } from '../adapters/media.ts';
 import type {
   LocalMediaFile,
   MediaExecutionContext,
   MediaExecutionResult,
 } from '../media-execution.ts';
 import { mediaError, primaryVideoEnd, probeFile, probeInput } from './probe.ts';
+import { audioTempo } from './render-video.ts';
+
+export async function editAudio(
+  parameters: MediaParameters['audio.trim' | 'audio.speed'],
+  probe: MediaProbe,
+  context: MediaExecutionContext,
+): Promise<MediaExecutionResult> {
+  if (!probe.hasAudio || probe.hasVideo) throw mediaError('INPUT_INVALID');
+  if (probe.durationSeconds > 600) throw mediaError('INPUT_TOO_LONG');
+  const file: LocalMediaFile = { name: 'audio.mp3', role: 'audio', contentType: 'audio/mpeg' };
+  const args = ['-v', 'error', '-xerror', '-i', '@file:input-0', '-map', '0:a:0', '-vn'];
+  let duration: number;
+  if ('speed' in parameters) {
+    duration = probe.durationSeconds / parameters.speed;
+    args.push('-af', audioTempo(parameters.speed));
+  } else {
+    if (parameters.endSeconds > probe.durationSeconds) throw mediaError('INPUT_INVALID');
+    duration = parameters.endSeconds - parameters.startSeconds;
+    args.push('-ss', String(parameters.startSeconds));
+  }
+  args.push(
+    '-t',
+    String(duration),
+    '-map_metadata',
+    '-1',
+    '-c:a',
+    'libmp3lame',
+    '-b:a',
+    '192k',
+    '@file:audio.mp3',
+  );
+  await context.run({
+    id: 'edit-audio',
+    tool: 'ffmpeg',
+    durationSeconds: duration,
+    args,
+    outputs: [file],
+  });
+  const actual = await probeFile(file.name, 'verify-audio', context);
+  if (
+    actual.audioCodec !== 'mp3' ||
+    actual.hasVideo ||
+    Math.abs(actual.durationSeconds - duration) > 0.35
+  )
+    throw mediaError('OUTPUT_INVALID');
+  return { files: [file], data: {} };
+}
 
 export async function extractAudio(
   parameters: MediaParameters['audio.extract'],
@@ -127,6 +176,38 @@ export async function remuxAudio(
   return { files: [file], data: {} };
 }
 
+function concatFilter(count: number, preparation: string) {
+  const labels = Array.from({ length: count }, (_, i) => `[a${i}]`);
+  return (
+    labels.map((label, i) => `[${i}:a:0]${preparation}${label}`).join(';') +
+    `;${labels.join('')}concat=n=${count}:v=0:a=1[out]`
+  );
+}
+
+/** Decode directly into the filter graph. At 192 kbit/s even one hour fits the MP3 budget. */
+export async function composePrivateAudio(
+  inputs: readonly string[],
+  output: string,
+  durationMs: number,
+  signal: AbortSignal,
+) {
+  const filter = concatFilter(
+    inputs.length,
+    'aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,asetpts=N/SR/TB',
+  );
+  const encoded = await encodePrivateMp3(
+    inputs,
+    ['-filter_complex_threads', '2', '-filter_complex', filter, '-map', '[out]', '-b:a', '192k'],
+    output,
+    AUDIO_INSPECTION_LIMITS.output,
+    signal,
+  );
+  // Each separately decoded duration rounds to milliseconds, as does the final decode.
+  if (Math.abs(encoded.durationMs - durationMs) > inputs.length)
+    throw new MediaError('OUTPUT_INVALID');
+  return encoded;
+}
+
 export async function concatAudio(
   command: Extract<MediaCommand, { operation: 'audio.concat' }>,
   context: MediaExecutionContext,
@@ -201,10 +282,7 @@ export async function concatAudio(
     'error',
     ...normalized.flatMap((f) => ['-i', `@file:${f.name}`]),
     '-filter_complex',
-    normalized.map((_, i) => `[${i}:a:0]asetpts=PTS-STARTPTS[a${i}]`).join(';') +
-      ';' +
-      normalized.map((_, i) => `[a${i}]`).join('') +
-      `concat=n=${normalized.length}:v=0:a=1[out]`,
+    concatFilter(normalized.length, 'asetpts=PTS-STARTPTS'),
     '-map',
     '[out]',
     '-c:a',

@@ -2,11 +2,13 @@
 
 ## 本域共同约定
 
-私有画布接口使用本人 Mio 登录 Cookie，分享链接提供匿名只读入口。所有写入要求认证已允许的精确 Origin 和 JSON，并在读取请求体前完成单次会话鉴权。响应设置 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 和 `X-Request-Id`。错误为 `{error:{code,message,requestId}}`，其中请求标识由服务端生成。
+私有画布接口使用本人 Mio 登录 Cookie，分享链接提供匿名只读入口。所有写入要求认证已允许的精确 Origin 和 JSON，并在读取请求体前完成单次会话鉴权。响应设置 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 和 `X-Request-Id`。错误为 `{error:{code,message,requestId}}`，其中请求标识由服务端生成。本人鉴权通过后，`message` 优先使用明确允许公开的错误说明，缺少说明时等于 `code`。匿名分享快照和分享资产签名两个入口即使收到登录 Cookie，也始终返回 `message = code`，不提供执行错误详情。
 
 写入正文必须含小写 UUIDv4 `requestId`。同一账号在同一路径和方法下用相同输入重试时，返回原成功响应。相同标识对应不同输入返回 409 `REQUEST_CONFLICT`。重放检查先于修订号或输出版本检查。项目、画布、结果、媒体和认证素材用各自 UUIDv4 标识。节点用区分大小写的客户端标识，1 至 128 字符，首字符为字母或数字，其余可用字母、数字、下划线、点、连字符或冒号。
 
 写入拒绝额外正文键。查询拒绝未知和重复参数。所有列表 `limit` 范围 1–100，默认 20，`cursor` 绑定账号、接口与筛选条件。详情和写入接受空查询。名称和标题去除首尾空白，长度 1–128。时间为 UTC ISO8601。
+
+按完整 JSON 请求体的 UTF-8 字节数计，保存画布和调整项目内画布顺序的上限为 2 MiB，导入新项目为 32 KiB，追加节点结果（`POST .../results`）为 256 KiB，其余写入为 8 KiB。
 
 共同错误包括 400 `BODY_INVALID` 或 `QUERY_INVALID`、401 `UNAUTHORIZED`、403 `ORIGIN_REQUIRED` 或 `ORIGIN_DENIED`、404 `NOT_FOUND`、405 `METHOD_NOT_ALLOWED`、408 `BODY_TIMEOUT`、413 `BODY_TOO_LARGE`、415 `JSON_REQUIRED` 和 503 `CANVAS_UNAVAILABLE`。资源不存在或属于其他用户时统一返回 404 本域资源错误。
 
@@ -16,13 +18,15 @@
 
 每条绑定为 `{id,fromId,toId,role,order,enabled}`。标识及源节点到目标节点组合唯一，端点必须是同文档内不同的主节点。文本源使用 `prompt`，媒体源使用 `reference`，`order` 为非负整数。文本可连接到主节点，媒体可连接到视频节点，图片和视频可连接到图片节点。提供 `referenceInputs`、`textSourceIds`、`imageSourceIds`、`videoSourceIds` 或 `audioSourceIds` 时，有效绑定须和声明的来源一致，`referenceInputs` 中每个 `{sourceId,slot}` 的槽号唯一。前端序列化采用对应来源列表的位置作为绑定顺序。文档最多 2,400 个记录和 4,800 条绑定。
 
-节点参数全树拒绝 URL 字段及 HTTP、协议相对、`blob:` 或 `data:` 地址。媒体位置可保存一个 `assetId` 或一个 `materialId`。多素材使用多个独立位置；清空位置时移除相应引用字段。结果版本从服务端节点状态读取，与可保存的文档字段独立。画布保存和项目排序的 JSON 请求体上限为 2 MiB，导入新项目上限为 32 KiB。其余写入上限为 8 KiB。
+节点参数全树拒绝 URL 字段及 HTTP、协议相对、`blob:` 或 `data:` 地址。媒体位置可保存一个 `assetId` 或一个 `materialId`。多素材使用多个独立位置；清空位置时移除相应引用字段。结果版本从服务端节点状态读取，与可保存的文档字段独立。
 
 ### 私有媒体
 
 新增媒体引用需本人已确认的画布直传、活动生成历史、活动个人库条目、已持有该媒体的本画布，或有效本人认证素材。画布只能登记与当前节点类型匹配的结果，认证素材使用本地 `materialId`。媒体用[资产批量解析](assets.md#post-apiv1assetsresolve)重签。带 `canvasId` 时，只有这个画布持久持有的资产与认证素材会返回可用项，包括归档画布和保留的节点批次。无对应持有或无权访问的 ID 逐项返回 `available:false`。结果登记直接建立精确持有，切换结果保持整个批次历史。节点删除或清空独立输入位置在成功保存中释放对应持有。归档后的画布继续保留媒体。
 
 ### 部署与迁移
+
+升级到支持执行错误说明的版本时，重启前先在 Provider 库完成音频任务迁移（`pnpm providers:migrate --apply`），在 Media 库完成生成任务迁移（`pnpm generations:migrate --apply`）及下述画布迁移。四张表新增的 `error_message text` 允许为空，历史行不回填。启动检查会拒绝已安装但缺列的表。
 
 先完成 [资产库迁移](../integrations/postgres.md)，再从服务工作区运行下列命令。命令使用已在进程环境中提供的 `MIO_ASSETS_DATABASE_URL`。
 
@@ -48,9 +52,15 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 身份：本人登录 Cookie。
 
-输入：可选 `q`、`limit`、`cursor`。搜索按去除首尾空白后的名称子串匹配，忽略大小写。
+输入：可选 `q`、`limit`、`cursor`、`status=active|archived`，默认 active，游标按状态隔离。搜索按去除首尾空白后的名称子串匹配，忽略大小写。
 
-成功：200 `{items,nextCursor}`。每项为 `{id,name,createdAt,updatedAt,archivedAt}`，按创建次序倒序返回本人活动项目。
+成功：200 `{items,nextCursor}`，响应带 `Cache-Control: no-store`。每项为 `{id,name,createdAt,updatedAt,archivedAt,lastActivityAt,coverUrl}`，按创建次序倒序返回本人对应状态的项目。
+
+仅列表返回 `coverUrl: string | null`。读取本页各项目未归档画布上未删除的图片、视频节点，优先从当前选中的结果批次中按批次从新到旧、批内输出索引从小到大、资产创建时间从新到旧选图。无可用结果静图时，按资产创建时间从新到旧、输入位置从后到前回退到节点输入。同序时按资产 ID 升序。
+
+只使用本人资产、本人活动且分组就绪的认证素材原件或本画布已获授权的跨账号资产。原件须就绪且未被 GC 认领。图片优先用可用缩略图，缺失或已被 GC 认领时用原图。视频只用已就绪且未被 GC 认领的首帧静图，优先 `poster`，其次 `thumbnail`，跳过没有静图的视频。服务端本地签发短期私有 inline URL，接收账号已关闭、无可用静图或未配置签名能力时返回 `null`。列表不访问 COS、不触发转码、不保存签名。
+
+仅列表返回 `lastActivityAt`（ISO 8601 UTC 字符串）。读取时取本人该项目的 `updatedAt`、未归档画布的最近更新时间和活跃资产历史（`state=active`）的最近完成时间三者中的最大值。`updatedAt` 仍表示项目自身的更新时间。活动时间不参与排序或游标计算。
 
 错误：见共同约定。
 
@@ -108,9 +118,9 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 身份：本人登录 Cookie。
 
-输入：必填 `projectId`，可选 `limit` 和 `cursor`。
+输入：必填 `projectId`，可选 `limit`、`cursor`、`status=active|archived`。默认 active，游标按状态隔离。
 
-成功：200 `{items,nextCursor}`，活动画布按保存的顺序排列，初始为创建次序。游标使用读取时的项目排序版本。摘要为 `{id,projectId,title,revision,createdAt,updatedAt,archivedAt}`。归档项目返回空列表。
+成功：200 `{items,nextCursor}`，活动画布按保存的顺序排列，初始为创建次序。游标使用读取时的项目排序版本。摘要为 `{id,projectId,title,revision,createdAt,updatedAt,archivedAt}`。归档项目的活动列表为空。归档列表按创建顺序返回单独归档或随项目归档的画布。
 
 错误：404 `PROJECT_NOT_FOUND`。游标中的顺序版本失效时返回 409 `CANVAS_ORDER_VERSION_CONFLICT`，请重新读取第一页。
 
@@ -151,6 +161,30 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 错误：404 `CANVAS_NOT_FOUND`，活动项目内最后一张活动画布返回 409 `LAST_ACTIVE_CANVAS`。
 
 副作用：只归档所选画布。默认入口随剩余活动画布更新。文档、节点结果和媒体持有继续保留。
+
+## POST /api/v1/canvas-projects/{id}/purge
+
+身份：项目所有者，合法 Origin，单独确认永久删除。
+
+输入：仅 `{requestId}`，活动与已归档项目均可操作。
+
+成功：200 `{id,purged:true}`。同账号、动作、目标及请求号重放原回执。
+
+错误：非本人或不存在返回 404。项目内在途、可恢复执行或待结算复制返回 409 `REQUEST_CONFLICT`。锁定期间新增未锁定的授权属主返回 409 `ASSET_SOURCE_CHANGED`。
+
+副作用：不可恢复，不进回收站。覆盖全部子画布（含已归档），每张画布按下节处理。原 DELETE 归档仍占用空间。
+
+## POST /api/v1/canvases/{id}/purge
+
+身份：画布所有者，合法 Origin，单独确认永久删除。
+
+输入：仅 `{requestId}`，活动与已归档画布均可操作。
+
+成功：200 `{id,purged:true}`。同账号、动作、目标及请求号重放原回执。
+
+错误：非本人或不存在返回 404。活动项目最后一张活动画布返回 409 `LAST_ACTIVE_CANVAS`。在途、可恢复执行或待结算复制返回 409 `REQUEST_CONFLICT`。
+
+副作用：不可恢复，不进回收站。更新剩余默认入口与排序版本。事务清除正文、独立输入、全部节点批次和对应持有，撤销公开分享。历史保留来源快照并标记来源已删除。独立副本、个人库、已导入的接收方授权及已发短签原期限不变。最后一处有效引用解除才退额。
 
 ## GET /api/v1/canvases/{id}/generation-history
 
@@ -266,7 +300,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 输入：分享令牌和快照中可见的普通资产 UUIDv4。
 
-成功：200 `{assetId,url,expiresIn:300}`，地址可在 300 秒内读取私有 COS 原件。
+成功：200 `{assetId,url,expiresIn:600}`，`url` 用于内联读取私有 COS 原件，`expiresIn` 表示签名的最短剩余秒数。
 
 错误：链接失效或媒体当前未出现在该链接的允许投影时，返回 404 `SHARE_NOT_FOUND`。
 
@@ -282,9 +316,13 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 错误：新请求使用失效链接返回 404 `SHARE_NOT_FOUND`。受理后在执行事务中重新核验原令牌，已关闭或轮换的操作以该错误收敛为 `failed`。原请求重放继续返回同一操作 ID。
 
-副作用：以执行时公开的已保存版本为准，为接收者新建项目和画布，复用分享的布局和可见节点输出。接收者通过 [资产批量解析](assets.md#post-apiv1assetsresolve)传入本人接收画布的 `canvasId` 重新签发媒体，完成后源分享撤销不影响该画布或本人复制所得画布的可读性。位置清除后释放相应持有，底层媒体和存储计量沿用原对象。接收者可再次分享自己的普通媒体。授权原件只在接收者的私有画布中使用，匿名快照、匿名签名及再次克隆均隐藏授权原件。跨账号授权媒体作为生成或媒体处理的显式、直存或连线输入时，执行入口返回 409 `CANVAS_GRANTED_MEDIA_READ_ONLY`，在持久入队和上游提交前结束。
+副作用：以执行时公开的已保存版本为准，为接收者新建项目和画布，复用分享的布局和可见节点输出。接收者通过 [资产批量解析](assets.md#post-apiv1assetsresolve)传入本人接收画布的 `canvasId` 重新签发媒体，完成后源分享撤销不影响该画布或本人复制所得画布的可读性。位置清除后释放相应持有，底层媒体和存储计量沿用原对象。接收者可再次分享自己的普通媒体。授权原件只在接收者的私有画布中使用，匿名快照、匿名签名及再次克隆均隐藏授权原件。
 
-分享者永久注销后，接收者及其本人复制的画布继续按已保存的授权位置重签对应原件。归档画布保留媒体。删除节点、清空媒体位置或接收者永久注销后，最后一个活动授权释放的原件由共享 GC 按精确键回收。[永久注销与清理](../auth.md#永久注销与清理) · [共享精确键 GC](../integrations/cos.md#账号注销与共享精确键-gc)
+没有正式结果时，节点顶层 `props.assetId` 仅用于展示。该位置的跨账号授权媒体不会自动成为本节点的参考输入，也不会单独阻止生成。通过启用的上游连线、显式参数或操作支持的嵌套独立槽使用授权媒体，或对授权视频执行抽帧、裁剪时，执行入口在持久入队和上游提交前返回 409 `CANVAS_GRANTED_MEDIA_READ_ONLY`。
+
+跨账号授权图片在接收画布中解析时，原件和同一归属的有效 WebP 缩略图使用内联签名，返回 `expiresIn:600`。缩略图缺失或已进入回收流程时，`thumbnailUrl` 为 null，原件仍可读取。
+
+分享者永久注销后，接收者及其本人复制的画布继续按已保存的授权位置重签对应原件。归档画布保留媒体。删除节点、清空媒体位置、永久删除接收画布或接收者永久注销后，最后一个活动授权释放的原件由共享 GC 按精确键回收。[永久注销与清理](../auth.md#永久注销与清理) · [共享精确键 GC](../integrations/cos.md#账号注销与共享精确键-gc)
 
 ## GET /api/v1/canvases/{id}/nodes/{nodeId}/results
 
@@ -302,11 +340,11 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 身份：本人登录 Cookie。
 
-输入：画布 UUIDv4、节点 ID、`requestId`、非负整数 `expectedOutputVersion`，以及 `text`、`assetId` 或 `materialId` 三者之一。文本原样保存。媒体由服务端核验来源和类型。
+输入：画布 UUIDv4、节点 ID、`requestId`、非负整数 `expectedOutputVersion`，以及 `text`、`assetId` 或 `materialId` 三者之一。完整 JSON 请求体的 UTF-8 编码上限为 256 KiB。文本原样保存。媒体由服务端核验来源和类型。
 
 成功：201 节点状态和新的 `batch`。新输出成为当前结果，`outputVersion` 增加 1。
 
-错误：400 `BODY_INVALID`，404 `CANVAS_NOT_FOUND`、`NODE_NOT_FOUND`、`ASSET_NOT_FOUND` 或 `MATERIAL_NOT_FOUND`，409 `OUTPUT_VERSION_CONFLICT`、`CANVAS_ARCHIVED` 或 `PROJECT_ARCHIVED`。
+错误：400 `BODY_INVALID`，404 `CANVAS_NOT_FOUND`、`NODE_NOT_FOUND`、`ASSET_NOT_FOUND` 或 `MATERIAL_NOT_FOUND`，409 `OUTPUT_VERSION_CONFLICT`、`CANVAS_ARCHIVED` 或 `PROJECT_ARCHIVED`。请求体超过 256 KiB 时返回 413 `BODY_TOO_LARGE`。
 
 副作用：写入单输出批次和持久媒体引用。确认后的画布直传视频以每原件唯一请求身份排入 `video.derivatives` 的 `canvas` 档。原件可立即使用，派生就绪后可在画布资产解析中取得预览和 HLS 地址。手工登记不会新增统一资产库生成历史或个人库条目。
 
@@ -324,7 +362,12 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 ### 图片节点执行
 
-图片执行在事务中读取同一修订下启用的直接上游连线，按绑定的 `order` 和文档次序冻结已选内容。缺少已选上游结果时拒绝受理。保存的独立输入按槽顺序冻结。连线、独立槽、请求参考图依次送入模型，多个独立来源使用同一底层媒体时，保留原有位置和上游身份，按首次出现顺序给图片服务提供唯一媒体 ID。客户端在同一个 `imageAssetIds` 数组中重复传入 ID 时返回 400。
+图片生成和编辑在事务中读取同一修订下启用的直接上游连线，按绑定的 `order` 和文档次序冻结上游选中的结果。缺少已选上游结果时拒绝受理。切换本节点的历史结果会改变下游连线读到的内容，不会自动给本节点下次执行添加参考图。顶层 `props.assetId` 仅供没有正式结果的节点展示。
+
+- `image.generate` 只使用启用的直接上游连线和请求中显式提供的 `parameters.imageAssetId` 或 `parameters.imageAssetIds` 作为参考图来源，不读取本节点保存的媒体槽。
+- `image.edit` 依次合并启用的直接上游连线、本节点按槽顺序保存的非顶层嵌套独立槽和请求显式指定的参考图。读取独立槽时排除整个顶层位置，包括 `props.assetId` 和 `props.materialId`。蒙版由 `maskAssetId` 单独指定。
+
+多个来源使用同一底层媒体时，保留原有位置和上游身份，按首次出现顺序给图片服务提供唯一媒体 ID。客户端在同一个 `imageAssetIds` 数组中重复传入 ID 时返回 400。
 
 **重开与当前输出**　执行查询和节点批次保留 `usedInputs` 的 `{nodeId,resultId,outputVersion}`。前端比较它与当前节点状态，即可显示上游更新。后台结果可继续结算至已归档画布；当节点输出版本已经改变时，只追加结果批次。删除后重新出现的同 ID 节点有新的生命周期，旧执行仍可查询，结果不会写入新节点。
 
@@ -343,15 +386,15 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 - `image.smart_upscale` 提交 `parameters: {imageAssetId,size,prompt?,aspectRatio?}`。指定本人图片为唯一参考图，`size` 取 `2K`、`3K` 或 `4K`。提示词由 `prompt` 或已选上游文本提供，图像连线和独立槽省略。传入 `modelRef`（含 null）或其他参数返回 400 `BODY_INVALID`。[智能超清](../providers.md#智能超清)
 - `image.transform` 登记浏览器裁剪或翻转的已确认私有 PNG。输入 `parameters: {sourceAssetId,assetId}`，二者为不同的本人资产。省略 `modelRef`。
 - `video.generate` 在视频节点生成。提供 `modelRef`、`expectedCapabilitiesVersion` 及原生视频模式参数。上游正文可提供 `prompt`，详情见下文。
-- `audio.generate` 在配音节点生成。提供 `modelRef` 和 `parameters: {voiceRef,text?,parameters?}`，其中内层参数为可选 `speed,volume,pitch,format`。上游文本连线可提供台词。
+- `audio.generate` 在配音节点生成。提供 `modelRef` 和 `parameters: {voiceRef,text?,parameters?}`，其中内层参数为可选 `speed,volume,pitch,format`。上游文本连线可提供台词。合并后的台词含已知情绪开闭标签（如 `{happy}`、`{/sad}`，不区分大小写）时返回 400 `AUDIO_TEXT_MARKER_INVALID`，不创建执行。普通 `{变量}` 照常保留。
 - `video.extract_frame` 从已选的源视频提取一帧。顶层 `nodeId` 和 `expectedOutputVersion` 指源，`parameters: {timestampSeconds,targetNodeId,expectedTargetOutputVersion?}` 指时间和图片目标，0 秒有效。
 - `video.trim` 从已选的源视频裁剪时段。顶层字段同抽帧，`parameters: {startSeconds,endSeconds,targetNodeId,expectedTargetOutputVersion?}` 指时间段和视频目标，0 秒可为起点。
 
 普通生成和无蒙版编辑传 `modelRef`。文本以已选正文或请求提示词提供。参考输入可使用 `imageAssetId` 或 `imageAssetIds`。路由参数采用 `async,n,background,moderation,quality,size,aspectRatio,outputFormat,outputCompression,user`，取值和能力由图片服务准入决定。新图片执行在现有快照中保存模型或场景目标，历史仅保存 `modelRef` 的在途执行仍沿原模型运行。
 
-成功：202 执行视图。远端操作初始阶段为 `queued`，浏览器变换在媒体验证和事务提交后返回 `succeeded`。执行视图包含 `executionId,canvasId,nodeId,operation,status,usedInputs,displayPrompt,outputs,errorCode,canCancel,canRecover,createdAt,updatedAt`。输出中 `index` 保留底层序号，成功结果含 `resultId` 及 `assetId` 或 `text`。配音输出同时含 `assetId` 与 `transcript`。视频编辑同时返回 `targetNodeId`。
+成功：202 执行视图。远端操作初始阶段为 `queued`，浏览器变换在媒体验证和事务提交后返回 `succeeded`。执行视图包含 `executionId,canvasId,nodeId,operation,status,usedInputs,displayPrompt,outputs,errorCode,errorMessage,canCancel,canRecover,createdAt,updatedAt`。输出中 `index` 保留底层序号，成功结果含 `resultId` 及 `assetId` 或 `text`。配音输出同时含 `assetId` 与 `transcript`。视频编辑同时返回 `targetNodeId`。
 
-错误：非法字段、结构或同步可识别的参数错误返回 400。资源、引用或账号权限不匹配沿用本域 404。版本冲突、归档或缺少已选上游结果返回 409。所需原生服务未配置时返回 503。含认证素材的视频在受理前同步核对路由和模式，能力版本过期时返回 409 `VIDEO_CAPABILITIES_STALE`。已受理后的路由、模型能力或运行错误通过执行状态与 `errorCode` 查询。
+错误：非法字段、结构或同步可识别的参数错误返回 400。资源、引用或账号权限不匹配沿用本域 404。版本冲突、归档或缺少已选上游结果返回 409。所需原生服务未配置时返回 503。含认证素材的视频在受理前同步核对路由和模式，能力版本过期时返回 409 `VIDEO_CAPABILITIES_STALE`。已受理后的路由、模型能力或运行错误通过执行状态、`errorCode` 和 `errorMessage` 查询。
 
 蒙版编辑、智能超清和扩图在写入新执行前检查场景。本人账号未配置返回 404 `PROVIDER_NOT_CONFIGURED`。账号禁用、凭据被拒、场景未启用或无合格模型分别返回 409 `PROVIDER_DISABLED`、`PROVIDER_AUTH_REJECTED`、`SCENE_NOT_ENABLED`、`SCENE_MODEL_UNAVAILABLE`。已受理请求继续按同一 `requestId` 重放。
 
@@ -363,7 +406,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 输入：画布 UUIDv4，可选 `limit`、`cursor`。
 
-成功：200 `{items,nextCursor}`，执行按受理次序倒序。每页最多 4,000 个上游输入标识，超出该页预算可用游标接着读，列表保留 `usedInputs` 与输出的 `index,resultId,assetId` 等标识。视图反映 `queued`、`running`、`succeeded`、`partial`、`failed`、`unknown` 或 `cancelled`。
+成功：200 `{items,nextCursor}`，执行按受理次序倒序。每页最多 4,000 个上游输入标识，超出该页预算可用游标接着读，列表保留 `errorCode`、`errorMessage`、`usedInputs` 与输出的 `index,resultId,assetId` 等标识。视图反映 `queued`、`running`、`succeeded`、`partial`、`failed`、`unknown` 或 `cancelled`。
 
 错误：404 `CANVAS_NOT_FOUND`，游标非法返回 400 `QUERY_INVALID`。
 
@@ -376,6 +419,10 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 输入：画布 UUIDv4 和执行 UUIDv4。
 
 成功：200 单个执行视图。
+
+列表和详情均返回 `errorMessage: string | null`。图片、视频、文本和配音在确认拒绝或终态失败时，可提供经过清洗的供应商说明。供应商说明在折叠空白后最多保留 300 个 Unicode 码点，超出追加 `…`。命中已知密钥或规定的敏感格式（如 Bearer 凭据、签名查询参数或上游素材标识）时整条丢弃。执行阶段的确定性 HTTP 错误也可提供公开说明。客户端应按纯文本展示。没有可用说明时返回 `null`，客户端可按 `errorCode` 显示本地提示。状态判断仍以状态和错误码为准。
+
+提交结果未知、等待重试、取消和成功均不保留供应商说明。进入恢复流程或改为新的本地错误时清除旧说明。文本的 `modelObservation` 不含此字段。
 
 错误：404 `EXECUTION_NOT_FOUND`。
 
@@ -415,11 +462,13 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 ### 视频、配音和媒体编辑
 
-视频沿用 `GET /api/v1/compute/video-capabilities/{modelRef}` 和路由参数。前端将所读的能力版本随画布请求提交。直接上游的已选正文保留原字节，支持普通图片、视频和配音资产。按画布保存的拖线源、文本源、按槽排序的参考输入读取，后续再改选择不会改变已经提交的任务。首尾帧可显式指定 `firstFrame:{assetId}` 和 `lastFrame:{assetId}`。画布选择按顺序填入其余帧位置。多参考模式接受原生 `references:[{assetId,mediaType?,role?}]`，同一显式引用数组重复 ID 返回 400。模型准入与具体范围由视频底座判断。[视频能力与计算接口](compute.md#get-apiv1computevideo-capabilitiesmodelref)
+视频沿用 `GET /api/v1/compute/video-capabilities/{modelRef}` 和路由参数。前端将所读的能力版本随画布请求提交。`video.generate` 使用请求显式指定的媒体、启用的直接上游连线和本节点非顶层嵌套独立槽。顶层 `props.assetId`、`props.materialId` 和本节点选中的历史结果不会自动加入参考输入。直接上游的已选正文保留原字节，支持普通图片、视频和配音资产。按画布保存的拖线源、文本源、按槽排序的参考输入读取，后续再改选择不会改变已经提交的任务。
+
+首尾帧可显式指定 `firstFrame:{assetId}` 和 `lastFrame:{assetId}`。画布选择按顺序填入其余帧位置。多参考模式接受原生 `references:[{assetId,mediaType?,role?}]`，同一显式引用数组重复 ID 返回 400。模型准入与具体范围由视频底座判断。[视频能力与计算接口](compute.md#get-apiv1computevideo-capabilitiesmodelref)
 
 上游媒体节点的当前结果可通过本地 `materialId` 引用本人认证素材。视频受理通过共享视频路由和素材服务校验可用模式、归属及远端认证，并在同一事务冻结输入和登记在途引用。本地素材映射缺失或非本人时返回 404 `MATERIAL_NOT_FOUND`。已选素材存在但认证或可用状态已失效时返回 409 `MATERIAL_NOT_ACTIVE`，可引导用户重认证。素材服务未启用时返回 503 `MATERIAL_UNAVAILABLE`。复核遇到网络错误或暂无法核实状态时返回 503 `MATERIAL_VERIFICATION_UNAVAILABLE`。认证图片使用共享的 Seedance `full` 能力。视频模式可用但路由不支持认证图片时返回 400 `VIDEO_MATERIAL_MODE_UNSUPPORTED`。若复核期间上游结果已变化，返回 409 `UPSTREAM_RESULT_CHANGED`，需按当前选择发起。画布响应和文档使用本地 ID。
 
-配音以冻结的选中正文和请求台词提交本人已选音色。已就绪输出以原始台词保存 `transcript`，可再次作为视频的普通音频参考。视频生成服务在首次物化时登记带项目 ID、画布上下文和冻结来源快照的 U1 历史，`displayPrompt` 保存用户可见原文，`video_edit` 固定为 `null`。模型请求使用独立的 `providerPrompt`，有序上游正文转义封装为素材块。重复拉取与恢复沿同一原生任务及冻结身份关联输出。
+配音以冻结的选中正文和请求台词提交本人已选音色。画布不接收整段或选区情绪和效果器参数。停顿和语气词按当前配音型号声明提供。新执行在音频任务准入时校验合并正文中的停顿和语气词。标记不符合型号要求时执行失败，错误码为 `AUDIO_TEXT_MARKER_INVALID`，不调用供应商。已就绪输出以原始台词保存 `transcript`，可再次作为视频的普通音频参考。视频生成服务在首次物化时登记带项目 ID、画布上下文和冻结来源快照的 U1 历史，`displayPrompt` 保存用户可见原文，`video_edit` 固定为 `null`。模型请求使用独立的 `providerPrompt`，有序上游正文转义封装为素材块。重复拉取与恢复沿同一原生任务及冻结身份关联输出。
 
 抽帧和裁剪以源节点当前已选的普通视频提交原生媒体计算。新目标由给定的 `targetNodeId` 原子创建。活动目标须提供与当前一致的 `expectedTargetOutputVersion`，并具备匹配的节点类型。结算在最新保存的文档上添加所需的下游边、节点、结果与媒体持有，源节点及其结果保持原样。目标手选已变更时，只追加新批次。若源或目标的生命周期在执行期间改变，执行以 `CANVAS_MEDIA_TARGET_CHANGED` 收敛。若新增边会形成启用连线环或使文档超出保存规模，执行分别以 `CANVAS_MEDIA_EDGE_CYCLE` 或 `CANVAS_MEDIA_DOCUMENT_LIMIT` 收敛，原文档无增量。媒体计算已确认的产物继续通过原生统一历史查询，编辑历史的 `displayPrompt` 为 null。[媒体计算接口](compute.md#post-apiv1computemedia)
 

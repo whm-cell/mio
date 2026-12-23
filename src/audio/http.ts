@@ -1,3 +1,5 @@
+import { readOfficialAudio } from './voices/official-preview.ts';
+import type { AssetObjectStore } from '../assets/contracts.ts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { readJsonBody, RequestBodyError } from '../http-request.ts';
@@ -18,6 +20,7 @@ type AudioHttpProvider = Pick<ProviderService, 'listVoiceModels'> & {
       generationEnabled?: boolean,
     ): ReturnType<ProviderService['voices']['list']>;
     get: ProviderService['voices']['get'];
+    preview?: ProviderService['voices']['preview'];
     favorite: ProviderService['voices']['favorite'];
     delete: ProviderService['voices']['delete'];
     refresh(
@@ -35,13 +38,14 @@ export function createAudioHandler(
   identity: (headers: Headers) => Promise<ProviderPrincipal | null>,
   origins: readonly string[],
   jobs?: AudioJobService,
+  voiceObjects?: Pick<AssetObjectStore, 'readAudio'>,
 ) {
   const allowed = new Set(origins);
   const generationEnabled = Boolean(jobs);
   return async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const requestId = startHttpResponse(response);
-    const fail = (status: number, code: string) =>
-      writeApiError(response, status, { code, message: code, requestId }, 'application/json');
+    const fail = (status: number, code: string, message = code) =>
+      writeApiError(response, status, { code, message, requestId }, 'application/json');
     try {
       const origin = request.headers.origin;
       if (origin !== undefined && !allowed.has(origin))
@@ -63,8 +67,9 @@ export function createAudioHandler(
       const list = url.pathname === `${BASE}/voices`;
       const refresh = url.pathname === `${BASE}/voices/refresh`;
       const match = /^\/api\/v1\/audio\/voices\/([0-9a-f-]{36})$/.exec(url.pathname);
+      const preview = /^\/api\/v1\/audio\/voices\/([0-9a-f-]{36})\/preview$/.exec(url.pathname);
       const methods =
-        model || list || records || record || (job && !job[2])
+        preview || model || list || records || record || (job && !job[2])
           ? ['GET']
           : refresh || create || clone || job
             ? ['POST']
@@ -148,6 +153,18 @@ export function createAudioHandler(
             : await jobs.record(actor, record![1]!),
         );
       }
+      if (preview) {
+        if (!service.voices.preview) return fail(404, 'VOICE_NOT_FOUND');
+        const file = await service.voices.preview(actor.userId, preview[1]!);
+        const bytes = await readOfficialAudio(voiceObjects, file);
+        response.writeHead(200, {
+          'content-type': 'audio/mpeg',
+          'content-length': bytes.length,
+          'cache-control': 'private, no-store',
+        });
+        response.end(bytes);
+        return;
+      }
       if (list)
         return send(await service.voices.list(actor.userId, url.searchParams, generationEnabled));
       if (refresh) {
@@ -171,12 +188,16 @@ export function createAudioHandler(
         await service.voices.favorite(actor.userId, match![1]!, body.favorite, generationEnabled),
       );
     } catch (error) {
-      return error instanceof AudioError ||
+      if (
+        error instanceof AudioError ||
         error instanceof VoiceError ||
         error instanceof ProviderError ||
         error instanceof RequestBodyError
-        ? fail(error.status, error.code)
-        : fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VOICE_UNAVAILABLE');
+      ) {
+        const { code, message } = error.toPublicError();
+        return fail(error.status, code, message);
+      }
+      return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VOICE_UNAVAILABLE');
     }
   };
 }

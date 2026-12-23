@@ -111,6 +111,9 @@ it('retains the original 92-entry snapshot only as a migration/test reference', 
     'image.smart_upscale': { available: false, reason: 'PROVIDER_NOT_CONFIGURED' },
     'image.inpaint': { available: false, reason: 'PROVIDER_NOT_CONFIGURED' },
     'image.outpaint': { available: false, reason: 'PROVIDER_NOT_CONFIGURED' },
+    'video.smart_upscale_1080p': { available: false, reason: 'PROVIDER_NOT_CONFIGURED' },
+    'video.smart_upscale_4k': { available: false, reason: 'PROVIDER_NOT_CONFIGURED' },
+    'video.subtitle_remove': { available: false, reason: 'PROVIDER_NOT_CONFIGURED' },
   });
 });
 
@@ -264,15 +267,27 @@ it('requires an explicit visual chat route for bounded image budgets', () => {
       expect(() =>
         validateModelRouteEntry({
           ...entry,
-          capabilityMetadata: { inputModalities: ['text', 'image'], [key]: value },
+          capabilityMetadata: {
+            inputModalities: ['text', 'image'],
+            allowedInputImageTypes: ['image/jpeg', 'image/png', 'image/webp'],
+            [key]: value,
+          },
         }),
       ).toThrow('ROUTE_INVALID');
     expect(
       validateModelRouteEntry({
         ...entry,
-        capabilityMetadata: { inputModalities: ['image', 'text'], [key]: maximum },
+        capabilityMetadata: {
+          inputModalities: ['image', 'text'],
+          allowedInputImageTypes: ['image/jpeg', 'image/png', 'image/webp'],
+          [key]: maximum,
+        },
       }).capabilityMetadata,
-    ).toMatchObject({ inputModalities: ['text', 'image'], [key]: maximum });
+    ).toMatchObject({
+      inputModalities: ['text', 'image'],
+      allowedInputImageTypes: ['image/jpeg', 'image/png', 'image/webp'],
+      [key]: maximum,
+    });
   }
   for (const modalities of [[], ['image'], ['text', 'image', 'image'], ['text', 'audio']])
     expect(() =>
@@ -313,13 +328,14 @@ it('requires an explicit visual chat route for bounded image budgets', () => {
   ).toBeUndefined();
 });
 
-it('accepts only the five fixed video drivers and their fixed route shapes', () => {
+it('accepts only the six fixed video drivers and their fixed route shapes', () => {
   expect(VIDEO_DRIVERS).toEqual([
     'volcengine-ark-videos',
     'kling-videos',
     'vidu-videos',
     'veo-videos',
     'happyhorse-videos',
+    'wanxiang-videos',
   ]);
   for (const [index, route] of VIDEO_ROUTE_CASES.entries()) {
     expect(validateModelRouteEntry(makeVideoRoute(`video-fixture-${index}`, route))).toMatchObject({
@@ -508,6 +524,7 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
     'volcengine-ark-images',
     'vidu-images',
     'kling-images',
+    'gemini-images',
   ]);
   expect(providerSchemaSQL).toContain('CREATE TABLE IF NOT EXISTS mio_provider_model_routes');
   expect(providerSchemaSQL).toContain(
@@ -700,6 +717,9 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
     'image.smart_upscale': { available: false, reason: 'SCENE_NOT_ENABLED' },
     'image.inpaint': { available: false, reason: 'SCENE_NOT_ENABLED' },
     'image.outpaint': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'video.smart_upscale_1080p': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'video.smart_upscale_4k': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'video.subtitle_remove': { available: false, reason: 'SCENE_NOT_ENABLED' },
   });
   const binding = {
     enabled: true,
@@ -711,7 +731,7 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
         priority: 0,
         routes: completeState.routes.map((route) => ({
           ...route,
-          param_spec: { ...route.param_spec!, allowedSizes: ['2K'] },
+          param_spec: { ...route.param_spec!, allowedSizes: ['1K'] },
         })),
       },
     ],
@@ -722,13 +742,34 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
       scene_bindings: [
         { ...binding, scene_key: 'image.smart_upscale' },
         { ...binding, scene_key: 'image.inpaint' },
+        { ...binding, scene_key: 'image.outpaint' },
       ],
     }).scenes,
   ).toEqual({
-    'image.smart_upscale': { available: true, supportedSizes: ['2K'] },
-    'image.inpaint': { available: false, reason: 'SCENE_MODEL_UNAVAILABLE' },
-    'image.outpaint': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'image.smart_upscale': { available: true, supportedSizes: ['2K', '3K', '4K'] },
+    'image.inpaint': { available: true },
+    'image.outpaint': { available: true },
+    'video.smart_upscale_1080p': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'video.smart_upscale_4k': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'video.subtitle_remove': { available: false, reason: 'SCENE_NOT_ENABLED' },
   });
+  const primary = binding.models[0]!;
+  for (const routes of [
+    [],
+    primary.routes.map((route) => ({ ...route, enabled: false })),
+    primary.routes.map((route) => ({ ...route, submit_path: '/invalid' })),
+  ]) {
+    const unavailable = catalogView({
+      ...completeState,
+      scene_bindings: [
+        { ...binding, scene_key: 'image.smart_upscale', models: [{ ...primary, routes }] },
+      ],
+    });
+    expect(unavailable.scenes['image.smart_upscale']).toEqual({
+      available: false,
+      reason: 'SCENE_MODEL_UNAVAILABLE',
+    });
+  }
   const klingRouteConfig = findFixtureImageRouteConfig('image-kling-v3');
   const expectedKlingParams = deriveImageParameterView(klingRouteConfig);
   expect(completeView.items[0]).toMatchObject({
@@ -761,6 +802,7 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
     ...seedreamBase,
     paramSpec: {
       ...seedreamBase.paramSpec!,
+      allowedInputImageTypes: ['image/webp'],
       allowedSizes: ['2K'],
       allowCustomDimensions: false,
       allowedAspectRatios: ['16:9'],
@@ -845,6 +887,7 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
   expect(restrictedItem).not.toHaveProperty('reasoning');
   expect(chatOnlyItem?.reasoning).toEqual({ supported: false });
   expect(restrictedItem?.image.parameters).toEqual({
+    allowedInputImageTypes: ['image/webp'],
     allowedAspectRatios: ['16:9'],
     allowedSizes: ['2K'],
     defaultSize: '2K',
@@ -1052,6 +1095,7 @@ it('validates resolutionSizeMap single-source invariants and rejects unsupported
       outputSpec: valid.outputSpec as never,
     }),
   ).toEqual({
+    allowedInputImageTypes: ['image/jpeg', 'image/png', 'image/webp'],
     allowedAspectRatios: ['1:1', '16:9', '21:9'],
     allowedSizes: ['1K', '1.5K', '4K', 'auto'],
     defaultSize: '1.5K',

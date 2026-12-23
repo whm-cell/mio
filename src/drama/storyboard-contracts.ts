@@ -1,3 +1,5 @@
+import type { CandidateGenerationSnapshot } from './subject-contracts.ts';
+import type { ShotVideoGenerationSnapshot } from './shot-video-contracts.ts';
 import type { EpisodeRow, ProjectRow } from './contracts.ts';
 import type { ImportedShot, WorkbookRowLocation } from './imports/index.ts';
 
@@ -5,9 +7,42 @@ export interface ShotDialogue {
   readonly speaker: string;
   readonly text: string;
   readonly subjectId?: string;
-  readonly voiceRef?: string;
+  readonly voiceRef?: string | null;
+  /** Server-only association to the exact speech chosen before crossing owners. */
+  readonly frozenAudioAssetId?: string;
   readonly emotion?: string;
   readonly speed?: number;
+}
+
+export function publicDialogues(lines: readonly ShotDialogue[]): readonly ShotDialogue[] {
+  return lines.map((line) => {
+    if (line.frozenAudioAssetId === undefined) return line;
+    const { frozenAudioAssetId, ...fields } = line;
+    void frozenAudioAssetId;
+    return fields;
+  });
+}
+
+/** Matching is positional, as are speech clips. The HTTP writer omits null voice overrides. */
+export function retainDialogueAudio(
+  previous: readonly ShotDialogue[],
+  lines: readonly ShotDialogue[],
+) {
+  return lines.map((line, index) => {
+    const prior = previous[index];
+    if (!prior || line.speaker !== prior.speaker || line.subjectId !== prior.subjectId) return line;
+    if (
+      prior.frozenAudioAssetId !== undefined &&
+      prior.text === line.text &&
+      prior.speed === line.speed &&
+      prior.emotion === line.emotion &&
+      (line.voiceRef === undefined
+        ? prior.voiceRef === null || prior.voiceRef === undefined
+        : prior.voiceRef === line.voiceRef)
+    )
+      return prior;
+    return line;
+  });
 }
 
 export const SHOT_SPEECH_MIN_SPEED = 0.5;
@@ -85,7 +120,12 @@ export interface ShotRow extends ShotFields {
 export type ShotMediaType = 'image' | 'video';
 export type ShotCandidateSource = 'generated' | 'edited' | 'project_upload' | 'library_selected';
 
+export interface ShotCandidate extends ShotCandidateRow {
+  readonly generation: CandidateGenerationSnapshot | ShotVideoGenerationSnapshot | null;
+}
+
 export interface ShotCandidateRow {
+  readonly createdAt: string;
   readonly id: string;
   readonly shotId: string;
   readonly assetId: string;

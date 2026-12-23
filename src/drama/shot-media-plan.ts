@@ -1,11 +1,11 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { createId } from '@mio/foundation/identifiers';
+import { createId, isUuidV4 } from '@mio/foundation/identifiers';
 import { DramaError } from './contracts.ts';
 import type { ProjectRow } from './contracts.ts';
 import { checkRevision } from './database.ts';
 import type { StyleSnapshot } from './database.ts';
-import { shotHistoryContext } from './storyboard-references.ts';
+import { replaceSubjectMentions, shotHistoryContext } from './storyboard-references.ts';
 import { syncDramaReferences } from './references.ts';
 import type { DramaReference } from './references.ts';
 import type {
@@ -19,7 +19,8 @@ import type {
 } from './shot-media-contracts.ts';
 import type { ShotAudioClipRow, ShotDialogue, ShotRow } from './storyboard-contracts.ts';
 import type { StoryboardStore } from './storyboard-store.ts';
-import type { SubjectKind } from './subject-contracts.ts';
+import { styleSections } from './subject-compiler.ts';
+import type { CandidateGenerationSnapshot, SubjectKind } from './subject-contracts.ts';
 
 export interface MediaSubject {
   readonly id: string;
@@ -101,9 +102,10 @@ export async function projectMediaSubjects(client: PoolClient, project: ProjectR
   ).rows;
 }
 
-export function resolveMediaSpeaker(subjects: readonly MediaSubject[]) {
-  const spokenBy = new Map<string, MediaSubject>();
-  const characters = new Map<string, MediaSubject>();
+type Speaker = Pick<MediaSubject, 'id' | 'kind' | 'name' | 'voiceRef'>;
+export function resolveMediaSpeaker(subjects: readonly Speaker[]) {
+  const spokenBy = new Map<string, Speaker>();
+  const characters = new Map<string, Speaker>();
   for (const subject of subjects) {
     if (subject.kind !== 'character') continue;
     characters.set(subject.id, subject);
@@ -117,6 +119,7 @@ export function resolveMediaSpeaker(subjects: readonly MediaSubject[]) {
 export type MediaDialogue = Pick<ShotDialogue, 'speaker' | 'text' | 'emotion' | 'speed'> & {
   readonly index: number;
   readonly voiceRef: string | null;
+  readonly frozenAudioAssetId?: string;
 };
 
 export interface SpeechReference extends Pick<ShotAudioClipRow, 'assetId' | 'durationMs'> {
@@ -138,30 +141,49 @@ export function shotMediaDialogues(
       shot.dialogues.map((dialogue, index) => {
         const narration = dialogue.speaker === '旁白';
         const subject = narration ? undefined : speakerFor(dialogue);
+        const voiceRef =
+          dialogue.voiceRef !== undefined
+            ? dialogue.voiceRef
+            : narration
+              ? project.narratorVoiceRef
+              : (subject?.voiceRef ?? null);
+        const { frozenAudioAssetId, ...fields } = dialogue;
         return {
-          ...dialogue,
+          ...fields,
           index,
           speaker: subject?.name ?? dialogue.speaker,
-          text: dialogue.text,
-          voiceRef:
-            dialogue.voiceRef ??
-            (narration ? project.narratorVoiceRef : (subject?.voiceRef ?? null)),
+          voiceRef,
+          ...(frozenAudioAssetId !== undefined && (voiceRef !== null || dialogue.voiceRef === null)
+            ? { frozenAudioAssetId }
+            : {}),
         };
       }),
     ]),
   );
 }
 
-/** Only the latest clip for the same line text and bound voice represents the current dialogue. */
+/** Export can keep a detached copy's existing audio, never feed it into new generation.
+ * Ordinary voice clearing omits the override. Only a copied, explicitly detached line has null. */
 export async function latestShotSpeechClips(
   client: PoolClient,
   project: ProjectRow,
   dialogueByShot: ReadonlyMap<string, readonly MediaDialogue[]>,
+  use: 'video' | 'export' = 'video',
 ) {
   const desired = Array.from(dialogueByShot).flatMap(([shotId, dialogues]) =>
     dialogues
-      .filter(({ voiceRef }) => voiceRef !== null)
-      .map(({ index, text, voiceRef, speed }) => ({ shotId, index, text, voiceRef, speed })),
+      .filter(
+        ({ voiceRef, frozenAudioAssetId }) =>
+          voiceRef !== null || (use === 'export' && frozenAudioAssetId !== undefined),
+      )
+      .map(({ index, text, voiceRef, speed, frozenAudioAssetId }) => ({
+        shotId,
+        index,
+        text,
+        voiceRef,
+        speed,
+        frozenAudioAssetId,
+      })),
   );
   if (desired.length === 0) return new Map<string, Map<number, SpeechReference>>();
   const clips = await client.query<SpeechReference>(
@@ -170,9 +192,11 @@ export async function latestShotSpeechClips(
       a.content_type AS "contentType",COALESCE(a.state='ready' AND a.raw_key IS NOT NULL
         AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects g WHERE g.object_key=a.raw_key
           AND g.state IN ('pending','deleting','deleted')),false) AS ready
-     FROM jsonb_to_recordset($3::jsonb) AS d("shotId" uuid,index integer,text text,"voiceRef" uuid,speed double precision)
+     FROM jsonb_to_recordset($3::jsonb) AS d("shotId" uuid,index integer,text text,"voiceRef" uuid,speed double precision,"frozenAudioAssetId" uuid)
      JOIN mio_drama_shot_audio_clips clip ON clip.shot_id=d."shotId" AND clip.dialogue_index=d.index
-       AND clip.transcript=d.text AND clip.voice_ref=d."voiceRef"
+       AND clip.transcript=d.text
+       AND (clip.voice_ref=d."voiceRef" OR (d."voiceRef" IS NULL AND clip.asset_id=d."frozenAudioAssetId"))
+       AND (d."frozenAudioAssetId" IS NULL OR clip.task_id IS NOT NULL OR clip.asset_id=d."frozenAudioAssetId")
        AND clip.dialogue_speed IS NOT DISTINCT FROM d.speed
        AND (d.speed IS NULL OR clip.speed=d.speed)
      LEFT JOIN mio_assets a ON a.id=clip.asset_id AND a.owner_id=clip.owner_id
@@ -193,51 +217,73 @@ const subjectLabels = { character: '角色', scene: '场景', prop: '道具' } a
 
 function imageTarget(
   shot: ShotRow,
-  previousTail: string | null,
   subjects: ReadonlyMap<string, MediaSubject>,
   style: StyleSnapshot,
   input: ShotImageGenerationInput,
 ): ShotImageTarget {
   const { creationForm } = shot;
-  const references = new Map<string, string>();
-  const names = new Map<string, string>();
-  let hasCharacter = false;
-  function add(assetId: string | null, label: string) {
-    if (assetId !== null && !references.has(assetId)) references.set(assetId, label);
-  }
-  for (const id of shot.subjectIds) {
-    const subject = subjects.get(id);
-    if (subject === undefined) continue;
-    names.set(id, subject.name);
-    if (subject.kind === 'character') hasCharacter = true;
-    add(subject.assetId, `已定稿${subjectLabels[subject.kind]}${subject.name}`);
-  }
-  add(previousTail, '上一镜尾帧');
-  add(creationForm.firstFrameAssetId, '草稿首帧');
-  add(creationForm.lastFrameAssetId, '草稿尾帧');
-  for (const reference of creationForm.references) {
-    if (reference.mediaType === 'image') add(reference.assetId, reference.role ?? '草稿参考图');
+  const override = input.promptOverride?.trim() || creationForm.imagePromptOverride?.trim();
+  const indexes = new Map<string, number>();
+  const references: CandidateGenerationSnapshot['references'][number][] = [];
+  const captions: string[] = [];
+  function add(reference: CandidateGenerationSnapshot['references'][number], label?: string) {
+    const existing = indexes.get(reference.assetId);
+    if (existing !== undefined) return existing;
+    const index = references.push(reference);
+    indexes.set(reference.assetId, index);
+    if (label !== undefined) captions.push(`参考图${index}用于${label}。`);
+    return index;
   }
   const expand = (text: string) =>
-    text.replace(/@\[([^\]]+)\]/g, (mention, id: string) => names.get(id.toLowerCase()) ?? mention);
-  const styleNegative = hasCharacter ? style.spec?.negativePrompt : style.spec?.sceneNegativePrompt;
-  const override = input.promptOverride?.trim() || creationForm.imagePromptOverride?.trim();
-  const stylePrompt = `画面风格：${style.spec?.coreDna ?? style.profile}`;
-  const picture = override
-    ? [expand(override), stylePrompt]
-    : [
-        '生成一张分镜画面，使用指定景别与构图，保持人物、道具和场景与参考图一致。',
-        stylePrompt,
-        shot.description && `分镜画面：${expand(shot.description)}`,
-        shot.imagePrompt && `画面定格：${expand(shot.imagePrompt)}`,
-        `用${shot.framing}，${shot.cameraMotion}，${shot.angle}，${shot.composition}。`,
-        shot.lighting && `光影：${expand(shot.lighting)}`,
-        shot.emotionalTone && `情绪：${expand(shot.emotionalTone)}`,
-      ];
+    replaceSubjectMentions(text, (id) => {
+      if (!isUuidV4(id)) throw new DramaError(HTTP_STATUS.BAD_REQUEST, 'SHOT_REFERENCE_INVALID');
+      const subject = subjects.get(id);
+      if (!subject) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'SUBJECT_NOT_FOUND');
+      return subject.assetId === null
+        ? subject.name
+        : `${subject.name}（参考图${add({ assetId: subject.assetId, role: subject.kind, name: subject.name })}）`;
+    });
+
+  let body: string;
+  if (override) {
+    body = expand(override);
+  } else {
+    const main = shot.imagePrompt.trim()
+      ? expand(shot.imagePrompt)
+      : shot.description.trim()
+        ? `分镜画面：${expand(shot.description)}`
+        : '';
+    body = [
+      main,
+      `用${shot.framing}，${shot.cameraMotion}，${shot.angle}，${shot.composition}。`,
+      shot.lighting && `光影：${expand(shot.lighting)}`,
+      shot.emotionalTone && `情绪：${expand(shot.emotionalTone)}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+    for (const id of shot.subjectIds) {
+      const subject = subjects.get(id);
+      if (subject && subject.assetId !== null)
+        add(
+          { assetId: subject.assetId, role: subject.kind, name: subject.name },
+          `已定稿${subjectLabels[subject.kind]}${subject.name}`,
+        );
+    }
+  }
+  for (const reference of creationForm.references) {
+    if (reference.mediaType !== 'image') continue;
+    const name = reference.role?.trim();
+    add(
+      { assetId: reference.assetId, role: 'reference_image', ...(name ? { name } : {}) },
+      reference.role ?? '草稿参考图',
+    );
+  }
+  const [stylePrompt] = styleSections([style.spec?.coreDna ?? style.profile], body);
   const prompt = [
-    ...picture,
-    ...[...references.values()].map((label, index) => `参考图${index + 1}用于${label}。`),
-    styleNegative && `负向规避：${styleNegative}`,
+    body,
+    stylePrompt && `画面风格：${stylePrompt}`,
+    ...captions,
+    style.spec?.negativePrompt && `负向规避：${style.spec.negativePrompt}`,
   ]
     .filter(Boolean)
     .join('\n');
@@ -246,14 +292,18 @@ function imageTarget(
     shotId: shot.id,
     revision: shot.revision,
     requestId: createId(),
+    references,
     parameters: {
       ...input.parameters,
       prompt,
       operation: 'generate',
-      ...(references.size === 0 ? {} : { imageAssetIds: [...references.keys()] }),
+      ...(indexes.size === 0 ? {} : { imageAssetIds: [...indexes.keys()] }),
     },
     history: {
-      displayPrompt: override || shot.imagePrompt,
+      displayPrompt: replaceSubjectMentions(
+        override || shot.imagePrompt,
+        (id) => '@' + subjects.get(id)!.name,
+      ),
       context: shotHistoryContext(shot.projectId, shot.id),
       sourceLabel: '镜头生图',
       sourceSnapshot: { episodeId: shot.episodeId, shotNumber: shot.shotNumber },
@@ -261,12 +311,10 @@ function imageTarget(
   };
 }
 
-/** Shot order is frozen before filtering so a skipped shot can still provide continuity. */
 export async function planShotImages(
   client: PoolClient,
   project: ProjectRow,
   shots: readonly ShotRow[],
-  precedingTail: string | null,
   input: ShotImageGenerationInput,
   style: StyleSnapshot,
 ): Promise<ShotImageTarget[]> {
@@ -274,14 +322,12 @@ export async function planShotImages(
     (await projectMediaSubjects(client, project)).map((subject) => [subject.id, subject]),
   );
   const targets: ShotImageTarget[] = [];
-  let previousTail = precedingTail;
   for (const shot of shots) {
     if (
       !input.onlyWithoutFinalImage ||
       (shot.finalImageCandidateId === null && shot.finalVideoCandidateId === null)
     )
-      targets.push(imageTarget(shot, previousTail, subjects, style, input));
-    previousTail = shot.creationForm.lastFrameAssetId;
+      targets.push(imageTarget(shot, subjects, style, input));
   }
   return targets;
 }
@@ -340,11 +386,10 @@ export async function planShotAudio(
   );
   if (mismatch !== null) {
     const { shotNumber, speaker } = firstUse.get(mismatch)!;
-    throw new DramaError(
-      HTTP_STATUS.CONFLICT,
-      'SHOT_VOICE_MODEL_MISMATCH',
-      `镜头 ${shotNumber} 中「${speaker}」的音色无法用于所选配音模型，请更换音色或模型。`,
-    );
+    const publicMessage = `镜头 ${shotNumber} 中「${speaker}」的音色无法用于所选配音模型，请更换音色或模型。`;
+    throw new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VOICE_MODEL_MISMATCH', publicMessage, {
+      publicMessage,
+    });
   }
   return targets;
 }

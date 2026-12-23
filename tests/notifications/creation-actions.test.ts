@@ -5,6 +5,7 @@ import type { IncomingMessage, Server } from 'node:http';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { createCreationRetentionSnapshot } from '../../src/admin/creation-logs.ts';
+import { downloadName } from '../../src/asset-library/download-paths.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import {
   createAudioCreationOutbox,
@@ -22,11 +23,18 @@ import { listenLoopback } from '../support/http-server.ts';
 const base = '/api/v1/notifications';
 const unread = '/unread-count?type=creation_log';
 const readAll = '/read-all';
+const invalidDownloadPaths = [
+  '/invalid/downloads',
+  '/ABCDEF00-0000-4000-8000-000000000001/downloads',
+];
 const cookie = 'session=a';
 const jsonBody = '{"type":"creation_log"}';
 const readTime = '2026-01-01T00:00:00.123456Z';
 const identity = vi.fn(async (headers: Headers) =>
   !revoked && headers.get('cookie') === cookie ? { userId: 'owner-a' } : null,
+);
+const signDownload = vi.fn(
+  (key: string) => `https://cos.invalid/${key}?q-sign-time=1800000000%3B1800086400`,
 );
 
 let db: Awaited<ReturnType<typeof authDatabase>>;
@@ -48,7 +56,7 @@ beforeAll(async () => {
   providerDb = await authDatabase();
   provider = new Pool({ connectionString: providerDb.url });
   await provider.query(providerSchemaSQL);
-  store = await createCreationLogStore(db.url, () => policy());
+  store = await createCreationLogStore(db.url, () => policy(), { downloadName, signDownload });
   server = createServer();
   origin = `http://127.0.0.1:${(await listenLoopback(server)).port}`;
   server.on('request', createCreationLogHandler(store, identity, [origin]));
@@ -58,6 +66,7 @@ beforeEach(async () => {
   revoked = false;
   policy = () => null;
   identity.mockClear();
+  signDownload.mockClear();
   await pool.query('TRUNCATE mio_creation_logs,mio_audio_creation_receipts');
 });
 
@@ -107,6 +116,105 @@ async function addLog(owner: string, media: string, ageHours = 0, readAt: string
   return id;
 }
 
+async function addImageOutput(id: string, index: number, owner = 'owner-a', producer = 'image') {
+  const asset = randomUUID();
+  const key = `mio/raw/${asset}/original`;
+  await pool.query(
+    `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at)
+     VALUES($1,$2,'original','image/png',64,$3,$3,'ready',now())`,
+    [asset, owner, key],
+  );
+  await pool.query(
+    `INSERT INTO mio_asset_history(owner_id,producer_kind,business_task_id,output_index,asset_id,media_type,display_name,source_snapshot)
+     SELECT $2,$3,job_id::text,$4,$5,'image',$6,'{}' FROM mio_creation_logs WHERE id=$1`,
+    [id, owner, producer, index, asset, `星空 ${index}.jpg`],
+  );
+  return key;
+}
+
+it('signs only the matching partial outputs in index order and leaves the log untouched', async () => {
+  const id = await addLog('owner-a', 'image');
+  await pool.query("UPDATE mio_creation_logs SET event_kind='partial' WHERE id=$1", [id]);
+  const last = await addImageOutput(id, 3);
+  const first = await addImageOutput(id, 0);
+  await addImageOutput(id, 1, 'owner-b');
+  await addImageOutput(id, 2, 'owner-a', 'compute.media');
+  await addImageOutput(await addLog('owner-a', 'image'), 1);
+  const response = await call(`/${id}/downloads`, { headers: { cookie } });
+  expect(response.status).toBe(200);
+  expect(response.headers.get('Cache-Control')).toBe('no-store');
+  expect(response.headers.get('Set-Cookie')).toBeNull();
+  expect(identity).toHaveBeenCalledOnce();
+  expect(await response.json()).toEqual({
+    notificationId: id,
+    ttlSeconds: 86400,
+    items: [
+      {
+        index: 0,
+        name: '星空 0.png',
+        downloadUrl: `https://cos.invalid/${first}?q-sign-time=1800000000%3B1800086400`,
+        expiresAt: new Date(1800086400000).toISOString(),
+      },
+      {
+        index: 3,
+        name: '星空 3.png',
+        downloadUrl: `https://cos.invalid/${last}?q-sign-time=1800000000%3B1800086400`,
+        expiresAt: new Date(1800086400000).toISOString(),
+      },
+    ],
+  });
+  expect(signDownload.mock.calls).toEqual([
+    [first, '星空 0.png', 86400],
+    [last, '星空 3.png', 86400],
+  ]);
+  expect(
+    (await pool.query('SELECT summary,read_at FROM mio_creation_logs WHERE id=$1', [id])).rows,
+  ).toEqual([{ summary: 'summary', read_at: null }]);
+});
+
+it('never signs failed, recycled, purged, unavailable or GC-claimed originals', async () => {
+  const failed = await addLog('owner-a', 'image');
+  await pool.query("UPDATE mio_creation_logs SET event_kind='failed' WHERE id=$1", [failed]);
+  await addImageOutput(failed, 0);
+  const id = await addLog('owner-a', 'image');
+  for (const state of ['recycled', 'purged']) {
+    const key = await addImageOutput(id, state === 'recycled' ? 0 : 1);
+    await pool.query(
+      'UPDATE mio_asset_history SET state=$1 WHERE asset_id=(SELECT id FROM mio_assets WHERE raw_key=$2)',
+      [state, key],
+    );
+  }
+  const expired = await addImageOutput(id, 2);
+  await pool.query("UPDATE mio_assets SET state='expired' WHERE raw_key=$1", [expired]);
+  const noKey = await addImageOutput(id, 3);
+  await pool.query('UPDATE mio_assets SET raw_key=NULL WHERE raw_key=$1', [noKey]);
+  for (const [index, state] of ['pending', 'deleting', 'deleted'].entries()) {
+    const key = await addImageOutput(id, index + 4);
+    await pool.query(
+      "INSERT INTO mio_asset_gc_objects(object_key,owner_id,state) VALUES($1,'owner-a',$2)",
+      [key, state],
+    );
+  }
+  for (const notificationId of [failed, id]) {
+    const response = await call(`/${notificationId}/downloads`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ notificationId, ttlSeconds: 86400, items: [] });
+  }
+  expect(signDownload).not.toHaveBeenCalled();
+});
+
+it('requires a valid download request and a log owned by the caller before signing', async () => {
+  const id = await addLog('owner-a', 'image');
+  await addImageOutput(id, 0);
+  for (const path of [`/${id}/downloads`, ...invalidDownloadPaths])
+    await expectError(await call(`${path}?type=creation_log`), 400, 'QUERY_INVALID');
+  const foreign = await addLog('owner-b', 'image');
+  await addImageOutput(foreign, 0, 'owner-b');
+  for (const target of [foreign, randomUUID(), 'invalid'])
+    await expectError(await call(`/${target}/downloads`), 404, 'NOTIFICATION_NOT_FOUND');
+  expect(signDownload).not.toHaveBeenCalled();
+});
+
 it('counts only visible unread logs and marks all of them at one time without touching other records', async () => {
   const image = await addLog('owner-a', 'image');
   const audio = await addLog('owner-a', 'audio');
@@ -140,6 +248,7 @@ it('counts only visible unread logs and marks all of them at one time without to
     expect(await count.json()).toEqual({ unreadCount: 2 });
     expect(identity).toHaveBeenCalledOnce();
     expect(Object.fromEntries(identity.mock.calls[0]![0])).toEqual({ cookie });
+    await expectError(await call(`/${expired}/downloads`), 404, 'NOTIFICATION_NOT_FOUND');
     expect(await reads()).toEqual(before);
     const marked = await markAll();
     expect(marked.status).toBe(200);
@@ -203,6 +312,11 @@ it('deletes only the owned log and preserves both the media history and original
     await pool.query<{ id: string }>('SELECT id FROM mio_creation_logs WHERE job_id=$1', [jobId])
   ).rows[0]!.id;
   const otherId = await addLog('owner-b', 'audio');
+  expect(await (await call(`/${ownId}/downloads`)).json()).toEqual({
+    notificationId: ownId,
+    ttlSeconds: 86400,
+    items: [],
+  });
   await pool.query(
     `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at,asset_kind)
      VALUES($1,'owner-a','audio.mp3','audio/mpeg',64,$2,$3,'ready',now(),'derived')`,
@@ -219,6 +333,21 @@ it('deletes only the owned log and preserves both the media history and original
     ])
   ).rows[0];
   expect(originalReceipt).toMatchObject({ event_id: event.event_id });
+  signDownload.mockReturnValueOnce('https://cos.invalid/audio');
+  const before = Date.now();
+  const audio = await (await call(`/${ownId}/downloads`)).json();
+  expect(signDownload).toHaveBeenCalledWith(objectKey, 'audio.mp3', 86400);
+  expect(audio.items).toEqual([
+    {
+      index: 0,
+      name: 'audio.mp3',
+      downloadUrl: 'https://cos.invalid/audio',
+      expiresAt: expect.any(String),
+    },
+  ]);
+  const expiry = Date.parse(audio.items[0].expiresAt);
+  expect(expiry).toBeGreaterThanOrEqual(before + 86400_000);
+  expect(expiry).toBeLessThanOrEqual(Date.now() + 86400_000);
   for (const id of [otherId, randomUUID(), 'ABCDEF00-0000-4000-8000-000000000001', 'invalid'])
     await expectError(await call(`/${id}`, { method: 'DELETE' }), 404, 'NOTIFICATION_NOT_FOUND');
 
@@ -274,6 +403,8 @@ it('enforces exact CORS, Cookie authentication and endpoint-specific input const
     [readAll, 'POST'],
     [`/${id}`, 'DELETE'],
     [`/${id}/read`, 'PATCH'],
+    [`/${id}/downloads`, 'GET'],
+    ...invalidDownloadPaths.map((path) => [path, 'GET'] as const),
   ] as const) {
     const preflight = await call(path, { method: 'OPTIONS', headers: { origin } });
     expect(preflight.status).toBe(204);
@@ -395,7 +526,7 @@ it.each(['POST', 'DELETE'] as const)(
   },
 );
 
-it('returns 503 for an expired retention snapshot across count, read-all and deletion', async () => {
+it('returns 503 for an expired retention snapshot across count, read-all, downloads and deletion', async () => {
   const id = await addLog('owner-a', 'image');
   const snapshot = createCreationRetentionSnapshot({
     initialCreationLogSettings: { revision: 0, retentionDays: null },
@@ -409,6 +540,11 @@ it('returns 503 for an expired retention snapshot across count, read-all and del
     expect(await (await call(unread)).json()).toEqual({ unreadCount: 1 });
     now.mockReturnValue(Date.now() + 5001);
     await expectError(await call(unread), 503, 'NOTIFICATIONS_UNAVAILABLE');
+    await expectError(await call(`/${id}/downloads`), 503, 'NOTIFICATIONS_UNAVAILABLE');
+    identity.mockClear();
+    for (const path of invalidDownloadPaths)
+      await expectError(await call(path), 404, 'NOTIFICATION_NOT_FOUND');
+    expect(identity).toHaveBeenCalledTimes(invalidDownloadPaths.length);
     await expectError(await markAll(), 503, 'NOTIFICATIONS_UNAVAILABLE');
     await expectError(await call(`/${id}`, { method: 'DELETE' }), 503, 'NOTIFICATIONS_UNAVAILABLE');
     expect((await pool.query('SELECT id,read_at FROM mio_creation_logs')).rows).toEqual([

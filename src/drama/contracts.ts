@@ -61,6 +61,12 @@ export interface ProjectQuery {
     readonly id: string;
   } | null;
 }
+export interface OverviewMediaQuery {
+  readonly section: 'storyboards' | 'audio' | 'exports';
+  readonly episodeId: string | null;
+  readonly limit: number;
+  readonly afterId: string | null;
+}
 export interface ProjectRow extends ProjectFields {
   readonly id: string;
   readonly ownerId: string;
@@ -99,4 +105,8 @@ export interface OperationRow {
   readonly state: 'pending' | 'succeeded' | 'failed';
   readonly errorCode: string | null;
 }
-export type VoiceCheck = (ownerId: string, voiceRef: string) => Promise<void>;
+export type VoiceCheck = (
+  ownerId: string,
+  voiceRef: string,
+  use?: 'retain-official',
+) => Promise<void>;

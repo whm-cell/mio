@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { Client } from 'pg';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { registerAssetHistory } from '../../src/asset-library/history.ts';
 import { transaction } from '../../src/generations/transaction.ts';
@@ -49,9 +50,10 @@ const defaults = {
   durationSeconds: 4,
 };
 
-async function projectEpisode() {
+async function projectEpisode(cookie = f.owner.cookie) {
+  const create = (path: string, body: object) => call(path, body, 'POST', cookie);
   const project = await json<ProjectRow>(
-    await call('/api/v1/drama-projects', {
+    await create('/api/v1/drama-projects', {
       ...requestId(),
       name: '分镜场景',
       visualStyle: '水墨',
@@ -62,7 +64,7 @@ async function projectEpisode() {
   );
   const projectPath = '/api/v1/drama-projects/' + project.id;
   const episode = await json<EpisodeRow>(
-    await call(projectPath + '/episodes', {
+    await create(projectPath + '/episodes', {
       ...requestId(),
       episodeNumber: 1,
       title: '第一集',
@@ -78,6 +80,84 @@ type CurrentBoard = {
   shots: (ShotRow & { finalImageAssetId: string | null; finalVideoAssetId: string | null })[];
 };
 const shotPath = (id: string) => '/api/v1/drama-shots/' + id;
+
+it('batches owned candidate lists in two reads, keeping empty shots and omitting foreign and missing IDs', async () => {
+  const { episodePath } = await projectEpisode();
+  const other = await projectEpisode(f.other.cookie);
+  const first = await json<ShotRow>(
+    await call(episodePath + '/shots', { ...requestId(), ...defaults }),
+    201,
+  );
+  const empty = await json<ShotRow>(
+    await call(episodePath + '/shots', {
+      ...requestId(),
+      ...defaults,
+      shotNumber: 2,
+      baseRevision: 1,
+    }),
+    201,
+  );
+  const foreign = await json<ShotRow>(
+    await call(
+      other.episodePath + '/shots',
+      { ...requestId(), ...defaults },
+      'POST',
+      f.other.cookie,
+    ),
+    201,
+  );
+  const path = shotPath(first.id);
+  for (const baseRevision of [1, 2]) {
+    await json(
+      await call(path + '/candidates', {
+        ...requestId(),
+        baseRevision,
+        assetId: await f.asset(),
+        mediaType: 'image',
+        source: 'project_upload',
+      }),
+      201,
+    );
+  }
+  const single = await json<{ items: { id: string }[] }>(await call(path + '/candidates'));
+  await json(
+    await call(
+      path + '/final',
+      {
+        ...requestId(),
+        baseRevision: 3,
+        mediaType: 'image',
+        candidateId: single.items[1]!.id,
+      },
+      'PUT',
+    ),
+  );
+  const expected = {
+    [first.id]: await json(await call(path + '/candidates')),
+    [empty.id]: await json(await call(shotPath(empty.id) + '/candidates')),
+  };
+  const batch = '/api/v1/drama-shots/candidates/batch';
+  const missing = randomUUID();
+  const shotIds = [foreign.id, empty.id, first.id, missing, first.id];
+  const queries = vi.spyOn(Client.prototype, 'query');
+  try {
+    expect(await json(await call(batch, { shotIds }))).toEqual({ shots: expected });
+    const reads = queries.mock.calls
+      .map(([sql]) => String(sql))
+      .filter((sql) => /FROM mio_drama_(shots|shot_candidates)\b/.test(sql));
+    expect(reads).toHaveLength(2);
+    expect(reads[0]).toContain('FROM mio_drama_shots');
+    expect(reads[1]).toContain('FROM mio_drama_shot_candidates');
+  } finally {
+    queries.mockRestore();
+  }
+  expect(
+    await json(await call(batch, { shotIds: [first.id, missing] }, 'POST', f.other.cookie)),
+  ).toEqual({ shots: {} });
+  expect(await json(await call(shotPath(foreign.id) + '/candidates'), 404)).toMatchObject({
+    error: { code: 'SHOT_NOT_FOUND' },
+  });
+});
 
 it('publishes three scripted episodes, selects the project subject, generates a storyboard and reopens it', async () => {
   await runStoryboardMilestone(f);
@@ -227,6 +307,159 @@ it('admits one concurrent manual first shot and requires the current revision fo
   ]);
   expect(await json(await call(board, undefined, 'GET', f.other.cookie), 404)).toMatchObject({
     error: { code: 'EPISODE_NOT_FOUND' },
+  });
+});
+
+it('retains an owned delisted official voice only for its saved bindings, including a whole dialogue PATCH', async () => {
+  const { episodePath, projectPath, project } = await projectEpisode();
+  const voiceRef = await f.voice();
+  const bound = await json<ProjectRow>(
+    await call(
+      projectPath,
+      { baseRevision: project.revision, narratorVoiceRef: voiceRef },
+      'PATCH',
+    ),
+  );
+  const role = await json<{ id: string; revision: number }>(
+    await call(projectPath + '/subjects', {
+      ...requestId(),
+      kind: 'character',
+      name: '阿青',
+      voiceRef,
+    }),
+    201,
+  );
+  const retained = { speaker: '旁白', text: '天亮了。', voiceRef };
+  const shot = await json<ShotRow>(
+    await call(episodePath + '/shots', {
+      ...requestId(),
+      ...defaults,
+      dialogues: [retained, { speaker: '旁白', text: '天晴。' }],
+    }),
+    201,
+  );
+  await f.pool.query(
+    `WITH catalog AS (
+    INSERT INTO mio_official_voices(upstream_id,name,published)
+    SELECT upstream_id,name,false FROM mio_provider_voices WHERE id=$1 RETURNING id
+  ) UPDATE mio_provider_voices SET official_voice_id=(SELECT id FROM catalog) WHERE id=$1`,
+    [voiceRef],
+  );
+  expect(
+    await json(
+      await call(
+        projectPath,
+        { baseRevision: bound.revision, narratorVoiceRef: voiceRef, name: '保留旁白' },
+        'PATCH',
+      ),
+    ),
+  ).toMatchObject({ narratorVoiceRef: voiceRef, name: '保留旁白' });
+  expect(
+    await json(
+      await call(
+        '/api/v1/drama-subjects/' + role.id,
+        { baseRevision: role.revision, voiceRef, description: '保留绑定' },
+        'PATCH',
+      ),
+    ),
+  ).toMatchObject({ voiceRef, description: '保留绑定' });
+  expect(
+    await json(
+      await call(shotPath(shot.id) + '/copies', { ...requestId(), baseRevision: shot.revision }),
+      409,
+    ),
+  ).toMatchObject({ error: { code: 'VOICE_UNAVAILABLE' } });
+  const patch = (baseRevision: number, dialogues: ShotRow['dialogues']) =>
+    call(shotPath(shot.id), { ...requestId(), baseRevision, dialogues }, 'PATCH');
+  const edited = await json<ShotRow>(
+    await patch(shot.revision, [retained, { speaker: '旁白', text: '天晴了。' }]),
+  );
+  expect(edited.dialogues[0]?.voiceRef).toBe(voiceRef);
+  expect(
+    await json(await patch(edited.revision, [retained, { ...retained, text: '另一句。' }]), 409),
+  ).toMatchObject({ error: { code: 'VOICE_UNAVAILABLE' } });
+  expect(
+    await json(await patch(edited.revision, [{ ...retained, voiceRef: randomUUID() }]), 404),
+  ).toMatchObject({ error: { code: 'VOICE_NOT_FOUND' } });
+  const cleared = await json<ShotRow>(
+    await patch(edited.revision, [{ speaker: '旁白', text: '已清除。' }]),
+  );
+  expect(await json(await patch(cleared.revision, [retained]), 409)).toMatchObject({
+    error: { code: 'VOICE_UNAVAILABLE' },
+  });
+});
+
+it('replays a normalized no-op PATCH without advancing either revision and still checks voices', async () => {
+  const { projectPath, episodePath, board } = await projectEpisode();
+  const subject = await json<{ id: string }>(
+    await call(projectPath + '/subjects', { ...requestId(), kind: 'character', name: '阿青' }),
+    201,
+  );
+  const voiceRef = await f.voice();
+  const creationForm = {
+    references: [],
+    lastFrameAssetId: null,
+    firstFrameAssetId: null,
+    videoFramePrompt: '',
+  };
+  const fields = {
+    ...defaults,
+    description: '@[' + subject.id + '] 入场。',
+    lighting: '晨光',
+    ambientSound: '虫鸣',
+    dialogues: [{ text: '早上好。', voiceRef, speaker: '阿青' }],
+    imagePrompt: '日出',
+    videoPrompt: '走近',
+    subjectIds: [],
+    creationForm,
+    shotGoal: '登场',
+    emotionalTone: '轻松',
+    soundEffects: ['脚步', '敲门'],
+    bgmMood: '明快',
+  };
+  const shot = await json<ShotRow>(
+    await call(episodePath + '/shots', { ...requestId(), ...fields }),
+    201,
+  );
+  expect(shot.subjectIds).toEqual([subject.id]);
+  await json(
+    await call(episodePath + '/shots', {
+      ...requestId(),
+      ...defaults,
+      shotNumber: 2,
+      baseRevision: 1,
+    }),
+    201,
+  );
+  const patch = (input: object) => call(shotPath(shot.id), input, 'PATCH');
+  const noChange = { ...requestId(), ...fields, baseRevision: shot.revision };
+  const original = { ...shot, setRevision: 2 };
+  expect(await json(await patch(noChange))).toEqual(original);
+  expect(await json(await patch({ ...noChange, ...requestId() }))).toEqual(original);
+  expect(await json(await call(board))).toMatchObject({ set: { revision: 2 } });
+  await f.pool.query('UPDATE mio_provider_voices SET present=false WHERE id=$1', [voiceRef]);
+  expect(await json(await patch({ ...noChange, ...requestId() }), 409)).toMatchObject({
+    error: { code: 'VOICE_UNAVAILABLE' },
+  });
+  const change = {
+    ...requestId(),
+    baseRevision: shot.revision,
+    creationForm: { ...creationForm, imagePromptOverride: null },
+  };
+  expect(await json(await patch(change))).toMatchObject({
+    creationForm: change.creationForm,
+    revision: 2,
+    setRevision: 3,
+  });
+  expect(await json(await patch({ ...change, ...requestId() }), 409)).toMatchObject({
+    error: { code: 'REVISION_CONFLICT' },
+  });
+  expect(await json(await patch(noChange))).toEqual(original);
+  expect(
+    await json(await patch({ ...requestId(), baseRevision: 2, soundEffects: ['敲门', '脚步'] })),
+  ).toMatchObject({
+    revision: 3,
+    setRevision: 4,
   });
 });
 

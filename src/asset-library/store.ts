@@ -6,7 +6,6 @@ import { selectTree } from '../personal-library/tree.ts';
 import { AssetLibraryError } from './contracts.ts';
 import type { HistoryState } from './contracts.ts';
 import type {
-  BusinessDownloadSource,
   DownloadFile,
   DownloadFolder,
   DownloadManifest,
@@ -17,11 +16,15 @@ import { createLogger } from '@mio/foundation/logging';
 import { checkAssetSchema } from '../assets/schema.ts';
 import type { ResolveInput } from './contracts.ts';
 import { businessHolderType } from './references.ts';
+import { turnHistorySQL } from './history.ts';
 import { HistoryStore, RecycleStore } from './history-store.ts';
 import { PersonalLibraryStore } from '../personal-library/store.ts';
 import { PersonalUploadStore } from '../personal-library/upload-store.ts';
 import {
   adoptedProjectDownloads,
+  workPosition,
+  workPositionSQL,
+  exactWorkFilesSQL,
   dramaExportHolderPattern,
   dramaExportMimeType,
   dramaSourceHolderPattern,
@@ -51,7 +54,7 @@ export interface AssetDerivative {
   readonly role: string;
   readonly raw_key: string;
   readonly content_type: string;
-  readonly job_id: string;
+  readonly job_id: string | null;
 }
 
 /** Optional installed consumers are discovered once, never created by startup or read requests. */
@@ -77,6 +80,7 @@ export class AssetLibraryStore {
   }
 
   async resolve(ownerId: string, input: ResolveInput): Promise<ResolvableAsset[]> {
+    const work = input.context ? (await workPositionSQL(this.pool)).predicate : 'false';
     const materialAccess = this.materials
       ? `OR EXISTS(
       SELECT 1 FROM mio_materials m JOIN mio_material_groups g ON g.id=m.group_id AND g.owner_id=m.owner_id
@@ -105,12 +109,26 @@ export class AssetLibraryStore {
              WHERE source.owner_id=a.owner_id AND source.id=$9 AND source.state='active'
                AND source.context_type='workbench'
            )
+         WHEN $10::uuid[] IS NOT NULL THEN
+           a.content_type ~* '^(image|video|audio)/' AND a.id IN (
+             WITH turns AS (
+               SELECT t.id,t.owner_id,t.task_kind,t.task_id,t.expected_count FROM mio_creation_turns t
+               JOIN mio_creation_sessions s ON s.id=t.session_id AND s.owner_id=t.owner_id
+               WHERE t.owner_id=$1 AND t.id=ANY($10) AND s.deleted_at IS NULL AND t.deleted_at IS NULL
+             )
+             SELECT r.asset_id FROM turns t JOIN mio_asset_holders r
+               ON r.owner_id=$1 AND r.holder_type='creation_turn_input' AND r.holder_id=t.id::text
+             UNION ALL
+             SELECT h.asset_id FROM turns t JOIN mio_asset_history h ON ${turnHistorySQL}
+             WHERE $11::boolean AND h.state='active'
+           )
          WHEN $3::text IS NOT NULL THEN EXISTS(
-           SELECT 1 FROM mio_asset_holders r WHERE r.owner_id=a.owner_id AND r.asset_id=a.id AND r.holder_type=$3
+           SELECT 1 FROM mio_asset_holders h, (SELECT $3::text holder_type,$4::boolean drama,$12::uuid context_id) r
+           WHERE h.asset_id=a.id AND ${work}
              AND (a.content_type ~* '^(image|video|audio)/'
                OR ($4::boolean AND (
-                 (lower(a.content_type)=ANY($5::text[]) AND r.holder_id ~ $6)
-                 OR (lower(a.content_type)=$7 AND r.holder_id ~ $8)
+                 (lower(a.content_type)=ANY($5::text[]) AND h.holder_id ~ $6)
+                 OR (lower(a.content_type)=$7 AND h.holder_id ~ $8)
                )))
          ) ELSE a.content_type ~* '^(image|video|audio)/'
            AND (EXISTS(SELECT 1 FROM mio_asset_history visible WHERE visible.owner_id=a.owner_id
@@ -129,6 +147,9 @@ export class AssetLibraryStore {
         dramaExportMimeType,
         dramaExportHolderPattern,
         input.historyId ?? null,
+        input.turnId === undefined ? input.turnIds : [input.turnId],
+        input.turnIds !== undefined,
+        input.context?.id ?? null,
       ],
     );
     return rows;
@@ -154,24 +175,44 @@ export class AssetLibraryStore {
     ).rows;
   }
 
-  async derivativePreviews(ownerId: string, ids: readonly string[]): Promise<AssetDerivative[]> {
-    if (!this.derivatives || ids.length === 0) return [];
-    return (
-      await this.pool.query<AssetDerivative>(
-        `SELECT DISTINCT ON (i.asset_id,f.role) i.asset_id AS source_id,f.role,a.raw_key,a.content_type,j.id AS job_id
-        FROM mio_asset_derivative_intents i JOIN mio_media_jobs j ON j.id=i.job_id AND j.owner_id=i.owner_id
-          AND j.state='succeeded' AND j.operation='video.derivatives'
-          AND j.inputs->0->>'assetId'=i.asset_id::text AND j.parameters->>'profile'=i.profile
-        JOIN mio_media_files f ON f.job_id=j.id
-        JOIN mio_assets a ON a.id=f.asset_id AND a.owner_id=i.owner_id AND a.state='ready'
-        WHERE i.owner_id=$1 AND i.asset_id=ANY($2::uuid[]) AND a.raw_key IS NOT NULL
-          AND f.role IN ('thumbnail','poster','preview','hls')
-          AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
-            AND gc.state IN ('pending','deleting','deleted'))
-        ORDER BY i.asset_id,f.role,f.ordinal,f.name`,
-        [ownerId, ids],
-      )
-    ).rows;
+  async derivativePreviews(ownerId: string, ids: readonly string[]) {
+    if (!ids.length) return new Map<string, AssetDerivative[]>();
+    const videos = this.derivatives
+      ? `UNION ALL (SELECT DISTINCT ON (source_id,role) source_id,role,raw_key,content_type,job_id
+        FROM (
+          SELECT src.asset_id AS source_id,p.role,pa.raw_key,pa.content_type,j.id AS job_id,
+            0 AS priority,p.ordinal,p.name
+          FROM mio_media_files src JOIN mio_media_jobs j ON j.id=src.job_id AND j.owner_id=$1
+            AND j.state='succeeded' AND j.operation<>'video.derivatives'
+          JOIN mio_media_files p ON p.job_id=j.id AND p.role='poster'
+          JOIN mio_assets pa ON pa.id=p.asset_id AND pa.owner_id=j.owner_id AND pa.state='ready'
+            AND pa.raw_key=p.object_key
+          WHERE src.asset_id=ANY($2::uuid[]) AND src.role='primary'
+            AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=pa.raw_key
+              AND gc.state IN ('pending','deleting','deleted'))
+          UNION ALL
+          SELECT i.asset_id,f.role,a.raw_key,a.content_type,j.id,
+            CASE WHEN i.profile='poster' THEN 1 ELSE 2 END,f.ordinal,f.name
+          FROM mio_asset_derivative_intents i JOIN mio_media_jobs j ON j.id=i.job_id AND j.owner_id=i.owner_id
+            AND j.state='succeeded' AND j.operation='video.derivatives'
+            AND j.inputs->0->>'assetId'=i.asset_id::text AND j.parameters->>'profile'=i.profile
+          JOIN mio_media_files f ON f.job_id=j.id
+          JOIN mio_assets a ON a.id=f.asset_id AND a.owner_id=i.owner_id AND a.state='ready'
+          WHERE i.owner_id=$1 AND i.asset_id=ANY($2::uuid[]) AND a.raw_key IS NOT NULL
+            AND f.role IN ('thumbnail','poster','preview','hls')
+            AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
+              AND gc.state IN ('pending','deleting','deleted'))
+        ) candidates ORDER BY source_id,role,priority,ordinal,name)`
+      : '';
+    const { rows } = await this.pool.query<AssetDerivative>(
+      `SELECT t.asset_id AS source_id,'thumbnail' AS role,t.thumbnail_key AS raw_key,t.content_type,NULL::uuid AS job_id
+       FROM mio_asset_thumbnails t WHERE t.owner_id=$1 AND t.asset_id=ANY($2::uuid[])
+       AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects g WHERE g.object_key=t.thumbnail_key
+         AND g.state IN ('pending','deleting','deleted'))
+       ${videos}`,
+      [ownerId, ids],
+    );
+    return Map.groupBy(rows, (row) => row.source_id);
   }
 
   /** Keep authorization and the directory snapshot together. COS metadata is fetched after release. */
@@ -179,16 +220,9 @@ export class AssetLibraryStore {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
-      const items =
-        'items' in input
-          ? input.items
-          : await adoptedProjectDownloads(client, ownerId, input.dramaProjectId);
+      const items = 'items' in input ? input.items : [];
       const histories = await historyFiles(client, ownerId, items);
-      const business = await businessFiles(
-        client,
-        ownerId,
-        items.filter((item) => item.kind === 'business_reference'),
-      );
+      const business = await businessFiles(client, ownerId, input);
       const { folders, files } = await personalFiles(client, ownerId, items);
       if (
         histories.length + business.length + files.length + folders.length >
@@ -286,37 +320,22 @@ async function historyFiles(
 async function businessFiles(
   client: PoolClient,
   ownerId: string,
-  sources: readonly BusinessDownloadSource[],
+  input: DownloadManifest,
 ): Promise<LogicalFile[]> {
+  let sources =
+    'items' in input ? input.items.filter((item) => item.kind === 'business_reference') : [];
+  if ('items' in input && sources.length === 0) return [];
+  const work = await workPositionSQL(client);
+  if ('dramaProjectId' in input) {
+    if (!work.dramaInstalled)
+      throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'PROJECT_NOT_FOUND');
+    sources = await adoptedProjectDownloads(client, ownerId, input.dramaProjectId);
+  }
   if (sources.length === 0) return [];
-  const {
-    rows: [installed],
-  } = await client.query<{ canvas: boolean; drama: boolean }>(
-    `SELECT to_regclass('mio_canvases') IS NOT NULL AS canvas,
-      to_regclass('mio_drama_projects') IS NOT NULL AS drama`,
-  );
-  const canvas = installed!.canvas
-    ? 'EXISTS(SELECT 1 FROM mio_canvases c WHERE c.owner_id=$1 AND c.id=r.context_id)'
-    : 'false';
-  const drama = installed!.drama
-    ? 'EXISTS(SELECT 1 FROM mio_drama_projects p WHERE p.owner_id=$1 AND p.id=r.context_id)'
-    : 'false';
-  const positions = sources.map((source, index) => ({
-    index,
-    asset_id: source.assetId,
-    holder_type: businessHolderType(source.context),
-    holder_id: source.positionId,
-    context_id: source.context.id,
-    drama: source.context.type === 'drama_project',
-  }));
+  const positions = sources.map(workPosition);
   const { rowCount } = await client.query(
-    `SELECT r.index FROM jsonb_to_recordset($2::jsonb)
-      r(index integer,asset_id uuid,holder_type text,holder_id text,context_id uuid,drama boolean)
-    JOIN mio_asset_holders h ON h.owner_id=$1 AND h.asset_id=r.asset_id
-      AND h.holder_type=r.holder_type AND h.holder_id=r.holder_id
-    JOIN mio_assets a ON a.owner_id=h.owner_id AND a.id=h.asset_id
-    WHERE (CASE WHEN r.drama THEN ${drama} ELSE ${canvas} END)
-      AND h.holder_id NOT LIKE '%/task/%' AND (a.content_type ~* '^(image|audio|video)/'
+    `SELECT r.index ${exactWorkFilesSQL}
+    WHERE ${work.predicate} AND (a.content_type ~* '^(image|audio|video)/'
       OR (r.drama AND ((lower(a.content_type)=ANY($3::text[]) AND h.holder_id ~ $4)
         OR (lower(a.content_type)=$5 AND h.holder_id ~ $6))))`,
     [

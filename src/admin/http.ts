@@ -1,19 +1,29 @@
+import { isProviderOperation } from '../providers/contracts.ts';
+import type { InputMediaFormats } from '../assets/media-formats.ts';
+import type { AutofillDraft } from '../integrations/model-autofill.ts';
+import { isSafeRouteIdentifier } from '../generations/image/contracts.ts';
+import { isPatchSource } from './input-format-patch.ts';
+import type { FormatPatchItem } from './input-format-patch.ts';
+import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { RequestBodyError, readJsonBody } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
-import { AdminError } from './contracts.ts';
+import { AdminError, isValidRawModelId } from './contracts.ts';
 import type { AdminPrincipal } from './contracts.ts';
 import type { AdminService } from './service.ts';
 import { announcementMethods, handleAnnouncementRequest } from './announcements.ts';
+import { handleHomeExampleRequest, homeExampleRoute } from './home-examples.ts';
+import type { ExampleManagement } from '../home-examples/management.ts';
 import { handleUserRequest, userRoute } from './users.ts';
+import { previewBodyLimit, voiceFields } from './voice-library.ts';
 import type { Authentication } from '../auth/service.ts';
 import { NotificationError } from '../notifications/contracts.ts';
 import type { NotificationService } from '../notifications/service.ts';
-import type { TrialBenefits, TrialResult } from '../auth/trial.ts';
-import { nationalPhone } from '../auth/trial.ts';
 
 const ADMIN_BASE = '/api/v1/admin';
+const FORMAT_PATCH_BYTES = 1024 * 1024;
 const COOKIE_NAME = 'mio.admin_session';
 const SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
 const DEFAULT_BODY_LIMIT = 16_384;
@@ -22,13 +32,23 @@ const MODEL_IMPORT_BODY_LIMIT = 262_144;
 
 const ERROR_MESSAGES: Record<string, string> = {
   ADMIN_UNAUTHORIZED: 'Administrator session is required',
+  UNAUTHORIZED: 'Administrator session is required',
   ADMIN_INVALID_CREDENTIALS: 'Invalid administrator username or password',
   ADMIN_PASSWORD_MISMATCH: 'Current password is incorrect',
   ADMIN_USERNAME_TAKEN: 'Username is already taken',
   ADMIN_INPUT_INVALID: 'Administrator request input is invalid',
   ADMIN_UNAVAILABLE: 'Administrator service is unavailable',
   USER_NOT_FOUND: 'User was not found',
+  PROJECT_NOT_FOUND: 'Project or publication job was not found',
+  PROJECT_ARCHIVED: 'The project has been archived',
+  HOME_EXAMPLE_NOT_CONFIGURED: 'No example is configured for this slot',
+  HOME_EXAMPLE_REVISION_CONFLICT: 'The example changed. Reload before editing',
+  HOME_EXAMPLE_PUBLISH_IN_PROGRESS: 'An example is already being published for this slot',
   ACCOUNT_DELETED: 'The account has been permanently deleted',
+  ACCOUNT_DISABLED: 'The account is disabled',
+  TRIAL_ALREADY_CLAIMED: 'The trial has already been claimed',
+  TRIAL_NOT_ELIGIBLE: 'The account is not eligible for the trial',
+  TRIAL_PHONE_MISMATCH: 'The number does not match the current verified phone',
   COMPUTE_OPS_UNAVAILABLE: 'Compute worker observability service is unavailable',
   MODEL_ALREADY_EXISTS: 'Model ID already exists in platform catalog',
   MODEL_NOT_FOUND: 'Target model was not found in platform catalog',
@@ -37,6 +57,13 @@ const ERROR_MESSAGES: Record<string, string> = {
   ADAPTER_PENDING: 'Target model adapter is unavailable for this usage',
   MODEL_ROUTE_DISABLED: 'Target model route is disabled',
   MODEL_ROUTE_REQUIRED: 'Model requires at least one enabled route before becoming visible',
+  VOICE_ALREADY_EXISTS: '此上游 ID 已存在',
+  VOICE_NOT_FOUND: '未找到官方音色',
+  VOICE_PREVIEW_NOT_FOUND: '该音色尚未上传试听',
+  VOICE_PREVIEW_AUDIO_INVALID: '试听需为不超过 5 分钟的有效 MP3 音频',
+  AUDIO_STORAGE_UNAVAILABLE: '试听存储暂不可用',
+  AUDIO_PROCESSING_UNAVAILABLE: '音频处理暂不可用',
+  AUDIO_INPUT_CHANGED: '音频处理结果未通过一致性校验，请重新上传',
   MODEL_CONTEXT_WINDOW_REQUIRED: 'A chat platform default requires a valid context window',
   MODEL_MAX_OUTPUT_TOKENS_REQUIRED:
     'A chat platform default requires an explicit maxOutputTokens value',
@@ -68,10 +95,6 @@ const ERROR_MESSAGES: Record<string, string> = {
   ORIGIN_REQUIRED: 'Origin header is required',
   METHOD_NOT_ALLOWED: 'HTTP method is not allowed for this endpoint',
   NOT_FOUND: 'Endpoint not found',
-  TRIAL_PHONE_MISMATCH: 'The account phone number changed; look it up again',
-  TRIAL_PHONE_UNBOUND: 'The phone number is not a unique verified binding',
-  TRIAL_NOT_CLAIMABLE: 'The account is not a new user and has no claim record',
-  IDEMPOTENCY_CONFLICT: 'This idempotency key was already used for a different request',
 };
 
 function parseCookie(header: string | undefined, targetName: string): string | null {
@@ -151,7 +174,131 @@ function assertAllowedQuery(url: URL, allowed: readonly string[]): void {
   }
 }
 
+function invalidFormatsBody(): never {
+  throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
+}
+function formatEntries(value: unknown, limit: number) {
+  if (!Array.isArray(value) || value.length < 1 || value.length > limit) invalidFormatsBody();
+  const seen = new Set<string>();
+  return value.map((entry: unknown) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) invalidFormatsBody();
+    const row = entry as Record<string, unknown>;
+    const { rawModelId, operation } = row;
+    if (!isValidRawModelId(rawModelId) || !isProviderOperation(operation)) invalidFormatsBody();
+    const key = rawModelId + '\0' + operation;
+    if (seen.has(key)) invalidFormatsBody();
+    seen.add(key);
+    return { row, rawModelId, operation };
+  });
+}
+
+function parseAutofillDraft(value: unknown): AutofillDraft {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) invalidFormatsBody();
+  const draft = value as Record<string, unknown>;
+  assertExactKeys(draft, [
+    'vendor',
+    'driver',
+    'submitPath',
+    'acceptsReferences',
+    'videoMediaKinds',
+  ]);
+  const { vendor, driver, submitPath, acceptsReferences, videoMediaKinds } = draft;
+  if (
+    !isSafeRouteIdentifier(vendor) ||
+    !isSafeRouteIdentifier(driver) ||
+    typeof submitPath !== 'string' ||
+    !/^\/[A-Za-z0-9._:/{}-]{1,255}$/.test(submitPath) ||
+    submitPath.includes('//') ||
+    submitPath.split('/').some((part) => part === '.' || part === '..') ||
+    (acceptsReferences !== undefined && typeof acceptsReferences !== 'boolean') ||
+    (videoMediaKinds !== undefined &&
+      (!Array.isArray(videoMediaKinds) ||
+        !videoMediaKinds.every(
+          (kind) => kind === 'image' || kind === 'video' || kind === 'audio',
+        ) ||
+        new Set(videoMediaKinds).size !== videoMediaKinds.length))
+  )
+    invalidFormatsBody();
+  return {
+    vendor,
+    driver,
+    submitPath,
+    ...(acceptsReferences !== undefined ? { acceptsReferences } : {}),
+    ...(videoMediaKinds !== undefined ? { videoMediaKinds } : {}),
+  };
+}
+
+function readFormatLists(value: unknown): InputMediaFormats | null {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    Object.keys(value).length !== 3
+  )
+    return null;
+  const { image, video, audio } = value as Record<string, unknown>;
+  if (
+    !Array.isArray(image) ||
+    !Array.isArray(video) ||
+    !Array.isArray(audio) ||
+    ![image, video, audio].every((group) => group.every((item) => typeof item === 'string'))
+  )
+    return null;
+  return { image, video, audio };
+}
+function parseFormatPatch(
+  body: Record<string, unknown>,
+  mode: 'publish',
+): (FormatPatchItem & { expectedDeclarationVersion: number })[];
+function parseFormatPatch(body: Record<string, unknown>, mode: 'preview'): FormatPatchItem[];
+function parseFormatPatch(body: Record<string, unknown>, mode: 'preview' | 'publish') {
+  if (body.schemaVersion !== 1) invalidFormatsBody();
+  const fields = [
+    'rawModelId',
+    'operation',
+    'vendor',
+    'driver',
+    'inputFormats',
+    'source',
+    'sourceVersion',
+  ];
+  if (mode === 'publish') fields.push('expectedDeclarationVersion');
+  return formatEntries(body.items, 500).map(({ row, rawModelId, operation }) => {
+    assertExactKeys(row, fields);
+    const { vendor, driver, source, sourceVersion, expectedDeclarationVersion } = row;
+    if (
+      !isSafeRouteIdentifier(vendor) ||
+      !isSafeRouteIdentifier(driver) ||
+      (source !== undefined && !isPatchSource(source, 'source')) ||
+      (sourceVersion !== undefined && !isPatchSource(sourceVersion, 'sourceVersion'))
+    )
+      invalidFormatsBody();
+    const item: FormatPatchItem = {
+      rawModelId,
+      operation,
+      vendor,
+      driver,
+      inputFormats: readFormatLists(row.inputFormats),
+      ...(source === undefined ? {} : { source: source.trim() }),
+      ...(sourceVersion === undefined ? {} : { sourceVersion: sourceVersion.trim() }),
+    };
+    if (mode === 'preview') return item;
+    if (
+      typeof expectedDeclarationVersion !== 'number' ||
+      !Number.isInteger(expectedDeclarationVersion) ||
+      expectedDeclarationVersion < 1 ||
+      expectedDeclarationVersion > 2147483647
+    )
+      invalidFormatsBody();
+    return { ...item, expectedDeclarationVersion };
+  });
+}
 const KNOWN_ROUTES: Record<string, readonly string[]> = {
+  '/models/fetch-input-formats': ['POST'],
+  '/models/autofill': ['POST'],
+  '/models/input-formats/export': ['GET'],
+  '/models/input-formats/preview': ['POST'],
+  '/models/input-formats/publish': ['POST'],
   '/auth/login': ['POST'],
   '/auth/logout': ['POST'],
   '/auth/me': ['GET'],
@@ -168,6 +315,7 @@ const KNOWN_ROUTES: Record<string, readonly string[]> = {
   '/models/defaults': ['PUT'],
   '/models/import': ['POST'],
   '/routes': ['POST', 'DELETE'],
+  '/routes/preview': ['POST'],
   '/routes/rollback': ['POST'],
   '/templates': ['GET', 'POST', 'PUT', 'DELETE'],
   '/revisions': ['GET'],
@@ -196,55 +344,65 @@ interface RouteContext {
 
 const DYNAMIC_SCENE_ITEM_PATH = /^\/dynamic-models\/([a-z0-9][a-z0-9._-]{1,63})$/;
 
+function voiceRoute(path: string | null) {
+  if (path === '/voice-library') return { methods: ['GET', 'POST'], id: null };
+  if (path === '/voice-library/batch') return { methods: ['POST'], id: null, action: 'batch' };
+  if (path === '/voice-library/import') return { methods: ['POST'], id: null, action: 'import' };
+  const match = path && /^\/voice-library\/([^/]+)(?:\/(audit|preview))?$/.exec(path);
+  if (!match || !match[1] || !isUuidV4(match[1])) return;
+  const action = match[2];
+  const methods = action === 'preview' ? ['GET', 'POST'] : action === 'audit' ? ['GET'] : ['PATCH'];
+  return { methods, id: match[1], action };
+}
+
+async function handleVoiceRequest(
+  route: NonNullable<ReturnType<typeof voiceRoute>>,
+  { request, response, url, service, requireAdmin, readAuthJson }: RouteContext,
+) {
+  const { id, action } = route;
+  assertAllowedQuery(url, []);
+  if (request.method === 'GET') {
+    await requireAdmin();
+    if (id && action === 'preview') {
+      const mp3 = await service.readVoicePreview(id);
+      response.setHeader('Content-Type', 'audio/mpeg');
+      response.setHeader('Content-Length', mp3.length);
+      response.setHeader('Cache-Control', 'private, no-store');
+      response.end(mp3);
+      return;
+    }
+    sendJson(
+      response,
+      HTTP_STATUS.OK,
+      id ? await service.readVoiceAudit(id) : await service.readVoiceLibrary(),
+    );
+    return;
+  }
+  if (action === 'batch') {
+    const { principal, body } = await readAuthJson(['ids', 'published'], 1024 * 1024);
+    sendJson(response, HTTP_STATUS.OK, await service.publishVoices(principal, body));
+    return;
+  }
+  if (action === 'import') {
+    const { principal, body } = await readAuthJson(['items', 'published'], 1024 * 1024);
+    sendJson(response, HTTP_STATUS.OK, await service.importVoices(principal, body));
+    return;
+  }
+  if (id && action === 'preview') {
+    const { principal, body } = await readAuthJson(['mp3Base64'], previewBodyLimit);
+    sendJson(response, HTTP_STATUS.OK, await service.replaceVoicePreview(principal, id, body));
+    return;
+  }
+  const { principal, body } = await readAuthJson(
+    id ? [...voiceFields, 'published'] : [...voiceFields, 'upstreamId'],
+  );
+  if (id) sendJson(response, HTTP_STATUS.OK, await service.updateVoice(principal, id, body));
+  else sendJson(response, HTTP_STATUS.CREATED, await service.createVoice(principal, body));
+}
+
 function matchDynamicSceneKey(subPath: string | null): string | null {
   if (!subPath) return null;
   return DYNAMIC_SCENE_ITEM_PATH.exec(subPath)?.[1] ?? null;
-}
-
-const TRIAL_CLAIM_PATH = /^\/new-user-benefits\/([^/]+)\/claim$/;
-const TRIAL_FLAG_PATH = /^\/new-user-benefits\/([^/]+)$/;
-
-function trialUserId(raw: string): string | null {
-  let value: string;
-  try {
-    value = decodeURIComponent(raw);
-  } catch {
-    return null;
-  }
-  if (value.length < 1 || value.length > 128 || /[\s\u0000-\u001f\u007f]/.test(value)) return null;
-  return value;
-}
-
-function matchTrialRoute(
-  subPath: string | null,
-): { kind: 'lookup' } | { kind: 'claim' | 'flag'; userId: string } | null {
-  if (subPath === '/new-user-benefits/lookup') return { kind: 'lookup' };
-  const claim = subPath ? TRIAL_CLAIM_PATH.exec(subPath) : null;
-  if (claim?.[1]) {
-    const userId = trialUserId(claim[1]);
-    return userId ? { kind: 'claim', userId } : null;
-  }
-  const flag = subPath ? TRIAL_FLAG_PATH.exec(subPath) : null;
-  if (!flag?.[1] || flag[1] === 'lookup') return null;
-  const userId = trialUserId(flag[1]);
-  return userId ? { kind: 'flag', userId } : null;
-}
-
-function trialMethods(kind: 'lookup' | 'claim' | 'flag'): readonly string[] {
-  if (kind === 'lookup') return ['GET'];
-  if (kind === 'claim') return ['POST'];
-  return ['PATCH'];
-}
-
-function trialFailure(result: Exclude<TrialResult, { status: 'ok' }>): AdminError {
-  if (result.status === 'not_found') return new AdminError(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
-  if (result.status === 'phone_mismatch')
-    return new AdminError(HTTP_STATUS.CONFLICT, 'TRIAL_PHONE_MISMATCH');
-  if (result.status === 'not_claimable')
-    return new AdminError(HTTP_STATUS.CONFLICT, 'TRIAL_NOT_CLAIMABLE');
-  if (result.status === 'idempotency_conflict')
-    return new AdminError(HTTP_STATUS.CONFLICT, 'IDEMPOTENCY_CONFLICT');
-  return new AdminError(HTTP_STATUS.CONFLICT, 'TRIAL_PHONE_UNBOUND');
 }
 
 const MODEL_MUTATION_KEYS = [
@@ -322,6 +480,52 @@ const ROUTE_HANDLERS: Record<string, (ctx: RouteContext) => Promise<void>> = {
   'POST /onelink/discover': async ({ response, service, readAuthJson }) => {
     const { principal, body } = await readAuthJson(['apiKey', 'saveKey']);
     sendJson(response, HTTP_STATUS.OK, await service.discoverOneLink(principal, body));
+  },
+
+  'POST /models/fetch-input-formats': async ({ response, url, service, readAuthJson }) => {
+    assertAllowedQuery(url, []);
+    const { body } = await readAuthJson(['targets'], ROUTE_IMPORT_BODY_LIMIT);
+    const targets = formatEntries(body.targets, 100).map(({ row, rawModelId, operation }) => {
+      assertExactKeys(row, ['rawModelId', 'operation']);
+      return { rawModelId, operation };
+    });
+    sendJson(response, HTTP_STATUS.OK, await service.fetchInputFormats(targets));
+  },
+  'POST /models/autofill': async ({ response, url, service, readAuthJson }) => {
+    assertAllowedQuery(url, []);
+    const { body } = await readAuthJson(['targets'], ROUTE_IMPORT_BODY_LIMIT);
+    const targets = formatEntries(body.targets, 100).map(({ row, rawModelId, operation }) => {
+      assertExactKeys(row, ['rawModelId', 'operation', 'draft']);
+      if (!rawModelId.isWellFormed() || rawModelId === '.' || rawModelId === '..')
+        invalidFormatsBody();
+      return row.draft === undefined
+        ? { rawModelId, operation }
+        : { rawModelId, operation, draft: parseAutofillDraft(row.draft) };
+    });
+    sendJson(response, HTTP_STATUS.OK, await service.fetchModelAutofill(targets));
+  },
+  'GET /models/input-formats/export': async ({ response, url, service, requireAdmin }) => {
+    assertAllowedQuery(url, []);
+    await requireAdmin();
+    sendJson(response, HTTP_STATUS.OK, await service.exportInputFormats());
+  },
+  'POST /models/input-formats/preview': async ({ response, url, service, readAuthJson }) => {
+    assertAllowedQuery(url, []);
+    const { body } = await readAuthJson(['schemaVersion', 'items'], FORMAT_PATCH_BYTES);
+    sendJson(
+      response,
+      HTTP_STATUS.OK,
+      await service.previewInputFormats(parseFormatPatch(body, 'preview')),
+    );
+  },
+  'POST /models/input-formats/publish': async ({ response, url, service, readAuthJson }) => {
+    assertAllowedQuery(url, []);
+    const { body, principal } = await readAuthJson(['schemaVersion', 'items'], FORMAT_PATCH_BYTES);
+    sendJson(
+      response,
+      HTTP_STATUS.OK,
+      await service.publishInputFormats(principal, parseFormatPatch(body, 'publish')),
+    );
   },
 
   'POST /onelink/model-specs': async ({ response, url, service, readAuthJson }) => {
@@ -437,6 +641,11 @@ const ROUTE_HANDLERS: Record<string, (ctx: RouteContext) => Promise<void>> = {
   'DELETE /routes': async ({ response, service, readAuthJson }) => {
     const { principal, body } = await readAuthJson(['rawModelId', 'operation', 'summary']);
     sendJson(response, HTTP_STATUS.OK, await service.deleteRoute(principal, body));
+  },
+
+  'POST /routes/preview': async ({ response, service, readAuthJson }) => {
+    const { body } = await readAuthJson(['route'], ROUTE_IMPORT_BODY_LIMIT);
+    sendJson(response, HTTP_STATUS.OK, service.previewMediaRoute(body));
   },
 
   'POST /routes/rollback': async ({ response, service, readAuthJson }) => {
@@ -586,7 +795,7 @@ export function createAdminHandler(
   computeHandler?: (request: IncomingMessage, response: ServerResponse) => Promise<void>,
   notifications?: NotificationService,
   auth?: Authentication,
-  trial?: TrialBenefits,
+  management?: ExampleManagement,
 ) {
   const origins = new Set(allowedOrigins);
 
@@ -614,11 +823,11 @@ export function createAdminHandler(
     }
 
     const requestId = startHttpResponse(response);
-    const fail = (status: number, code: string) => {
+    const fail = (status: number, code: string, publicMessage?: string) => {
       writeApiError(
         response,
         status,
-        { code, message: ERROR_MESSAGES[code] ?? 'Request failed', requestId },
+        { code, message: publicMessage ?? ERROR_MESSAGES[code] ?? 'Request failed', requestId },
         'application/json; charset=utf-8',
       );
     };
@@ -635,10 +844,15 @@ export function createAdminHandler(
       return;
     }
 
+    const example = homeExampleRoute(subPath);
     const requireAdmin = async (): Promise<AdminPrincipal> => {
       const token = readAdminSessionCookie(request.headers.cookie);
       const principal = await service.authenticate(token);
-      if (!principal) throw new AdminError(HTTP_STATUS.UNAUTHORIZED, 'ADMIN_UNAUTHORIZED');
+      if (!principal)
+        throw new AdminError(
+          HTTP_STATUS.UNAUTHORIZED,
+          example ? 'UNAUTHORIZED' : 'ADMIN_UNAUTHORIZED',
+        );
       return principal;
     };
 
@@ -677,18 +891,21 @@ export function createAdminHandler(
     }
     const method = request.method ?? 'GET';
     const usersPath = subPath === '/users' || subPath?.startsWith('/users/') ? subPath : null;
-    if (usersPath) setCorsHeaders(response, rawOrigin);
+    const authenticateFirst = usersPath !== null || example !== undefined;
+    if (authenticateFirst) setCorsHeaders(response, rawOrigin);
     try {
-      const userPrincipal = usersPath && method !== 'OPTIONS' ? await requireAdmin() : undefined;
-      const users = usersPath ? userRoute(usersPath) : undefined;
+      const principal =
+        authenticateFirst && method !== 'OPTIONS' ? await requireAdmin() : undefined;
+      const users = usersPath && !example ? userRoute(usersPath) : undefined;
+      const voice = voiceRoute(subPath);
       const notificationMethods = subPath ? announcementMethods(subPath) : undefined;
       const dynamicSceneKey = matchDynamicSceneKey(subPath);
-      const trialRoute = matchTrialRoute(subPath);
       const methods =
+        example?.methods ??
         users?.methods ??
+        voice?.methods ??
         notificationMethods ??
         (dynamicSceneKey ? (['PUT'] as const) : undefined) ??
-        (trialRoute ? trialMethods(trialRoute.kind) : undefined) ??
         (subPath ? KNOWN_ROUTES[subPath] : undefined);
       if (!methods) {
         fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
@@ -700,12 +917,9 @@ export function createAdminHandler(
           fail(HTTP_STATUS.FORBIDDEN, 'ORIGIN_REQUIRED');
           return;
         }
-        if (!usersPath) setCorsHeaders(response, rawOrigin);
+        if (!authenticateFirst) setCorsHeaders(response, rawOrigin);
         response.setHeader('Access-Control-Allow-Methods', [...methods, 'OPTIONS'].join(', '));
-        response.setHeader(
-          'Access-Control-Allow-Headers',
-          trialRoute ? 'Content-Type, Idempotency-Key' : 'Content-Type',
-        );
+        response.setHeader('Access-Control-Allow-Headers', 'Content-Type');
         response.statusCode = HTTP_STATUS.NO_CONTENT;
         response.end();
         return;
@@ -720,7 +934,7 @@ export function createAdminHandler(
         fail(HTTP_STATUS.FORBIDDEN, 'ORIGIN_REQUIRED');
         return;
       }
-      if (!usersPath) setCorsHeaders(response, rawOrigin);
+      if (!authenticateFirst) setCorsHeaders(response, rawOrigin);
 
       const readAuthJson = async (
         allowedKeys: readonly string[],
@@ -729,22 +943,59 @@ export function createAdminHandler(
         if (!isJsonContentType(request.headers['content-type'])) {
           throw new AdminError(HTTP_STATUS.UNSUPPORTED_MEDIA_TYPE, 'JSON_REQUIRED');
         }
-        const principal = await requireAdmin();
-        const body = await readJsonBody(request, maxBytes);
+        const actor = principal ?? (await requireAdmin());
+        const body = await readJsonBody(request, maxBytes, !!voice || !!example);
         assertExactKeys(body, allowedKeys);
-        return { principal, body };
+        return { principal: actor, body };
       };
 
-      if (users && userPrincipal) {
+      if (example && principal) {
+        assertAllowedQuery(
+          url,
+          example.kind === 'candidates' ? ['kind', 'q', 'cursor', 'limit'] : [],
+        );
+        const result = await handleHomeExampleRequest(example, {
+          principal,
+          service,
+          auth,
+          management,
+          params: url.searchParams,
+          method,
+          readAuthJson,
+        });
+        sendJson(response, method === 'PUT' ? HTTP_STATUS.ACCEPTED : HTTP_STATUS.OK, result);
+        return;
+      }
+      if (voice) {
+        await handleVoiceRequest(voice, {
+          request,
+          response,
+          url,
+          rawOrigin,
+          service,
+          requireAdmin,
+          readAuthJson,
+        });
+        return;
+      }
+      if (users && principal) {
         const result = await handleUserRequest(auth, users, {
           request,
           url,
           method,
           isJson: isJsonContentType(request.headers['content-type']),
           bodyLimit: DEFAULT_BODY_LIMIT,
-          principal: userPrincipal,
+          principal,
           service,
         });
+        if ('claim' in result) {
+          const code = 'TRIAL_ALREADY_CLAIMED';
+          sendJson(response, HTTP_STATUS.CONFLICT, {
+            error: { code, message: ERROR_MESSAGES[code], requestId },
+            claim: result.claim,
+          });
+          return;
+        }
         sendJson(response, HTTP_STATUS.OK, result);
         return;
       }
@@ -759,53 +1010,6 @@ export function createAdminHandler(
             readAuthJson,
           }),
         );
-        return;
-      }
-      if (trialRoute) {
-        if (!trial) throw new AdminError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ADMIN_UNAVAILABLE');
-        if (trialRoute.kind === 'lookup') {
-          assertAllowedQuery(url, ['phone']);
-          await requireAdmin();
-          const phone = nationalPhone(url.searchParams.get('phone'));
-          if (!phone) throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
-          const result = await trial.lookupTrialAccount(phone);
-          if (result.status !== 'ok') throw trialFailure(result);
-          sendJson(response, HTTP_STATUS.OK, result.account);
-          return;
-        }
-        assertAllowedQuery(url, []);
-        const { principal, body } = await readAuthJson(
-          trialRoute.kind === 'claim' ? ['expectedPhone'] : ['isNewUser'],
-        );
-        if (trialRoute.kind === 'flag') {
-          if (typeof body.isNewUser !== 'boolean')
-            throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
-          const result = await trial.setTrialFlag({
-            userId: trialRoute.userId,
-            isNewUser: body.isNewUser,
-            adminId: principal.admin.id,
-          });
-          if (result.status !== 'ok') throw trialFailure(result);
-          sendJson(response, HTTP_STATUS.OK, result.account);
-          return;
-        }
-        const idempotencyKey = request.headers['idempotency-key'];
-        const expectedPhone = nationalPhone(body.expectedPhone);
-        if (
-          typeof idempotencyKey !== 'string' ||
-          !/^[A-Za-z0-9_-]{1,128}$/.test(idempotencyKey) ||
-          !expectedPhone
-        )
-          throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
-        const result = await trial.claimTrialBenefit({
-          userId: trialRoute.userId,
-          expectedPhone,
-          idempotencyKey,
-          adminId: principal.admin.id,
-          adminName: principal.admin.username,
-        });
-        if (result.status !== 'ok') throw trialFailure(result);
-        sendJson(response, HTTP_STATUS.OK, result.account);
         return;
       }
       if (dynamicSceneKey) {
@@ -839,12 +1043,20 @@ export function createAdminHandler(
       });
     } catch (error) {
       if (response.writableEnded) return;
+      if (example && error instanceof HttpError) {
+        fail(error.status, error.code === 'BODY_INVALID' ? 'ADMIN_INPUT_INVALID' : error.code);
+        return;
+      }
       if (
         error instanceof RequestBodyError ||
         error instanceof AdminError ||
         error instanceof NotificationError
       ) {
-        fail(error.status, error.code);
+        fail(
+          error.status,
+          error.code,
+          error instanceof AdminError ? error.publicMessage : undefined,
+        );
         return;
       }
       fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ADMIN_UNAVAILABLE');

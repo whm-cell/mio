@@ -45,7 +45,7 @@ import {
 } from './storyboard-task-contracts.ts';
 import type { StoryboardTaskRow } from './storyboard-task-contracts.ts';
 
-const taskViewColumns = `id,owner_id AS "ownerId",project_id AS "projectId",request_id AS "requestId",base_revision AS "baseRevision",action,item_id AS "itemId",state,model_ref AS "modelRef",scene_key AS "sceneKey",template_version AS "templateVersion",output,observations,error_code AS "errorCode",settled_revision AS "settledRevision"`;
+const taskViewColumns = `id,owner_id AS "ownerId",project_id AS "projectId",request_id AS "requestId",base_revision AS "baseRevision",action,item_id AS "itemId",state,model_ref AS "modelRef",scene_key AS "sceneKey",template_version AS "templateVersion",output,observations,error_code AS "errorCode",error_message AS "errorMessage",settled_revision AS "settledRevision"`;
 export const taskColumns = `${taskViewColumns},snapshot,input,script_progress AS "scriptCheckpoint"`;
 export const structuredTaskPredicate = `action IN
   ('script_confirm','script_resplit','episode_regenerate','script_blueprint_refresh','episode_script_generate','subject_extract','subject_fields','storyboard_generate','storyboard_rework')`;
@@ -125,16 +125,18 @@ export function taskView(row: TaskViewRow) {
             }),
           ) ?? null)
         : row.action === 'shot_video'
-          ? row.output.map(({ shotId, jobId, status, candidateIds, errorCode }) => ({
+          ? row.output.map(({ shotId, jobId, status, candidateIds, errorCode, errorMessage }) => ({
               shotId,
               jobId,
               status,
               candidateIds,
               errorCode,
+              errorMessage: errorMessage ?? null,
             }))
           : row.output,
     observations: row.observations,
     errorCode: row.errorCode,
+    errorMessage: row.errorMessage,
     settledRevision: row.settledRevision,
   };
 }
@@ -366,12 +368,12 @@ export class DramaTaskStore {
             throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_EPISODE_RECOVERY_UNAVAILABLE');
 
           await client.query(
-            `UPDATE mio_drama_tasks SET state='pending',error_code=NULL,
+            `UPDATE mio_drama_tasks SET state='pending',error_code=NULL,error_message=NULL,
             script_progress=jsonb_set(script_progress,'{recoveryUsed}','true')
            WHERE owner_id=$1 AND id=$2`,
             [ownerId, taskId],
           );
-          const queued = { ...row, state: 'pending' as const, errorCode: null };
+          const queued = { ...row, state: 'pending' as const, errorCode: null, errorMessage: null };
           return { ...taskView(queued), scriptProgress: scriptProgressView(queued, row.progress) };
         },
       ),
@@ -412,7 +414,7 @@ export class DramaTaskStore {
   async requeueUnstarted(client: PoolClient, task: Pick<TaskRow, 'ownerId' | 'id'>): Promise<void> {
     await this.workspace.db.writeOnSession(client, task.ownerId, async (writer) => {
       await writer.query(
-        `UPDATE mio_drama_tasks SET state='pending',error_code=NULL WHERE owner_id=$1 AND id=$2 AND state='running'`,
+        `UPDATE mio_drama_tasks SET state='pending',error_code=NULL,error_message=NULL WHERE owner_id=$1 AND id=$2 AND state='running'`,
         [task.ownerId, task.id],
       );
     });
@@ -424,6 +426,7 @@ export class DramaTaskStore {
     state: 'succeeded' | 'failed' | 'unknown',
     output: ScriptStructure | null,
     error: string | null,
+    errorMessage: string | null,
   ) {
     const { db } = this.workspace;
     return db.writeOnSession(session, task.ownerId, async (client) => {
@@ -472,7 +475,7 @@ export class DramaTaskStore {
         }
       }
       await client.query(
-        `UPDATE mio_drama_tasks SET state=$3,output=$4,error_code=$5,settled_revision=$6,
+        `UPDATE mio_drama_tasks SET state=$3,output=$4,error_code=$5,settled_revision=$6,error_message=$7,
           script_progress=CASE WHEN $3 IN ('succeeded','conflicted') THEN NULL ELSE script_progress END
           WHERE owner_id=$1 AND id=$2`,
         [
@@ -482,6 +485,7 @@ export class DramaTaskStore {
           output === null ? null : JSON.stringify(output),
           finalError,
           revision,
+          finalState === 'failed' ? errorMessage : null,
         ],
       );
     });
@@ -493,6 +497,7 @@ export class DramaTaskStore {
     state: 'succeeded' | 'failed' | 'unknown',
     text: string | null,
     error: string | null,
+    errorMessage: string | null,
   ) {
     const { db } = this.workspace;
     return db.writeOnSession(session, task.ownerId, async (client) => {
@@ -513,7 +518,7 @@ export class DramaTaskStore {
         else revision = (await writeEpisodeScript(client, task.ownerId, episode.id, text)).revision;
       }
       await client.query(
-        `UPDATE mio_drama_tasks SET state=$3,output=$4,error_code=$5,settled_revision=$6
+        `UPDATE mio_drama_tasks SET state=$3,output=$4,error_code=$5,settled_revision=$6,error_message=$7
          WHERE owner_id=$1 AND id=$2`,
         [
           task.ownerId,
@@ -522,6 +527,7 @@ export class DramaTaskStore {
           text === null ? null : JSON.stringify({ episodeId: task.itemId, text }),
           error,
           revision,
+          finalState === 'failed' ? errorMessage : null,
         ],
       );
     });
@@ -540,7 +546,7 @@ export class DramaTaskStore {
     return db.writeOnSession(client, row.ownerId, async (writer) => {
       if (row.state === 'running') {
         await writer.query(
-          `UPDATE mio_drama_tasks SET state='unknown',error_code='EXECUTION_INTERRUPTED' WHERE id=$1`,
+          `UPDATE mio_drama_tasks SET state='unknown',error_code='EXECUTION_INTERRUPTED',error_message=NULL WHERE id=$1`,
           [id],
         );
         return null;
@@ -557,13 +563,16 @@ export class DramaTaskStore {
         }
       }
       if (errorCode !== undefined) {
-        await writer.query(`UPDATE mio_drama_tasks SET state='failed',error_code=$2 WHERE id=$1`, [
-          id,
-          errorCode,
-        ]);
+        await writer.query(
+          `UPDATE mio_drama_tasks SET state='failed',error_code=$2,error_message=NULL WHERE id=$1`,
+          [id, errorCode],
+        );
         return null;
       }
-      await writer.query(`UPDATE mio_drama_tasks SET state='running' WHERE id=$1`, [id]);
+      await writer.query(
+        `UPDATE mio_drama_tasks SET state='running',error_message=NULL WHERE id=$1`,
+        [id],
+      );
       return row;
     });
   }

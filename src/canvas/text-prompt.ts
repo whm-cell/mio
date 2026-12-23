@@ -85,18 +85,23 @@ export function prepareText(
     }),
   };
   if (prepared.prompt === null && !prepared.sources.some((source) => source.text.trim()))
-    invalidBody();
+    throw new CanvasError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID', undefined, {
+      publicMessage: '请输入文本提示词或连接包含内容的上游文本节点',
+    });
   const { contextWindow } = snapshot;
   if (contextWindow !== undefined) {
     const body = textPrompt(prepared);
     const remaining = remainingPromptTokens(
       { contextWindow, maxOutputTokens: snapshotMaxTokens(snapshot) },
-      body,
+      { system: body.system },
       CANVAS_TEXT_OUTPUT_BUDGET,
       false,
     );
-    if (estimateTokens(body.prompt) > remaining)
-      throw new CanvasError(HTTP_STATUS.BAD_REQUEST, 'CANVAS_TEXT_BUDGET_EXCEEDED');
+    const used = estimateTokens(body.prompt) + estimateTokens(body.sharedContext ?? '');
+    if (used > remaining)
+      throw new CanvasError(HTTP_STATUS.BAD_REQUEST, 'CANVAS_TEXT_BUDGET_EXCEEDED', undefined, {
+        publicMessage: `输入内容（含上游文本）预计约 ${used} tokens，超出当前模型剩余上下文上限（约 ${remaining} tokens），请精简后重试`,
+      });
   }
   return prepared;
 }

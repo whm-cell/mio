@@ -1,3 +1,4 @@
+import { checkHomeExamplesSchema } from '../../src/home-examples/schema.ts';
 import { Pool } from 'pg';
 import { readAssetDatabaseURL } from '../../src/assets/config.ts';
 import { assetSchemaSQL, checkAssetSchema } from '../../src/assets/schema.ts';
@@ -15,6 +16,7 @@ try {
       await client.query("SET LOCAL lock_timeout = '5s'");
       await client.query(assetSchemaSQL);
       await checkAssetSchema(client);
+      await checkHomeExamplesSchema(client);
       await client.query('COMMIT');
     } catch (error) {
       await client.query('ROLLBACK');

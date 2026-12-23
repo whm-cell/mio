@@ -6,7 +6,11 @@ import type { ImageBusinessHistory } from '../generations/image/execution.ts';
 import type { DramaImageTaskRoute, TaskRow, RevisionInput } from './script-contracts.ts';
 import type { MediaBusinessContext, MediaBusinessRequest } from '../compute/media/model.ts';
 import type { createMediaService } from '../compute/media/service.ts';
-import type { CandidateEditInput, SubjectImageParameters } from './subject-contracts.ts';
+import type {
+  CandidateEditInput,
+  CandidateGenerationSnapshot,
+  SubjectImageParameters,
+} from './subject-contracts.ts';
 
 export type DramaAudio = Pick<
   AudioJobService,
@@ -40,6 +44,7 @@ interface ShotTarget {
   readonly revision: number;
 }
 export interface ShotImageTarget extends ShotTarget {
+  readonly references?: CandidateGenerationSnapshot['references'];
   readonly kind: 'image';
   readonly requestId: string;
   readonly parameters: ImageRequestParameters;
@@ -71,6 +76,7 @@ export interface MediaDispatch {
   readonly jobId: string | null;
   readonly status: MediaStatus;
   readonly errorCode: string | null;
+  readonly errorMessage?: string | null;
 }
 export interface ShotImageResult extends MediaDispatch {
   readonly kind: 'image';
@@ -89,6 +95,7 @@ export interface ShotAudioResult {
   readonly shotId: string;
   readonly status: MediaStatus;
   readonly errorCode: string | null;
+  readonly errorMessage?: string | null;
   readonly lines: readonly ShotAudioLineResult[];
 }
 export type ShotMediaResult = ShotImageResult | ShotAudioResult;
@@ -104,7 +111,11 @@ export type ShotMediaTaskRow = Omit<TaskRow, 'action' | 'input' | 'output' | 'mo
 
 export type DramaMedia = Pick<
   ReturnType<typeof createMediaService>,
-  'createForBusiness' | 'findForBusiness' | 'getForBusiness' | 'sourceProbes'
+  | 'createForBusiness'
+  | 'findForBusiness'
+  | 'getForBusiness'
+  | 'sourceProbes'
+  | 'findSucceededWaveform'
 >;
 export type FrameTarget =
   { readonly position: 'first' | 'last' } | { readonly timestampSeconds: number };

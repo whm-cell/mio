@@ -8,7 +8,11 @@ import type {
 import type { ProviderService } from '../../providers/service.ts';
 import { isRetryableSceneFailure } from '../../providers/scene-routing.ts';
 import { readGenerationReferences } from '../reference-reads.ts';
-import { imageReferencesWithinBudget, isImageDriver } from './contracts.ts';
+import {
+  IMAGE_REFERENCE_UNSUPPORTED_MESSAGE,
+  diagnoseImageReferenceBudget,
+  isImageDriver,
+} from './contracts.ts';
 import type { ImageAssetRef, ImageProviderKind } from './contracts.ts';
 import {
   createRoutedImageProtocol,
@@ -37,10 +41,41 @@ import type {
 } from './execution.ts';
 import type { GenerationStore } from './store.ts';
 import type { GenerationFiles } from './files.ts';
+import { compositeInpaint, inpaintWeights, prepareInpaint } from './mask.ts';
+import type { InpaintContext } from './mask.ts';
 import { materializeAsyncGeneration, materializeGeneration } from './materialize.ts';
 import type { AsyncImageMetrics } from './materialize.ts';
 
 const log = createLogger('app', 'generation-executor');
+const MAX_IMAGE_BYTES = 128 * 1024 * 1024;
+
+async function readInpaintResult(image: ImageResult): Promise<Buffer | null> {
+  if ('base64' in image) {
+    if (image.base64.length > 4 * Math.ceil(MAX_IMAGE_BYTES / 3)) return null;
+    const bytes = Buffer.from(image.base64, 'base64');
+    return bytes.length <= MAX_IMAGE_BYTES ? bytes : null;
+  }
+  let complete: Buffer | null = null;
+  try {
+    await image.download(async (response) => {
+      if (!response.ok || !response.body) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error('IMAGE_DOWNLOAD_FAILED');
+      }
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      for await (const chunk of response.body) {
+        size += chunk.byteLength;
+        if (size > MAX_IMAGE_BYTES) return;
+        chunks.push(chunk);
+      }
+      complete = Buffer.concat(chunks, size);
+    });
+  } catch {
+    if (!complete) throw new Error('IMAGE_DOWNLOAD_FAILED');
+  }
+  return complete;
+}
 
 export interface GenerationTransports {
   transport?: typeof fetch;
@@ -83,6 +118,7 @@ export function createGenerationRunner(
         row,
         row.checkpoint ? 'materialization_failed' : 'failed',
         'IMAGE_STORAGE_UNAVAILABLE',
+        null,
       );
       return;
     }
@@ -91,6 +127,7 @@ export function createGenerationRunner(
         row,
         row.checkpoint ? 'materialization_failed' : 'failed',
         'IMAGE_STORAGE_UNAVAILABLE',
+        null,
       );
       return;
     }
@@ -117,12 +154,44 @@ export function createGenerationRunner(
     } catch (error) {
       // Filesystem failures can be retried from the durable receipt after repair.
       if (!Number.isInteger((error as NodeJS.ErrnoException | null)?.errno)) throw error;
-      await store.terminal(row, 'materialization_failed', 'IMAGE_STORAGE_UNAVAILABLE');
+      await store.terminal(row, 'materialization_failed', 'IMAGE_STORAGE_UNAVAILABLE', null);
     }
   };
-  const returned = async (row: GenerationExecution, images: (ImageResult | null)[]) => {
+  const returned = async (
+    row: GenerationExecution,
+    images: (ImageResult | null)[],
+    inpaint?: InpaintContext,
+  ) => {
     let stored;
     try {
+      if (inpaint) {
+        const weight = await inpaintWeights(inpaint);
+        for (const [index, image] of images.entries()) {
+          if (!image) continue;
+          let bytes;
+          try {
+            bytes = await readInpaintResult(image);
+          } catch (error) {
+            if (
+              index === 0 ||
+              !(error instanceof Error) ||
+              error.message !== 'IMAGE_DOWNLOAD_FAILED'
+            )
+              throw error;
+            // Let receive persist the composite prefix and stop at the same failure without another GET.
+            images.splice(index, images.length - index, { download: () => Promise.reject(error) });
+            break;
+          }
+          // Re-encoding must not turn an unsupported upstream container into a valid PNG.
+          const png =
+            bytes &&
+            (['image/png', 'image/jpeg', 'image/webp'] as const).some((type) =>
+              matchesImageSignature(bytes, type),
+            ) &&
+            (await compositeInpaint(inpaint, weight, bytes).catch(() => null));
+          images[index] = png ? { base64: png.toString('base64'), format: 'png' } : null;
+        }
+      }
       stored = await files.receive(
         row.id,
         row.command.messageId,
@@ -137,6 +206,7 @@ export function createGenerationRunner(
         error instanceof Error && error.message === 'IMAGE_DOWNLOAD_FAILED'
           ? error.message
           : 'IMAGE_STORAGE_UNAVAILABLE',
+        null,
       );
       return;
     }
@@ -204,13 +274,14 @@ export function createGenerationRunner(
   const submit = async (row: GenerationExecution, outbound: typeof fetch) => {
     const input = row.command.input;
     // A pre-upgrade frozen command still needs the actual COS read budget.
-    if (!imageReferencesWithinBudget(input)) {
-      await store.terminal(row, 'rejected', 'IMAGE_REFERENCE_LIMIT');
+    const budgetError = diagnoseImageReferenceBudget(input);
+    if (budgetError) {
+      await store.terminal(row, 'rejected', 'IMAGE_REFERENCE_LIMIT', budgetError);
       return;
     }
     const providers = provider();
     if (!row.snapshot || !providers || row.command.expiresAt <= epochMs()) {
-      await store.terminal(row, 'rejected', 'IMAGE_CREDENTIAL_UNAVAILABLE');
+      await store.terminal(row, 'rejected', 'IMAGE_CREDENTIAL_UNAVAILABLE', null);
       return;
     }
     const reader = read();
@@ -223,7 +294,12 @@ export function createGenerationRunner(
       (input.operation ?? 'generate') === 'generate' &&
       sources.length
     ) {
-      await store.terminal(row, 'rejected', 'IMAGE_INPUT_INVALID');
+      await store.terminal(
+        row,
+        'rejected',
+        'IMAGE_INPUT_INVALID',
+        IMAGE_REFERENCE_UNSUPPORTED_MESSAGE,
+      );
       return;
     }
     try {
@@ -232,24 +308,55 @@ export function createGenerationRunner(
       await readGenerationReferences([...distinct.values()], (ref) => reader(ref, bounded));
     } catch (error) {
       if (!(error instanceof Error) || error.message !== 'IMAGE_INPUT_INVALID') throw error;
-      await store.terminal(row, 'rejected', 'IMAGE_INPUT_INVALID');
+      await store.terminal(
+        row,
+        'rejected',
+        'IMAGE_INPUT_INVALID',
+        '参考图片文件内容与格式不匹配或已损坏，请重新上传',
+      );
       return;
     }
+    let upstreamInput = input;
+    let upstreamReader = reader;
+    let inpaint: InpaintContext | undefined;
+    if (row.command.sceneRouting?.sceneKey === 'image.inpaint' && refs.length === 1 && input.mask) {
+      const prepared = await prepareInpaint(
+        await reader(refs[0]!, bounded),
+        await reader(input.mask, bounded),
+        input.prompt,
+        row.command.source === 'workbench',
+      ).catch(() => null);
+      if (!prepared) {
+        await store.terminal(
+          row,
+          'rejected',
+          'IMAGE_INPUT_INVALID',
+          '编辑蒙版或原图尺寸无效，请重新绘制蒙版后重试',
+        );
+        return;
+      }
+      inpaint = prepared.context;
+      // A shared asset can play both roles. Only the mask reference gets the normalized bytes.
+      const mask = { ...input.mask };
+      upstreamInput = { ...input, mask, prompt: prepared.prompt, input_fidelity: 'high' };
+      upstreamReader = async (ref, signal) =>
+        ref === mask ? prepared.maskPng : reader(ref, signal);
+    }
     if (row.command.expiresAt <= epochMs() || stop.aborted) {
-      await store.terminal(row, 'rejected', 'IMAGE_CREDENTIAL_UNAVAILABLE');
+      await store.terminal(row, 'rejected', 'IMAGE_CREDENTIAL_UNAVAILABLE', null);
       return;
     }
     const endpoint = row.admitted.endpoint;
     if (endpoint) {
       if (!providers.assertImageDispatch) {
-        await store.terminal(row, 'rejected', 'IMAGE_CREDENTIAL_UNAVAILABLE');
+        await store.terminal(row, 'rejected', 'IMAGE_CREDENTIAL_UNAVAILABLE', null);
         return;
       }
       try {
         await providers.assertImageDispatch(endpoint);
       } catch (error) {
         if (!isProviderDispatchPolicyError(error)) throw error;
-        await store.terminal(row, 'rejected', error.code);
+        await store.terminal(row, 'rejected', error.code, null);
         return;
       }
     }
@@ -257,14 +364,14 @@ export function createGenerationRunner(
     try {
       key = providers.openImageSnapshot(row.owner_id, row.snapshot);
     } catch {
-      await store.terminal(row, 'rejected', 'IMAGE_CREDENTIAL_UNAVAILABLE');
+      await store.terminal(row, 'rejected', 'IMAGE_CREDENTIAL_UNAVAILABLE', null);
       return;
     }
     if (!(await store.submitting(row))) return;
     const transport = transports.transport ? outbound : singleUseSubmissionFetch(outbound);
     let sent = false;
     let httpStatus: number | undefined;
-    const driver = protocol(row, reader, async (url, options) => {
+    const driver = protocol(row, upstreamReader, async (url, options) => {
       if (row.command.expiresAt <= epochMs() || stop.aborted) throw new Error('IMAGE_DEADLINE');
       sent = true;
       const response = await transport(url, options);
@@ -272,9 +379,9 @@ export function createGenerationRunner(
       return response;
     });
     const result = input.async
-      ? await driver.submitAsync(input, key, bounded)
-      : await driver.submit(input, key, bounded, reader);
-    if (result.state === 'returned') await returned(row, result.images);
+      ? await driver.submitAsync(upstreamInput, key, bounded)
+      : await driver.submit(upstreamInput, key, bounded, upstreamReader);
+    if (result.state === 'returned') await returned(row, result.images, inpaint);
     else if (result.state === 'submitted') await store.submitted(row, result.upstreamTaskId);
     else {
       const expiredBeforeSend = !sent && (row.command.expiresAt <= epochMs() || stop.aborted);
@@ -316,7 +423,12 @@ export function createGenerationRunner(
           return;
         }
       }
-      await store.terminal(row, expiredBeforeSend ? 'rejected' : result.state, errorCode);
+      await store.terminal(
+        row,
+        expiredBeforeSend ? 'rejected' : result.state,
+        errorCode,
+        !expiredBeforeSend && result.state === 'rejected' ? (result.publicMessage ?? null) : null,
+      );
     }
   };
   const expired = (row: GenerationExecution) => {
@@ -355,7 +467,7 @@ export function createGenerationRunner(
         key = credential.apiKey;
       }
     } catch {
-      await store.terminal(row, 'failed', 'IMAGE_CREDENTIAL_UNAVAILABLE');
+      await store.terminal(row, 'failed', 'IMAGE_CREDENTIAL_UNAVAILABLE', null);
       return;
     }
     if (stop.aborted) {
@@ -448,7 +560,7 @@ export function createGenerationRunner(
             .load(row.id, row.command.messageId, row.command.input.n ?? 1)
             .catch(() => undefined);
       if (stored) await saveOutputs(row, stored);
-      else await store.terminal(row, 'unknown', 'IMAGE_SUBMISSION_UNKNOWN');
+      else await store.terminal(row, 'unknown', 'IMAGE_SUBMISSION_UNKNOWN', null);
       return;
     }
     const route = row.command.route;
@@ -459,8 +571,8 @@ export function createGenerationRunner(
       !route.requestDefaults ||
       !route.outputSpec
     ) {
-      if (row.phase === 'ready') await store.terminal(row, 'rejected', 'IMAGE_INPUT_INVALID');
-      else await store.terminal(row, 'failed', 'IMAGE_QUERY_FAILED');
+      if (row.phase === 'ready') await store.terminal(row, 'rejected', 'IMAGE_INPUT_INVALID', null);
+      else await store.terminal(row, 'failed', 'IMAGE_QUERY_FAILED', null);
       return;
     }
     const endpoint = row.admitted.endpoint;

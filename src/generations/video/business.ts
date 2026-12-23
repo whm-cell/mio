@@ -9,7 +9,7 @@ import type {
 } from '../../materials/video-references.ts';
 import type { VideoRouteConfig } from '../../providers/contracts.ts';
 import {
-  validateVideoParameters,
+  diagnoseVideoParameters,
   videoBusinessCapabilities,
 } from '../../providers/onelink/video-route.ts';
 import { GenerationError } from '../errors.ts';
@@ -21,6 +21,7 @@ import type {
   VideoAssetReference,
   VideoCreateRequest,
   VideoRequestParameters,
+  VideoUpscaleSceneKey,
 } from './contracts.ts';
 
 export interface VideoBusinessHistory {
@@ -39,6 +40,7 @@ type ProbedVideoInput = {
 
 /** Server-only input. The normal request carries the display prompt and ordinary assets. */
 export interface VideoBusinessCreateRequest extends Omit<VideoCreateRequest, 'parameters'> {
+  readonly sceneKey?: VideoUpscaleSceneKey;
   readonly parameters: Omit<VideoRequestParameters, 'references'> & {
     references?: (VideoAssetReference | { materialId: string })[];
   };
@@ -78,7 +80,7 @@ export function decodeBusinessVideo(input: VideoBusinessCreateRequest) {
     ...normalized,
     parameters: {
       ...normalized.parameters,
-      prompt: decodeVideoPrompt(input.parameters.prompt, true),
+      prompt: decodeVideoPrompt(input.parameters.prompt, 'display'),
     },
   };
   const inputHash = sha256Utf8(
@@ -187,8 +189,14 @@ export function requireVideoParameters(
       ),
     };
   }
-  if (!validateVideoParameters(resolved, route, effectiveAudioDefault))
-    throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
+  const publicMessage = diagnoseVideoParameters(resolved, route, effectiveAudioDefault);
+  if (publicMessage !== null)
+    throw new GenerationError(
+      HTTP_STATUS.BAD_REQUEST,
+      'VIDEO_INPUT_INVALID',
+      undefined,
+      publicMessage ? { publicMessage } : undefined,
+    );
   return resolved;
 }
 

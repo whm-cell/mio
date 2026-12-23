@@ -5,7 +5,6 @@ import { getMigrations } from 'better-auth/db/migration';
 import { authDatabase } from '../support/auth-database.ts';
 import { authOptions, readAuthConfig } from '../../src/auth/config.ts';
 import { authDeletionGuardsSQL } from '../../src/auth/deletion-schema.ts';
-import { trialSchemaSQL } from '../../src/auth/trial-schema.ts';
 import { createAuthentication } from '../../src/auth/service.ts';
 import type { AuthRuntimePolicy } from '../../src/auth/config.ts';
 
@@ -20,7 +19,6 @@ export async function deletionAuthFixture() {
   })!;
   await (await getMigrations(authOptions(config, pool))).runMigrations();
   await pool.query(authDeletionGuardsSQL);
-  await pool.query(trialSchemaSQL);
   await migrateSmsBudget(pool, false);
   let policy: AuthRuntimePolicy = {
     emailPasswordEnabled: true,

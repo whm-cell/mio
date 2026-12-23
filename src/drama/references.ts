@@ -1,5 +1,9 @@
 import type { PoolClient } from 'pg';
-import { businessHolderType, replaceAssetHolders } from '../asset-library/references.ts';
+import {
+  businessHolderType,
+  replaceAssetHolders,
+  releaseDeletedWorkBootstraps,
+} from '../asset-library/references.ts';
 import type { ExpectedReferenceMedia } from '../asset-library/references.ts';
 import type { MediaType } from '../asset-library/contracts.ts';
 
@@ -23,7 +27,7 @@ export interface DramaReference {
   readonly position: DramaAssetPosition;
   readonly assetIds: readonly string[];
 }
-function positionId(position: DramaAssetPosition): string {
+export function positionId(position: DramaAssetPosition): string {
   if (position.kind === 'cover') return 'cover';
   return `${position.episodeId === undefined ? '' : `episode/${position.episodeId}/`}${position.kind}/${position.id}`;
 }
@@ -37,7 +41,8 @@ export function syncDramaReferences(
   mediaType?: MediaType | readonly ExpectedReferenceMedia[],
   options?: { ownerLocked?: boolean },
 ): Promise<void> {
-  const type = businessHolderType({ type: 'drama_project', id: projectId });
+  const work = { type: 'drama_project', id: projectId } as const;
+  const type = businessHolderType(work);
   return replaceAssetHolders(
     client,
     ownerId,
@@ -47,26 +52,32 @@ export function syncDramaReferences(
       assetIds: reference.assetIds,
     })),
     mediaType,
-    options,
+    { ...options, work },
   );
 }
 
-/** The caller holds the project lock. Releasing an episode never touches another episode or cover. */
-export async function releaseEpisodeReferences(
+/** Omit the episode only when the entire project is being purged, before its row is removed. */
+export async function releaseDramaReferences(
+  client: PoolClient,
+  ownerId: string,
+  projectId: string,
+  episodeId?: string,
+): Promise<void> {
+  const type = businessHolderType({ type: 'drama_project', id: projectId });
+  const { rows } = await client.query<{ holder_id: string; asset_id: string }>(
+    `DELETE FROM mio_asset_holders WHERE owner_id=$1 AND holder_type=$2
+      AND ($3::text IS NULL OR holder_id LIKE $3)
+      RETURNING holder_id,asset_id`,
+    [ownerId, type, episodeId === undefined ? null : `episode/${episodeId}/%`],
+  );
+  await releaseDeletedWorkBootstraps(client, ownerId, rows);
+}
+
+export function releaseEpisodeReferences(
   client: PoolClient,
   ownerId: string,
   projectId: string,
   episodeId: string,
-): Promise<void> {
-  const type = businessHolderType({ type: 'drama_project', id: projectId });
-  const positions = await client.query<{ id: string }>(
-    `SELECT DISTINCT holder_id AS id FROM mio_asset_holders
-    WHERE owner_id=$1 AND holder_type=$2 AND holder_id LIKE $3`,
-    [ownerId, type, `episode/${episodeId}/%`],
-  );
-  await replaceAssetHolders(
-    client,
-    ownerId,
-    positions.rows.map(({ id }) => ({ type, id, assetIds: [] })),
-  );
+) {
+  return releaseDramaReferences(client, ownerId, projectId, episodeId);
 }

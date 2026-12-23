@@ -27,6 +27,9 @@ const validationMessages = new Map<string, string>([
   ['STRUCTURE_SUBJECT_DUPLICATE', 'Duplicate episode subject name.'],
   ['STRUCTURE_END_PART_INVALID', 'Invalid episode ending part.'],
   ['STORYBOARD_OUTPUT_INVALID', 'Invalid storyboard field.'],
+  ['STORYBOARD_FIELD_REQUIRED', 'Required storyboard field is missing.'],
+  ['STORYBOARD_FIELD_UNEXPECTED', 'Unexpected storyboard field.'],
+  ['STORYBOARD_FIELD_TYPE_INVALID', 'Invalid storyboard field type.'],
   ['STORYBOARD_REQUIREMENTS_UNMET', 'Storyboard requirements were not met.'],
   ['STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST', 'Required subject reference is missing.'],
   ['STORYBOARD_REWORK_FIELD_SCOPE_VIOLATION', 'Change falls outside the approved fields.'],
@@ -138,7 +141,9 @@ export function summarizeModelValidationIssues(
     return {
       path: path.slice(0, 8).map((segment, index) => {
         if (
-          ((code === 'SUBJECT_FIELD_UNEXPECTED' || code === 'STRUCTURE_FIELD_UNEXPECTED') &&
+          ((code === 'SUBJECT_FIELD_UNEXPECTED' ||
+            code === 'STRUCTURE_FIELD_UNEXPECTED' ||
+            code === 'STORYBOARD_FIELD_UNEXPECTED') &&
             index === path.length - 1) ||
           path[index - 1] === 'attributes'
         )
@@ -175,6 +180,8 @@ export interface LogContext {
   fromModelId?: string;
   toModelId?: string;
   upstreamCode?: number;
+  upstreamStatus?: string;
+  upstreamErrorCode?: string;
   queryOutcome?: 'processing' | 'returned' | 'retry' | 'failed' | 'unknown';
   queryMs?: number;
   downloadMs?: number;
@@ -182,6 +189,9 @@ export interface LogContext {
   downloadBodyMs?: number;
   outputIndex?: number;
   cosPutMs?: number;
+  putMs?: number;
+  headMs?: number;
+  verifyGetMs?: number;
   probeMs?: number;
   cosCopyMs?: number;
   totalBytes?: number;
@@ -207,6 +217,25 @@ const standardSink: LogSink = (line, level) => {
     stream.once('drain', () => blockedStreams.delete(stream));
   }
 };
+
+const videoQueryErrors = new Set([
+  'VIDEO_TASK_INVALID',
+  'VIDEO_REJECTED',
+  'VIDEO_QUERY_AUTH',
+  'VIDEO_QUERY_RATE_LIMITED',
+  'VIDEO_QUERY_TIMEOUT',
+  'VIDEO_QUERY_UPSTREAM_UNAVAILABLE',
+  'VIDEO_QUERY_NETWORK_ERROR',
+  'VIDEO_QUERY_RESPONSE_INVALID',
+  'VIDEO_QUERY_CREDENTIAL_UNAVAILABLE',
+  'VIDEO_QUERY_IDENTITY_INVALID',
+  'VIDEO_QUERY_STATUS_UNKNOWN',
+  'VIDEO_RESPONSE_INVALID',
+  'VIDEO_UPSTREAM_FAILED',
+  'VIDEO_INLINE_RESULT_UNSUPPORTED',
+  'VIDEO_AUTHENTICATED_RESULT_UNSUPPORTED',
+]);
+const videoFailureStatuses = new Set(['failed', 'cancelled', 'canceled', 'expired']);
 
 function safeContext(context: LogContext, event?: string, component?: string): LogContext {
   const safe: LogContext = {};
@@ -239,6 +268,14 @@ function safeContext(context: LogContext, event?: string, component?: string): L
           : { 'structured-repair': summarizeModelValidationIssues(repair) }),
       };
     }
+  }
+  if (component === 'video-runner' && event === 'VIDEO_STEP') {
+    const { errorCode, upstreamStatus, upstreamErrorCode } = context;
+    if (errorCode && videoQueryErrors.has(errorCode)) safe.errorCode = errorCode;
+    if (upstreamStatus && videoFailureStatuses.has(upstreamStatus))
+      safe.upstreamStatus = upstreamStatus;
+    if (typeof upstreamErrorCode === 'string' && /^[A-Za-z0-9._:-]{1,64}$/.test(upstreamErrorCode))
+      safe.upstreamErrorCode = upstreamErrorCode;
   }
   if (event === 'IMAGE_SYNC_SUBMIT_FAILED') {
     const { requestId, driver, errorCode } = context;
@@ -314,6 +351,9 @@ function safeContext(context: LogContext, event?: string, component?: string): L
     'downloadBodyMs',
     'outputIndex',
     'cosPutMs',
+    'putMs',
+    'headMs',
+    'verifyGetMs',
     'probeMs',
     'cosCopyMs',
     'totalBytes',

@@ -5,6 +5,8 @@ import {
   MEDIA_AVAILABLE_OPERATIONS,
   MEDIA_OPERATIONS,
   MEDIA_PROFILE,
+  compositionVideoWindowFits,
+  mediaWindowFits,
   parseMediaRequest,
   parseMediaCommand,
   parseMediaControl,
@@ -30,6 +32,8 @@ const examples: Record<MediaOperation, unknown> = {
   'frames.extract': { mode: 'first_last' },
   'scenes.detect': {},
   'video.split': { boundaries: [1, 2] },
+  'audio.trim': { startSeconds: 0.1, endSeconds: 600 },
+  'audio.speed': { speed: 1.15, preservePitch: true },
   'audio.extract': { profile: 'asr' },
   'audio.waveform': { points: 1024 },
   'audio.remux': {},
@@ -75,13 +79,60 @@ function command() {
   };
 }
 describe('media contract', () => {
-  it('registers all sixteen stable media operations in both runtimes', () => {
-    expect(MEDIA_OPERATIONS).toHaveLength(16);
+  it('keeps the strict 2 µs window for audio and mixing, even on a longer container', () => {
+    const video = { start: 0, end: 6 };
+    expect(mediaWindowFits(0, 6.000002, video)).toBe(true);
+    expect(mediaWindowFits(0, 6.000003, video)).toBe(false);
+    expect(mediaWindowFits(0, 6.08, video)).toBe(false);
+    expect(compositionVideoWindowFits(1, 5, video, null, 6)).toBe(true);
+  });
+
+  it.each([
+    // Video end, source in-point, timeline duration, speed, audio/container end.
+    [6.041667, 0, 6.08, 1, 6.08],
+    [5.041667, 0, 5.088, 1, 5.088],
+    [6, 0, 6.15, 1, 6.15],
+    [6, 1, 5.08, 1, 6.08],
+    [6, 5.99, 0.09, 1, 6.08],
+    [6, 1, 2.54, 2, 6.08],
+    [6, 1, 10.16, 0.5, 6.08],
+    [6, 0, 6.05, 1, 6.08],
+  ])(
+    'accepts a covered video tail past %fs from %fs for %fs at %fx',
+    (end, start, duration, speed, total) => {
+      expect(
+        compositionVideoWindowFits(
+          start,
+          duration * speed,
+          { start: 0, end },
+          { start: 0, end: total },
+          total,
+        ),
+      ).toBe(true);
+    },
+  );
+
+  it('rejects uncovered tails, missing video, and slices without real pictures', () => {
+    const video = { start: 0.5, end: 6 };
+    const audio = { start: 0, end: 6.2 };
+    expect(compositionVideoWindowFits(0, 6.1501, video, audio, 6.2)).toBe(false);
+    expect(compositionVideoWindowFits(0, 6.08, video, null, 6.08)).toBe(false);
+    expect(compositionVideoWindowFits(0, 6.08, video, { start: 0, end: 6.07 }, 6.08)).toBe(false);
+    expect(compositionVideoWindowFits(0, 6.08, video, audio, 6.07)).toBe(false);
+    expect(compositionVideoWindowFits(0, 6.08, video, audio, 0)).toBe(false);
+    expect(compositionVideoWindowFits(0, 6.08, null, audio, 6.08)).toBe(false);
+    expect(compositionVideoWindowFits(0, 0.5, video, audio, 6.2)).toBe(false);
+    expect(compositionVideoWindowFits(6, 0.08, video, audio, 6.2)).toBe(false);
+    expect(compositionVideoWindowFits(6.01, 0.07, video, audio, 6.2)).toBe(false);
+  });
+
+  it('registers all eighteen stable media operations in both runtimes', () => {
+    expect(MEDIA_OPERATIONS).toHaveLength(18);
     expect([...MEDIA_AVAILABLE_OPERATIONS].sort()).toEqual([...MEDIA_OPERATIONS].sort());
   });
 
-  it('accepts exactly the sixteen application operations with typed bounded parameters', () => {
-    expect(MEDIA_OPERATIONS).toHaveLength(16);
+  it('accepts exactly the eighteen application operations with typed bounded parameters', () => {
+    expect(MEDIA_OPERATIONS).toHaveLength(18);
     for (const operation of MEDIA_OPERATIONS) {
       const example = request(operation);
       expect(parseMediaRequest(example).operation).toBe(operation);
@@ -94,6 +145,65 @@ describe('media contract', () => {
     }
     expect(parseMediaCommand(command()).inputs[0]?.etag).toBe('frozen-etag');
   });
+  it('accepts only closed single-frame and MP3 edits in worker commands', () => {
+    for (const [operation, parameters] of [
+      ['frames.extract', { mode: 'single', timestamp: 0 }],
+      ['audio.trim', { startSeconds: 12.3, endSeconds: 12.4 }],
+      ['audio.speed', { speed: 0.5 }],
+      ['audio.speed', { speed: 1.15, preservePitch: true }],
+      ['audio.speed', { speed: 3 }],
+    ] as const) {
+      expect(parseMediaCommand({ ...command(), operation, parameters })).toMatchObject({
+        operation,
+        parameters,
+      });
+    }
+    for (const [operation, parameters] of [
+      ['frames.extract', { mode: 'single', timestamp: -0.01 }],
+      ['frames.extract', { mode: 'single', timestamp: 3600.01 }],
+      ['frames.extract', { mode: 'single', timestamp: 0, width: 320 }],
+      ['frames.extract', { mode: 'single', timestamps: [0] }],
+      ['audio.trim', { startSeconds: 0.01, endSeconds: 1 }],
+      ['audio.trim', { startSeconds: 0, endSeconds: 1.05 }],
+      ['audio.trim', { startSeconds: 0.1, endSeconds: 0.1 }],
+      ['audio.trim', { startSeconds: 0, endSeconds: 600.1 }],
+      ['audio.trim', { startSeconds: 0, endSeconds: 1, format: 'wav' }],
+      ['audio.speed', { speed: 0.49 }],
+      ['audio.speed', { speed: 3.01 }],
+      ['audio.speed', { speed: 1 }],
+      ['audio.speed', { speed: 1.001 }],
+      ['audio.speed', { speed: 1.2, preservePitch: false }],
+      ['audio.speed', { speed: 1.2, preservePitch: null }],
+    ] as const) {
+      expect(() => parseMediaCommand({ ...command(), operation, parameters })).toThrow(
+        'MEDIA_INPUT_INVALID',
+      );
+      expect(() => parseMediaRequest({ ...request(operation), parameters })).toThrow(
+        'MEDIA_INPUT_INVALID',
+      );
+    }
+  });
+  it('accepts only the three derivative profiles in both requests and worker commands', () => {
+    const operation = 'video.derivatives';
+    for (const profile of ['poster', 'ordinary', 'canvas']) {
+      const parameters = { profile };
+      expect(parseMediaRequest({ ...request(operation), parameters }).parameters).toEqual(
+        parameters,
+      );
+      expect(parseMediaCommand({ ...command(), operation, parameters }).parameters).toEqual(
+        parameters,
+      );
+    }
+    for (const parameters of [{ profile: 'fast' }, { profile: 'poster', width: 1080 }, {}]) {
+      expect(() => parseMediaRequest({ ...request(operation), parameters })).toThrow(
+        'MEDIA_INPUT_INVALID',
+      );
+      expect(() => parseMediaCommand({ ...command(), operation, parameters })).toThrow(
+        'MEDIA_INPUT_INVALID',
+      );
+    }
+  });
+
   it('rejects caller paths, URLs, commands, duplicate inputs and oversized envelopes', () => {
     for (const parameters of [
       { path: '/tmp/a' },

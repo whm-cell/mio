@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
+import { createLogger } from '@mio/foundation/logging';
 import type {
   VideoDriver,
   VideoMode,
@@ -31,6 +32,7 @@ function route(
     'kling-videos': '/kling/v1/videos/text2video',
     'vidu-videos': '/vidu/ent/v2/text2video',
     'veo-videos': '/v1beta/models/{model}:predictLongRunning',
+    'wanxiang-videos': '/wanxiang/v1/services/aigc/video-generation/video-synthesis',
     'happyhorse-videos': '/happyhorse/v1/services/aigc/video-generation/video-synthesis',
   }[driver];
   const queryPathTemplate = {
@@ -38,6 +40,7 @@ function route(
     'kling-videos': submitPath + '/{task_id}',
     'vidu-videos': '/vidu/ent/v2/tasks/{task_id}/creations',
     'veo-videos': '/v1beta/operations/{task_id}',
+    'wanxiang-videos': '/wanxiang/v1/tasks/{task_id}',
     'happyhorse-videos': '/happyhorse/v1/tasks/{task_id}',
   }[driver];
   return {
@@ -169,12 +172,18 @@ describe('bounded OneLink video protocol', () => {
         'doubao-seedance-2-0',
         fetcher,
       );
-    for (const limits of [{ maxImages: 1 }, { maxVideos: 1 }, { maxInputs: 3 }, { maxVideos: 0 }]) {
+    for (const [limits, publicMessage] of [
+      [{ maxImages: 1 }, '参考图片数量（2）超出当前模型上限（最多 1）'],
+      [{ maxVideos: 1 }, '参考视频数量（2）超出当前模型上限（最多 1）'],
+      [{ maxInputs: 3 }, '参考素材数量（4）超出当前模型上限（最多 3）'],
+      [{ maxVideos: 0 }, undefined],
+    ] as const) {
       await expect(
         protocol(limits).submit(media, refs, key, signal, certificates),
       ).resolves.toEqual({
         state: 'rejected',
         code: 'VIDEO_INPUT_INVALID',
+        ...(publicMessage ? { publicMessage } : {}),
       });
     }
     expect(fetcher).not.toHaveBeenCalled();
@@ -403,7 +412,11 @@ describe('bounded OneLink video protocol', () => {
         fetcher.mockClear();
         const result = await protocol.submit(testInput, {}, key, signal);
         if (!canOverride && generateAudio === false) {
-          expect(result).toEqual({ state: 'rejected', code: 'VIDEO_INPUT_INVALID' });
+          expect(result).toEqual({
+            state: 'rejected',
+            code: 'VIDEO_INPUT_INVALID',
+            publicMessage: '当前模型不支持生成音频',
+          });
           expect(fetcher).not.toHaveBeenCalled();
           continue;
         }
@@ -800,6 +813,7 @@ describe('bounded OneLink video protocol', () => {
     expect(await protocol.submit({ ...input, prompt: prompt + '😀' }, refs, key, signal)).toEqual({
       state: 'rejected',
       code: 'VIDEO_INPUT_INVALID',
+      publicMessage: `视频提示词共 ${[...expected].length + 1} 字，超出当前模型 ${[...expected].length} 字上限，请精简后重试`,
     });
     expect(fetcher).not.toHaveBeenCalled();
     expect(await protocol.submit(input, refs, key, signal)).toEqual({
@@ -963,6 +977,186 @@ describe('bounded OneLink video protocol', () => {
     ).toEqual(Array.from({ length: fixture.suspicious.length + 1 }, () => [expectedPath, 'GET']));
   });
 
+  it.each([
+    {
+      driver: 'volcengine-ark-videos',
+      response: {
+        data: { id: 'original', status: 'expired', error: { code: 'Task.Expired', message: key } },
+      },
+      diagnostics: { upstreamStatus: 'expired', upstreamErrorCode: 'Task.Expired' },
+    },
+    {
+      driver: 'volcengine-ark-videos',
+      response: { id: 'original', status: 'failed', error: { code: 42, message: key } },
+      diagnostics: { upstreamStatus: 'failed' },
+    },
+    {
+      driver: 'volcengine-ark-videos',
+      response: { id: 'original', status: 'failed', error: { code: ' \t ' } },
+      diagnostics: { upstreamStatus: 'failed' },
+    },
+    {
+      driver: 'volcengine-ark-videos',
+      response: { id: 'original', status: 'failed', error: { code: 'Error.' + key } },
+      diagnostics: { upstreamStatus: 'failed' },
+    },
+    {
+      driver: 'vidu-videos',
+      response: { state: 'canceled', err_code: 'V-17', message: key },
+      diagnostics: { upstreamStatus: 'canceled', upstreamErrorCode: 'V-17' },
+    },
+    {
+      driver: 'happyhorse-videos',
+      response: {
+        output: { task_id: 'original', task_status: 'FAILED', code: 'TaskError' },
+        code: 'OuterError',
+        message: key,
+      },
+      diagnostics: { upstreamStatus: 'failed', upstreamErrorCode: 'TaskError' },
+    },
+    {
+      driver: 'happyhorse-videos',
+      response: { output: { task_id: 'original', task_status: 'CANCELLED' }, code: 'OuterError' },
+      diagnostics: { upstreamStatus: 'cancelled', upstreamErrorCode: 'OuterError' },
+    },
+    {
+      driver: 'happyhorse-videos',
+      response: {
+        output: { task_id: 'original', task_status: 'FAILED', code: '' },
+        code: ' OuterError ',
+      },
+      diagnostics: { upstreamStatus: 'failed', upstreamErrorCode: 'OuterError' },
+    },
+    {
+      driver: 'veo-videos',
+      response: { done: true, error: { status: 'NOT_FOUND', code: 5, message: key } },
+      diagnostics: { upstreamErrorCode: 'NOT_FOUND' },
+    },
+    {
+      driver: 'veo-videos',
+      response: { done: true, error: { status: '', code: 5 } },
+      diagnostics: { upstreamErrorCode: '5' },
+    },
+    {
+      driver: 'veo-videos',
+      response: { done: true, error: { code: 5, message: key } },
+      diagnostics: { upstreamErrorCode: '5' },
+    },
+  ] as const)(
+    '$driver returns only structured failure diagnostics ($diagnostics)',
+    async ({ driver, response, diagnostics }) => {
+      const protocol = createVideoProtocol(route(driver), 'fixture-model', transport({}, response));
+      const taskId = driver === 'veo-videos' ? 'operations/original' : 'original';
+      expect(await protocol.query(taskId, key, signal)).toStrictEqual({
+        state: 'failed',
+        code: 'VIDEO_UPSTREAM_FAILED',
+        ...diagnostics,
+      });
+    },
+  );
+
+  it.each([
+    {
+      driver: 'volcengine-ark-videos',
+      response: (message: string) => ({
+        data: { id: 'original', status: 'failed', error: { message } },
+      }),
+    },
+    {
+      driver: 'kling-videos',
+      response: (message: string) => ({ code: 17, message }),
+    },
+    {
+      driver: 'kling-videos',
+      response: (message: string) => ({
+        code: 0,
+        message: 'outer',
+        data: { task_id: 'original', task_status: 'failed', task_status_msg: message },
+      }),
+    },
+    {
+      driver: 'vidu-videos',
+      response: (message: string) => ({ state: 'failed', message }),
+    },
+    {
+      driver: 'happyhorse-videos',
+      response: (message: string) => ({
+        output: { task_id: 'original', task_status: 'FAILED', message },
+        message: 'outer',
+      }),
+    },
+    {
+      driver: 'happyhorse-videos',
+      response: (message: string) => ({
+        output: { task_id: 'original', task_status: 'FAILED' },
+        message,
+      }),
+    },
+    {
+      driver: 'happyhorse-videos',
+      response: (message: string) => ({
+        output: { task_id: 'original', task_status: 'FAILED', message: '  ' },
+        message,
+      }),
+    },
+    {
+      driver: 'wanxiang-videos',
+      response: (message: string) => ({
+        output: { task_id: 'original', task_status: 'FAILED', message: '' },
+        message,
+      }),
+    },
+    {
+      driver: 'veo-videos',
+      response: (message: string) => ({ done: true, error: { message } }),
+    },
+  ] as const)(
+    '$driver exposes only the sanitized terminal failure',
+    async ({ driver, response }) => {
+      const config = route(driver);
+      const taskId =
+        driver === 'veo-videos'
+          ? 'operations/original'
+          : driver === 'kling-videos'
+            ? JSON.stringify({ path: config.submitPath, id: 'original' })
+            : 'original';
+      for (const [message, expected] of [
+        ['  版权\n限制 ', '版权 限制'],
+        ['拒绝 ' + key, undefined],
+        ['Bearer private', undefined],
+      ] as const) {
+        const protocol = createVideoProtocol(
+          config,
+          'fixture-model',
+          transport({}, response(message)),
+        );
+        const result = await protocol.query(taskId, key, signal);
+        expect(result).toMatchObject({ state: 'failed', code: 'VIDEO_UPSTREAM_FAILED' });
+        if (expected) expect(result).toHaveProperty('publicMessage', expected);
+        else expect(result).not.toHaveProperty('publicMessage');
+      }
+    },
+  );
+
+  it('keeps non-200 successful HTTP responses on the existing path without sharing a message', async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      Response.json(
+        {
+          id: 'original',
+          status: 'failed',
+          error: { message: 'provisional detail' },
+        },
+        { status: 202 },
+      ),
+    );
+    const protocol = createVideoProtocol(route('volcengine-ark-videos'), 'fixture-model', fetcher);
+    expect(await protocol.query('original', key, signal)).toStrictEqual({
+      state: 'failed',
+      code: 'VIDEO_UPSTREAM_FAILED',
+      upstreamStatus: 'failed',
+    });
+  });
+
   it('requires an integer gateway code for a taskless Kling rejection', async () => {
     const task = JSON.stringify({ path: '/kling/v1/videos/text2video', id: 'original' });
     for (const body of [{ code: 17 }, { code: 17, request_id: 'trace-id', data: null }]) {
@@ -974,6 +1168,7 @@ describe('bounded OneLink video protocol', () => {
       expect(await protocol.query(task, key, signal)).toEqual({
         state: 'failed',
         code: 'VIDEO_UPSTREAM_FAILED',
+        upstreamErrorCode: '17',
       });
     }
     for (const body of [{}, { code: '17' }, { code: null }, { code: 1.7 }, { code: false }]) {
@@ -996,7 +1191,7 @@ describe('bounded OneLink video protocol', () => {
       path: '/kling/v1/videos/image2video/original',
       response: (status: unknown) => ({
         code: 0,
-        data: { task_id: 'original', task_status: status },
+        data: { task_id: 'original', task_status: status, task_status_msg: key },
       }),
       processing: [
         'created',
@@ -1032,7 +1227,14 @@ describe('bounded OneLink video protocol', () => {
       const cases = [
         { statuses: processing, result: { state: 'processing' } },
         { statuses: unknown, result: { state: 'unknown', code: 'VIDEO_QUERY_STATUS_UNKNOWN' } },
-        { statuses: failed, result: { state: 'failed', code: 'VIDEO_UPSTREAM_FAILED' } },
+        ...failed.map((status) => ({
+          statuses: [status],
+          result: {
+            state: 'failed',
+            code: 'VIDEO_UPSTREAM_FAILED',
+            upstreamStatus: status.toLowerCase(),
+          },
+        })),
         {
           statuses: [undefined, null, '', '  ', 0, [processing[0]], { status: processing[0] }],
           result: { state: 'failed', code: 'VIDEO_RESPONSE_INVALID' },
@@ -1084,6 +1286,37 @@ describe('bounded OneLink video protocol', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ['拒绝生成', { publicMessage: '拒绝生成' }],
+    ['拒绝 ' + key, {}],
+    ['https://private.fixture/file?token=secret', {}],
+  ] as const)(
+    'projects only public HTTP refusal details on POST and GET (%s)',
+    async (message, expected) => {
+      const fetcher = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(Response.json({ error: { message } }, { status: 422 }))
+        .mockResolvedValueOnce(
+          Response.json({ ResponseMetadata: { Error: { Message: message } } }, { status: 404 }),
+        );
+      const protocol = createVideoProtocol(route('volcengine-ark-videos'), 'vega-1.5-pro', fetcher);
+      expect(
+        await protocol.submit({ mode: 'text_to_video', prompt: 'test' }, {}, key, signal),
+      ).toStrictEqual({
+        state: 'rejected',
+        code: 'VIDEO_REJECTED',
+        ...expected,
+      });
+      expect(await protocol.query('original', key, signal)).toStrictEqual({
+        state: 'failed',
+        code: 'VIDEO_REJECTED',
+        httpStatus: 404,
+        ...expected,
+      });
+      expect(fetcher.mock.calls.map(([, options]) => options?.method)).toEqual(['POST', 'GET']);
+    },
+  );
+
   it('distinguishes 4xx rejection from unknown submission', async () => {
     for (const [status, state] of [
       [401, 'rejected'],
@@ -1092,11 +1325,19 @@ describe('bounded OneLink video protocol', () => {
       [500, 'unknown'],
       [408, 'unknown'],
     ] as const) {
-      const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response('secret', { status }));
+      const fetcher = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(Response.json({ message: '拒绝生成' }, { status }));
       const protocol = createVideoProtocol(route('volcengine-ark-videos'), 'vega-1.5-pro', fetcher);
-      expect(
-        (await protocol.submit({ mode: 'text_to_video', prompt: 'test' }, {}, key, signal)).state,
-      ).toBe(state);
+      const result = await protocol.submit(
+        { mode: 'text_to_video', prompt: 'test' },
+        {},
+        key,
+        signal,
+      );
+      expect(result.state).toBe(state);
+      if (state === 'rejected') expect(result).toHaveProperty('publicMessage', '拒绝生成');
+      else expect(result).not.toHaveProperty('publicMessage');
       expect(fetcher).toHaveBeenCalledTimes(1);
     }
   });
@@ -1111,10 +1352,23 @@ describe('bounded OneLink video protocol', () => {
     [404, 'failed', 'VIDEO_REJECTED'],
   ] as const)('classifies HTTP %i during one original GET', async (status, state, code) => {
     const cancel = vi.fn().mockRejectedValue(new Error('fixture response cleanup failed'));
-    const response = new Response(new ReadableStream<Uint8Array>({ cancel }), { status });
+    const pull = vi.fn().mockRejectedValue(new Error('unexpected HTTP error body read'));
+    if (status === 404)
+      pull.mockImplementationOnce((controller: ReadableStreamDefaultController<Uint8Array>) =>
+        controller.enqueue(new Uint8Array(16_385)),
+      );
+    const response = new Response(
+      new ReadableStream<Uint8Array>({ cancel, pull }, { highWaterMark: 0 }),
+      { status },
+    );
     const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(response);
     const protocol = createVideoProtocol(route('volcengine-ark-videos'), 'vega-1.5-pro', fetcher);
-    expect(await protocol.query('task-1', key, signal)).toEqual({ state, code });
+    expect(await protocol.query('task-1', key, signal)).toEqual({
+      state,
+      code,
+      httpStatus: status,
+    });
+    expect(pull).toHaveBeenCalledTimes(status === 404 ? 1 : 0);
     expect(fetcher).toHaveBeenCalledExactlyOnceWith(
       new URL('https://api.onelinkai.cloud/volc/api/v3/contents/generations/tasks/task-1'),
       { method: 'GET', redirect: 'error', signal, headers: { Authorization: 'Bearer ' + key } },
@@ -1226,4 +1480,49 @@ describe('bounded OneLink video protocol', () => {
     ).toEqual({ state: 'unknown', code: 'VIDEO_SUBMISSION_UNKNOWN' });
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
+});
+
+it('allows query diagnostics only on video-runner VIDEO_STEP and filters unsafe fields', () => {
+  const sink = vi.fn<(line: string) => void>();
+  const log = createLogger('app', 'video-runner', sink);
+  const event = 'VIDEO_STEP';
+  const context = {
+    errorCode: 'VIDEO_UPSTREAM_FAILED',
+    upstreamErrorCode: 'Model_v2.Content:REJECTED-42',
+    upstreamStatus: 'failed',
+  };
+  for (const upstreamStatus of ['failed', 'cancelled', 'canceled', 'expired']) {
+    const fields = { ...context, upstreamStatus };
+    log.info(event, fields);
+    expect(JSON.parse(sink.mock.lastCall![0])).toMatchObject(fields);
+  }
+  for (const fields of [
+    { httpStatus: 429, errorCode: 'VIDEO_QUERY_RATE_LIMITED' },
+    { errorCode: 'VIDEO_QUERY_IDENTITY_INVALID' },
+  ]) {
+    log.info(event, fields);
+    expect(JSON.parse(sink.mock.lastCall![0])).toMatchObject(fields);
+  }
+  sink.mockClear();
+  log.info('OTHER_EVENT', context);
+  createLogger('app', 'video-media', sink).info(event, context);
+  const invalidCodes = ['https://cdn.invalid/?token=private', 'free text', 'x'.repeat(65), ''];
+  for (const upstreamErrorCode of invalidCodes) {
+    log.info(event, {
+      errorCode: 'VIDEO_QUERY_UNLISTED',
+      httpStatus: -1,
+      upstreamStatus: 'FAILED',
+      upstreamErrorCode,
+      requestId: 'trace-private',
+    });
+  }
+  expect(sink).toHaveBeenCalledTimes(invalidCodes.length + 2);
+  for (const [line] of sink.mock.calls)
+    expect(Object.keys(JSON.parse(line)).sort()).toEqual([
+      'component',
+      'event',
+      'level',
+      'service',
+      'timestamp',
+    ]);
 });

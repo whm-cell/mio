@@ -26,6 +26,7 @@ import type { ModelRouteInput, ProviderPrincipal } from '../../src/providers/con
 import { checkProviderSchema, providerSchemaSQL } from '../../src/providers/schema.ts';
 import { createProviderService } from '../../src/providers/service.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
+import { generationFixture } from '../generations/fixture.ts';
 import { protocolResponse } from '../onelink/fixture.ts';
 import { providerSqlFixture } from './fixtures/provider-sql-fixture.ts';
 import { authDatabase } from '../support/auth-database.ts';
@@ -35,10 +36,91 @@ import {
   findFixtureImageRouteConfig,
   findFixtureRoute,
   importRoutesViaCli,
+  makeKlingExpandRoute,
   ONELINK_FIXTURE_ROUTES,
 } from './fixtures/onelink-routes-fixture.ts';
 
 afterEach(() => vi.unstubAllGlobals());
+
+it.each([
+  ['Ark empty response', true, []],
+  ['Ark invalid image bytes', true, [{ b64_json: 'YWJj' }]],
+  ['OpenAI empty response', false, []],
+  ['OpenAI invalid image bytes', false, [{ b64_json: 'YWJj' }]],
+] as const)(
+  'settles %s as partial without creating assets or resubmitting',
+  async (_name, ark, data) => {
+    const f = await generationFixture('doubao-seedream-5.0-lite');
+    try {
+      f.transport.mockImplementation(async () => Response.json({ data }));
+      const service = await f.start();
+      const modelRef = ark ? f.asyncModelRef : f.modelRef;
+      const parameters = { prompt: 'empty result', n: 2 };
+      const requestId = randomUUID();
+      const job = await service.createImage(f.actor, requestId, modelRef, parameters, 'workbench');
+      await vi.waitFor(async () => {
+        const view = await service.getImage(f.actor, job.jobId);
+        expect(['accepted', 'materializing']).not.toContain(view.status);
+      });
+      expect(await service.getImage(f.actor, job.jobId)).toMatchObject({
+        status: 'partial',
+        errorCode: null,
+        recoverable: false,
+        assetIds: [],
+        outputs: [],
+      });
+      expect(
+        await service.createImage(f.actor, requestId, modelRef, parameters, 'workbench'),
+      ).toMatchObject({
+        jobId: job.jobId,
+        status: 'partial',
+      });
+      expect(f.transport).toHaveBeenCalledTimes(ark ? 2 : 1);
+      expect(f.objects.putImage).not.toHaveBeenCalled();
+      expect(
+        (
+          await f.pool.query('SELECT event_kind FROM mio_creation_logs WHERE job_id=$1', [
+            job.jobId,
+          ])
+        ).rows,
+      ).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+it('imports only matching canonical input formats for text, reference, edit and expansion routes', async () => {
+  const { service, pool } = await providerSqlFixture([]);
+  const text = findFixtureRoute('doubao-seedream-4.0', 'image.generate');
+  const references = findFixtureRoute('doubao-seedream-4.5', 'image.generate');
+  const edit = findFixtureRoute('gpt-image-2', 'image.generate');
+  const expand = makeKlingExpandRoute('expand-only');
+  const withTypes = (route: ModelRouteInput, types: unknown) => ({
+    ...route,
+    paramSpec: { ...route.paramSpec, allowedInputImageTypes: types },
+  });
+  for (const route of [
+    withTypes(text, undefined),
+    withTypes(text, ['image/png']),
+    withTypes(edit, []),
+    withTypes(expand, []),
+    withTypes(references, []),
+    withTypes(references, ['image/gif']),
+    withTypes(edit, ['image/png', 'image/png']),
+    withTypes(edit, ['image/jpg']),
+    withTypes(edit, ['image/webp', 'audio/wav']),
+  ])
+    await expect(service.importRoutes([route])).rejects.toMatchObject({ code: 'ROUTE_INVALID' });
+  await expect(
+    service.importRoutes([text, references, withTypes(edit, ['image/webp']), expand]),
+  ).resolves.toMatchObject({ inserted: 4 });
+  const { rows } = await pool.query(
+    "SELECT param_spec->'allowedInputImageTypes' AS types FROM mio_provider_model_routes WHERE raw_model_id=$1",
+    [edit.rawModelId],
+  );
+  expect(rows).toEqual([{ types: ['image/webp'] }]);
+});
 
 it('loads large declared chat capabilities while isolating one corrupt route from the catalog', async () => {
   const [valid, damaged] = ['wide-chat', 'damaged-chat'] as const;
@@ -438,6 +520,7 @@ describe('OneLink database vendor routing acceptance scenarios (PRD §3.1)', () 
               allowedSizes: ['2K'],
               allowCustomDimensions: false,
               maxReferenceImages: 0,
+              allowedInputImageTypes: [],
               allowGenerateReferences: false,
               allowMaskPng: false,
               allowOutpaintGeometry: false,
@@ -491,7 +574,7 @@ describe('OneLink database vendor routing acceptance scenarios (PRD §3.1)', () 
         const imageTransport = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
           imageOutbound.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
           const b64 = Buffer.from(JPEG_BYTES).toString('base64');
-          return Response.json({ data: [{ b64_json: b64 }, { b64_json: b64 }] });
+          return Response.json({ data: [{ b64_json: b64 }] });
         });
         const generationStore = await createGenerationStore(databaseURL);
         const generationService = await createGenerationService(
@@ -591,12 +674,14 @@ describe('OneLink database vendor routing acceptance scenarios (PRD §3.1)', () 
             expect(finalJob.status).toBe('completed');
           });
           expect(finalJob.assetIds).toHaveLength(2);
-          expect(imageOutbound[0]).toMatchObject({
+          const single = {
             model: 'WL-Next-Seedream-X',
+            prompt: 'dual custom frames',
+            size: '2K',
+            response_format: 'b64_json',
             watermark: false,
-            sequential_image_generation: 'auto',
-            sequential_image_generation_options: { max_images: 2 },
-          });
+          };
+          expect(imageOutbound).toEqual([single, single]);
 
           // Completion is committed before verification; drain the active execution first.
           await generationService.close();
@@ -874,6 +959,7 @@ describe('OneLink database vendor routing acceptance scenarios (PRD §3.1)', () 
                 ...gptFixture.paramSpec!,
                 supportedOperations: ['generate'],
                 maxReferenceImages: 0,
+                allowedInputImageTypes: [],
                 allowMaskPng: false,
               },
             },

@@ -94,7 +94,6 @@ type SubjectIssue = (
   legalCandidates?: readonly string[],
 ) => void;
 const MAX_SUBJECT_ISSUES = 20;
-export const MAX_SUBJECTS = 54;
 const MAX_SUBJECT_ATTRIBUTES = 32;
 
 function removeExcessEntries(field: string, max: number, length: number): string {
@@ -276,7 +275,7 @@ function parseSubjects(
   const table = refs(input);
   const output: ExtractedSubject[] = [];
   const names = new Set<string>();
-  for (const [index, item] of items.slice(0, MAX_SUBJECTS).entries()) {
+  for (const [index, item] of items.entries()) {
     if (issues.length >= MAX_SUBJECT_ISSUES) break;
     const start = issues.length;
     const name = record(item) && isStorableSubjectName(item.name) ? item.name.trim() : null;

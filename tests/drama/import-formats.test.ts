@@ -68,10 +68,18 @@ describe('剧本原件', () => {
     const within = '剧'.repeat(87_381) + '!';
     expect(parseScriptDocument('剧本.md', Buffer.from(within))).toBe(within);
     expect(() => parseScriptDocument('剧本.md', Buffer.from(within + '!'))).toThrow(
-      expect.objectContaining({ status: 413, code: 'SCRIPT_TOO_LARGE' }),
+      expect.objectContaining({
+        status: 413,
+        code: 'SCRIPT_TOO_LARGE',
+        publicMessage: '剧本正文超过 256 KiB',
+      }),
     );
     expect(() => inflatePart(deflateSync(Buffer.from('短文本')), 2)).toThrow(
-      expect.objectContaining({ status: 413, code: 'IMPORT_TOO_LARGE' }),
+      expect.objectContaining({
+        status: 413,
+        code: 'IMPORT_TOO_LARGE',
+        publicMessage: '文件解压内容超过 32 MiB',
+      }),
     );
   });
 });

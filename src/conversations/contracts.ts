@@ -158,7 +158,7 @@ export interface ConversationVision {
   prepareRequest(
     ownerId: string,
     assetId: string,
-    budget: { maxPixels: number; maxBytes: number },
+    budget: { maxPixels: number; maxBytes: number; allowedInputImageTypes?: readonly string[] },
     signal: AbortSignal,
   ): Promise<{ reference: ConversationImageReference; previewBytes: number }>;
   prepare(
@@ -219,6 +219,7 @@ export interface ConversationImageModelSummary {
   readonly allowCustomDimensions: boolean;
   readonly allowedAspectRatios: string[];
   readonly maxReferenceImages: number;
+  readonly allowedInputImageTypes?: ConversationImageReference['mediaType'][];
   readonly allowGenerateReferences: boolean;
   readonly allowMaskPng: boolean;
   readonly allowedQualities: ('high' | 'medium' | 'low' | 'auto')[];
@@ -292,6 +293,7 @@ export interface ConversationVideoTools {
   getVideo(actor: { userId: string }, jobId: string): Promise<VideoJobView>;
   recoverVideo(actor: { userId: string }, jobId: string): Promise<VideoJobView>;
 }
+export type ConversationAudioJobView = Omit<AudioJobView, 'errorMessage'>;
 export interface ConversationAudioTools {
   listModels(actor: { userId: string }, operation: AudioOperation): Promise<unknown[]>;
   listVoices(actor: { userId: string }, query: URLSearchParams): Promise<unknown>;
@@ -322,7 +324,7 @@ export type HistoryItem =
     }
   | { seq: number; role: 'tool'; tool: ConversationImageToolName; job: ConversationImageJobView }
   | { seq: number; role: 'tool'; tool: ConversationVideoToolName; job: ConversationVideoJobView }
-  | { seq: number; role: 'tool'; tool: ConversationAudioToolName; job: AudioJobView }
+  | { seq: number; role: 'tool'; tool: ConversationAudioToolName; job: ConversationAudioJobView }
   | {
       seq: number;
       role: 'status';
@@ -355,7 +357,12 @@ export type ConversationEvent =
       tool: ConversationVideoToolName;
       job: ConversationVideoJobView;
     }
-  | { type: 'tool'; requestId: string; tool: ConversationAudioToolName; job: AudioJobView }
+  | {
+      type: 'tool';
+      requestId: string;
+      tool: ConversationAudioToolName;
+      job: ConversationAudioJobView;
+    }
   | { type: 'audio-selection'; conversationId: string; selection: AudioSelection }
   | { type: 'state'; receipt: Receipt; contextUsage?: ContextUsage }
   | { type: 'error'; code: string };

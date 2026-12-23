@@ -48,11 +48,13 @@ async function runText(
   const finish = (
     status: CanvasExecutionStatus,
     errorCode: string | null,
+    errorMessage: string | null,
     outputs: readonly ExecutionOutput[] = [],
   ) =>
     settleExecution(store, row, {
       status,
       errorCode,
+      errorMessage,
       outputs,
       downstreamId: null,
       canRecover: false,
@@ -64,6 +66,7 @@ async function runText(
     return finish(
       cancelled ? 'cancelled' : 'unknown',
       cancelled ? null : 'CANVAS_TEXT_INTERRUPTED',
+      null,
     );
   }
   const prepared = row.prepared;
@@ -74,7 +77,7 @@ async function runText(
     if (closing()) return deferExecution(store, row, 0);
     task.control.signal.throwIfAborted();
     if (textBindingFingerprint(snapshot) !== prepared.bindingFingerprint)
-      return finish('failed', 'CANVAS_TEXT_BINDING_CHANGED');
+      return finish('failed', 'CANVAS_TEXT_BINDING_CHANGED', null);
     const input = textPrompt(prepared);
     began = await beginTextExecution(store, row);
     if (!began) return;
@@ -94,29 +97,36 @@ async function runText(
       });
     });
     if (!dispatched.result) {
-      if (dispatched.cancelled || task.userCancelled) return finish('cancelled', null);
-      return finish('unknown', 'CANVAS_TEXT_INTERRUPTED');
+      if (dispatched.cancelled || task.userCancelled) return finish('cancelled', null, null);
+      return finish('unknown', 'CANVAS_TEXT_INTERRUPTED', null);
     }
     const result = await dispatched.result;
     if (result.status === 'succeeded') {
       return isStorableText(result.value)
-        ? finish('succeeded', null, [{ index: 0, text: result.value }])
-        : finish('failed', 'MODEL_OUTPUT_INVALID');
+        ? finish('succeeded', null, null, [{ index: 0, text: result.value }])
+        : finish('failed', 'MODEL_OUTPUT_INVALID', null);
     }
     if (result.status === 'cancelled')
       return finish(
         task.userCancelled ? 'cancelled' : 'unknown',
         task.userCancelled ? null : 'CANVAS_TEXT_INTERRUPTED',
+        null,
       );
-    return finish(result.status, result.error);
+    return finish(
+      result.status,
+      result.error,
+      result.status === 'failed' ? (result.errorMessage ?? null) : null,
+    );
   } catch (error) {
-    if (task.userCancelled) return finish('cancelled', null);
+    if (task.userCancelled) return finish('cancelled', null, null);
     if (stop.aborted && !began) return deferExecution(store, row, 0);
-    if (isProviderDispatchPolicyError(error)) return finish('failed', error.code);
-    if (!began && error instanceof HttpError && error.status < HTTP_STATUS.SERVICE_UNAVAILABLE)
-      return finish('failed', error.code);
-    if (began) return finish('unknown', 'CANVAS_TEXT_INTERRUPTED');
-    return finish('failed', 'CANVAS_TEXT_UNAVAILABLE');
+    if (
+      isProviderDispatchPolicyError(error) ||
+      (!began && error instanceof HttpError && error.status < HTTP_STATUS.SERVICE_UNAVAILABLE)
+    )
+      return finish('failed', error.code, error.publicMessage ?? null);
+    if (began) return finish('unknown', 'CANVAS_TEXT_INTERRUPTED', null);
+    return finish('failed', 'CANVAS_TEXT_UNAVAILABLE', null);
   }
 }
 

@@ -1,3 +1,4 @@
+import { linkOfficialVoices } from '../audio/voices/official.ts';
 import { readMaterialAuthSettings } from '../admin/material-auth-settings.ts';
 import { AudioError } from '../audio/contracts.ts';
 import { createAudioStore } from '../audio/jobs/store.ts';
@@ -125,6 +126,22 @@ export class ProviderStore {
     );
   }
 
+  /** Identity only. Freezing or claiming an example never registers or refreshes a voice. */
+  async exampleVoices(ownerId: string, by: 'voiceRef' | 'officialVoiceId', ids: readonly string[]) {
+    const predicate =
+      by === 'voiceRef'
+        ? 'v.id=ANY($2::uuid[])'
+        : `v.official_voice_id=ANY($2::uuid[]) AND p.enabled AND v.present AND v.deleted_at IS NULL
+        AND v.clone_status='ready' AND EXISTS(SELECT 1 FROM mio_official_voices o WHERE o.id=v.official_voice_id AND o.published)`;
+    const { rows } = await this.pool.query<{ voiceRef: string; officialVoiceId: string }>(
+      `SELECT v.id AS "voiceRef",v.official_voice_id AS "officialVoiceId"
+       FROM mio_provider_voices v JOIN mio_provider_configs p ON p.id=v.provider_id
+       WHERE p.owner_id=$1 AND v.official_voice_id IS NOT NULL AND ${predicate}`,
+      [ownerId, ids],
+    );
+    return rows;
+  }
+
   /** An API replica without the admin HTTP surface can share the same provider database. */
   async materialAuthSettingsReader(environmentOrigin: string | null) {
     const { rows } = await this.pool.query<{ installed: boolean }>(
@@ -190,6 +207,22 @@ export class ProviderStore {
     const row = await this.current(owner);
     return row ? providerView(row) : null;
   }
+  async enabledInputTypes() {
+    const { rows } = await this.pool.query<{ mime: string }>(`
+      SELECT DISTINCT mime FROM mio_provider_model_routes r
+      CROSS JOIN LATERAL jsonb_array_elements_text(CASE operation
+        WHEN 'chat' THEN capability_metadata->'allowedInputImageTypes'
+        WHEN 'image.generate' THEN param_spec->'allowedInputImageTypes'
+        WHEN 'audio.clone' THEN param_spec->'allowedSampleTypes'
+        WHEN 'video.generate' THEN
+          (param_spec#>'{parameters,allowedInputMedia,image}') ||
+          (param_spec#>'{parameters,allowedInputMedia,video}') ||
+          (param_spec#>'{parameters,allowedInputMedia,audio}')
+      END) AS inputs(mime)
+      WHERE r.provider_type='onelink' AND r.enabled`);
+    return rows.map((row) => row.mime);
+  }
+
   /** One MVCC statement; a platform catalog also exists for owners without a provider. */
   async catalogState(owner: string, includeCatalogDetails = true): Promise<ProviderCatalogState> {
     return (
@@ -701,6 +734,7 @@ export class ProviderStore {
           "UPDATE mio_provider_model_verifications SET verification_status='unverified' WHERE provider_id=$1 AND operation LIKE 'audio.%'",
           [row.id],
         );
+        await linkOfficialVoices(client, { providerId: row.id });
       } else if (discovery.error === 'UPSTREAM_AUTH_REJECTED') {
         await client.query(
           "UPDATE mio_provider_configs SET credential_auth_state='rejected' WHERE id=$1",
@@ -714,14 +748,14 @@ export class ProviderStore {
       );
     });
   }
-  /** Records one independently reviewed system voice for one owner and exact TTS model. */
+  /** Registers a legacy owner-scoped system voice outside the official catalog. */
   async registerSystemVoice(
     input: {
       ownerId: string;
       modelRef: string;
       upstreamId: string;
       name: string;
-      evidence: string;
+      evidence?: string;
     },
     apply: boolean,
     onlyMissing = false,
@@ -731,7 +765,7 @@ export class ProviderStore {
       [input.modelRef, 256],
       [input.upstreamId, 256],
       [input.name, 100],
-      [input.evidence, 500],
+      ...(input.evidence === undefined ? [] : [[input.evidence, 500] as const]),
     ] as const) {
       if (
         typeof value !== 'string' ||
@@ -761,13 +795,24 @@ export class ProviderStore {
       if (input.modelRef !== modelReference(model.model_key))
         throw new VoiceError(HTTP_STATUS.BAD_REQUEST, 'VOICE_REGISTRATION_INVALID');
       const existing = (
-        await client.query<{ id: string; registration_model_key: string | null }>(
-          `SELECT id,registration_model_key FROM mio_provider_voices
+        await client.query<{
+          id: string;
+          registration_model_key: string | null;
+          official_voice_id: string | null;
+        }>(
+          `SELECT id,registration_model_key,official_voice_id FROM mio_provider_voices
          WHERE provider_id=$1 AND source='system' AND upstream_id=$2`,
           [state.id, input.upstreamId],
         )
       ).rows[0];
-      if (existing?.registration_model_key && existing.registration_model_key !== model.model_key)
+      const managed = await client.query('SELECT 1 FROM mio_official_voices WHERE upstream_id=$1', [
+        input.upstreamId,
+      ]);
+      if (
+        managed.rowCount ||
+        existing?.official_voice_id ||
+        (existing?.registration_model_key && existing.registration_model_key !== model.model_key)
+      )
         throw new VoiceError(HTTP_STATUS.CONFLICT, 'VOICE_REGISTRATION_MODEL_CONFLICT');
       const result = {
         modelRef: input.modelRef,
@@ -784,13 +829,19 @@ export class ProviderStore {
              ? 'DO NOTHING'
              : `DO UPDATE SET name=EXCLUDED.name,present=true,
            registration_model_key=EXCLUDED.registration_model_key,
-           registration_evidence=EXCLUDED.registration_evidence,updated_at=now()
-         WHERE (mio_provider_voices.name,mio_provider_voices.present,
+           registration_evidence=COALESCE(EXCLUDED.registration_evidence,mio_provider_voices.registration_evidence),updated_at=now()
+         WHERE mio_provider_voices.official_voice_id IS NULL AND (mio_provider_voices.name,mio_provider_voices.present,
                 mio_provider_voices.registration_model_key,mio_provider_voices.registration_evidence)
-           IS DISTINCT FROM (EXCLUDED.name,true,EXCLUDED.registration_model_key,EXCLUDED.registration_evidence)`
+           IS DISTINCT FROM (EXCLUDED.name,true,EXCLUDED.registration_model_key,COALESCE(EXCLUDED.registration_evidence,mio_provider_voices.registration_evidence))`
          }
          RETURNING id`,
-        [state.id, input.upstreamId, input.name.trim(), model.model_key, input.evidence.trim()],
+        [
+          state.id,
+          input.upstreamId,
+          input.name.trim(),
+          model.model_key,
+          input.evidence?.trim() ?? null,
+        ],
       );
       return { ...result, voiceRef: saved.rows[0]?.id ?? existing?.id ?? null };
     };

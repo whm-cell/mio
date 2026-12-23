@@ -35,6 +35,10 @@ function deploymentMaximum(name: string, fallback: number): number {
 }
 
 async function start(): Promise<void> {
+  if (process.argv[2] === 'check') {
+    await checkMediaCapabilities(AbortSignal.timeout(30_000));
+    return;
+  }
   const directory = required('MIO_COMPUTE_DIRECTORY');
   const instance = required('MIO_COMPUTE_INSTANCE_ID');
   if (process.argv[2] === 'init') {
@@ -63,6 +67,7 @@ async function start(): Promise<void> {
   const instances = parseWorkerInstanceIds(process.env.MIO_COMPUTE_WORKER_INSTANCE_IDS);
   const monitored = instances.length > 0 && instances.includes(parseWorkerInstanceId(instance));
   if (instances.length && !monitored) throw new Error('WORKER_INSTANCE_NOT_PROVISIONED');
+  const ffmpegThreads = deploymentMaximum('MIO_COMPUTE_FFMPEG_THREADS', 4);
   const slots = new ResourceSlots({
     total: deploymentMaximum('MIO_COMPUTE_HARD_MAX_TOTAL', WORKER_DEFAULT_LIMITS.total),
     encode: deploymentMaximum('MIO_COMPUTE_HARD_MAX_ENCODE', WORKER_DEFAULT_LIMITS.encode),
@@ -89,6 +94,7 @@ async function start(): Promise<void> {
       ? { sessionToken: process.env.MIO_COS_SESSION_TOKEN }
       : {}),
   });
+  await checkMediaCapabilities(AbortSignal.timeout(30_000));
   const journal = new Journal(directory, instance);
   const stopping = new AbortController();
   let worker: Worker | null = null;
@@ -118,23 +124,11 @@ async function start(): Promise<void> {
         stopping.signal,
       )
     : undefined;
-  const mediaCapabilities = checkMediaCapabilities(
-    AbortSignal.any([stopping.signal, AbortSignal.timeout(30_000)]),
-  ).then(
-    () => true,
-    () => {
-      if (!stopping.signal.aborted) log.error('CAPABILITY_UNAVAILABLE');
-      return false;
-    },
-  );
   const media = runMediaRuntime(
-    { url, userId: username, expectedUserId: expectedUser, directory },
+    { url, userId: username, expectedUserId: expectedUser, directory, ffmpegThreads },
     store,
     journal,
-    async (command, context) => {
-      if (!(await mediaCapabilities)) throw new Error('CAPABILITY_UNAVAILABLE');
-      return executeMedia(command, context);
-    },
+    executeMedia,
     stopping.signal,
     slots,
   ).catch(() => {
@@ -215,7 +209,8 @@ async function start(): Promise<void> {
   }
 }
 
-void start().catch(() => {
-  log.error('WORKER_STARTUP_FAILED');
+void start().catch((error: unknown) => {
+  if (!(error instanceof Error && error.message === 'CAPABILITY_UNAVAILABLE'))
+    log.error('WORKER_STARTUP_FAILED');
   process.exitCode = 1;
 });

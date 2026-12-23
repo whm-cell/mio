@@ -8,15 +8,16 @@ import {
   IMAGE_MAX_PROMPT_CHARACTERS,
   SMART_UPSCALE_SIZES,
   validImageGeometry,
+  diagnoseImageGeometry,
 } from '../generations/image/contracts.ts';
 import { VIDEO_MAX_PROMPT_CODEPOINTS } from '../generations/video/contracts.ts';
 import { readJsonBody, RequestBodyError } from '../http-request.ts';
 import { startHttpResponse, writeApiError } from '../http-response.ts';
-import { DramaError } from './contracts.ts';
 import type {
   CopyInput,
   EpisodeCreate,
   EpisodePatch,
+  OverviewMediaQuery,
   ProjectCreate,
   ProjectFields,
   ProjectPatch,
@@ -65,7 +66,6 @@ import type {
   SubjectBatchGenerationInput,
   SubjectImageParameters,
 } from './subject-contracts.ts';
-import { AssetLibraryError } from '../asset-library/contracts.ts';
 import type { HistoryQuery, HistoryCursor, MediaType } from '../asset-library/contracts.ts';
 
 import type { AudioParameters } from '../audio/contracts.ts';
@@ -106,8 +106,15 @@ import type {
 import { MEDIA_MAX_ITEMS } from '@mio/compute-contracts';
 import type { ShotVideoEditInput, ShotVideoGenerationInput } from './shot-video-contracts.ts';
 
-function invalid(): never {
-  throw new RequestBodyError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID');
+const MAX_BATCH_CANDIDATE_SHOTS = 100;
+
+function invalid(publicMessage?: string): never {
+  throw new RequestBodyError(
+    HTTP_STATUS.BAD_REQUEST,
+    'BODY_INVALID',
+    undefined,
+    publicMessage ? { publicMessage } : undefined,
+  );
 }
 function keys(value: Record<string, unknown>, allowed: readonly string[]): void {
   if (Object.keys(value).some((key) => !allowed.includes(key))) invalid();
@@ -120,15 +127,11 @@ function revision(value: unknown): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) invalid();
   return value;
 }
-function text(value: unknown, max: number, required = false): string {
-  if (
-    typeof value !== 'string' ||
-    !value.isWellFormed() ||
-    value.includes('\u0000') ||
-    Array.from(value).length > max ||
-    (required && value.trim().length === 0)
-  )
-    invalid();
+function text(value: unknown, max: number, required = false, label?: string): string {
+  if (typeof value !== 'string' || !value.isWellFormed() || value.includes('\u0000')) invalid();
+  if (Array.from(value).length > max)
+    invalid(label ? label + '不能超过 ' + max + ' 字' : undefined);
+  if (required && !value.trim()) invalid();
   return value;
 }
 function choice<T extends string>(value: unknown, allowed: readonly T[]): T {
@@ -595,6 +598,52 @@ function queryInput(params: URLSearchParams, ownerId: string): ProjectQuery {
   };
 }
 
+function overviewMediaQuery(
+  params: URLSearchParams,
+  ownerId: string,
+  projectId: string,
+): OverviewMediaQuery {
+  const fail = (): never => {
+    throw new HttpError(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
+  };
+  const section = params.get('section');
+  const episodeId = params.get('episodeId');
+  const limit = params.get('limit') ?? '10';
+  if (
+    (section !== 'storyboards' && section !== 'audio' && section !== 'exports') ||
+    (episodeId !== null && (section !== 'storyboards' || !isUuidV4(episodeId))) ||
+    !/^(?:[1-9]|10)$/.test(limit) ||
+    [...params.keys()].some(
+      (key) =>
+        !['section', 'episodeId', 'limit', 'cursor'].includes(key) ||
+        params.getAll(key).length !== 1,
+    )
+  )
+    return fail();
+  const raw = params.get('cursor');
+  let afterId: string | null = null;
+  if (raw !== null) {
+    if (raw.length > 4096) return fail();
+    let value: unknown;
+    try {
+      value = JSON.parse(Buffer.from(raw, 'base64url').toString());
+    } catch {
+      return fail();
+    }
+    if (
+      !Array.isArray(value) ||
+      typeof value[4] !== 'string' ||
+      !isUuidV4(value[4]) ||
+      Buffer.from(JSON.stringify([ownerId, projectId, section, episodeId, value[4]])).toString(
+        'base64url',
+      ) !== raw
+    )
+      return fail();
+    afterId = value[4];
+  }
+  return { section, episodeId, limit: Number(limit), afterId };
+}
+
 function uuidList(value: unknown, max: number, allowEmpty = true): readonly string[] {
   if (!Array.isArray(value) || value.length > max || (!allowEmpty && value.length === 0)) invalid();
   const ids = value.map(uuid);
@@ -822,8 +871,8 @@ function candidateEdit(body: Record<string, unknown>): CandidateEditInput {
   }
   const operation = choice(body.operation, ['outpaint']);
   const { geometry, ...other } = object(body.parameters);
-  if (Object.hasOwn(body, 'modelRef') || Object.keys(other).length || !validImageGeometry(geometry))
-    invalid();
+  if (Object.hasOwn(body, 'modelRef') || Object.keys(other).length) invalid();
+  if (!validImageGeometry(geometry)) invalid(diagnoseImageGeometry(geometry) ?? undefined);
   return {
     ...model,
     routeTarget: { kind: 'scene', sceneKey: 'image.outpaint' },
@@ -919,7 +968,7 @@ function readCreationForm(value: unknown): CreationForm {
           imagePromptOverride:
             body.imagePromptOverride === null
               ? null
-              : text(body.imagePromptOverride, IMAGE_MAX_PROMPT_CHARACTERS),
+              : text(body.imagePromptOverride, IMAGE_MAX_PROMPT_CHARACTERS, false, '图片提示词'),
         }),
     ...(body.videoPromptOverride === undefined
       ? {}
@@ -1151,7 +1200,14 @@ function shotImageInput(body: Record<string, unknown>, batch: boolean): ShotImag
     parameters: imageParameters(body.parameters),
     ...(body.promptOverride === undefined
       ? {}
-      : { promptOverride: text(body.promptOverride, IMAGE_MAX_PROMPT_CHARACTERS) }),
+      : {
+          promptOverride: text(
+            body.promptOverride,
+            IMAGE_MAX_PROMPT_CHARACTERS,
+            false,
+            '图片提示词',
+          ),
+        }),
     ...(body.onlyWithoutFinalImage === undefined
       ? {}
       : { onlyWithoutFinalImage: body.onlyWithoutFinalImage }),
@@ -1261,23 +1317,18 @@ function shotTrimInput(body: Record<string, unknown>): ShotTrimInput {
 
 function shotVideoEditInput(body: Record<string, unknown>): ShotVideoEditInput {
   const mode = choice(body.mode, ['subtitle_remove', 'upscale']);
-  keys(body, [
-    'requestId',
-    'baseRevision',
-    'mode',
-    'candidateId',
-    'modelRef',
-    'expectedCapabilitiesVersion',
-    mode === 'upscale' ? 'resolution' : 'region',
-  ]);
+  const fields = ['requestId', 'baseRevision', 'mode', 'candidateId'];
+  const candidate = { ...revisionInput(body), candidateId: uuid(body.candidateId) };
+  if (mode === 'upscale') {
+    keys(body, [...fields, 'resolution']);
+    return { ...candidate, mode, resolution: choice(body.resolution, ['1080p', '4k']) };
+  }
+  keys(body, [...fields, 'modelRef', 'expectedCapabilitiesVersion', 'region']);
   const common = {
-    ...revisionInput(body),
-    candidateId: uuid(body.candidateId),
+    ...candidate,
     modelRef: text(body.modelRef, 512, true),
     expectedCapabilitiesVersion: text(body.expectedCapabilitiesVersion, 200, true),
   };
-  if (mode === 'upscale')
-    return { ...common, mode, resolution: choice(body.resolution, ['1080p', '4k']) };
   if (body.region === undefined) return { ...common, mode };
   const region = object(body.region);
   keys(region, ['x', 'y', 'width', 'height']);
@@ -1526,8 +1577,10 @@ type Kind =
   | 'jianying-export'
   | 'projects'
   | 'project'
+  | 'project-purge'
   | 'copies'
   | 'overview'
+  | 'overview-media'
   | 'episodes'
   | 'episode'
   | 'script'
@@ -1576,6 +1629,7 @@ type Kind =
   | 'shot-create'
   | 'shot'
   | 'shot-copy'
+  | 'shot-candidates-batch'
   | 'shot-candidates'
   | 'shot-candidate'
   | 'shot-final'
@@ -1627,6 +1681,8 @@ function storyboardRoute(path: string): Route | undefined {
         ? { kind: 'storyboard-restore', id, childId: source, methods: ['POST'] }
         : { kind: 'storyboard-version', id, childId: source, methods: ['GET'] };
   }
+  if (path === '/api/v1/drama-shots/candidates/batch')
+    return { kind: 'shot-candidates-batch', id: '', methods: ['POST'] };
   const shot = path.match(/^\/api\/v1\/drama-shots\/([^/]+)(?:\/([^/]+)(?:\/([^/]+))?)?$/);
   if (!shot?.[1] || !isUuidV4(shot[1])) return;
   const [, id, action, child] = shot;
@@ -1741,7 +1797,7 @@ function route(path: string): Route | undefined {
     };
   }
   const nested = path.match(
-    /^\/api\/v1\/drama-projects\/([^/]+)\/(script(?:\/.*)?|storyboard-imports|tasks\/([^/]+)(\/episode-recovery)?)$/,
+    /^\/api\/v1\/drama-projects\/([^/]+)\/(script(?:\/.*)?|overview\/media|storyboard-imports|tasks\/([^/]+)(\/episode-recovery)?)$/,
   );
   if (nested?.[1] && isUuidV4(nested[1])) {
     const id = nested[1];
@@ -1751,6 +1807,7 @@ function route(path: string): Route | undefined {
         ? { kind: 'episode-recovery', id, childId: nested[3], methods: ['POST'] }
         : { kind: 'task', id, childId: nested[3], methods: ['GET'] };
     const routes: Readonly<Record<string, { kind: Kind; methods: readonly string[] }>> = {
+      'overview/media': { kind: 'overview-media', methods: ['GET'] },
       script: { kind: 'workspace', methods: ['GET'] },
       'script/text': { kind: 'workspace-text', methods: ['PUT'] },
       'script/sources': { kind: 'script-sources', methods: ['POST'] },
@@ -1785,11 +1842,12 @@ function route(path: string): Route | undefined {
     return { kind: 'projects', id: '', methods: ['GET', 'POST'] };
   if (path === '/api/v1/visual-styles') return { kind: 'styles', id: '', methods: ['GET', 'POST'] };
   const match = path.match(
-    /^\/api\/v1\/(drama-projects|drama-episodes|drama-operations|visual-styles)\/([^/]+)(?:\/(copies|overview|episodes|script))?$/,
+    /^\/api\/v1\/(drama-projects|drama-episodes|drama-operations|visual-styles)\/([^/]+)(?:\/(copies|overview|episodes|script|purge))?$/,
   );
   if (!match?.[2] || !isUuidV4(match[2])) return;
   const id = match[2];
   if (match[1] === 'drama-projects') {
+    if (match[3] === 'purge') return { kind: 'project-purge', id, methods: ['POST'] };
     if (match[3] === 'copies') return { kind: 'copies', id, methods: ['POST'] };
     if (match[3] === 'overview') return { kind: 'overview', id, methods: ['GET'] };
     if (match[3] === 'episodes') return { kind: 'episodes', id, methods: ['GET', 'POST'] };
@@ -1947,6 +2005,16 @@ async function dispatch(
       const input = revisionInput(body);
       return service.run((store) => store.storyboardEditor.copy(ownerId, id, input));
     }
+    case 'shot-candidates-batch': {
+      keys(body, ['shotIds']);
+      if (!Array.isArray(body.shotIds) || body.shotIds.length === 0) invalid();
+      const ids = new Set<string>();
+      for (const shotId of body.shotIds) {
+        ids.add(uuid(shotId));
+        if (ids.size > MAX_BATCH_CANDIDATE_SHOTS) invalid();
+      }
+      return service.run((store) => store.storyboardEditor.batchCandidates(ownerId, [...ids]));
+    }
     case 'shot-candidates':
       if (method === 'GET')
         return service.run((store) => store.storyboardEditor.candidates(ownerId, id));
@@ -2059,8 +2127,15 @@ async function dispatch(
       if (method === 'PATCH')
         return service.run((store) => store.projects.patch(ownerId, id, patchProject(body)));
       return service.run((store) => store.projects.archive(ownerId, id, deleteInput(body)));
+    case 'project-purge': {
+      keys(body, ['requestId', 'baseRevision']);
+      const input = revisionInput(body);
+      return service.run((store) => store.projects.purge(ownerId, id, input));
+    }
     case 'copies':
       return service.createCopy(ownerId, id, copyInput(body));
+    case 'overview-media':
+      return service.overviewMedia(ownerId, id, overviewMediaQuery(url.searchParams, ownerId, id));
     case 'overview':
       return service.run((store) => store.projects.overview(ownerId, id));
     case 'episodes':
@@ -2125,7 +2200,9 @@ export function createDramaHandler(
       if (
         !(
           method === 'GET' &&
-          ['projects', 'subjects', 'subject-history', 'shot-history'].includes(selected.kind)
+          ['projects', 'subjects', 'subject-history', 'shot-history', 'overview-media'].includes(
+            selected.kind,
+          )
         ) &&
         url.search
       )
@@ -2174,7 +2251,9 @@ export function createDramaHandler(
             ? ['succeeded', 'failed', 'cancelled'].includes((result as { state: string }).state)
               ? HTTP_STATUS.OK
               : HTTP_STATUS.ACCEPTED
-            : selected.kind === 'start-edit'
+            : selected.kind === 'project-purge' ||
+                selected.kind === 'start-edit' ||
+                selected.kind === 'shot-candidates-batch'
               ? HTTP_STATUS.OK
               : method === 'POST'
                 ? HTTP_STATUS.CREATED
@@ -2183,14 +2262,10 @@ export function createDramaHandler(
         .writeHead(status, { 'content-type': 'application/json' })
         .end(JSON.stringify(result));
     } catch (error) {
-      if (
-        (error instanceof AssetLibraryError || error instanceof DramaError) &&
-        error.code === 'IMPORT_INVALID'
-      )
-        return fail(error.status, error.code, error.message);
-      if (error instanceof DramaError && error.code === 'SHOT_VOICE_MODEL_MISMATCH')
-        return fail(error.status, error.code, error.message);
-      if (error instanceof HttpError) return fail(error.status, error.code);
+      if (error instanceof HttpError) {
+        const { code, message } = error.toPublicError();
+        return fail(error.status, code, message);
+      }
       const pg = error as { code?: string; constraint?: string; message?: string };
       if (
         pg.code === '23505' &&

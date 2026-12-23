@@ -3,9 +3,11 @@ import type {
   AccountCredentialSnapshot,
   CustomProviderEndpoint,
   VideoRouteConfig,
+  VideoAdmissionSnapshot,
 } from '../../providers/contracts.ts';
 import type { CertifiedVideoMaterial, VideoBusinessHistory } from './business.ts';
 import type {
+  SubtitleRemovalRegion,
   VideoAssetReference,
   VideoCreateRequest,
   VideoJobView,
@@ -21,6 +23,15 @@ export interface VideoJobCommand {
   certifiedImages?: readonly CertifiedVideoMaterial[];
   history?: VideoBusinessHistory;
   source?: 'workbench';
+  // Existing jobs persist their scene probe and fallback order under this key.
+  upscale?: {
+    region?: SubtitleRemovalRegion;
+    probeId: string;
+    outputProbeId: string;
+    postprocessId: string;
+    fallbacks: readonly string[];
+    source?: { durationSeconds: number; hasAudio: boolean };
+  };
 }
 
 export const VIDEO_EXECUTOR_MAX_QUERIES = 360;
@@ -69,6 +80,7 @@ export interface VideoRecoveryQuery {
 export interface VideoCheckpoint {
   videos: VideoResultSource[];
   materializationAttempts: number;
+  staged?: VideoMaterializedOutput;
   cleaned?: boolean;
   expired?: Record<number, true>;
   invalidOutputs?: Record<number, true>;
@@ -125,6 +137,16 @@ export type VideoMaterializer = (
   freshResult?: boolean,
 ) => Promise<VideoMaterializedOutput>;
 
+/** Only explicit pre-submit media validation failures carry a user-safe reason. */
+export class VideoInputRejected extends Error {
+  readonly publicMessage: string;
+
+  constructor(publicMessage: string, code = 'VIDEO_INPUT_INVALID') {
+    super(code);
+    this.publicMessage = publicMessage;
+  }
+}
+
 export class VideoProtocolRouteInvalid extends Error {
   constructor() {
     super('VIDEO_ROUTE_INVALID');
@@ -132,7 +154,9 @@ export class VideoProtocolRouteInvalid extends Error {
 }
 
 export type VideoSubmitResult =
-  { state: 'submitted'; upstreamTaskId: string } | { state: 'rejected' | 'unknown'; code: string };
+  | { state: 'submitted'; upstreamTaskId: string }
+  | { state: 'rejected'; code: string; publicMessage?: string }
+  | { state: 'unknown'; code: string };
 export const VIDEO_QUERY_RETRY_CODES = [
   'VIDEO_QUERY_AUTH',
   'VIDEO_QUERY_RATE_LIMITED',
@@ -144,12 +168,20 @@ export const VIDEO_QUERY_RETRY_CODES = [
 ] as const;
 
 export type VideoQueryRetryCode = (typeof VIDEO_QUERY_RETRY_CODES)[number];
+interface VideoQueryDiagnostics {
+  httpStatus?: number;
+  upstreamStatus?: string;
+  upstreamErrorCode?: string;
+}
 export type VideoQueryResult =
   | { state: 'processing' }
   | { state: 'returned'; videos: VideoResultSource[] }
-  | { state: 'unknown'; code: 'VIDEO_QUERY_IDENTITY_INVALID' | 'VIDEO_QUERY_STATUS_UNKNOWN' }
-  | { state: 'retry'; code: VideoQueryRetryCode }
-  | { state: 'failed'; code: string };
+  | (VideoQueryDiagnostics & {
+      state: 'unknown';
+      code: 'VIDEO_QUERY_IDENTITY_INVALID' | 'VIDEO_QUERY_STATUS_UNKNOWN';
+    })
+  | (VideoQueryDiagnostics & { state: 'retry'; code: VideoQueryRetryCode })
+  | (VideoQueryDiagnostics & { state: 'failed'; code: string; publicMessage?: string });
 export interface VideoProtocol {
   submit(
     parameters: VideoRequestParameters,
@@ -166,3 +198,53 @@ export type VideoProtocolFactory = (
   transport?: typeof fetch,
   endpoint?: CustomProviderEndpoint,
 ) => VideoProtocol;
+
+function routeSnapshot(snapshot: VideoAdmissionSnapshot): Record<string, unknown> {
+  const allowed = new Set([
+    'providerConfigId',
+    'providerRevision',
+    'credentialVersion',
+    'catalogVersion',
+    'adaptationVersion',
+    'modelRef',
+    'modelId',
+    'profile',
+    'route',
+    'defaultVideoWatermark',
+    'capabilitiesVersion',
+  ]);
+  return Object.fromEntries(Object.entries(snapshot).filter(([key]) => allowed.has(key)));
+}
+
+export function freezeVideoSnapshot(snapshot: VideoAdmissionSnapshot) {
+  const admitted: Record<string, unknown> = Object.fromEntries(
+    (
+      [
+        'providerConfigId',
+        'providerKind',
+        'endpoint',
+        'providerRevision',
+        'credentialVersion',
+        'catalogVersion',
+        'adaptationVersion',
+        'modelRef',
+        'modelId',
+        'modelKey',
+        'profile',
+        'capabilitiesVersion',
+        'defaultVideoWatermark',
+      ] as const
+    )
+      .filter((key) => snapshot[key] !== undefined)
+      .map((key) => [key, snapshot[key]]),
+  );
+  admitted.driver = admitted.profile;
+  delete admitted.profile;
+  const executionSnapshot = {
+    ...(snapshot.providerKind ? { providerKind: snapshot.providerKind } : {}),
+    providerConfigId: snapshot.providerConfigId,
+    credentialVersion: snapshot.credentialVersion,
+    credential: snapshot.credential,
+  };
+  return { admitted, executionSnapshot, routeSnapshot: routeSnapshot(snapshot) };
+}

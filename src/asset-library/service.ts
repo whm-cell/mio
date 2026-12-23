@@ -9,6 +9,7 @@ import type {
   ResolveInput,
 } from './contracts.ts';
 import type { AssetDerivative, AssetLibraryStore, ResolvableAsset } from './store.ts';
+import type { RecycleQuery } from './recycle-contracts.ts';
 import { startRecycleExpiry } from './recycle-worker.ts';
 import { createDownloads } from './download-service.ts';
 import type { HistoryRow } from './history.ts';
@@ -23,37 +24,50 @@ export function createAssetLibraryService(
   hlsEnabled: boolean,
   expireRecycleBatches = false,
   onVideoReady?: () => void,
+  readInputTypes?: () => Promise<readonly string[]>,
 ) {
-  const uploads = createPersonalUploads(store.uploads, objects, onVideoReady);
+  const uploads = createPersonalUploads(store.uploads, objects, onVideoReady, readInputTypes);
   const expiry = expireRecycleBatches ? startRecycleExpiry(store.recycle) : undefined;
-  function preview(
-    asset: ResolvableAsset,
+  function mediaPreview(
+    asset: Pick<
+      ResolvableAsset,
+      'raw_key' | 'content_type' | 'width' | 'height' | 'duration_seconds' | 'transcript'
+    >,
     derived: readonly AssetDerivative[],
-    filename: string,
-  ): AssetPreview {
-    const mime = asset.content_type.toLowerCase();
-    const attachment = mime === dramaExportMimeType || dramaSourceMimeTypes.includes(mime);
-    if (!attachment && !objects.originalUrl)
+    attachmentUrl?: string,
+  ) {
+    if (attachmentUrl === undefined && !objects.originalUrl)
       throw new Error('ASSET_LIBRARY_INLINE_SIGNER_REQUIRED');
-    const originalUrl = attachment ? null : objects.originalUrl!(asset.raw_key, asset.content_type);
-    const downloadUrl = objects.downloadUrl(asset.raw_key, filename);
     const signRole = (role: string) => {
       const file = derived.find((item) => item.role === role);
       return file ? objects.originalUrl!(file.raw_key, file.content_type) : null;
     };
-    const hls = derived.find((item) => item.role === 'hls');
     return {
-      originalUrl: originalUrl ?? downloadUrl,
-      downloadUrl,
+      originalUrl: attachmentUrl ?? objects.originalUrl!(asset.raw_key, asset.content_type),
       thumbnailUrl: signRole('thumbnail'),
       posterUrl: signRole('poster'),
       previewVideoUrl: signRole('preview'),
-      hlsUrl: hlsEnabled && hls ? mediaHlsPath(hls.job_id) : null,
       width: asset.width,
       height: asset.height,
       durationSeconds: asset.duration_seconds,
       transcript: asset.transcript,
-      expiresIn: 300,
+    };
+  }
+
+  function preview(
+    asset: ResolvableAsset,
+    derived: readonly AssetDerivative[],
+    filename: string,
+  ): AssetPreview | (Omit<AssetPreview, 'expiresIn'> & { expiresIn: 300 }) {
+    const mime = asset.content_type.toLowerCase();
+    const attachment = mime === dramaExportMimeType || dramaSourceMimeTypes.includes(mime);
+    const downloadUrl = objects.downloadUrl(asset.raw_key, filename);
+    const hls = derived.find((item) => item.role === 'hls');
+    return {
+      ...mediaPreview(asset, derived, attachment ? downloadUrl : undefined),
+      downloadUrl,
+      hlsUrl: hlsEnabled && hls?.job_id ? mediaHlsPath(hls.job_id) : null,
+      expiresIn: attachment ? 300 : 600,
     };
   }
 
@@ -78,6 +92,8 @@ export function createAssetLibraryService(
         outputIndex: row.output_index,
         assetId: row.asset_id,
         mediaType: row.media_type,
+        contentType: asset?.content_type ?? null,
+        size: asset ? Number(asset.size_bytes) : null,
         displayName: row.display_name,
         displayPrompt: row.display_prompt,
         transcript: row.transcript,
@@ -85,13 +101,7 @@ export function createAssetLibraryService(
         sourceSnapshot: row.source_snapshot,
         sourceDeleted: row.source_deleted,
         available: asset !== undefined,
-        preview: asset
-          ? preview(
-              asset,
-              derivatives.filter((item) => item.source_id === asset.id),
-              row.display_name,
-            )
-          : null,
+        preview: asset ? preview(asset, derivatives.get(asset.id) ?? [], row.display_name) : null,
       };
     });
     const last = page.at(-1);
@@ -115,6 +125,36 @@ export function createAssetLibraryService(
   return {
     uploads,
     recycle: store.recycle,
+    async listRecycle(actor: AssetPrincipal, query: RecycleQuery) {
+      const page = await store.recycle.list(actor.userId, query);
+      const rows = await store.recycle.historyOutputs(
+        actor.userId,
+        page.items.filter((item) => item.kind === 'history').map((item) => item.recycleBatchId),
+      );
+      const byBatch = new Map(rows.map((row) => [row.batch_id, row]));
+      const derivatives = await store.derivativePreviews(
+        actor.userId,
+        rows.flatMap((row) => (row.raw_key === null ? [] : [row.asset_id])),
+      );
+      const items = page.items.map((item) => {
+        if (item.kind !== 'history') return item;
+        const row = byBatch.get(item.recycleBatchId);
+        const inline = row?.raw_key
+          ? { ...mediaPreview(row, derivatives.get(row.asset_id) ?? []), expiresIn: 600 }
+          : null;
+        return {
+          ...item,
+          assetId: row?.asset_id ?? null,
+          mediaType: row?.media_type ?? null,
+          completedAt: row?.completed_at ?? null,
+          displayPrompt: row?.display_prompt ?? null,
+          transcript: row?.transcript ?? null,
+          available: inline !== null,
+          preview: inline,
+        };
+      });
+      return { items, nextCursor: page.nextCursor };
+    },
     downloads: createDownloads(store, objects),
     async readDramaImport(
       ownerId: string,
@@ -157,16 +197,22 @@ export function createAssetLibraryService(
       const byId = new Map(all.map((asset) => [asset.id, asset]));
       const availableAssets = new Set(assets.map((asset) => asset.id));
       const materialById = new Map(materials.map((item) => [item.id, item]));
-      const present = (asset: ResolvableAsset) => ({
-        available: true as const,
+      // A canvas grant can resolve media without revealing the other owner's filename.
+      const present = (
+        asset: ResolvableAsset,
+      ): ReturnType<typeof preview> & {
+        available: true;
+        assetId: string;
+        filename?: string;
+        contentType: string;
+        size: number;
+      } => ({
+        available: true,
         assetId: asset.id,
+        filename: asset.filename,
         contentType: asset.content_type,
         size: Number(asset.size_bytes),
-        ...preview(
-          asset,
-          derivatives.filter((item) => item.source_id === asset.id),
-          asset.display_name ?? asset.filename,
-        ),
+        ...preview(asset, derivatives.get(asset.id) ?? [], asset.display_name ?? asset.filename),
       });
       return {
         assets: input.assetIds.map((id) =>

@@ -1,3 +1,4 @@
+import { IMAGE_INPUT_TYPES } from '../../src/assets/media-formats.ts';
 import { spawnSync } from 'node:child_process';
 import sharp from 'sharp';
 import { createImageDecoder } from '../../src/generations/image/decode.ts';
@@ -6,7 +7,9 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   IMAGE_DRIVERS,
   isValidImageAssetObjectKey,
-  validateImageInputByRoute,
+  diagnoseImageInputByRoute,
+  diagnoseImagePrompt,
+  diagnoseImageScalarParameters,
   validateImageRouteConfig,
   type ImageDriver,
   type ImageInput,
@@ -46,6 +49,7 @@ const GPT_ROUTE: ImageRouteConfig = {
     allowedSizes: ['auto', '1024x1024', '1536x1024', '1024x1536'],
     allowCustomDimensions: true,
     maxReferenceImages: 16,
+    allowedInputImageTypes: IMAGE_INPUT_TYPES,
     allowGenerateReferences: false,
     allowMaskPng: true,
     allowOutpaintGeometry: true,
@@ -79,6 +83,7 @@ const SEEDREAM_ROUTE: ImageRouteConfig = {
     allowedSizes: ['1024x1024'],
     allowCustomDimensions: false,
     maxReferenceImages: 0,
+    allowedInputImageTypes: [],
     allowGenerateReferences: false,
     allowMaskPng: false,
     allowOutpaintGeometry: false,
@@ -118,6 +123,7 @@ const VIDU_ROUTE: ImageRouteConfig = {
     allowedSizes: ['1080p', '2K', '4K'],
     allowCustomDimensions: false,
     maxReferenceImages: 7,
+    allowedInputImageTypes: IMAGE_INPUT_TYPES,
     allowGenerateReferences: true,
     allowMaskPng: false,
     allowOutpaintGeometry: false,
@@ -151,6 +157,7 @@ const KLING_MINIMAL_ROUTE: ImageRouteConfig = {
     allowedSizes: null,
     allowCustomDimensions: false,
     maxReferenceImages: 0,
+    allowedInputImageTypes: [],
     allowGenerateReferences: false,
     allowMaskPng: false,
     allowOutpaintGeometry: false,
@@ -955,11 +962,13 @@ describe('Routed vendor image protocols', () => {
     };
     const protocol = createRoutedImageProtocol(route, 'edit', transport, read);
     const parameters = { ...input, operation: 'edit', image, mask, n: 1, quality: 'high' } as const;
-    expect(validateImageInputByRoute({ ...parameters, aspect_ratio: '9:16' }, route)).toBe(false);
+    expect(diagnoseImageInputByRoute({ ...parameters, aspect_ratio: '9:16' }, route)).toBe(
+      '当前图片模型不支持画面比例 9:16',
+    );
     expect(read).not.toHaveBeenCalled();
     expect(transport).not.toHaveBeenCalled();
     const result = await protocol.submit(
-      { ...parameters, aspect_ratio: '3:2', size: '1536x1024' },
+      { ...parameters, aspect_ratio: '3:2', size: '1536x1024', input_fidelity: 'high' },
       key,
     );
     expect(result).toEqual({ state: 'returned', images: [{ base64: 'YWJj' }] });
@@ -974,6 +983,7 @@ describe('Routed vendor image protocols', () => {
     expect(form.get('prompt')).toBe(input.prompt);
     expect(form.get('response_format')).toBe('b64_json');
     expect(form.get('quality')).toBe('high');
+    expect(form.get('input_fidelity')).toBe('high');
     expect(form.get('size')).toBe('1536x1024');
     expect(form.get('aspect_ratio')).toBeNull();
     expect(form.getAll('image')).toHaveLength(1);
@@ -1046,6 +1056,7 @@ describe('Routed vendor image protocols', () => {
       await Promise.all(files.map(async (file) => Buffer.from(await file.arrayBuffer()))),
     ).toEqual([firstBytes, secondBytes]);
     expect(form.get('mask')).toBeNull();
+    expect(form.has('input_fidelity')).toBe(false);
     expect(form.get('geometry')).toBe(JSON.stringify({ left: 16, top: 0, right: 32, bottom: 0 }));
     const payload = await wire.text();
     for (const ref of [first, second]) {
@@ -1080,14 +1091,20 @@ describe('Routed vendor image protocols', () => {
     };
     const protocol = createRoutedImageProtocol(route, 'generate', transport);
     expect(
-      await protocol.submit({ ...input, ...options, operation: 'generate', async: false }, key),
+      await protocol.submit(
+        { ...input, ...options, operation: 'generate', async: false, input_fidelity: 'low' },
+        key,
+      ),
     ).toEqual({ state: 'returned', images: [{ base64: 'YWJj' }] });
-    expect(validateImageInputByRoute({ ...input, aspect_ratio: '9:16' }, route)).toBe(false);
+    expect(diagnoseImageInputByRoute({ ...input, aspect_ratio: '9:16' }, route)).toBe(
+      '当前图片模型不支持画面比例 9:16',
+    );
     expect(transport).toHaveBeenCalledOnce();
     const [url, request] = transport.mock.calls[0]!;
     expect(url).toBe('https://api.onelinkai.cloud/v1/images/generations');
     expect(request?.redirect).toBe('error');
     expect(JSON.parse(request?.body as string)).toEqual({ ...input, ...options });
+    expect(JSON.parse(request?.body as string)).not.toHaveProperty('input_fidelity');
     expect(request?.headers).toEqual({
       Authorization: `Bearer ${key}`,
       'Content-Type': 'application/json',
@@ -1143,6 +1160,179 @@ describe('Routed vendor image protocols', () => {
     expect(JSON.parse(options?.body as string)).not.toHaveProperty('stream');
   });
 
+  const arkRoute = {
+    ...SEEDREAM_ROUTE,
+    paramSpec: { ...SEEDREAM_ROUTE.paramSpec, maxN: 4 },
+  };
+  const arkInput = { model: 'doubao-seedream-4.5', prompt: 'portraits' };
+
+  it('orders Ark images and safe observations by slot despite out-of-order completion and missing results', async () => {
+    const first = Promise.withResolvers<Response>();
+    const transport = vi
+      .fn<typeof fetch>()
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(new Response(null, { status: 503, headers: { 'x-request-id': key } }))
+      .mockResolvedValueOnce(
+        Response.json(
+          { data: [], usage: { generated_images: 0, output_tokens: 3, total_tokens: -1 } },
+          { headers: { 'x-request-id': 'later' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          data: [{ b64_json: 'ZGVm' }],
+          usage: { generated_images: 1, output_tokens: '4', total_tokens: 6, input_tokens: 2 },
+        }),
+      );
+    const pending = createRoutedImageProtocol(arkRoute, 'generate', transport).submit(
+      { ...arkInput, n: 4 },
+      key,
+    );
+    await vi.waitFor(() => expect(transport).toHaveBeenCalledTimes(4));
+    first.resolve(
+      Response.json(
+        {
+          data: [{ b64_json: 'YWJj' }],
+          usage: { generated_images: 1, output_tokens: 2, total_tokens: 5 },
+        },
+        { headers: { 'x-request-id': 'first' } },
+      ),
+    );
+    expect(await pending).toEqual({
+      state: 'returned',
+      images: [{ base64: 'YWJj' }, null, null, { base64: 'ZGVm' }],
+      observation: { requestId: 'first', generatedImages: 2, outputTokens: 5, totalTokens: 11 },
+    });
+    expect(transport).toHaveBeenCalledTimes(4);
+  });
+
+  it('uses the first Ark rejection by slot and the first safe request ID when all are rejected', async () => {
+    const first = Promise.withResolvers<Response>();
+    const transport = vi
+      .fn<typeof fetch>()
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(
+        new Response(null, { status: 401, headers: { 'x-request-id': 'auth-2' } }),
+      );
+    const pending = createRoutedImageProtocol(arkRoute, 'generate', transport).submit(
+      { ...arkInput, n: 2 },
+      key,
+    );
+    await vi.waitFor(() => expect(transport).toHaveBeenCalledTimes(2));
+    first.resolve(new Response(null, { status: 429, headers: { 'x-request-id': key } }));
+    expect(await pending).toEqual({
+      state: 'rejected',
+      code: 'IMAGE_LIMITED',
+      observation: { requestId: 'auth-2' },
+    });
+    expect(transport).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['server error', async () => new Response(null, { status: 503 })],
+    [
+      'network loss',
+      async () => {
+        throw new Error(key);
+      },
+    ],
+    [
+      'timeout',
+      async () => {
+        throw new DOMException('timeout', 'TimeoutError');
+      },
+    ],
+    ['malformed JSON', async () => new Response('{')],
+    ['non-array', async () => Response.json({ data: {} })],
+    [
+      'multiple images in one POST',
+      async () => Response.json({ data: [{ b64_json: 'YWJj' }, { b64_json: 'ZGVm' }] }),
+    ],
+  ] as const)(
+    'keeps a zero-image Ark batch unknown after %s even with a rejection',
+    async (_name, second) => {
+      const transport = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(
+          new Response(null, { status: 400, headers: { 'x-request-id': 'req-1' } }),
+        )
+        .mockImplementationOnce(second);
+      expect(
+        await createRoutedImageProtocol(arkRoute, 'generate', transport).submit(
+          { ...arkInput, n: 2 },
+          key,
+        ),
+      ).toEqual({
+        state: 'unknown',
+        code: 'IMAGE_SUBMISSION_UNKNOWN',
+        observation: { requestId: 'req-1' },
+      });
+      expect(transport).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('cancels an oversized Ark response stream and keeps that slot unknown without replay', async () => {
+    const chunk = new Uint8Array(1024 * 1024);
+    const cancel = vi.fn();
+    let emitted = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (emitted++ < 131) controller.enqueue(chunk);
+        else controller.close();
+      },
+      cancel,
+    });
+    const transport = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(body));
+    expect(
+      await createRoutedImageProtocol(arkRoute, 'generate', transport).submit(arkInput, key),
+    ).toEqual({ state: 'unknown', code: 'IMAGE_SUBMISSION_UNKNOWN' });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(transport).toHaveBeenCalledOnce();
+  });
+
+  it('distinguishes confirmed empty Ark slots from a rejection and preserves zero usage', async () => {
+    const transport = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ data: [], usage: { generated_images: 0 } }))
+      .mockResolvedValueOnce(Response.json({ data: [null] }))
+      .mockResolvedValueOnce(Response.json({ data: [{ b64_json: 'bad!' }] }))
+      .mockResolvedValueOnce(Response.json({ data: [{ b64_json: 'YWJj' }] }))
+      .mockResolvedValueOnce(Response.json({ data: [] }))
+      .mockResolvedValueOnce(new Response(null, { status: 403 }));
+    const protocol = createRoutedImageProtocol(arkRoute, 'generate', transport);
+    expect(await protocol.submit({ ...arkInput, n: 4 }, 'YWJj')).toEqual({
+      state: 'returned',
+      images: [null, null, null, null],
+      observation: { generatedImages: 0 },
+    });
+    expect(await protocol.submit({ ...arkInput, n: 2 }, key)).toEqual({
+      state: 'rejected',
+      code: 'IMAGE_AUTH',
+    });
+    expect(transport).toHaveBeenCalledTimes(6);
+  });
+
+  it('stops dispatching frozen Ark slots on cancellation and leaves unsent slots unknown', async () => {
+    const controller = new AbortController();
+    const gate = Promise.withResolvers<void>();
+    const transport = vi.fn<typeof fetch>().mockImplementation(async () => {
+      await gate.promise;
+      return new Response(null, { status: 400 });
+    });
+    const route = { ...arkRoute, paramSpec: { ...arkRoute.paramSpec, maxN: 16 } };
+    const pending = createRoutedImageProtocol(route, 'generate', transport).submit(
+      { ...arkInput, n: 16 },
+      key,
+      controller.signal,
+    );
+    await vi.waitFor(() => expect(transport).toHaveBeenCalledTimes(4));
+    controller.abort();
+    gate.resolve();
+    expect(await pending).toEqual({ state: 'unknown', code: 'IMAGE_SUBMISSION_UNKNOWN' });
+    expect(transport).toHaveBeenCalledTimes(4);
+    for (const [, options] of transport.mock.calls) expect(options?.signal?.aborted).toBe(true);
+  });
+
   it('accepts the frozen Ark platform size through injected async submit and query', async () => {
     const route: ImageRouteConfig = {
       ...SEEDREAM_ROUTE,
@@ -1159,8 +1349,8 @@ describe('Routed vendor image protocols', () => {
     const request = { model: 'doubao-seedream-4.0', prompt: 'asynchronous image', async: true };
     const frozen = { ...request, size: '2K' };
     expect(validateImageRouteConfig(route)).toBe(true);
-    expect(validateImageInputByRoute(request, route)).toBe(true);
-    expect(validateImageInputByRoute(frozen, route)).toBe(true);
+    expect(diagnoseImageInputByRoute(request, route)).toBeNull();
+    expect(diagnoseImageInputByRoute(frozen, route)).toBeNull();
     const upstreamTaskId = 'original-task';
     const submitted = { state: 'submitted', upstreamTaskId } as const;
     const processing = { state: 'processing', upstreamTaskId } as const;
@@ -1202,18 +1392,16 @@ describe('Routed vendor image protocols', () => {
 
   it('rejects unsupported Volcengine parameters at the input boundary and unknown drivers at dispatch', () => {
     const transport = vi.fn<typeof fetch>();
-    for (const extra of [
-      { n: 2 },
-      { size: '2048x2048' },
-      { output_format: 'png' },
-      { quality: 'low' },
-      { background: 'transparent' },
-      { moderation: 'auto' },
-      { user: 'caller' },
-    ])
-      expect(
-        validateImageInputByRoute({ ...input, ...extra } as typeof input, SEEDREAM_ROUTE),
-      ).toBe(false);
+    for (const [extra, message] of [
+      [{ n: 2 }, '生成张数需在 1 至 1 张之间'],
+      [{ size: '2048x2048' }, '当前图片模型不支持尺寸 2048x2048'],
+      [{ output_format: 'png' }, '当前图片模型不支持输出格式 png'],
+      [{ quality: 'low' }, '当前图片模型不支持画质 low'],
+      [{ background: 'transparent' }, '当前图片模型不支持背景设置 transparent'],
+      [{ moderation: 'auto' }, '当前图片模型不支持内容审查级别 auto'],
+      [{ user: 'caller' }, ''],
+    ] as const)
+      expect(diagnoseImageInputByRoute({ ...input, ...extra }, SEEDREAM_ROUTE)).toBe(message);
     expect(() =>
       createRoutedImageProtocol(
         { ...SEEDREAM_ROUTE, driver: 'seedream-unknown' as ImageDriver },
@@ -1262,19 +1450,70 @@ describe('Routed vendor image protocols', () => {
     expect(transport).toHaveBeenCalledOnce();
   });
 
-  it('rejects invalid or untrusted request fields at the input boundary', () => {
-    for (const extra of [
-      { n: 11 },
-      { n: 1.5 },
-      { size: '4000x2160' },
-      { output_format: 'jpeg', background: 'transparent' },
-      { owner: 'other' },
-      { output_compression: 50 },
-    ]) {
-      expect(validateImageInputByRoute({ ...input, ...extra } as typeof input, GPT_ROUTE)).toBe(
-        false,
+  it('keeps protocol problems private and explains correctable size, count and encoding conflicts', () => {
+    for (const [extra, message] of [
+      [{ n: 11 }, '生成张数需在 1 至 10 张之间'],
+      [{ n: 1.5 }, '生成张数需在 1 至 10 张之间'],
+      [{ size: '4000x2160' }, '当前图片模型不支持尺寸 4000x2160'],
+      [
+        { output_format: 'jpeg', background: 'transparent' },
+        '透明背景不支持 JPEG 输出格式，请改选 PNG 或 WebP',
+      ],
+      [{ owner: 'other' }, ''],
+      [{ model: '' }, ''],
+      [{ async: 'yes' }, ''],
+      [{ quality: false }, ''],
+      [{ n: 'one' }, ''],
+      [{ prompt: null }, ''],
+      [
+        { output_compression: 50 },
+        '当前图片模型或输出格式不支持设置压缩率（仅 JPEG/WebP 支持 0–100）',
+      ],
+    ] as const)
+      expect(diagnoseImageInputByRoute({ ...input, ...extra } as ImageInput, GPT_ROUTE)).toBe(
+        message,
       );
-    }
+    expect(diagnoseImageScalarParameters({ n: 1, async: true }, VIDU_ROUTE)).toBe(
+      '当前图片模型仅支持单次生成 1 张图片',
+    );
+    expect(diagnoseImageScalarParameters({ operation: 'edit' }, SEEDREAM_ROUTE)).toBe(
+      '当前图片模型不支持所选操作类型',
+    );
+    expect(diagnoseImagePrompt('  ')).toBe('请输入图片提示词');
+    expect(diagnoseImagePrompt('字'.repeat(32_000))).toBeNull();
+    expect(diagnoseImageInputByRoute({ ...input, prompt: '字'.repeat(32_001) }, GPT_ROUTE)).toBe(
+      '图片提示词共 32001 字，超出最高 32000 字上限，请精简后重试',
+    );
+  });
+
+  it('reports reference counts, duplicate assets, mask and expansion requirements without exposing asset keys', () => {
+    const image = expandInput.images![0]!;
+    const edit = { ...input, operation: 'edit' } as const;
+    expect(diagnoseImageInputByRoute(edit, GPT_ROUTE)).toBe('图片编辑至少需要 1 张原图');
+    expect(diagnoseImageInputByRoute({ ...edit, images: [image, image] }, GPT_ROUTE)).toBe(
+      '参考图片不能重复选择同一素材',
+    );
+    expect(diagnoseImageInputByRoute({ ...input, images: [image] }, GPT_ROUTE)).toBe(
+      '当前图片模型不支持带参考图生图，请切换模型或移除参考图',
+    );
+    expect(diagnoseImageInputByRoute({ ...input, images: [image] }, SEEDREAM_ROUTE)).toBe(
+      '参考图片数量（1 张）超出当前模型上限（最多 0 张）',
+    );
+    expect(diagnoseImageInputByRoute({ ...input, mask: image }, GPT_ROUTE)).toBe(
+      '当前图片模型不支持蒙版局部重绘',
+    );
+    expect(diagnoseImageInputByRoute({ ...edit, image, mask: image }, GPT_ROUTE)).toBe(
+      '局部重绘蒙版必须为 PNG 格式',
+    );
+    expect(
+      diagnoseImageInputByRoute({ ...edit, image: { ...image, assetId: 'bad' } }, GPT_ROUTE),
+    ).toBe('');
+    expect(
+      diagnoseImageInputByRoute(
+        { ...expandInput, geometry: { left: 0, right: 0, top: 0, bottom: 0 } },
+        KLING_EXPAND_ROUTE,
+      ),
+    ).toBe('当前图片模型不支持扩图或扩图边距设置无效');
   });
 
   it('keeps connection loss unknown without retry or raw error disclosure', async () => {
@@ -1457,7 +1696,11 @@ describe('Routed vendor image protocols', () => {
             ? { state: 'rejected', code: 'IMAGE_MODEL_NOT_FOUND' }
             : { state: 'unknown', code: 'IMAGE_SUBMISSION_UNKNOWN' },
         );
-        expect(JSON.stringify(result)).not.toMatch(
+        const { publicMessage, ...rest } = { publicMessage: undefined, ...result };
+        expect(publicMessage).toBe(
+          missing && body.error.message !== key ? body.error.message : undefined,
+        );
+        expect(JSON.stringify(rest)).not.toMatch(
           /private-model|private-test-credential|route not found|ola_api_error|model_not_found/,
         );
       }
@@ -1509,19 +1752,20 @@ describe('Routed vendor image protocols', () => {
     },
   );
 
-  it('validates all four vendor drivers and fails closed on sync submit for async-only routes', async () => {
+  it('lists the image drivers and fails closed on sync submit for async-only routes', async () => {
     expect(IMAGE_DRIVERS).toEqual([
       'openai-images',
       'volcengine-ark-images',
       'vidu-images',
       'kling-images',
+      'gemini-images',
     ]);
     for (const route of [GPT_ROUTE, SEEDREAM_ROUTE, VIDU_ROUTE, KLING_MINIMAL_ROUTE]) {
       expect(validateImageRouteConfig(route)).toBe(true);
     }
     expect(
-      validateImageInputByRoute(input, { ...GPT_ROUTE, driver: 'unknown' as ImageDriver }),
-    ).toBe(false);
+      diagnoseImageInputByRoute(input, { ...GPT_ROUTE, driver: 'unknown' as ImageDriver }),
+    ).toBe('');
     const transport = vi.fn<typeof fetch>();
     await expect(
       createRoutedImageProtocol(VIDU_ROUTE, 'generate', transport).submit(
@@ -1540,14 +1784,14 @@ describe('Routed vendor image protocols', () => {
 
   it('validates minimal Kling async generate inputs by route and rejects unsupported parameters', () => {
     const validBase = { model: 'image-kling-v3', prompt: 'a blue square', async: true as const };
-    expect(validateImageInputByRoute(validBase, KLING_MINIMAL_ROUTE)).toBe(true);
-    expect(validateImageInputByRoute({ ...validBase, n: 1 }, KLING_MINIMAL_ROUTE)).toBe(true);
+    expect(diagnoseImageInputByRoute(validBase, KLING_MINIMAL_ROUTE)).toBeNull();
+    expect(diagnoseImageInputByRoute({ ...validBase, n: 1 }, KLING_MINIMAL_ROUTE)).toBeNull();
     expect(
-      validateImageInputByRoute(
+      diagnoseImageInputByRoute(
         { ...validBase, operation: 'generate' as const },
         KLING_MINIMAL_ROUTE,
       ),
-    ).toBe(true);
+    ).toBeNull();
     const ref = {
       assetId: '00000000-0000-4000-8000-000000000001',
       key: 'mio/raw/00000000-0000-4000-8000-000000000001/00000000-0000-4000-8000-000000000002',
@@ -1579,7 +1823,7 @@ describe('Routed vendor image protocols', () => {
       { ...validBase, mask: ref },
       { ...validBase, geometry: { left: 16, top: 0, right: 0, bottom: 0 } },
     ]) {
-      expect(validateImageInputByRoute(invalid, noSizeRoute)).toBe(false);
+      expect(diagnoseImageInputByRoute(invalid, noSizeRoute)).toBeTypeOf('string');
     }
   });
 
@@ -1617,7 +1861,7 @@ describe('Routed vendor image protocols', () => {
         new Response(new Uint8Array(source), { headers: { 'Content-Type': 'image/jpeg' } }),
       );
     };
-    expect(validateImageInputByRoute(expandInput, KLING_EXPAND_ROUTE)).toBe(true);
+    expect(diagnoseImageInputByRoute(expandInput, KLING_EXPAND_ROUTE)).toBeNull();
     const submitted = await testKlingExpand(transport, read, download).submitAsync(
       expandInput,
       key,
@@ -1682,12 +1926,14 @@ describe('Routed vendor image protocols', () => {
       await expect(protocol.submitAsync({ ...expandInput, geometry }, key)).resolves.toEqual({
         state: 'rejected',
         code: 'IMAGE_INPUT_INVALID',
+        publicMessage: '扩图尺寸或比例超出当前模型允许范围，请调整扩图边距',
       });
     }
     read.mockResolvedValueOnce(Buffer.from('not an image'));
     await expect(protocol.submitAsync(expandInput, key)).resolves.toEqual({
       state: 'rejected',
       code: 'IMAGE_INPUT_INVALID',
+      publicMessage: '扩图尺寸或比例超出当前模型允许范围，请调整扩图边距',
     });
     expect(transport).not.toHaveBeenCalled();
   });
@@ -2333,6 +2579,23 @@ describe('owner-scoped image object identities', () => {
   const attemptId = '22222222-2222-4222-8222-222222222222';
   const assetId = '33333333-3333-4333-8333-333333333333';
   const rawId = '44444444-4444-4444-8444-444444444444';
+  it('accepts all 256 canonical JPEG frame keys, including a tail frame, but no other indices', () => {
+    const prefix = `mio/media/${jobId}/${attemptId}/frame-`;
+    for (let index = 0; index < 256; index++) {
+      const key = `${prefix}${index}.jpg`;
+      expect(isValidImageAssetObjectKey(assetId, key, 'image/jpeg'), key).toBe(true);
+    }
+    for (const suffix of ['-1.jpg', '00.jpg', '01.jpg', '256.jpg', '300.jpg', '1.png', '1.jpg/x']) {
+      expect(isValidImageAssetObjectKey(assetId, prefix + suffix, 'image/jpeg'), suffix).toBe(
+        false,
+      );
+    }
+    expect(isValidImageAssetObjectKey(assetId, prefix + '1.jpg', 'image/png')).toBe(false);
+    expect(
+      isValidImageAssetObjectKey(assetId, `mio/media/${jobId}/bad/frame-1.jpg`, 'image/jpeg'),
+    ).toBe(false);
+  });
+
   it('accepts owner raw and image derived object keys and rejects video derived or mismatched keys', () => {
     const fileId = '77777777-7777-4777-8777-777777777777';
     expect(isValidImageAssetObjectKey(assetId, `mio/raw/${assetId}/${rawId}`, 'image/png')).toBe(
@@ -2616,36 +2879,36 @@ it('resolves resolutionSizeMap tiers to wire pixels for OpenAI/Volcengine and lo
   };
   expect(validateImageRouteConfig(gptMatrixRoute)).toBe(true);
   expect(
-    validateImageInputByRoute(
+    diagnoseImageInputByRoute(
       { model: 'gpt-image-2', prompt: 'hi', size: '2K', aspect_ratio: '16:9' },
       gptMatrixRoute,
     ),
-  ).toBe(true);
+  ).toBeNull();
   // OpenAI fail-fast: bare tier without aspect_ratio is rejected
   expect(
-    validateImageInputByRoute({ model: 'gpt-image-2', prompt: 'hi', size: '2K' }, gptMatrixRoute),
-  ).toBe(false);
+    diagnoseImageInputByRoute({ model: 'gpt-image-2', prompt: 'hi', size: '2K' }, gptMatrixRoute),
+  ).toBe('当前图片模型不支持该分辨率与比例组合');
   // Unmapped pair (4K only has 9:16) is rejected
   expect(
-    validateImageInputByRoute(
+    diagnoseImageInputByRoute(
       { model: 'gpt-image-2', prompt: 'hi', size: '4K', aspect_ratio: '16:9' },
       gptMatrixRoute,
     ),
-  ).toBe(false);
+  ).toBe('当前图片模型不支持该分辨率与比例组合');
   // Conflicting custom pixel + aspect_ratio is rejected
   expect(
-    validateImageInputByRoute(
+    diagnoseImageInputByRoute(
       { model: 'gpt-image-2', prompt: 'hi', size: '2048x2048', aspect_ratio: '16:9' },
       gptMatrixRoute,
     ),
-  ).toBe(false);
+  ).toBe('当前图片模型不支持该分辨率与比例组合');
   // Direct custom pixel without aspect_ratio still allowed
   expect(
-    validateImageInputByRoute(
+    diagnoseImageInputByRoute(
       { model: 'gpt-image-2', prompt: 'hi', size: '2048x2048' },
       gptMatrixRoute,
     ),
-  ).toBe(true);
+  ).toBeNull();
 
   const openaiBodies: { url: string; body: unknown }[] = [];
   const openaiTransport = vi.fn<typeof fetch>().mockImplementation(async (url, init) => {
@@ -2719,11 +2982,11 @@ it('resolves resolutionSizeMap tiers to wire pixels for OpenAI/Volcengine and lo
   };
   expect(validateImageRouteConfig(seedreamMatrixRoute)).toBe(true);
   expect(
-    validateImageInputByRoute(
+    diagnoseImageInputByRoute(
       { model: 'doubao-seedream-5-0-pro-260628', prompt: 'bare', size: '2K' },
       seedreamMatrixRoute,
     ),
-  ).toBe(true);
+  ).toBeNull();
   const volcBodies: Record<string, unknown>[] = [];
   const volcTransport = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
     volcBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);

@@ -5,9 +5,27 @@ import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Pool } from 'pg';
+import {
+  AUDIO_INSPECT_PROFILE,
+  audioVideoReferenceKey,
+  parseAudioInspectCommandV1,
+} from '@mio/compute-contracts';
+import type { AudioInspectionInput } from '@mio/compute-contracts';
+import {
+  inspectAudio,
+  inspectAudioFile,
+  makeVoiceReference,
+  paths,
+} from '../../compute/src/adapters/media.ts';
+import {
+  officialVoiceReferences,
+  prepareOfficialPreview,
+  readOfficialAudio,
+} from '../../src/audio/voices/official-preview.ts';
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
 import { createAudioStore } from '../../src/audio/jobs/store.ts';
+import { AssetError } from '../../src/assets/contracts.ts';
 import { createMediaAssetGc } from '../../src/assets/gc.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { createProviderStore } from '../../src/providers/store.ts';
@@ -148,7 +166,11 @@ class FakeObjects implements PreviewObjectStore {
     this.objects.set(key, { bytes: body, sha256: digest, etag });
     this.uploads.push(key);
     this.privateKeys.add(key);
-    return { key, sizeBytes: body.length, sha256: digest, etag };
+    return { key, sizeBytes: body.length, sha256: digest, etag, contentType: 'audio/mpeg' };
+  }
+  async delete(key: string) {
+    this.objects.delete(key);
+    this.privateKeys.delete(key);
   }
   async readAudio(key: string, etag: string, sizeBytes: number, signal: AbortSignal) {
     signal.throwIfAborted();
@@ -881,7 +903,7 @@ it('plans and supplies a verified system identity to a new account without reviv
   expect(plans.map((plan) => plan.ownerId).sort()).toEqual([source, newcomer].sort());
   const newPlan = plans.find((plan) => plan.ownerId === newcomer)!;
   const [identity] = newPlan.registrations;
-  expect(identity).toMatchObject({ upstreamId: 'verified', sourceVoiceRef: expect.any(String) });
+  expect(identity).toMatchObject({ upstreamId: 'verified' });
   expect(newPlan.entries).toEqual([]);
   const config = {
     databaseURL: database.url,
@@ -897,7 +919,6 @@ it('plans and supplies a verified system identity to a new account without reviv
           modelRef: 'onelink:model:' + newPlan.modelKey,
           upstreamId: identity!.upstreamId,
           name: identity!.name,
-          evidence: 'Existing verified system voice registration ' + identity!.sourceVoiceRef,
         },
         true,
         true,
@@ -1054,3 +1075,147 @@ it('drops the new anchor when a saved clone is deleted between upload and bindin
     ).rows,
   ).toEqual([{ video_reference_asset_id: null }]);
 });
+
+it('distinguishes changed official COS objects from storage failures on read', async () => {
+  const file = { key: 'preview.mp3', etag: 'original', sizeBytes: 3, sha256: 'unused' };
+  const readAudio = vi.fn<FakeObjects['readAudio']>();
+  for (const error of [{ statusCode: 412 }, new AssetError(409, 'ASSET_SIZE_MISMATCH')]) {
+    readAudio.mockRejectedValueOnce(error);
+    await expect(readOfficialAudio({ readAudio }, file)).rejects.toMatchObject({
+      status: 503,
+      code: 'AUDIO_INPUT_CHANGED',
+    });
+  }
+  readAudio.mockRejectedValueOnce(new MissingObjectError());
+  await expect(readOfficialAudio({ readAudio }, file)).rejects.toMatchObject({
+    status: 503,
+    code: 'AUDIO_STORAGE_UNAVAILABLE',
+  });
+});
+
+it('keeps official recordings in private storage and materializes a versioned private sample only for the requesting owner', async () => {
+  const root = await temporaryRoot();
+  const objects = new FakeObjects();
+  const { audio } = audioProtection(objects);
+  const store = new AssetStore(assets);
+  const inspect = async (
+    { jobId, purpose, ...object }: AudioInspectionInput,
+    signal = AbortSignal.timeout(30000),
+  ) => {
+    const command = parseAudioInspectCommandV1({
+      version: 1,
+      type: 'audio.inspect.request',
+      profile: AUDIO_INSPECT_PROFILE,
+      messageId: randomUUID(),
+      inspectionId: randomUUID(),
+      jobId,
+      purpose,
+      input: object,
+    });
+    const input = paths(root, command.inspectionId).input;
+    await writeFile(input, objects.objects.get(object.key)!.bytes);
+    const result = await inspectAudio(root, command, null, signal);
+    const assetId = object.videoReferenceAssetId;
+    if (!assetId || result.durationMs <= 5000) return result;
+    const output = join(root, randomUUID() + '.mp3');
+    const cut = await makeVoiceReference(input, output, result.durationMs, signal);
+    const { etag } = await objects.putAudio(
+      audioVideoReferenceKey(assetId),
+      await readFile(output),
+      'mp3',
+      cut.sha256,
+      signal,
+    );
+    return {
+      ...result,
+      videoReference: {
+        assetId,
+        durationMs: cut.durationMs,
+        etag,
+        sha256: cut.sha256,
+        sizeBytes: cut.size,
+      },
+    };
+  };
+  const path = join(root, 'test.mp3');
+  writeMp3(path, 7);
+  const mp3 = await readFile(path);
+  const cut = await prepareOfficialPreview(objects, { inspect }, mp3);
+  expect(cut.sample?.durationMs).toBe(4000);
+  expect(cut.preview.key).not.toBe(cut.sample!.key);
+  expect(objects.objects.get(cut.preview.key)!.bytes).toEqual(mp3);
+  const rendered = join(root, 'cut.mp3');
+  await writeFile(rendered, objects.objects.get(cut.sample!.key)!.bytes);
+  expect(await inspectAudioFile(rendered, 'output', AbortSignal.timeout(10000))).toMatchObject({
+    format: 'mp3',
+    durationMs: 4000,
+  });
+  writeMp3(path, 1);
+  const tiny = await prepareOfficialPreview(objects, { inspect }, await readFile(path));
+  expect(tiny.sample).toBeNull();
+  writeMp3(path, 3);
+  const short = await prepareOfficialPreview(objects, { inspect }, await readFile(path));
+  expect(short.sample).toEqual(short.preview);
+  expect(objects.objects.size).toBe(4);
+  const originalCount = objects.objects.size;
+  const owners = [randomUUID(), randomUUID()];
+  const voice = randomUUID(),
+    model = randomUUID();
+  const providers = await Promise.all(owners.map((owner) => createTarget(owner, model, [voice])));
+  const {
+    rows: [official],
+  } = await pool.query<{ id: string }>(
+    `INSERT INTO mio_official_voices(upstream_id,name,published,preview_version,
+      preview_key,preview_sha256,preview_etag,preview_size,preview_duration_ms,
+      sample_key,sample_sha256,sample_etag,sample_size,sample_duration_ms)
+       VALUES($1,'样本',true,gen_random_uuid(),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
+    [
+      voice,
+      ...[cut.preview, cut.sample!].flatMap((x) => [
+        x.key,
+        x.sha256,
+        x.etag,
+        x.sizeBytes,
+        x.durationMs,
+      ]),
+    ],
+  );
+  const ids = await Promise.all(
+    providers.map(
+      async (provider) =>
+        (
+          await pool.query<{ id: string }>(
+            'UPDATE mio_provider_voices SET official_voice_id=$1 WHERE provider_id=$2 RETURNING id',
+            [official!.id, provider],
+          )
+        ).rows[0]!.id,
+    ),
+  );
+  const read = async (index: number) =>
+    officialVoiceReferences(audio, store, objects, owners[index]!, ids, AbortSignal.timeout(10000));
+  const first = await read(0);
+  expect(first.size).toBe(1);
+  expect(first.get(ids[0]!)).toMatchObject({ state: 'ready', durationMs: 4000 });
+  expect(await read(0)).toEqual(first);
+  expect(objects.objects.size).toBe(originalCount + 1);
+  const second = await read(1);
+  expect(second.size).toBe(1);
+  expect(second.get(ids[1]!)).not.toEqual(first.get(ids[0]!));
+  expect(objects.privateKeys.size).toBe(originalCount + 2);
+  await pool.query(
+    `UPDATE mio_official_voices SET preview_key=$2,preview_etag=$3,preview_sha256=$4,preview_size=$5,preview_duration_ms=$6,
+      preview_version=gen_random_uuid(),sample_key=NULL,sample_etag=NULL,sample_sha256=NULL,sample_size=NULL,sample_duration_ms=NULL WHERE id=$1`,
+    [
+      official!.id,
+      tiny.preview.key,
+      tiny.preview.etag,
+      tiny.preview.sha256,
+      tiny.preview.sizeBytes,
+      tiny.preview.durationMs,
+    ],
+  );
+  expect((await read(0)).get(ids[0]!)).toEqual({ state: 'missing_sample' });
+  await pool.query('UPDATE mio_official_voices SET published=false WHERE id=$1', [official!.id]);
+  expect((await read(1)).size).toBe(0);
+  expect(objects.privateKeys.size).toBe(originalCount + 2);
+}, 30000);

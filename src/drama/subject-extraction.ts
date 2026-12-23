@@ -717,12 +717,24 @@ export function subjectAppearance(
   };
 }
 
-/** Persist the quote index with the task. The episode links own the associated facts. */
+// Budget the receipt only after settlement has applied the complete episode facts.
+// Reserve whole rows before spending any bytes on redundant evidence.
 export function subjectTaskOutput(
   output: readonly ExtractedSubject[],
 ): readonly ExtractedSubject[] {
-  return output.map(
-    ({
+  const rows: ExtractedSubject[] = [];
+  let remaining = 512 * 1024 - 2; // Brackets. Charge one comma per row for a strict upper bound.
+  for (const {
+    kind,
+    name,
+    description,
+    attributes,
+    displayPrompt,
+    artStyle,
+    constraint,
+    episodeIds,
+  } of output) {
+    const row = {
       kind,
       name,
       description,
@@ -731,24 +743,20 @@ export function subjectTaskOutput(
       artStyle,
       constraint,
       episodeIds,
-      appearances,
-    }) => ({
-      kind,
-      name,
-      description,
-      attributes,
-      displayPrompt,
-      artStyle,
-      constraint,
-      episodeIds,
-      ...(appearances?.length
-        ? {
-            evidence: appearances.map(({ episodeId, facts }) => ({
-              episodeId,
-              quotes: [...new Set(facts.flatMap(({ evidence }) => evidence))],
-            })),
-          }
-        : {}),
-    }),
-  );
+    };
+    remaining -= Buffer.byteLength(JSON.stringify(row)) + 1;
+    if (remaining < 0) return rows;
+    rows.push(row);
+  }
+  for (const [index, { appearances }] of output.entries()) {
+    if (!appearances?.length) continue;
+    const evidence = appearances.map(({ episodeId, facts }) => ({
+      episodeId,
+      quotes: [...new Set(facts.flatMap(({ evidence }) => evidence))],
+    }));
+    remaining -= Buffer.byteLength(JSON.stringify(evidence)) + ',"evidence":'.length;
+    if (remaining < 0) break;
+    rows[index] = { ...rows[index]!, evidence };
+  }
+  return rows;
 }

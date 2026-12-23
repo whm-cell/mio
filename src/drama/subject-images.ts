@@ -1,18 +1,20 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
+import { aggregateMedia } from './media-dispatch.ts';
 import { DramaError } from './contracts.ts';
 import { checkRevision } from './database.ts';
 import type { SubjectStore } from './subjects.ts';
 import { subjectColumns, syncSubjectReferences } from './subjects.ts';
-import { appendCandidate, candidateColumns } from './subject-media.ts';
+import { appendCandidate } from './subject-media.ts';
 import { taskColumns, taskView } from './tasks.ts';
 import { compileSubjectPrompt } from './subject-compiler.ts';
 import { syncDramaReferences } from './references.ts';
 import { markHistorySourceDeleted } from '../asset-library/history.ts';
 import type { GenerationService } from '../generations/image/service.ts';
+import { preflightBusinessImageRoute } from '../generations/image/admission.ts';
 import { assertSceneRouteAvailable } from '../providers/service.ts';
-import type { SceneRouteProvider } from '../providers/service.ts';
+import type { ProviderService, SceneRouteProvider } from '../providers/service.ts';
 import { dramaImageTaskRoute } from './script-contracts.ts';
 import { candidateEditReplayInput } from './subject-contracts.ts';
 import type {
@@ -26,7 +28,13 @@ import type {
   SubjectRow,
 } from './subject-contracts.ts';
 
-export type DramaImages = Pick<GenerationService, 'createBusinessImage' | 'getImage' | 'findImage'>;
+export type DramaImages = Pick<
+  GenerationService,
+  'createBusinessImage' | 'getBusinessImage' | 'findImage'
+>;
+export type DramaImageReceipt = Awaited<
+  ReturnType<DramaImages['createBusinessImage' | 'getBusinessImage']>
+>;
 
 /** Durable domain admission freezes business prompts/references; the existing image service owns all provider work. */
 export class SubjectImageStore {
@@ -35,7 +43,12 @@ export class SubjectImageStore {
     this.subjects = subjects;
   }
 
-  create(ownerId: string, id: string, input: SubjectGenerationInput | SubjectBatchGenerationInput) {
+  create(
+    ownerId: string,
+    id: string,
+    input: SubjectGenerationInput | SubjectBatchGenerationInput,
+    providers?: Pick<ProviderService, 'snapshotImage'>,
+  ) {
     const { db } = this.subjects;
     return db.write(ownerId, (client) =>
       db.replay(client, ownerId, `subject-images:${id}`, input.requestId, input, async () => {
@@ -79,8 +92,10 @@ export class SubjectImageStore {
         const style = await db.style(client, ownerId, project.visualStyle);
         const targets = selected.map((subject): SubjectImageTarget => {
           const imageAssetIds = bySubject.get(subject.id) ?? [];
+          const generationMode = input.generationMode ?? subject.generationMode;
           return {
             subjectId: subject.id,
+            generationMode,
             revision: subject.revision,
             projectRevision: project.revision,
             requestId: createId(),
@@ -90,7 +105,7 @@ export class SubjectImageStore {
               prompt: compileSubjectPrompt(
                 subject,
                 style.spec ?? style.profile,
-                input.generationMode ?? subject.generationMode,
+                generationMode,
                 imageAssetIds.length > 0,
               ),
               ...(imageAssetIds.length === 0 ? {} : { imageAssetIds }),
@@ -107,6 +122,11 @@ export class SubjectImageStore {
             },
           };
         });
+        if (providers && targets.length > 0) {
+          const snapshot = await providers.snapshotImage({ userId: ownerId }, input.modelRef);
+          const count = batch ? 0 : (targets[0]!.parameters.imageAssetIds?.length ?? 0);
+          preflightBusinessImageRoute(snapshot, input.parameters, count);
+        }
         return this.insert(
           client,
           ownerId,
@@ -138,8 +158,8 @@ export class SubjectImageStore {
           const { subject, project } = await this.subjects.snapshot(client, ownerId, id, true);
           checkRevision(subject.revision, input.baseRevision);
           const source = (
-            await client.query<CandidateRow>(
-              `SELECT ${candidateColumns} FROM mio_drama_subject_candidates WHERE subject_id=$1 AND id=$2`,
+            await client.query<Pick<CandidateRow, 'assetId'>>(
+              `SELECT asset_id AS "assetId" FROM mio_drama_subject_candidates WHERE subject_id=$1 AND id=$2`,
               [id, input.candidateId],
             )
           ).rows[0];
@@ -262,6 +282,7 @@ export class SubjectImageStore {
               ...item,
               status: eligible.rowCount ? 'processing' : 'conflicted',
               errorCode: eligible.rowCount ? null : 'REVISION_CONFLICT',
+              errorMessage: null,
             },
       );
       await this.persist(client, task, next);
@@ -274,7 +295,7 @@ export class SubjectImageStore {
     session: PoolClient,
     task: SubjectImageTaskRow,
     target: SubjectImageTarget,
-    job: Awaited<ReturnType<DramaImages['getImage']>>,
+    job: Awaited<ReturnType<DramaImages['getBusinessImage']>>,
     progress: readonly SubjectImageResult[],
   ) {
     const { db } = this.subjects;
@@ -295,6 +316,10 @@ export class SubjectImageStore {
       if (subject === undefined)
         await markHistorySourceDeleted(client, task.ownerId, target.history.context);
       if (!conflict) {
+        const references = (target.parameters.imageAssetIds ?? []).map((assetId) => ({
+          assetId,
+          role: 'reference_image' as const,
+        }));
         for (const output of job.outputs)
           candidateIds.push(
             (
@@ -304,6 +329,15 @@ export class SubjectImageStore {
                 displayPrompt: task.action === 'subject_edit' ? null : target.history.displayPrompt,
                 taskId: task.id,
                 outputIndex: output.index,
+                generation:
+                  target.generationMode === undefined
+                    ? null
+                    : {
+                        ...job.execution,
+                        generationMode: target.generationMode,
+                        completedAt: output.completedAt,
+                        references,
+                      },
               })
             ).id,
           );
@@ -320,6 +354,10 @@ export class SubjectImageStore {
         status: conflict ? 'conflicted' : job.status === 'completed' ? 'succeeded' : 'failed',
         candidateIds,
         errorCode: conflict ? 'REVISION_CONFLICT' : job.errorCode,
+        errorMessage:
+          !conflict && (job.status === 'rejected' || job.status === 'failed')
+            ? (job.errorMessage ?? null)
+            : null,
       };
       const next = progress.map((item) => (item.subjectId === target.subjectId ? result : item));
       await this.persist(client, task, next);
@@ -345,15 +383,8 @@ export class SubjectImageStore {
     progress: readonly SubjectImageResult[],
     releaseTarget?: string,
   ) {
-    const state = progress.some((item) => item.status === 'pending' || item.status === 'processing')
-      ? 'running'
-      : progress.some((item) => item.status === 'unknown')
-        ? 'unknown'
-        : progress.some((item) => item.status === 'conflicted')
-          ? 'conflicted'
-          : progress.some((item) => item.status === 'failed')
-            ? 'failed'
-            : 'succeeded';
+    const { status, errorMessage } = aggregateMedia(progress);
+    const state = status === 'pending' || status === 'processing' ? 'running' : status;
     const releaseAll = state !== 'running' && state !== task.state;
     if (releaseAll || releaseTarget !== undefined)
       await syncDramaReferences(
@@ -369,11 +400,15 @@ export class SubjectImageStore {
         undefined,
         { ownerLocked: true },
       );
-    await client.query('UPDATE mio_drama_tasks SET state=$2,output=$3,error_code=$4 WHERE id=$1', [
-      task.id,
-      state,
-      JSON.stringify(progress),
-      state === 'failed' ? 'SUBJECT_IMAGE_FAILED' : null,
-    ]);
+    await client.query(
+      'UPDATE mio_drama_tasks SET state=$2,output=$3,error_code=$4,error_message=$5 WHERE id=$1',
+      [
+        task.id,
+        state,
+        JSON.stringify(progress),
+        state === 'failed' ? 'SUBJECT_IMAGE_FAILED' : null,
+        errorMessage,
+      ],
+    );
   }
 }

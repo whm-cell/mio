@@ -3,11 +3,13 @@ import { Pool } from 'pg';
 import { expect, it, vi } from 'vitest';
 import { authDatabase } from '../support/auth-database.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
+import { computeSchemaSQL } from '../../src/compute/schema.ts';
 import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
 import { createAssetGc } from '../../src/assets/gc.ts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import {
   collectDeletedAccountAssets,
+  deleteAssetAccountRows,
   releaseDeletedAccountHolds,
 } from '../../src/assets/account-deletion.ts';
 import { AssetStore } from '../../src/assets/store.ts';
@@ -91,6 +93,97 @@ it('retains a live independent owner, deletes only closed zero-ref exact keys, a
         [other, id],
       ),
     ).rejects.toThrow('ACCOUNT_DELETED');
+  } finally {
+    await f.close();
+  }
+});
+
+it('erases the WebP, interrupted reservation and both video profiles before deleting their owner rows', async () => {
+  const f = await fixture();
+  try {
+    await f.pool.query(computeSchemaSQL);
+    const owner = 'old';
+    const image = randomUUID(),
+      video = randomUUID();
+    const thumbnail = `mio/thumbnails/${image}.webp`;
+    const interrupted = `mio/thumbnails/${randomUUID()}.webp`;
+    for (const [id, type] of [
+      [image, 'image/png'],
+      [video, 'video/mp4'],
+    ] as const) {
+      const raw = `mio/raw/${id}/${randomUUID()}`;
+      f.keys.add(raw);
+      await f.pool.query(
+        `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at,staging_deleted_at)
+          VALUES($1,$2,'source',$3,1,$4,$4,'ready',now(),now())`,
+        [id, owner, type, raw],
+      );
+    }
+    f.keys.add(thumbnail);
+    f.keys.add(interrupted);
+    await f.pool.query(
+      `INSERT INTO mio_asset_thumbnails(asset_id,owner_id,thumbnail_key,content_type,size_bytes,width,height)
+        VALUES($1,$2,$3,'image/webp',1,240,480)`,
+      [image, owner, thumbnail],
+    );
+    await f.pool.query(
+      `INSERT INTO mio_asset_gc_objects(object_key,owner_id,state)
+        VALUES($1,$2,'held'),($3,$2,'pending')`,
+      [thumbnail, owner, interrupted],
+    );
+    for (const profile of ['ordinary', 'poster']) {
+      const job = randomUUID();
+      await f.pool.query(
+        `INSERT INTO mio_asset_derivative_intents(asset_id,owner_id,profile,job_id)
+          VALUES($1,$2,$3,$4)`,
+        [video, owner, profile, job],
+      );
+      const key = `mio/media/${job}/${randomUUID()}/poster.jpg`;
+      f.keys.add(key);
+      await f.pool.query(
+        `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,raw_key,state,asset_kind,storage_class,expires_at,staging_deleted_at)
+          VALUES($1,$2,'poster.jpg','image/jpeg',1,$3,'ready','derived','internal',now(),now())`,
+        [randomUUID(), owner, key],
+      );
+    }
+    const gc = createAssetGc(f.store, f.objects, true);
+    const finalized = new Date(Date.now() - 301000);
+    await f.store.closeAccount('other', finalized);
+    await expect(gc.enqueue('other', [thumbnail])).rejects.toThrow('ASSET_GC_KEY_INVALID');
+    await expect(gc.enqueue(owner, [thumbnail])).rejects.toThrow('ASSET_GC_KEY_INVALID');
+    await f.store.closeAccount(owner, finalized);
+    await releaseDeletedAccountHolds(f.store, owner);
+    const collect = () =>
+      collectDeletedAccountAssets(
+        f.store,
+        gc,
+        owner,
+        finalized,
+        AbortSignal.timeout(5000),
+        async () => {},
+        async () => {},
+      );
+    f.setBlocked(true);
+    expect((await collect()).done).toBe(false);
+    expect((await f.pool.query('SELECT * FROM mio_asset_thumbnails')).rowCount).toBe(1);
+    const keys = [...f.keys].sort();
+    f.setBlocked(false);
+    await f.pool.query('UPDATE mio_asset_gc_objects SET next_attempt_at=now()');
+    expect(await collect()).toEqual({ done: true, remaining: 0 });
+    expect(f.keys.size).toBe(0);
+    expect(
+      (await f.pool.query("SELECT object_key FROM mio_asset_gc_objects WHERE state='deleted'")).rows
+        .map((row) => row.object_key)
+        .sort(),
+    ).toEqual(keys);
+    expect(await deleteAssetAccountRows(f.store, owner)).toEqual({ done: true, remaining: 0 });
+    expect(
+      (
+        await f.pool
+          .query(`SELECT id FROM mio_assets UNION ALL SELECT asset_id FROM mio_asset_thumbnails
+      UNION ALL SELECT asset_id FROM mio_asset_derivative_intents`)
+      ).rowCount,
+    ).toBe(0);
   } finally {
     await f.close();
   }

@@ -16,6 +16,13 @@ it('migrates existing media tables incrementally and reads historical B jobs wit
     const before = await f.store.imageGet(f.actor.userId, job.jobId);
     expect(before).toMatchObject({ requestedCount: 1, assetIds: [], outputs: [] });
     await f.pool.query('DELETE FROM mio_image_executions WHERE job_id=$1', [job.jobId]);
+    for (const table of ['mio_image_jobs', 'mio_video_jobs']) {
+      await f.pool.query(`ALTER TABLE ${table} DROP COLUMN error_message`);
+      await expect(checkGenerationSchema(f.pool)).rejects.toThrow('error_message');
+      await f.pool.query(generationSchemaSQL);
+      await checkGenerationSchema(f.pool);
+    }
+    expect(before.errorMessage).toBeNull();
     await f.pool.query(generationSchemaSQL);
     await expect(checkGenerationSchema(f.pool)).resolves.toBeUndefined();
     await expect(checkComputeSchema(f.pool)).resolves.toBeUndefined();
@@ -67,6 +74,7 @@ it('reads the job state and sparse outputs on the same side of a PostgreSQL comm
         requestedCount: 3,
         status: 'materializing',
         errorCode: null,
+        errorMessage: null,
         recoverable: false,
         assetIds: [later.assetId],
         outputs: [{ index: 2, assetId: later.assetId }],
@@ -76,6 +84,7 @@ it('reads the job state and sparse outputs on the same side of a PostgreSQL comm
         'id',
         'state',
         'error_code',
+        'error_message',
         'requested_count',
         'recoverable',
         'outputs',
@@ -88,6 +97,7 @@ it('reads the job state and sparse outputs on the same side of a PostgreSQL comm
       requestedCount: 3,
       status: 'partial',
       errorCode: null,
+      errorMessage: null,
       recoverable: false,
       assetIds: [earlier.assetId, later.assetId],
       outputs: [

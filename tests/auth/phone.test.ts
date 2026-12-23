@@ -1,6 +1,5 @@
 import { accountDeletionSchemaSQL } from '../../src/account-deletion/schema.ts';
 import { authDeletionGuardsSQL } from '../../src/auth/deletion-schema.ts';
-import { trialSchemaSQL } from '../../src/auth/trial-schema.ts';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -230,7 +229,6 @@ it('migrates an existing email schema while preserving its user and session', as
     await plan.runMigrations();
     await oldPool.query(accountDeletionSchemaSQL);
     await oldPool.query(authDeletionGuardsSQL);
-    await oldPool.query(trialSchemaSQL);
     upgraded = await createAuthentication(config);
     const after = await upgraded.identity(new Headers({ cookie: previousCookie }));
     expect(after?.userId).toBe(previousUser.user.id);

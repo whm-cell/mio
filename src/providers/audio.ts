@@ -84,6 +84,10 @@ export function createProviderAudioService(
   }
   return {
     voices: createVoiceService(store.voices, store.audio.deleteVoice),
+    exampleVoices(ownerId: string, by: 'voiceRef' | 'officialVoiceId', ids: readonly string[]) {
+      assertOpen();
+      return store.exampleVoices(ownerId, by, ids);
+    },
     audioStore: store.audio,
     async listVoiceModels(actor: Pick<ProviderPrincipal, 'userId'>) {
       const state = await currentState(actor.userId);
@@ -156,11 +160,16 @@ export function createProviderAudioService(
         capabilities: adaptation.capabilities,
       };
     },
-    resolveAudioVoice(ownerId: string, voiceRef: string, admission: AudioAdmission) {
+    resolveAudioVoice(
+      ownerId: string,
+      voiceRef: string,
+      admission: AudioAdmission,
+      use?: 'admitted-shot',
+    ) {
       assertOpen();
       if (admission.operation !== 'tts' || !admission.modelKey || !isUuidV4(voiceRef))
         throw new VoiceError(HTTP_STATUS.NOT_FOUND, 'VOICE_NOT_FOUND');
-      return store.voices.owned(ownerId, voiceRef, admission);
+      return store.voices.owned(ownerId, voiceRef, admission, use);
     },
     openAudioSnapshot(ownerId: string, snapshot: AudioAdmission) {
       assertOpen();

@@ -1,6 +1,6 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { businessHolderType } from '../asset-library/references.ts';
+import { businessHolderType, releaseDeletedWorkBootstraps } from '../asset-library/references.ts';
 import type { StorageHolder } from '../assets/storage.ts';
 import { CanvasError } from './contracts.ts';
 
@@ -65,10 +65,12 @@ export async function replaceCanvasPositionHolders(
     );
   }
   // Install every new hold before releasing a position's previous asset.
-  await client.query(
+  const { rows } = await client.query<{ asset_id: string; holder_id: string }>(
     `DELETE FROM mio_asset_holders h WHERE h.owner_id=$1 AND h.holder_type=$2 AND h.holder_id=ANY($3::text[])
       AND NOT EXISTS(SELECT 1 FROM unnest($4::text[],$5::uuid[]) d(position_id,asset_id)
-        WHERE d.position_id=h.holder_id AND d.asset_id=h.asset_id)`,
+        WHERE d.position_id=h.holder_id AND d.asset_id=h.asset_id)
+      RETURNING h.holder_id,h.asset_id`,
     [owner, holderType, positions.map(({ id }) => id), positionIds, assetIds],
   );
+  await releaseDeletedWorkBootstraps(client, owner, rows);
 }

@@ -1,5 +1,6 @@
 import { MEDIA_VERSION } from '@mio/compute-contracts';
 import { createId } from '@mio/foundation/identifiers';
+import { createLogger } from '@mio/foundation/logging';
 import { epochMs } from '@mio/foundation/time';
 import {
   MEDIA_AVAILABLE_OPERATIONS,
@@ -23,7 +24,12 @@ import type { ObjectStore } from './adapters/cos.ts';
 import type { Journal } from './adapters/journal.ts';
 import { isJournalFailure } from './adapters/journal.ts';
 import { mediaIdentity, mediaPlanRevision } from './adapters/media-journal.ts';
-import type { MediaAttempt, MediaJournal, MediaPhase } from './adapters/media-journal.ts';
+import type {
+  MediaAttempt,
+  MediaJournal,
+  MediaOutputDigest,
+  MediaPhase,
+} from './adapters/media-journal.ts';
 import { MediaFiles } from './adapters/media-files.ts';
 import { MediaProcessAdapter, mediaProcessGone } from './adapters/media-process.ts';
 import type { MediaExecutor, LocalMediaFile } from './media-execution.ts';
@@ -36,6 +42,9 @@ export type MediaStore = Pick<
 export interface MediaPublisher {
   publishMedia(result: MediaResult): Promise<void>;
 }
+const log = createLogger('worker', 'media');
+const MEDIA_DOWNLOAD_CONCURRENCY = 4;
+const MEDIA_UPLOAD_CONCURRENCY = 4;
 const MEDIA_EXECUTION_BUDGET_MS = 60 * 60 * 1000;
 const terminal = (phase: MediaPhase) => ['succeeded', 'failed', 'cancelled'].includes(phase);
 const failures: MediaFailureCode[] = [
@@ -56,6 +65,36 @@ type Outcome = MediaResult extends infer R
     ? Omit<R, 'version' | 'type' | 'messageId' | 'commandId' | 'jobId' | 'attemptId' | 'attempt'>
     : never
   : never;
+
+// Drain siblings after the first failure so none can write checkpoints after settlement.
+async function transferBatch<T, R>(
+  items: readonly T[],
+  limit: number,
+  signal: AbortSignal,
+  transfer: (item: T, index: number, signal: AbortSignal) => Promise<R>,
+): Promise<R[]> {
+  const failed = new AbortController();
+  const batch = AbortSignal.any([signal, failed.signal]);
+  const results: R[] = [];
+  let journalError: unknown;
+  let next = 0;
+  async function run() {
+    try {
+      while (!batch.aborted && next < items.length) {
+        const index = next++;
+        results[index] = await transfer(items[index]!, index, batch);
+      }
+    } catch (error) {
+      // A later SQLite failure must still stop consumption and prevent ACK.
+      if (isJournalFailure(error)) journalError = error;
+      failed.abort(error);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run));
+  if (journalError) throw journalError;
+  batch.throwIfAborted();
+  return results;
+}
 
 /** An orphan can still consume CPU after a restart; reserve its slot before other runtimes start. */
 export function reserveMediaProcesses(journal: MediaJournal, slots: ResourceSlots): void {
@@ -100,6 +139,7 @@ export class MediaWorker {
   readonly #executionIds = new Map<string, string>();
   readonly #publishing = new Map<string, Promise<void>>();
   readonly #background = new Map<string, Promise<void>>();
+  readonly #ffmpegThreads: number | undefined;
   readonly #failed: (error: unknown) => void;
   #backgroundError: unknown;
   #closing = false;
@@ -113,6 +153,7 @@ export class MediaWorker {
     stop: AbortSignal,
     slots: ResourceSlots,
     failed: (error: unknown) => void = () => {},
+    ffmpegThreads?: number,
   ) {
     this.#store = store;
     this.#publisher = publisher;
@@ -122,6 +163,7 @@ export class MediaWorker {
     this.#stop = stop;
     this.#slots = slots;
     this.#failed = failed;
+    this.#ffmpegThreads = ffmpegThreads;
   }
   #event(attempt: MediaAttempt, outcome: Outcome): MediaResult {
     const command = attempt.command;
@@ -368,16 +410,17 @@ export class MediaWorker {
     try {
       release = await this.#slots.waitForOutputRecovery(execution.resource, signal, execution);
       this.#executionIds.set(attempt.command.attemptId, execution.executionId);
-      for (const [name, upload] of Object.entries(attempt.uploads)) {
-        if (upload.state !== 'intent') continue;
-        upload.object = await this.#verifyObject(upload.key, upload.file, upload.digest, signal);
-        signal.throwIfAborted();
-        upload.state = 'confirmed';
-        this.#journal.saveUpload(attempt, name);
+      const uploads = Object.entries(attempt.uploads);
+      for (const [name, upload] of uploads) {
+        if (upload.state === 'intent') await this.#confirmUpload(attempt, name, signal);
       }
-      if (this.#journal.cancelled(attempt.command.attemptId))
+      if (this.#journal.cancelled(attempt.command.attemptId)) {
         this.#transition(attempt, 'cancelled', { state: 'cancelled' });
-      else await this.#finish(attempt, signal);
+        return;
+      }
+      if (uploads.some(([, upload]) => upload.state === 'rejected'))
+        throw new Error('EXECUTION_FAILED');
+      await this.#finish(attempt, signal, true);
     } catch (error) {
       if (this.#stop.aborted) throw error;
       this.#settleError(attempt, error);
@@ -432,27 +475,38 @@ export class MediaWorker {
         this.#transition(attempt, 'cancelled', { state: 'cancelled' });
         return;
       }
-      const files = new MediaFiles(this.#directory, attempt.command.attemptId);
-      if (attempt.phase === 'received') {
-        const planRevision = mediaPlanRevision(attempt.command);
-        if (planRevision !== undefined) attempt.planRevision = planRevision;
-        else delete attempt.planRevision;
-        await this.#reuseCheckpoints(attempt, files, signal);
+      const revision = mediaPlanRevision(attempt.command);
+      if (attempt.phase === 'received' && attempt.planRevision !== revision) {
+        // A restart can interrupt copying old checkpoints before any process starts.
+        // Discard only this unstarted attempt's copies, including partially copied slices.
+        await new MediaFiles(this.#directory, attempt.command.attemptId).clean();
+        attempt.inputs = {};
+        attempt.steps = {};
+        attempt.planRevision = revision;
       }
+      const files = new MediaFiles(this.#directory, attempt.command.attemptId);
+      if (attempt.phase === 'received') await this.#reuseCheckpoints(attempt, files, signal);
       attempt.phase = 'downloading';
       this.#journal.save(attempt);
       this.#phase(attempt.command.attemptId, 'downloading');
-      for (const [index, input] of attempt.command.inputs.entries()) {
-        const name = `input-${index}`;
-        const prior = attempt.inputs[name];
-        if (!prior) await this.#store.downloadMedia(input, files, name, signal);
-        const digest = await files.digest(name, signal);
-        if (digest.size !== input.sizeBytes) throw new Error('INPUT_CHANGED');
-        if (prior && (prior.size !== digest.size || prior.sha256 !== digest.sha256))
-          throw new Error('OUTPUT_MISMATCH');
-        attempt.inputs[name] = digest;
-        this.#journal.save(attempt);
-      }
+      await transferBatch(
+        attempt.command.inputs,
+        MEDIA_DOWNLOAD_CONCURRENCY,
+        signal,
+        async (input, index, batch) => {
+          const name = `input-${index}`;
+          const prior = attempt.inputs[name];
+          const digest = prior
+            ? await files.digest(name, batch)
+            : await this.#store.downloadMedia(input, files, name, batch);
+          batch.throwIfAborted();
+          if (digest.size !== input.sizeBytes) throw new Error('INPUT_CHANGED');
+          if (prior && (prior.size !== digest.size || prior.sha256 !== digest.sha256))
+            throw new Error('OUTPUT_MISMATCH');
+          attempt.inputs[name] = digest;
+          this.#journal.save(attempt);
+        },
+      );
       this.#transition(attempt, 'executing', { state: 'running', stage: 'execute', progress: 0 });
       this.#phase(attempt.command.attemptId, 'processing');
       let lastProgress = 0,
@@ -469,7 +523,14 @@ export class MediaWorker {
           }
         });
       };
-      const process = new MediaProcessAdapter(files, this.#journal, attempt, signal, progress);
+      const process = new MediaProcessAdapter(
+        files,
+        this.#journal,
+        attempt,
+        signal,
+        progress,
+        this.#ffmpegThreads,
+      );
       attempt.result = await this.#executor(attempt.command, {
         run: (step, discoverOutputs) => process.run(step, discoverOutputs),
         read: (name, maxBytes) => files.read(name, maxBytes),
@@ -513,7 +574,7 @@ export class MediaWorker {
       attempt.inputs[name] = digest;
       this.#journal.save(attempt);
     }
-    if ((prior.planRevision ?? null) !== (attempt.planRevision ?? null)) return;
+    if (prior.planRevision !== attempt.planRevision) return;
     for (const [id, checkpoint] of Object.entries(prior.steps)) {
       if (checkpoint.state !== 'complete' || !checkpoint.result) continue;
       for (const [name, digest] of Object.entries(checkpoint.outputs))
@@ -567,64 +628,95 @@ export class MediaWorker {
           : 'EXECUTION_FAILED',
       });
   }
-  async #verifyObject(
-    key: string,
-    file: LocalMediaFile,
-    digest: { size: number; sha256: string },
+  async #confirmUpload(
+    attempt: MediaAttempt,
+    name: string,
     signal: AbortSignal,
+    put?: () => Promise<{ etag: string }>,
   ): Promise<MediaFile> {
-    const object = await this.#store.headMedia(key, signal);
-    if (!object) throw new Error('UPLOAD_UNKNOWN');
-    if (
-      object.sizeBytes !== digest.size ||
-      object.sha256 !== digest.sha256 ||
-      !(await this.#store.verifyMedia(key, object.etag, digest.size, digest.sha256, signal))
-    )
-      throw new Error('OUTPUT_MISMATCH');
-    return { ...file, key, sizeBytes: digest.size, sha256: digest.sha256, etag: object.etag };
+    const upload = attempt.uploads[name]!;
+    const { key, file, digest } = upload;
+    const timings: { putMs?: number; headMs?: number; verifyGetMs?: number } = {};
+    async function measure<T>(key: keyof typeof timings, operation: () => Promise<T>) {
+      const start = epochMs();
+      try {
+        return await operation();
+      } finally {
+        timings[key] = epochMs() - start;
+      }
+    }
+    let putEtag: string | undefined;
+    try {
+      if (put) {
+        try {
+          putEtag = (await measure('putMs', put)).etag;
+        } catch (error) {
+          if (error instanceof Error && error.message === 'STORAGE_WRITE_REJECTED') {
+            upload.state = 'rejected';
+            this.#journal.saveUpload(attempt, name);
+            throw new Error('EXECUTION_FAILED', { cause: error });
+          }
+          // A forbidden overwrite leaves an existing object, never a receipt for this PUT.
+          if (!(error instanceof Error && error.message === 'STORAGE_OBJECT_EXISTS')) throw error;
+        }
+      }
+      const object = await measure('headMs', () => this.#store.headMedia(key, signal));
+      if (!object) throw new Error('UPLOAD_UNKNOWN');
+      if (object.sizeBytes !== digest.size || object.sha256 !== digest.sha256)
+        throw new Error('OUTPUT_MISMATCH');
+      if (putEtag !== undefined) {
+        if (object.etag !== putEtag) throw new Error('OUTPUT_MISMATCH');
+      } else {
+        const matches = await measure('verifyGetMs', () =>
+          this.#store.verifyMedia(key, object.etag, digest.size, digest.sha256, signal),
+        );
+        if (!matches) throw new Error('OUTPUT_MISMATCH');
+      }
+      signal.throwIfAborted();
+      upload.object = {
+        ...file,
+        key,
+        sizeBytes: digest.size,
+        sha256: digest.sha256,
+        etag: object.etag,
+      };
+      upload.state = 'confirmed';
+      this.#journal.saveUpload(attempt, name);
+      return upload.object;
+    } finally {
+      log.info('MEDIA_UPLOAD_TIMING', timings);
+    }
   }
   async #upload(
     attempt: MediaAttempt,
     files: MediaFiles,
     file: LocalMediaFile,
     signal: AbortSignal,
+    digest?: MediaOutputDigest,
   ): Promise<MediaFile> {
     signal.throwIfAborted();
     const key = mediaObjectPrefix(attempt.command.jobId, attempt.command.attemptId) + file.name;
-    const actual = await files.digest(file.name, signal);
+    const actual = digest ?? (await files.digest(file.name, signal));
     const prior = attempt.uploads[file.name];
     if (prior) {
-      if (prior.state === 'rejected') throw new Error('EXECUTION_FAILED');
+      // Recovery reconciles pending writes and retains durable receipts for confirmed ones.
       if (
+        !prior.object ||
         prior.key !== key ||
         prior.digest.size !== actual.size ||
         prior.digest.sha256 !== actual.sha256
       )
         throw new Error('OUTPUT_MISMATCH');
-      return this.#verifyObject(key, file, actual, signal);
+      return prior.object;
     }
-    const existing = await this.#store.headMedia(key, signal);
+    signal.throwIfAborted();
     attempt.uploads[file.name] = { file, key, digest: actual, state: 'intent', object: null };
     this.#journal.saveUpload(attempt, file.name);
-    if (!existing) {
-      try {
-        await this.#store.uploadMedia(key, files, file.name, actual, file.contentType, signal);
-      } catch (error) {
-        if (error instanceof Error && error.message === 'STORAGE_WRITE_REJECTED') {
-          attempt.uploads[file.name]!.state = 'rejected';
-          this.#journal.saveUpload(attempt, file.name);
-          throw new Error('EXECUTION_FAILED', { cause: error });
-        }
-        throw error;
-      }
-    }
-    const object = await this.#verifyObject(key, file, actual, signal);
-    attempt.uploads[file.name]!.state = 'confirmed';
-    attempt.uploads[file.name]!.object = object;
-    this.#journal.saveUpload(attempt, file.name);
-    return object;
+    return this.#confirmUpload(attempt, file.name, signal, () =>
+      this.#store.uploadMedia(key, files, file.name, actual, file.contentType, signal),
+    );
   }
-  async #finish(attempt: MediaAttempt, signal: AbortSignal): Promise<void> {
+  async #finish(attempt: MediaAttempt, signal: AbortSignal, recovering = false): Promise<void> {
     if (!attempt.result) throw new Error('OUTPUT_MISMATCH');
     const files = new MediaFiles(this.#directory, attempt.command.attemptId);
     const command = attempt.command,
@@ -645,20 +737,32 @@ export class MediaWorker {
         sha256: '0'.repeat(64),
       })),
     });
+    // Fresh immutable outputs were hashed and synced when the step completed.
+    // After an interruption re-read the disk before trusting any checkpoint.
+    const outputs = new Map<string, MediaOutputDigest>();
     for (const step of Object.values(attempt.steps))
       for (const [name, digest] of Object.entries(step.outputs)) {
+        if (!recovering && 'md5' in digest) {
+          outputs.set(name, digest);
+          continue;
+        }
         const actual = await files.digest(name, signal);
         if (actual.size !== digest.size || actual.sha256 !== digest.sha256)
           throw new Error('OUTPUT_MISMATCH');
+        outputs.set(name, actual);
       }
     attempt.phase = 'uploading';
     this.#journal.save(attempt);
     this.#phase(command.attemptId, 'uploading');
-    const uploaded: MediaFile[] = [];
-    for (const file of attempt.result.files) {
-      if (this.#journal.cancelled(command.attemptId)) throw new Error('MEDIA_CANCELLED');
-      uploaded.push(await this.#upload(attempt, files, file, signal));
-    }
+    const uploaded = await transferBatch(
+      attempt.result.files,
+      MEDIA_UPLOAD_CONCURRENCY,
+      signal,
+      async (file, _index, batch) => {
+        if (this.#journal.cancelled(command.attemptId)) throw new Error('MEDIA_CANCELLED');
+        return this.#upload(attempt, files, file, batch, outputs.get(file.name));
+      },
+    );
     const manifest = parseMediaManifest({
       version: MEDIA_VERSION,
       jobId: command.jobId,

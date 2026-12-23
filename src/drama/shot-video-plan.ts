@@ -15,16 +15,16 @@ import type { VoiceReferenceAssetLookup } from './shot-media-contracts.ts';
 import type {
   DramaVideos,
   ShotVideoGenerationInput,
+  ShotVideoReference,
   ShotVideoResult,
   ShotVideoTarget,
 } from './shot-video-contracts.ts';
 import type { ShotRow } from './storyboard-contracts.ts';
-import { shotHistoryContext } from './storyboard-references.ts';
+import { replaceSubjectMentions, shotHistoryContext } from './storyboard-references.ts';
 
 type Route = Awaited<ReturnType<DramaVideos['admissionForBusiness']>>;
 type AudioLimits = NonNullable<Route['referenceAudioLimits']>;
 type Parameters = VideoBusinessCreateRequest['parameters'];
-type Reference = NonNullable<Parameters['references']>[number];
 type SceneInputs = Pick<Parameters, 'firstFrame' | 'lastFrame' | 'references' | 'subjects'>;
 type Media = 'image' | 'audio' | 'video';
 type Slot = { readonly media: Media; readonly label: string };
@@ -51,20 +51,17 @@ function videoSpeechClip(
 }
 
 async function boundVoiceReferences(
-  client: PoolClient,
+  client: Pick<PoolClient, 'query'>,
   ownerId: string,
-  dialogues: ReadonlyMap<string, readonly MediaDialogue[]>,
+  voiceRefs: ReadonlySet<string>,
   resolve: VoiceReferenceAssetLookup,
   limits: AudioLimits,
+  mode?: 'plan' | 'read',
 ) {
-  const voiceRefs = new Set<string>();
-  for (const lines of dialogues.values()) {
-    for (const { voiceRef } of lines) if (voiceRef !== null) voiceRefs.add(voiceRef);
-  }
   if (!voiceRefs.size) return new Map<string, never>();
-  const candidates = await resolve(ownerId, [...voiceRefs]);
+  const candidates = await resolve(ownerId, [...voiceRefs], mode);
   const desired = Array.from(candidates).flatMap(([voiceRef, candidate]) =>
-    candidate.state === 'ready'
+    candidate.state === 'ready' && !candidate.pending
       ? [{ voiceRef, assetId: candidate.assetId, durationMs: candidate.durationMs }]
       : [],
   );
@@ -110,13 +107,14 @@ function fullReferences(
   clips: ShotSpeechClips,
   voices: VoiceReferences | undefined,
   limits: AudioLimits | undefined,
+  required?: Set<string>,
 ) {
-  const refs: Reference[] = [];
+  const refs: ShotVideoReference[] = [];
   const sequences = { image: 0, audio: 0, video: 0 };
   const slots = new Map<string, Slot>();
-  function add(reference: Reference): Slot {
+  function add(reference: ShotVideoReference): Slot {
     const material = 'materialId' in reference;
-    const media = material ? 'image' : (reference.mediaType ?? 'image');
+    const media = reference.mediaType;
     const key = material ? `material/${reference.materialId}` : `asset/${reference.assetId}`;
     const existing = slots.get(key);
     if (existing !== undefined) return existing;
@@ -125,22 +123,37 @@ function fullReferences(
     refs.push(reference);
     return slot;
   }
+  // One provider slot can represent several public uses of the same image.
+  const references: ShotVideoReference[] = [];
+  function addPublic(reference: ShotVideoReference) {
+    references.push(reference);
+    return add(reference);
+  }
   const meanings: string[] = [];
   for (const { assetId, mediaType, role } of shot.creationForm.references) {
-    const slot = add({ assetId, mediaType, role: `reference_${mediaType}` });
+    const name = role?.trim();
+    const slot = addPublic({
+      assetId,
+      mediaType,
+      role: `reference_${mediaType}`,
+      ...(name && name !== `reference_${mediaType}` ? { name } : {}),
+    });
     if (role !== undefined && role !== `reference_${mediaType}`)
       meanings.push(`${slot.label}用于${role}。`);
   }
   for (const subject of subjects) {
     const { name, kind, assetId, materialId } = subject;
     if (route.certifiedImages && kind === 'character' && materialId !== null) {
-      meanings.push(`${add({ materialId }).label}对应${name}。`);
+      meanings.push(
+        `${addPublic({ materialId, mediaType: 'image', role: kind, name }).label}对应${name}。`,
+      );
     } else if (assetId !== null) {
       meanings.push(
-        `${add({ assetId, mediaType: 'image', role: 'reference_image' }).label}对应${name}。`,
+        `${addPublic({ assetId, mediaType: 'image', role: kind, name }).label}对应${name}。`,
       );
     }
   }
+  // Automatic dialogue and voice samples below go only to provider slots.
   const speech = new Map<number, string>();
   let availableDurationMs = limits?.maxTotalDurationMs ?? Infinity;
   function canAddAudio() {
@@ -173,11 +186,19 @@ function fullReferences(
     const voice = voices?.get(voiceRef);
     const label = byVoice.get(voiceRef) ?? addAudio(voice?.state === 'ready' ? voice : undefined);
     if (label !== undefined) speech.set(index, label + '音色');
+    else if (required && canAddAudio()) required.add(voiceRef);
     else if (voice?.state === 'missing_sample' && canAddAudio())
       throw new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VIDEO_VOICE_SAMPLE_REQUIRED');
   }
   if (refs.length === 0) referencesRequired();
-  return { inputs: { references: refs }, meanings, speech };
+  const inputs: SceneInputs = {
+    references: refs.map((ref) =>
+      'materialId' in ref
+        ? { materialId: ref.materialId }
+        : { assetId: ref.assetId, mediaType: ref.mediaType, role: `reference_${ref.mediaType}` },
+    ),
+  };
+  return { inputs, references, meanings, speech };
 }
 
 function speechPrompt(
@@ -208,32 +229,28 @@ function speechPrompt(
   ].join('\n');
 }
 
-function referenceSubjects(subjects: readonly MediaSubject[]) {
-  const named = subjects.flatMap(({ name, assetId }) =>
-    assetId === null ? [] : [{ name, images: [{ assetId }] }],
-  );
-  if (named.length === 0) referencesRequired();
-  return named;
-}
-
-function sceneInputs(
-  mode: Parameters['mode'],
-  shot: ShotRow,
-  subjects: readonly MediaSubject[],
-): SceneInputs {
+function sceneInputs(mode: Parameters['mode'], shot: ShotRow, subjects: readonly MediaSubject[]) {
   const { firstFrameAssetId, lastFrameAssetId } = shot.creationForm;
-  switch (mode) {
-    case 'first_frame':
-      return { firstFrame: frame(firstFrameAssetId) };
-    case 'last_frame':
-      return { lastFrame: frame(lastFrameAssetId) };
-    case 'start_end':
-      return { firstFrame: frame(firstFrameAssetId), lastFrame: frame(lastFrameAssetId) };
-    case 'reference_subjects':
-      return { subjects: referenceSubjects(subjects) };
-    default:
-      return {};
+  const inputs: SceneInputs = {};
+  const references: ShotVideoReference[] = [];
+  if (mode === 'first_frame' || mode === 'start_end') {
+    inputs.firstFrame = frame(firstFrameAssetId);
+    references.push({ ...inputs.firstFrame, mediaType: 'image', role: 'first_frame' });
   }
+  if (mode === 'last_frame' || mode === 'start_end') {
+    inputs.lastFrame = frame(lastFrameAssetId);
+    references.push({ ...inputs.lastFrame, mediaType: 'image', role: 'last_frame' });
+  }
+  if (mode === 'reference_subjects') {
+    inputs.subjects = [];
+    for (const { assetId, kind, name } of subjects) {
+      if (assetId === null) continue;
+      inputs.subjects.push({ name, images: [{ assetId }] });
+      references.push({ assetId, mediaType: 'image', role: kind, name });
+    }
+    if (inputs.subjects.length === 0) referencesRequired();
+  }
+  return { inputs, references };
 }
 
 function requestForShot(
@@ -246,17 +263,18 @@ function requestForShot(
   clips: ShotSpeechClips,
   voices: VoiceReferences | undefined,
   limits: AudioLimits | undefined,
-): VideoBusinessCreateRequest {
-  const { mode } = input.parameters;
+  required?: Set<string>,
+): ShotVideoTarget {
+  const { mode, ratio, resolution, durationSeconds, generateAudio } = input.parameters;
   const selected = shot.subjectIds.flatMap((id) => {
     const subject = subjects.get(id);
     return subject === undefined ? [] : [subject];
   });
   const full =
     mode === 'full'
-      ? fullReferences(shot, selected, route, dialogues, clips, voices, limits)
+      ? fullReferences(shot, selected, route, dialogues, clips, voices, limits, required)
       : undefined;
-  const inputs: SceneInputs = full?.inputs ?? sceneInputs(mode, shot, selected);
+  const { inputs, references } = full ?? sceneInputs(mode, shot, selected);
   const frameMode = mode === 'first_frame' || mode === 'last_frame' || mode === 'start_end';
   const override =
     input.promptOverride?.trim() || (!frameMode && shot.creationForm.videoPromptOverride?.trim());
@@ -265,7 +283,7 @@ function requestForShot(
     (frameMode ? (shot.creationForm.videoFramePrompt ?? shot.videoPrompt) : shot.videoPrompt);
   const named = new Set(inputs.subjects?.map(({ name }) => name));
   const mentions = (text: string) =>
-    text.replace(/@\[([^\]]+)\]/g, (original, id: string) => {
+    replaceSubjectMentions(text, (id, original) => {
       const subject = subjects.get(id.toLowerCase());
       if (subject === undefined) return original;
       return named.has(subject.name) ? `[@${subject.name}]` : subject.name;
@@ -291,15 +309,30 @@ function requestForShot(
     input.parameters.generateAudio === false ? '' : speechPrompt(dialogues, full?.speech);
   const providerPrompt = [...motion, ...meanings, mentions(words)].filter(Boolean).join('\n');
   return {
-    requestId: createId(),
-    modelRef: input.modelRef,
-    expectedCapabilitiesVersion: input.expectedCapabilitiesVersion,
-    parameters: { ...input.parameters, ...inputs, prompt: displayPrompt },
-    providerPrompt,
-    history: {
-      context: shotHistoryContext(shot.projectId, shot.id),
-      sourceLabel: '镜头生视频',
-      sourceSnapshot: { episodeId: shot.episodeId, shotNumber: shot.shotNumber },
+    shotId: shot.id,
+    revision: shot.revision,
+    generation: {
+      mediaType: 'video',
+      modelRef: input.modelRef,
+      modelName: route.modelName,
+      mode,
+      ratio: ratio ?? null,
+      resolution: resolution ?? null,
+      durationSeconds: durationSeconds ?? null,
+      generateAudio: generateAudio ?? null,
+      references,
+    },
+    request: {
+      requestId: createId(),
+      modelRef: input.modelRef,
+      expectedCapabilitiesVersion: input.expectedCapabilitiesVersion,
+      parameters: { ...input.parameters, ...inputs, prompt: displayPrompt },
+      providerPrompt,
+      history: {
+        context: shotHistoryContext(shot.projectId, shot.id),
+        sourceLabel: '镜头生视频',
+        sourceSnapshot: { episodeId: shot.episodeId, shotNumber: shot.shotNumber },
+      },
     },
   };
 }
@@ -322,36 +355,116 @@ export async function planShotVideos(
       ? route.referenceAudioLimits
       : undefined;
   const speech = limits && (await latestShotSpeechClips(client, project, dialogues));
-  const voices =
-    limits &&
-    resolveVoiceAssets &&
-    (await boundVoiceReferences(client, project.ownerId, dialogues, resolveVoiceAssets, limits));
-  const targets: ShotVideoTarget[] = [];
-  const results: ShotVideoResult[] = [];
-  for (const shot of shots) {
-    const target = { shotId: shot.id, revision: shot.revision };
-    const result = { shotId: shot.id, jobId: null, candidateIds: [] };
-    try {
-      targets.push({
-        ...target,
-        request: requestForShot(
-          shot,
-          input,
-          byId,
-          style,
-          route,
-          dialogues.get(shot.id)!,
-          speech?.get(shot.id),
-          voices,
-          limits,
-        ),
-      });
-      results.push({ ...result, status: 'pending', errorCode: null });
-    } catch (error) {
-      if (!batch || !(error instanceof DramaError)) throw error;
-      targets.push({ ...target, request: null });
-      results.push({ ...result, status: 'failed', errorCode: error.code });
+
+  // A persisted form may contain the ID of a private short sample. Only automatic
+  // voice binding may use internal audio, never the user-facing reference list.
+  const manualAudio =
+    input.parameters.mode === 'full'
+      ? shots.flatMap((shot) =>
+          shot.creationForm.references
+            .filter((ref) => ref.mediaType === 'audio')
+            .map((ref) => ref.assetId),
+        )
+      : [];
+  const privateAudio = new Set(
+    manualAudio.length
+      ? (
+          await client.query<{ id: string }>(
+            "SELECT id FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND storage_class='internal'",
+            [project.ownerId, manualAudio],
+          )
+        ).rows.map((row) => row.id)
+      : [],
+  );
+  function build(voices?: VoiceReferences, required?: Set<string>) {
+    const targets: ShotVideoTarget[] = [];
+    const results: ShotVideoResult[] = [];
+    for (const shot of shots) {
+      const result = { shotId: shot.id, jobId: null, candidateIds: [] };
+      try {
+        if (shot.creationForm.references.some((ref) => privateAudio.has(ref.assetId)))
+          throw new DramaError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+        targets.push(
+          requestForShot(
+            shot,
+            input,
+            byId,
+            style,
+            route,
+            dialogues.get(shot.id)!,
+            speech?.get(shot.id),
+            voices,
+            limits,
+            required,
+          ),
+        );
+        results.push({ ...result, status: 'pending', errorCode: null, errorMessage: null });
+      } catch (error) {
+        if (!batch || !(error instanceof DramaError)) throw error;
+        targets.push({ shotId: shot.id, revision: shot.revision, request: null });
+        results.push({
+          ...result,
+          status: 'failed',
+          errorCode: error.code,
+          errorMessage: error.publicMessage ?? null,
+        });
+      }
     }
+    return {
+      targets,
+      results,
+      verifySamples: undefined as undefined | ((client: PoolClient) => Promise<void>),
+    };
   }
-  return { targets, results };
+  // Reuse the exact slot and duration rules. Resolve only voices that cannot be
+  // served by existing clips, after releasing the drama transaction's owner lock.
+  const required = new Set<string>();
+  const initial = build(undefined, required);
+  return async (reader: Pick<PoolClient, 'query'>) => {
+    if (!required.size || !limits || !resolveVoiceAssets) return initial;
+    const voices = await boundVoiceReferences(
+      reader,
+      project.ownerId,
+      required,
+      resolveVoiceAssets,
+      limits,
+      'plan',
+    );
+    const plan = build(voices);
+    // A metadata-only pass consumes the real slots and duration budget first.
+    // Never stage samples for failed shots, surplus speakers or historical clips.
+    const selected = new Set(
+      plan.targets.flatMap(
+        (t) =>
+          t.request?.parameters.references?.flatMap((r) =>
+            'assetId' in r && r.mediaType === 'audio' ? [r.assetId] : [],
+          ) ?? [],
+      ),
+    );
+    const needed = new Map<string, string>();
+    const pending = new Set<string>();
+    for (const [ref, voice] of voices) {
+      if (voice.state !== 'ready' || !selected.has(voice.assetId)) continue;
+      needed.set(ref, voice.assetId);
+      if (voice.pending) pending.add(ref);
+    }
+    if (!needed.size) return plan;
+    if (pending.size) await resolveVoiceAssets(project.ownerId, [...pending]);
+    plan.verifySamples = async (transaction) => {
+      const current = await boundVoiceReferences(
+        transaction,
+        project.ownerId,
+        new Set(needed.keys()),
+        resolveVoiceAssets,
+        limits,
+        'read',
+      );
+      for (const [ref, id] of needed) {
+        const value = current.get(ref);
+        if (value?.state !== 'ready' || value.assetId !== id)
+          throw new DramaError(HTTP_STATUS.CONFLICT, 'REVISION_CONFLICT');
+      }
+    };
+    return plan;
+  };
 }

@@ -8,11 +8,18 @@ import { Readable } from 'node:stream';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Pool } from 'pg';
 import COS from 'cos-nodejs-sdk-v5';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import type { MediaProbe } from '@mio/compute-contracts';
+import { HttpError } from '@mio/foundation/errors';
 import type { MockInstance } from 'vitest';
 import { probeVideoFile } from '../../compute/src/adapters/media.ts';
+import { mediaTemplateSeeds } from '../../src/admin/media-protocols.ts';
 import { MAX_ASSET_BYTES } from '../../src/assets/contracts.ts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
+import { AssetLibraryStore } from '../../src/asset-library/store.ts';
+import { createAssetLibraryService } from '../../src/asset-library/service.ts';
+import { createCreationHandler } from '../../src/creation-sessions/http.ts';
+import { createCreationService } from '../../src/creation-sessions/service.ts';
 import { HistoryStore } from '../../src/asset-library/history-store.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { createAssetStore } from '../../src/assets/store.ts';
@@ -27,6 +34,7 @@ import { createVideoRunner } from '../../src/generations/video/runner.ts';
 import type { VideoTransports } from '../../src/generations/video/runner.ts';
 import { createVideoGenerationService } from '../../src/generations/video/service.ts';
 import { VideoGenerationStore } from '../../src/generations/video/store.ts';
+import { checkWanMedia } from '../../src/generations/video/wan-media.ts';
 import { VideoSubmissionReceipts } from '../../src/generations/video/submission-receipts.ts';
 import type {
   PublicVideoParameters,
@@ -57,6 +65,7 @@ import { legacyVideoRouteEntries } from '../../scripts/service/legacy-video-rout
 import { authDatabase } from '../support/auth-database.ts';
 import { observeOwnerStateReads } from '../support/provider-state-queries.ts';
 import { writeVideoProbeFixture } from '../support/video-probe-fixtures.ts';
+import { measuredVideo, upscaleMedia } from './video-upscale-media.ts';
 
 const actor = { userId: randomUUID(), sessionId: 'video-http-test' };
 const origin = 'https://demo.fixture';
@@ -346,6 +355,7 @@ async function startAssetHttpFixture(
         maxImages: Math.min(4, maxInputs),
         maxVideos: 1,
         maxAudios: 1,
+        allowedInputMedia: { image: ['image/png'], video: ['video/mp4'], audio: ['audio/wav'] },
         maxInputs,
         maxSubjects: 0,
         maxSubjectImages: 0,
@@ -410,7 +420,12 @@ async function startAssetHttpFixture(
     cleanups.push(provider.close);
     await provider.save(actor, 0, 'synthetic-video-http-key');
     if (discoverProvider) await provider.discover(actor);
-    await providerStore.importRoutes(legacyVideoRouteEntries(providerModelIds));
+    const routes: unknown[] = legacyVideoRouteEntries(providerModelIds);
+    if (providerModelIds.includes('wan3.0-video')) {
+      const template = mediaTemplateSeeds.find((item) => item.template_key === 'video-wanxiang-3')!;
+      routes.push({ ...template.route_template, rawModelId: 'wan3.0-video' });
+    }
+    await providerStore.importRoutes(routes);
     modelRef = (await provider.catalog(actor, 'video')).items[0]!.modelRef;
   }
   const upstream = vi.fn<typeof fetch>(async (_url, options) => {
@@ -579,7 +594,7 @@ async function startAssetHttpFixture(
   const request = (
     references: VideoAssetReference[],
     id: string = randomUUID(),
-  ): VideoCreateRequest => ({
+  ): Omit<VideoCreateRequest, 'sceneKey'> => ({
     requestId: id,
     modelRef,
     expectedCapabilitiesVersion: capabilitiesVersion,
@@ -587,7 +602,9 @@ async function startAssetHttpFixture(
   });
   const createPath = workbenchPath ? new URL('/api/v1/generations/videos', endpoint) : endpoint;
   const postRequest = (
-    body: Omit<VideoCreateRequest, 'parameters'> & { parameters: PublicVideoParameters },
+    body:
+      | (Omit<VideoCreateRequest, 'parameters'> & { parameters: PublicVideoParameters })
+      | { requestId: string; sceneKey: string; parameters: { sourceAssetId: string } },
     session = 'fixture',
     signal?: AbortSignal,
   ) =>
@@ -619,6 +636,8 @@ async function startAssetHttpFixture(
     server,
     directory,
     applicationName: database.applicationName,
+    databaseUrl: database.url,
+    transports,
     request,
     postRequest,
     videoAdmission,
@@ -807,6 +826,95 @@ it.each(['mp4', 'attached-cover', 'truncated-mp4', 'corrupt-mp4', 'mov', '3gp'] 
   },
 );
 
+it('reports global and Seedance prompt limits over authenticated HTTP before any asset work', async () => {
+  const f = await assetHttpFixture({ providerModelIds: ['doubao-seedance-2-0'] });
+  try {
+    const view: VideoCapabilitiesView = await (await f.capabilities()).json();
+    for (const [prompt, message] of [
+      ['  ', '请填写视频提示词或连接包含文本的上游节点'],
+      [
+        '海'.repeat(5462),
+        '视频提示词共 5462 字，超出单次最高 5000 字上限（当前所选模型上限可能更低，请精简后重试）',
+      ],
+      [
+        '海'.repeat(6668),
+        '视频提示词共 6668 字，超出单次最高 5000 字上限（当前所选模型上限可能更低，请精简后重试）',
+      ],
+      ['🌊'.repeat(3500), '视频提示词共 3500 字，超出当前模型 3000 字上限，请精简后重试'],
+    ] as const) {
+      const response = await f.postRequest({
+        ...f.request([]),
+        parameters: { mode: 'text_to_video', prompt },
+        expectedCapabilitiesVersion: view.capabilitiesVersion,
+      });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({
+        error: {
+          code: 'VIDEO_INPUT_INVALID',
+          message,
+          requestId: response.headers.get('x-request-id'),
+        },
+      });
+    }
+    expect(f.objects.head).not.toHaveBeenCalled();
+    expect(f.upstream).not.toHaveBeenCalled();
+    expect((await f.pool.query('SELECT id FROM mio_video_jobs')).rows).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
+
+it('returns only the existing code for malformed and reserved video fields', async () => {
+  const f = await assetHttpFixture({ workbenchPath: true });
+  try {
+    for (const patch of [
+      { unknown: true },
+      { prompt: 123 },
+      { prompt: 'x\0y' },
+      { prompt: '\ud800' },
+      { references: [{ assetId: 'invalid' }] },
+      { references: [{ assetId: randomUUID(), role: 'unknown' }] },
+      { audioType: 'voice' },
+      { multiShot: false },
+      { ratio: 1 },
+      { resolution: 'x\0y' },
+      { durationSeconds: '0' },
+      { shots: [{ prompt: 'shot', durationSeconds: 0 }] },
+      { shots: [] },
+      { multiframeSegments: [] },
+      { shots: [{ prompt: '', durationSeconds: 1 }] },
+      {
+        multiframeSegments: [
+          { prompt: '海'.repeat(5001), keyImage: { assetId: randomUUID() }, durationSeconds: 1 },
+        ],
+      },
+      { shots: [{ prompt: 'shot', durationSeconds: 1 }] },
+      {
+        multiframeSegments: [
+          { prompt: 'frame', keyImage: { assetId: randomUUID() }, durationSeconds: 1 },
+        ],
+      },
+    ]) {
+      const request = f.request([]);
+      Object.assign(request.parameters, patch);
+      const response = await f.postRequest(request);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({
+        error: {
+          code: 'VIDEO_INPUT_INVALID',
+          message: 'VIDEO_INPUT_INVALID',
+          requestId: expect.any(String),
+        },
+      });
+    }
+    expect(f.objects.head).not.toHaveBeenCalled();
+    expect(f.upstream).not.toHaveBeenCalled();
+    expect((await f.pool.query('SELECT id FROM mio_video_jobs')).rows).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
+
 it('rejects excess certified total slots in both admission paths before any upstream lookup', async () => {
   const f = await assetHttpFixture({
     withCertifiedMaterial: true,
@@ -820,7 +928,8 @@ it('rejects excess certified total slots in both admission paths before any upst
     f.setMaterialStatus('offline');
     const direct = await f.postRequest(request);
     expect(direct.status).toBe(400);
-    expect(await direct.json()).toMatchObject({ error: { code: 'VIDEO_INPUT_INVALID' } });
+    const message = '参考素材总数（2 个）超出当前模型上限（最多 1 个）';
+    expect(await direct.json()).toMatchObject({ error: { code: 'VIDEO_INPUT_INVALID', message } });
     await expect(
       f.service.preflightForBusiness(actor, [
         {
@@ -833,7 +942,7 @@ it('rejects excess certified total slots in both admission paths before any upst
           },
         },
       ]),
-    ).rejects.toMatchObject({ status: 400, code: 'VIDEO_INPUT_INVALID' });
+    ).rejects.toMatchObject({ status: 400, code: 'VIDEO_INPUT_INVALID', publicMessage: message });
     expect(f.materialLookups).toEqual([]);
     expect(f.upstream).not.toHaveBeenCalled();
     expect((await f.pool.query('SELECT material_id FROM mio_material_references')).rows).toEqual(
@@ -1435,6 +1544,33 @@ describe('video admission cancellation', () => {
 });
 
 describe('video admission replay', () => {
+  it('explains specific model unavailability only after matching capability versions', async () => {
+    const f = await assetHttpFixture();
+    try {
+      const admission = await f.videoAdmission.getMockImplementation()!();
+      for (const [unavailableReason, message] of [
+        ['MODEL_DISABLED', '当前视频模型已停用，请启用或更换模型'],
+        ['MODEL_ROUTE_DISABLED', '当前视频模型的生成通道已停用，请更换模型'],
+        ['ROUTE_NOT_CONFIGURED', '当前视频模型尚未配置生成通道，请更换模型'],
+        ['ADAPTER_PENDING', '当前视频模型尚未完成适配，请更换模型'],
+        ['INTERNAL_UNKNOWN', 'VIDEO_UNAVAILABLE'],
+      ] as const) {
+        f.videoAdmission.mockImplementationOnce(async () => ({
+          ...admission,
+          available: false,
+          unavailableReason,
+        }));
+        const response = await f.postRequest(f.request([]));
+        expect(response.status).toBe(503);
+        expect(await response.json()).toMatchObject({
+          error: { code: 'VIDEO_UNAVAILABLE', message },
+        });
+      }
+      expect(f.upstream).not.toHaveBeenCalled();
+    } finally {
+      await f.close();
+    }
+  });
   it('reads current owner state once at HTTP admission and refreshes it after dispatch reference checks', async () => {
     const f = await assetHttpFixture({ providerModelIds: ['vega-1.5-pro'] });
     const { expectReads: expectStateReads, restore } = observeOwnerStateReads(actor.userId);
@@ -1462,7 +1598,10 @@ describe('video admission replay', () => {
       const modeRejected = await f.postRequest(unsupported);
       expect(modeRejected.status).toBe(400);
       expect(await modeRejected.json()).toMatchObject({
-        error: { code: 'VIDEO_MODE_UNSUPPORTED' },
+        error: {
+          code: 'VIDEO_MODE_UNSUPPORTED',
+          message: '当前视频模型不支持所选生成模式，请切换模式或模型',
+        },
       });
       expectStateReads(1);
 
@@ -2177,7 +2316,7 @@ it('blocks video discovery and HTTP admission for previously accepted invalid ro
       expect.soft(await rejected.json()).toEqual({
         error: {
           code: 'VIDEO_UNAVAILABLE',
-          message: 'VIDEO_UNAVAILABLE',
+          message: '当前视频模型尚未配置生成通道，请更换模型',
           requestId: expect.stringMatching(
             /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
           ),
@@ -2362,6 +2501,76 @@ it('rejects an over-budget HappyHorse prompt before admission and submits the ex
 });
 
 describe('video asset admission over HTTP', () => {
+  it('enforces the same live image, video and audio lists sent to the catalog and capability view before any COS reads', async () => {
+    const modelId = 'doubao-seedance-2-0';
+    const f = await assetHttpFixture({ providerModelIds: [modelId] });
+    try {
+      const route = legacyVideoRouteEntries([modelId])[0]!;
+      const allowedInputMedia = {
+        image: ['image/png'],
+        video: ['video/quicktime'],
+        audio: ['audio/wav'],
+      };
+      await f.provider.importRoutes([
+        {
+          ...route,
+          paramSpec: {
+            ...route.paramSpec,
+            parameters: { ...route.paramSpec.parameters!, allowedInputMedia },
+          },
+        },
+      ]);
+      const view: VideoCapabilitiesView = await (await f.capabilities()).json();
+      const catalog = (await f.provider.catalog(actor, 'video')).items[0]!;
+      expect(
+        catalog.video.modes.find((entry) => entry.mode === 'full')?.parameters?.allowedInputMedia,
+      ).toEqual(allowedInputMedia);
+      expect(view.modes.find((entry) => entry.mode === 'full')?.parameters).toMatchObject({
+        allowedInputMedia,
+        referenceAudioLimits: { contentTypes: ['audio/wav'] },
+      });
+      const image = await f.addAsset();
+      const post = (references: VideoAssetReference[]) =>
+        f.postRequest({
+          ...f.request([{ assetId: image.assetId }, ...references]),
+          expectedCapabilitiesVersion: view.capabilitiesVersion,
+        });
+      for (const [mediaType, contentType, label] of [
+        ['image', 'image/webp', '图片'],
+        ['video', 'video/mp4', '视频'],
+        ['audio', 'audio/mpeg', '音频'],
+      ] as const) {
+        const blocked = await f.addAsset(actor.userId, 'ready', contentType);
+        const response = await post([{ assetId: blocked.assetId, mediaType }]);
+        expect(response.status).toBe(400);
+        expect(await response.json()).toMatchObject({
+          error: {
+            code: 'VIDEO_INPUT_INVALID',
+            message: `参考${label}格式（${contentType}）不受当前模型支持`,
+          },
+        });
+      }
+      const other = await f.addAsset(randomUUID(), 'ready', 'image/webp');
+      expect((await post([{ assetId: other.assetId }])).status).toBe(404);
+      expect(f.objects.head).not.toHaveBeenCalled();
+      expect(f.objects.readPrefix).not.toHaveBeenCalled();
+      expect(f.wake).not.toHaveBeenCalled();
+      expect((await f.pool.query('SELECT id FROM mio_video_jobs')).rowCount).toBe(0);
+      const mov = await readFile(writeVideoProbeFixture(f.directory, 'mov'));
+      const video = await f.addAsset(actor.userId, 'ready', 'video/quicktime', true, mov);
+      const audio = await f.addAsset(actor.userId, 'ready', 'audio/x-wav', true, wave);
+      const accepted = await post([
+        { assetId: video.assetId, mediaType: 'video' },
+        { assetId: audio.assetId, mediaType: 'audio' },
+      ]);
+      expect(accepted.status).toBe(202);
+      expect(f.objects.readPrefix).toHaveBeenCalledTimes(3);
+      expect(f.upstream).not.toHaveBeenCalled();
+    } finally {
+      await f.close();
+    }
+  });
+
   it('disposes the pool and random schema when later setup DDL fails', async () => {
     let setup:
       | {
@@ -2664,7 +2873,11 @@ describe('video asset admission over HTTP', () => {
       const oneByte = await f.addAsset(actor.userId, 'ready', 'image/png', true, Buffer.from([0]));
       const tiny = await f.post([{ assetId: oneByte.assetId }]);
       expect(tiny.status).toBe(400);
-      expect(await tiny.json()).toMatchObject({ error: { code: 'VIDEO_INPUT_INVALID' } });
+      const imageError = {
+        code: 'VIDEO_INPUT_INVALID',
+        message: '参考图片文件内容与格式不匹配或已损坏，请重新上传',
+      };
+      expect(await tiny.json()).toMatchObject({ error: imageError });
       expect(requests.splice(0)).toEqual([
         { method: 'HEAD', key: oneByte.key, range: undefined, etag: undefined },
       ]);
@@ -2679,12 +2892,29 @@ describe('video asset admission over HTTP', () => {
       ]);
       const invalid = await f.post([{ assetId: fake.assetId }]);
       expect(invalid.status).toBe(400);
-      expect(await invalid.json()).toMatchObject({ error: { code: 'VIDEO_INPUT_INVALID' } });
+      expect(await invalid.json()).toMatchObject({ error: imageError });
+      const wrongAudio = await f.addAsset(actor.userId, 'ready', 'audio/wav', true, png);
+      const sound = await f.post([
+        { assetId: image.assetId },
+        { assetId: wrongAudio.assetId, mediaType: 'audio' },
+      ]);
+      expect(sound.status).toBe(400);
+      expect(await sound.json()).toMatchObject({
+        error: {
+          code: 'VIDEO_INPUT_INVALID',
+          message: '参考音频文件内容与格式不匹配或已损坏，请重新上传',
+        },
+      });
       for (const kind of ['mov', '3gp'] as const) {
         const wrong = await f.addAsset(actor.userId, 'ready', 'video/mp4', true, videos.get(kind)!);
         const response = await f.post([{ assetId: wrong.assetId, mediaType: 'video' }]);
         expect(response.status).toBe(400);
-        expect(await response.json()).toMatchObject({ error: { code: 'VIDEO_INPUT_INVALID' } });
+        expect(await response.json()).toMatchObject({
+          error: {
+            code: 'VIDEO_INPUT_INVALID',
+            message: '参考视频文件内容与格式不匹配或已损坏，请重新上传',
+          },
+        });
       }
       for (const [status, expected, code] of [
         [412, 409, 'VIDEO_INPUT_CHANGED'],
@@ -2772,17 +3002,27 @@ describe('video asset admission over HTTP', () => {
       const missing = await f.addAsset();
       f.heads.delete(missing.key);
       f.heads.set(derived.key, { ...derived.head, etag: 'replaced-etag' });
-      const rejected = async (reference: VideoAssetReference, status: number, code: string) => {
+      const rejected = async (
+        reference: VideoAssetReference,
+        status: number,
+        code: string,
+        message = code,
+      ) => {
         const response = await f.post([reference]);
         expect(response.status).toBe(status);
         expect(await response.json()).toEqual({
-          error: { code, message: code, requestId: expect.any(String) },
+          error: { code, message, requestId: expect.any(String) },
         });
       };
       await rejected({ assetId: randomUUID() }, 404, 'ASSET_NOT_FOUND');
       await rejected({ assetId: outside.assetId }, 404, 'ASSET_NOT_FOUND');
       await rejected({ assetId: pending.assetId }, 404, 'ASSET_NOT_FOUND');
-      await rejected({ assetId: original.assetId, mediaType: 'video' }, 400, 'VIDEO_INPUT_INVALID');
+      await rejected(
+        { assetId: original.assetId, mediaType: 'video' },
+        400,
+        'VIDEO_INPUT_INVALID',
+        '参考视频格式（image/png）不受当前模型支持',
+      );
       expect(f.objects.head).not.toHaveBeenCalled();
       await rejected({ assetId: missing.assetId }, 409, 'VIDEO_INPUT_CHANGED');
       await rejected({ assetId: derived.assetId, mediaType: 'video' }, 409, 'VIDEO_INPUT_CHANGED');
@@ -3063,6 +3303,957 @@ describe('video asset admission over HTTP', () => {
         head.mockRestore();
         await f.close();
       }
+    },
+  );
+});
+
+describe('workbench video editing scenes', () => {
+  const subtitles = 'video.subtitle_remove';
+  const hd = 'video.smart_upscale_1080p';
+  const uhd = 'video.smart_upscale_4k';
+  const happyHorse = 'happyhorse-1.0-video-edit';
+  const seedance = 'doubao-seedance-2-0';
+  const fallback = 'doubao-seedance-2-0-fast';
+  const sourceVideo = measuredVideo(4.5, 854, 480, true);
+  const resultVideo = measuredVideo(4.46, 1920, 1078, false);
+
+  async function setup(
+    sceneKey: typeof hd | typeof uhd | typeof subtitles,
+    source: MediaProbe,
+    output: MediaProbe,
+    remux: 'success' | 'failure' = 'success',
+    models = sceneKey === uhd ? [seedance, fallback] : [happyHorse],
+  ) {
+    const f = await assetHttpFixture({ providerModelIds: models, workbenchPath: sceneKey === hd });
+    onTestFinished(f.close);
+    await f.pool.query(`
+      UPDATE mio_provider_configs SET default_video_watermark=true;
+      UPDATE mio_provider_catalog_models SET user_visible=false;
+    `);
+    await f.pool.query(
+      'INSERT INTO mio_provider_scene_bindings(scene_key,enabled) VALUES ($1,true)',
+      [sceneKey],
+    );
+    await f.pool.query(
+      `INSERT INTO mio_provider_scene_binding_models(scene_key,priority,raw_model_id)
+       SELECT $1,ordinality-1,id FROM unnest($2::text[]) WITH ORDINALITY m(id,ordinality)`,
+      [sceneKey, models],
+    );
+    const mp4 = Buffer.from('000000106674797069736f6d0000000000', 'hex');
+    const { assetId, key } = await f.addAsset(actor.userId, 'ready', 'video/mp4', false, mp4);
+    const worker = await upscaleMedia(f, assetId, source, output, remux);
+    onTestFinished(worker.close);
+    f.transports.media = worker.media;
+    f.probe.mockResolvedValue({
+      container: 'mp4',
+      videoCodec: 'h264',
+      width: output.width!,
+      height: output.height!,
+      durationSeconds: output.durationSeconds,
+      hasAudio: output.hasAudio,
+      audioCodec: output.audioCodec,
+    });
+    const ark = f.upstream.getMockImplementation()!;
+    f.upstream.mockImplementation(async (url, options) => {
+      const path = new URL(String(url)).pathname;
+      const submit = options?.method === 'POST';
+      const task_id = 'fixture-task';
+      const video_url = 'https://video.fixture/render.mp4';
+      if (path.startsWith('/kling/'))
+        return Response.json({
+          code: 0,
+          data: submit
+            ? { task_id }
+            : {
+                task_id,
+                task_status: 'succeed',
+                task_result: { videos: [{ url: video_url }] },
+              },
+        });
+      if (path.startsWith('/happyhorse/') || path.startsWith('/wanxiang/'))
+        return Response.json({
+          output: submit ? { task_id } : { task_id, task_status: 'SUCCEEDED', video_url },
+        });
+      return ark(url, options);
+    });
+    const body = { requestId: randomUUID(), sceneKey, parameters: { sourceAssetId: assetId } };
+    async function advance(id: string) {
+      await vi.waitFor(
+        async () => {
+          const pending = await f.pool.query(
+            "SELECT operation,state FROM mio_media_jobs WHERE state NOT IN ('succeeded','failed')",
+          );
+          expect(pending.rows).toEqual([]);
+        },
+        { interval: 10, timeout: 3000 },
+      );
+      await f.pool.query('UPDATE mio_video_executions SET next_query_at=now() WHERE job_id=$1', [
+        id,
+      ]);
+      await f.runNext();
+      return read(id);
+    }
+    async function submit() {
+      const response = await f.postRequest(body);
+      const job: VideoJobView = await response.json();
+      expect(response.status, JSON.stringify(job)).toBe(202);
+      expect(job).toMatchObject({ requestId: body.requestId, state: 'accepted' });
+      await f.runNext();
+      expect(f.upstream).not.toHaveBeenCalled();
+      expect(await read(job.id)).toMatchObject({ state: 'accepted', stage: 'ready' });
+      const inspected = await advance(job.id);
+      if (inspected.stage === 'ready') await advance(job.id);
+      return job;
+    }
+    async function read(id: string): Promise<VideoJobView> {
+      const response = await f.get(id);
+      expect(response.status).toBe(200);
+      return response.json();
+    }
+    async function publish(id: string) {
+      expect(await read(id)).toMatchObject({ state: 'submitted', outputs: [] });
+      let job = await advance(id);
+      for (let step = 0; step < 3 && job.stage === 'materializing'; step++) {
+        expect(job.outputs.some((output) => output.assetId)).toBe(false);
+        expect(await history()).toEqual([]);
+        job = await advance(id);
+      }
+      return job;
+    }
+    async function history() {
+      return (
+        await f.pool.query(
+          `SELECT asset_id,business_task_id,producer_kind,context_type,media_type,display_prompt,source_snapshot,width,height
+         FROM mio_asset_history WHERE owner_id=$1`,
+          [actor.userId],
+        )
+      ).rows;
+    }
+    async function outputHolders(id: string) {
+      return (
+        await f.pool.query(
+          "SELECT asset_id FROM mio_asset_holders WHERE holder_type='video_output' AND holder_id=$1",
+          [id],
+        )
+      ).rows;
+    }
+    async function checkFinal(created: VideoJobView, done: VideoJobView, prompt: string) {
+      expect(done).toMatchObject({
+        id: created.id,
+        state: 'completed',
+        outputs: [
+          { status: 'registered', mediaType: 'video', width: output.width, height: output.height },
+        ],
+      });
+      const resultId = done.outputs[0]!.assetId;
+      expect(resultId).toBeTruthy();
+      expect(resultId).not.toBe(assetId);
+      const rows = await history();
+      expect(rows).toMatchObject([
+        {
+          asset_id: resultId,
+          business_task_id: created.id,
+          producer_kind: 'video',
+          context_type: 'workbench',
+          media_type: 'video',
+          display_prompt: null,
+          source_snapshot: { sceneKey, parameters: { sourceAssetId: assetId } },
+          width: output.width,
+          height: output.height,
+        },
+      ]);
+      expect(prompt.trim().length).toBeGreaterThan(0);
+      const listed = await f.list();
+      expect(listed.status).toBe(200);
+      const list = await listed.json();
+      expect(list.items).toMatchObject([{ id: created.id, state: 'completed' }]);
+      const exposed = JSON.stringify([created, done, list, rows]);
+      expect(exposed).not.toContain('providerPrompt');
+      expect(exposed).not.toContain(prompt);
+      expect(
+        (await f.pool.query('SELECT id,raw_key,state FROM mio_assets WHERE id=$1', [assetId])).rows,
+      ).toEqual([{ id: assetId, raw_key: key, state: 'ready' }]);
+      expect(f.upstream.mock.calls.map(([, options]) => options?.method)).toEqual(['POST', 'GET']);
+      expect(worker.commands[0]).toMatchObject({
+        operation: 'media.probe',
+        parameters: { sourceRanges: true },
+        inputs: [{ assetId, key }],
+      });
+      expect(await outputHolders(created.id)).toEqual([]);
+      return resultId;
+    }
+    return {
+      f,
+      assetId,
+      key,
+      body,
+      submit,
+      advance,
+      publish,
+      read,
+      history,
+      outputHolders,
+      checkFinal,
+      commands: worker.commands,
+    };
+  }
+
+  it.each([
+    [hd, 'video.upscale', { resolution: '1080p' }],
+    [uhd, 'video.upscale', { resolution: '4k' }],
+    [subtitles, 'video.subtitle_remove', {}],
+    [subtitles, 'video.subtitle_remove', { region: { x: 0.2, y: 0.8, width: 0.6, height: 0.1 } }],
+  ] as const)(
+    'runs a library edit through the creation endpoint and %s with %j %j',
+    async (sceneKey, operation, parameters) => {
+      const source = sceneKey === subtitles ? measuredVideo(4.5, 1920, 1080, true) : sourceVideo;
+      const output =
+        sceneKey === uhd
+          ? measuredVideo(4.5, 3840, 2160, false)
+          : measuredVideo(4.5, 1920, 1080, true);
+      const t = await setup(sceneKey, source, output);
+      const { f, assetId } = t;
+      const itemId = randomUUID();
+      await f.pool.query(
+        `WITH item AS (
+        INSERT INTO mio_personal_items(id,owner_id,name,asset_id,media_type,source)
+        VALUES ($1,$2,'original.mp4',$3,'video','{"kind":"test"}') RETURNING *
+      )
+      INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+      SELECT owner_id,asset_id,'personal_item',id::text FROM item`,
+        [itemId, actor.userId, assetId],
+      );
+      const library = createAssetLibraryService(
+        new AssetLibraryStore(f.pool, {
+          materials: false,
+          derivatives: false,
+          automaticDerivatives: false,
+        }),
+        { ...f.objects, originalUrl: (key) => 'https://cos.fixture/' + key },
+        false,
+      );
+      const creation = await createCreationService(
+        f.pool,
+        {
+          createImage: async () => {
+            throw new Error('unexpected image call');
+          },
+        },
+        f.service,
+        {
+          workbenchJobs: async () => {
+            throw new Error('unexpected audio call');
+          },
+        },
+        library,
+        f.objects,
+      );
+      const handler = createCreationHandler(creation, async () => actor, [origin]);
+      const body = {
+        requestId: randomUUID(),
+        kind: 'media.edit',
+        input: { operation, source: { type: 'library_item', assetId, itemId }, parameters },
+      };
+      const url = '/api/v1/creation/turns';
+      const submit = (value: object) =>
+        send(
+          handler,
+          'POST',
+          url,
+          { origin, 'content-type': 'application/json' },
+          JSON.stringify(value),
+        );
+      if ('region' in parameters) {
+        const invalid = await submit({
+          ...body,
+          input: { ...body.input, parameters: { region: { ...parameters.region, height: 0.25 } } },
+        });
+        expect(invalid.status).toBe(400);
+        expect(JSON.parse(invalid.body).error.code).toBe('BODY_INVALID');
+        expect((await f.pool.query('SELECT id FROM mio_video_jobs')).rows).toEqual([]);
+      }
+      const accepted = await submit(body);
+      expect(accepted.status, accepted.body).toBe(202);
+      const { turn, session } = JSON.parse(accepted.body);
+      expect(session.sessionType).toBe('daily_edit');
+      expect(turn).toMatchObject({
+        taskKind: 'video',
+        mediaType: 'video',
+        state: 'accepted',
+        input: body.input,
+      });
+      expect(turn.input).not.toHaveProperty('modelRef');
+      const created = await t.read(turn.taskId);
+      await f.runNext();
+      expect(f.upstream).not.toHaveBeenCalled();
+      await t.advance(created.id);
+      const done = await t.publish(created.id);
+      const payload = JSON.parse(String(f.upstream.mock.calls[0]![1]?.body));
+      const prompt = sceneKey === uhd ? payload.content[0].text : payload.input.prompt;
+      if (sceneKey === subtitles) {
+        expect(done.mode).toBe('video_edit');
+        expect(payload).toMatchObject({
+          model: happyHorse,
+          input: { media: [{ type: 'video', url: expect.stringContaining(t.key) }] },
+          parameters: { audio_setting: 'origin', resolution: '1080P' },
+        });
+        expect(prompt).toContain('去除参考视频画面中的字幕');
+        if ('region' in parameters)
+          expect(prompt).toContain('优先处理框选区域（横向 20%〜80%，纵向 80%〜90%）');
+        else expect(prompt).not.toContain('框选');
+        expect(t.commands).toHaveLength(1);
+      } else expect(prompt).toContain(sceneKey === hd ? '1080P' : '4K');
+      const finalId = await t.checkFinal(created, done, prompt);
+      const [history] = await t.history();
+      if (sceneKey === subtitles)
+        expect(history.source_snapshot.parameters).toEqual({
+          sourceAssetId: assetId,
+          ...parameters,
+        });
+      const replay = await submit(body);
+      expect(replay.status).toBe(202);
+      expect(JSON.parse(replay.body)).toMatchObject({
+        session: { id: session.id },
+        turn: {
+          id: turn.id,
+          taskId: created.id,
+          state: 'completed',
+          cards: [{ status: 'ready', historyId: expect.any(String), assetId: finalId }],
+        },
+      });
+      const lookup = await send(handler, 'GET', url + '/by-request/' + body.requestId, { origin });
+      expect(lookup.status).toBe(200);
+      expect(JSON.parse(lookup.body)).toEqual(JSON.parse(replay.body));
+      expect(lookup.body).not.toContain(prompt);
+      expect((await f.pool.query('SELECT id FROM mio_video_jobs')).rows).toEqual([
+        { id: created.id },
+      ]);
+      expect(await t.history()).toHaveLength(1);
+    },
+  );
+
+  it.each([429, 503])('defers the same source probe after media HTTP %i', async (status) => {
+    const t = await setup(hd, sourceVideo, resultVideo);
+    const create = vi
+      .spyOn(t.f.transports.media!, 'createForBusiness')
+      .mockRejectedValueOnce(new HttpError(status, 'MEDIA_BUSY'));
+    const response = await t.f.postRequest(t.body);
+    expect(response.status).toBe(202);
+    const { id } = (await response.json()) as VideoJobView;
+    await t.f.runNext();
+    expect(await t.read(id)).toMatchObject({ state: 'accepted', stage: 'ready' });
+    const deferred = await t.f.pool.query(
+      'SELECT claim_id,next_query_at IS NOT NULL AS deferred FROM mio_video_executions WHERE job_id=$1',
+      [id],
+    );
+    expect(deferred.rows).toEqual([{ claim_id: null, deferred: true }]);
+    expect(t.f.upstream).not.toHaveBeenCalled();
+    expect(await t.advance(id)).toMatchObject({ state: 'accepted', stage: 'ready' });
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(create.mock.calls[1]![1]).toEqual(create.mock.calls[0]![1]);
+    expect(t.f.upstream).not.toHaveBeenCalled();
+    expect(await t.advance(id)).toMatchObject({ state: 'submitted' });
+    expect(t.f.upstream.mock.calls.map(([, options]) => options?.method)).toEqual(['POST']);
+  });
+
+  it('does not retry a permanent media probe refusal', async () => {
+    const t = await setup(hd, sourceVideo, resultVideo);
+    vi.spyOn(t.f.transports.media!, 'createForBusiness').mockRejectedValueOnce(
+      new HttpError(400, 'MEDIA_INPUT_INVALID'),
+    );
+    const response = await t.f.postRequest(t.body);
+    const { id } = (await response.json()) as VideoJobView;
+    await t.f.runNext();
+    expect(await t.read(id)).toMatchObject({ state: 'rejected', stage: 'done' });
+    expect(t.f.upstream).not.toHaveBeenCalled();
+  });
+
+  it('accepts only a scene and owned ready video without exposing route controls', async () => {
+    const { f, body } = await setup(hd, sourceVideo, resultVideo);
+    for (const patch of [
+      { modelRef: f.modelRef },
+      { expectedCapabilitiesVersion: 'fixture' },
+      { sceneKey: 'video.smart_upscale_720p' },
+      { sceneKey: subtitles },
+      { parameters: { ...body.parameters, prompt: 'override' } },
+      { parameters: { ...body.parameters, modelRef: f.modelRef } },
+      { parameters: { sourceAssetId: 'not-a-uuid' } },
+      { extra: true },
+    ]) {
+      const invalid = await f.postRequest({ ...body, ...patch });
+      expect(invalid.status).toBe(400);
+      expect(await invalid.json()).toMatchObject({ error: { code: 'VIDEO_INPUT_INVALID' } });
+    }
+    for (const ref of [await f.addAsset(randomUUID()), await f.addAsset(actor.userId, 'pending')]) {
+      const missing = await f.postRequest({ ...body, parameters: { sourceAssetId: ref.assetId } });
+      expect(missing.status).toBe(404);
+    }
+    const image = await f.addAsset();
+    const invalid = await f.postRequest({ ...body, parameters: { sourceAssetId: image.assetId } });
+    expect(invalid.status).toBe(400);
+    expect(await invalid.json()).toMatchObject({ error: { code: 'VIDEO_INPUT_INVALID' } });
+    expect((await f.pool.query('SELECT id FROM mio_video_jobs')).rows).toEqual([]);
+    expect(f.upstream).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [uhd, happyHorse, '4K'],
+    [hd, 'happyhorse-1.0-t2v', '1080P'],
+  ] as const)(
+    'rejects an incompatible first ready route for %s before using a valid backup',
+    async (scene, primary, label) => {
+      const t = await setup(scene, sourceVideo, resultVideo, 'success', [primary, fallback]);
+      const code = 'SCENE_MODEL_CAPABILITY_MISMATCH';
+      expect((await t.f.provider.catalog(actor, 'video')).scenes[scene]).toEqual({
+        available: false,
+        reason: code,
+      });
+      const response = await t.f.postRequest(t.body);
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({
+        error: {
+          code,
+          message: `视频智能超清 ${label} 场景绑定的模型不支持该清晰度或视频超清能力，请联系管理员检查配置`,
+        },
+      });
+      expect((await t.f.pool.query('SELECT id FROM mio_video_jobs')).rows).toEqual([]);
+      expect(t.commands).toHaveLength(0);
+      expect(t.f.upstream).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['wan3.0-video', { durations: [-1] }],
+    [seedance, { durations: [4, 6], referenceDurations: [5] }],
+    [seedance, { ratios: ['auto', '-16:9', '16:9:1'] }],
+  ] as const)(
+    'blocks an unusable format for %s in the catalog and before admission',
+    async (primary, patch) => {
+      const t = await setup(hd, sourceVideo, resultVideo, 'success', [primary, fallback]);
+      await t.f.pool.query(
+        `UPDATE mio_provider_model_routes SET param_spec=jsonb_set(param_spec,'{parameters}',
+       (param_spec->'parameters') || $2::jsonb)
+       WHERE raw_model_id=$1 AND operation='video.generate'`,
+        [primary, JSON.stringify(patch)],
+      );
+      const code = 'SCENE_MODEL_CAPABILITY_MISMATCH';
+      expect((await t.f.provider.catalog(actor, 'video')).scenes[hd]).toEqual({
+        available: false,
+        reason: code,
+      });
+      const response = await t.f.postRequest(t.body);
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({
+        error: { code, message: expect.stringContaining('1080P') },
+      });
+      expect((await t.f.pool.query('SELECT id FROM mio_video_jobs')).rows).toEqual([]);
+      expect(t.commands).toHaveLength(0);
+      expect(t.f.upstream).not.toHaveBeenCalled();
+    },
+  );
+
+  it('excludes an unparseable ratio from the frozen chain and switches to a usable fallback on 429', async () => {
+    const t = await setup(hd, sourceVideo, resultVideo, 'success', [
+      happyHorse,
+      seedance,
+      fallback,
+    ]);
+    await t.f.pool.query(
+      `UPDATE mio_provider_model_routes SET param_spec=jsonb_set(param_spec,'{parameters,ratios}','["16:9:1"]')
+       WHERE raw_model_id=$1 AND operation='video.generate'`,
+      [seedance],
+    );
+    const candidates = await t.f.provider.snapshotSceneVideo(actor, hd);
+    expect(candidates.map((item) => item.modelId)).toEqual([happyHorse, fallback]);
+    t.f.upstream.mockResolvedValueOnce(
+      Response.json({ error: { message: 'busy' } }, { status: 429 }),
+    );
+    const { id } = await t.submit();
+    expect((await t.publish(id)).state).toBe('completed');
+    const posts = t.f.upstream.mock.calls.filter(([, opts]) => opts?.method === 'POST');
+    expect(posts.map(([, opts]) => JSON.parse(String(opts?.body)).model)).toEqual([
+      happyHorse,
+      fallback,
+    ]);
+    expect(await t.history()).toHaveLength(1);
+  });
+
+  it.each([
+    [fallback, 'video_ref'],
+    ['video-kling-v3-omni', 'video_ref'],
+    ['wan3.0-video', 'video_edit'],
+  ])('remuxes a 1080P %s output without native audio preservation', async (model, mode) => {
+    const t = await setup(hd, sourceVideo, resultVideo, 'success', [model]);
+    if (model === 'wan3.0-video') {
+      const resolve = t.f.transports.references!;
+      t.f.transports.references = async (row, signal) => {
+        await checkWanMedia(t.f.transports.media, row.owner_id, row.id, row.command, signal);
+        return resolve(row, signal);
+      };
+    }
+    const created = await t.submit();
+    const done = await t.publish(created.id);
+    expect(done.mode).toBe(mode);
+    const payload = JSON.parse(String(t.f.upstream.mock.calls[0]![1]?.body));
+    if (model === fallback)
+      expect(payload).toMatchObject({
+        model,
+        resolution: '1080p',
+        ratio: 'adaptive',
+        duration: 5,
+        generate_audio: false,
+        watermark: true,
+        content: [{ type: 'text' }, { type: 'video_url', role: 'reference_video' }],
+      });
+    else if (model === 'video-kling-v3-omni')
+      expect(payload).toMatchObject({
+        model_name: model,
+        contents: [
+          { type: 'prompt' },
+          { type: 'feature_video', url: expect.stringContaining(t.key) },
+        ],
+        settings: { resolution: '1080p', duration: 5, aspect_ratio: '16:9', audio: 'off' },
+      });
+    else
+      expect(payload).toMatchObject({
+        model,
+        input: { media: [{ type: 'reference_video', url: expect.stringContaining(t.key) }] },
+        parameters: {
+          resolution: '1080P',
+          ratio: 'adaptive',
+          duration: 5,
+          audio: false,
+          watermark: true,
+        },
+      });
+    const prompt = payload.content?.[0].text ?? payload.contents?.[0].text ?? payload.input.prompt;
+    expect(prompt).toContain('1080P');
+    const finalId = await t.checkFinal(created, done, prompt);
+    expect(t.commands.map((c) => c.operation)).toEqual([
+      'media.probe',
+      'media.probe',
+      'audio.remux',
+    ]);
+    expect(t.commands[2]!.inputs[1]!.assetId).toBe(t.assetId);
+    expect(t.commands[1]!.inputs[0]!.assetId).not.toBe(finalId);
+  });
+
+  it('passes a 130ms short 1920x1078 HappyHorse edit through without output probing', async () => {
+    const t = await setup(hd, sourceVideo, measuredVideo(4.37, 1920, 1078, true));
+    const created = await t.submit();
+    const done = await t.publish(created.id);
+    const payload = JSON.parse(String(t.f.upstream.mock.calls[0]![1]?.body));
+    expect(payload).toMatchObject({
+      model: happyHorse,
+      input: { media: [{ type: 'video', url: expect.stringContaining(t.key) }] },
+      parameters: { audio_setting: 'origin', watermark: true, resolution: '1080P' },
+    });
+    expect(payload.parameters).not.toHaveProperty('ratio');
+    expect(payload.parameters).not.toHaveProperty('duration');
+    expect(payload.parameters).not.toHaveProperty('audio');
+    expect(done.mode).toBe('video_edit');
+    expect(done.outputs[0]?.durationSeconds).toBe(4.37);
+    expect(t.commands).toHaveLength(1);
+    expect(t.f.probe).toHaveBeenCalledOnce();
+    await t.checkFinal(created, done, payload.input.prompt);
+  });
+
+  it.each([
+    [hd, 1.5],
+    [hd, 2.98],
+    [hd, 15.02],
+    [hd, 32],
+    [uhd, 1.98],
+    [uhd, 15.01],
+  ] as const)('accepts %s at %ss when the route covers the source', async (scene, seconds) => {
+    const t = await setup(scene, measuredVideo(seconds, 854, 480, false), resultVideo);
+    const { id } = await t.submit();
+    expect(await t.read(id)).toMatchObject({ state: 'submitted' });
+    expect(t.f.upstream.mock.calls.map(([, options]) => options?.method)).toEqual(['POST']);
+  });
+
+  it.each([
+    [uhd, 15.02, 854, 480, 'VIDEO_UPSCALE_DURATION_UNSUPPORTED'],
+    [hd, 4, 1080, 1080, 'VIDEO_UPSCALE_ALREADY_AT_TARGET'],
+    [hd, 4, 800, 1920, 'VIDEO_UPSCALE_ALREADY_AT_TARGET'],
+    [uhd, 4, 2160, 2160, 'VIDEO_UPSCALE_ALREADY_AT_TARGET'],
+    [uhd, 4, 3840, 1600, 'VIDEO_UPSCALE_ALREADY_AT_TARGET'],
+  ] as const)(
+    'rejects %s %ss %dx%d before any generation POST',
+    async (scene, seconds, width, height, code) => {
+      const source = measuredVideo(seconds, width, height, false);
+      const t = await setup(scene, source, resultVideo);
+      const { id } = await t.submit();
+      expect(await t.read(id)).toMatchObject({ state: 'rejected', error: { code }, outputs: [] });
+      expect(t.commands).toMatchObject([
+        { operation: 'media.probe', parameters: { sourceRanges: true } },
+      ]);
+      expect(t.f.upstream).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [
+      'audio only',
+      {
+        ...sourceVideo,
+        hasVideo: false,
+        width: null,
+        height: null,
+        videoCodec: null,
+        sourceRanges: { video: null, audio: { start: 0, end: 4.5 } },
+      },
+    ],
+    [
+      'missing video range',
+      { ...sourceVideo, sourceRanges: { video: null, audio: { start: 0, end: 4.5 } } },
+    ],
+    ['missing dimensions', { ...sourceVideo, width: null }],
+  ] as const)('rejects %s before dispatch', async (_kind, source) => {
+    const t = await setup(hd, source, resultVideo);
+    const { id } = await t.submit();
+    expect(await t.read(id)).toMatchObject({
+      state: 'rejected',
+      error: { code: 'VIDEO_UPSCALE_SOURCE_INVALID' },
+    });
+    expect(t.f.upstream).not.toHaveBeenCalled();
+  });
+
+  it.each([4.46, 5])(
+    'remuxes the shorter of the 4.5s source range and a %ss Seedance result',
+    async (seconds) => {
+      const source = {
+        ...measuredVideo(5.3, 1080, 1916, true),
+        sourceRanges: { video: { start: 0.625, end: 5.125 }, audio: { start: 0, end: 5.3 } },
+      };
+      const t = await setup(uhd, source, measuredVideo(seconds, 1078, 1920, false));
+      const created = await t.submit();
+      const done = await t.publish(created.id);
+      const payload = JSON.parse(String(t.f.upstream.mock.calls[0]![1]?.body));
+      expect(payload).toMatchObject({
+        model: seedance,
+        ratio: 'adaptive',
+        duration: 5,
+        resolution: '4k',
+        generate_audio: false,
+        watermark: true,
+        content: [
+          { type: 'text' },
+          {
+            type: 'video_url',
+            role: 'reference_video',
+            video_url: { url: expect.stringContaining(t.key) },
+          },
+        ],
+      });
+      expect(done.mode).toBe('video_ref');
+      const finalId = await t.checkFinal(created, done, payload.content[0].text);
+      expect(done.outputs[0]?.durationSeconds).toBe(Math.min(4.5, seconds));
+      const nativeId = t.commands[1]!.inputs[0]!.assetId;
+      expect(nativeId).not.toBe(finalId);
+      expect(nativeId).not.toBe(t.assetId);
+      expect(t.commands.slice(1)).toMatchObject([
+        { operation: 'media.probe', parameters: { sourceRanges: true } },
+        {
+          operation: 'audio.remux',
+          inputs: [{ assetId: nativeId }, { assetId: t.assetId }],
+          parameters: { sourceDurationSeconds: Math.min(4.5, seconds) },
+        },
+      ]);
+    },
+  );
+
+  it('fails a rejected audio remux without publishing the silent intermediate', async () => {
+    const t = await setup(uhd, sourceVideo, resultVideo, 'failure');
+    const { id } = await t.submit();
+    const done = await t.publish(id);
+    expect(t.commands.map((c) => c.operation)).toEqual([
+      'media.probe',
+      'media.probe',
+      'audio.remux',
+    ]);
+    expect(done.error?.code).toBe('VIDEO_UPSCALE_POSTPROCESS_FAILED');
+    expect(done.state).toBe('failed');
+    expect(done.outputs.some((o) => o.assetId)).toBe(false);
+    expect(await t.history()).toEqual([]);
+    expect(await t.outputHolders(id)).toEqual([]);
+    expect((await t.f.recover(id)).status).toBe(409);
+    expect(t.f.upstream.mock.calls.map(([, options]) => options?.method)).toEqual(['POST', 'GET']);
+  });
+
+  it.each([
+    [4.4, 4.1],
+    [7.85, 8.05],
+  ])(
+    'accepts silent results exactly at the tail tolerance (%ss to %ss)',
+    async (original, returned) => {
+      const t = await setup(
+        uhd,
+        measuredVideo(original, 854, 480, false),
+        measuredVideo(returned, 1920, 1078, false),
+      );
+      const { id } = await t.submit();
+      const done = await t.publish(id);
+      expect(done.state).toBe('completed');
+      expect(done.outputs[0]?.durationSeconds).toBe(returned);
+      expect(t.commands.map((c) => c.operation)).toEqual(['media.probe', 'media.probe']);
+    },
+  );
+
+  it.each([12.004, 12.01, 12.011])(
+    'applies 10ms tolerance only at the maximum legal reference duration for %ss',
+    async (seconds) => {
+      const t = await setup(uhd, measuredVideo(seconds, 854, 480, false), resultVideo);
+      await t.f.pool.query(
+        `UPDATE mio_provider_model_routes SET param_spec=jsonb_set(param_spec,'{parameters,referenceDurations}','[12,4,10]')
+         WHERE raw_model_id=$1 AND operation='video.generate'`,
+        [seedance],
+      );
+      const { id } = await t.submit();
+      if (seconds > 12.01) {
+        expect((await t.read(id)).error?.code).toBe('VIDEO_UPSCALE_DURATION_UNSUPPORTED');
+        expect(t.f.upstream).not.toHaveBeenCalled();
+      } else {
+        expect(await t.read(id)).toMatchObject({ state: 'submitted' });
+        expect(JSON.parse(String(t.f.upstream.mock.calls[0]![1]?.body)).duration).toBe(12);
+      }
+    },
+  );
+
+  it('chooses a slot covering the full source even just past an integer second', async () => {
+    const t = await setup(uhd, measuredVideo(5.005, 854, 480, false), resultVideo);
+    await t.submit();
+    expect(JSON.parse(String(t.f.upstream.mock.calls[0]![1]?.body)).duration).toBe(6);
+  });
+
+  it.each([4.2, 4.7, 4.71])(
+    'trims only silent results more than 200ms long (%ss)',
+    async (seconds) => {
+      const t = await setup(
+        uhd,
+        measuredVideo(4.5, 854, 480, false),
+        measuredVideo(seconds, 1920, 1078, false),
+      );
+      const created = await t.submit();
+      const done = await t.publish(created.id);
+      const payload = JSON.parse(String(t.f.upstream.mock.calls[0]![1]?.body));
+      const resultId = await t.checkFinal(created, done, payload.content[0].text);
+      const nativeId = t.commands[1]!.inputs[0]!.assetId;
+      if (seconds > 4.7) {
+        expect(t.commands.slice(2)).toMatchObject([
+          {
+            operation: 'video.trim',
+            inputs: [{ assetId: nativeId }],
+            parameters: { startSeconds: 0, endSeconds: 4.5 },
+          },
+        ]);
+        expect(resultId).not.toBe(nativeId);
+      } else {
+        expect(t.commands).toHaveLength(2);
+        expect(resultId).toBe(nativeId);
+      }
+    },
+  );
+
+  it.each(['too short', 'unexpected audio', 'missing video'])(
+    'fails 4K with %s and no history',
+    async (reason) => {
+      const output = measuredVideo(
+        reason === 'too short' ? 4.19 : 4.5,
+        1920,
+        1078,
+        reason === 'unexpected audio',
+      );
+      if (reason === 'missing video') {
+        output.hasVideo = false;
+        output.sourceRanges!.video = null;
+      }
+      const t = await setup(uhd, measuredVideo(4.5, 854, 480, false), output);
+      const { id } = await t.submit();
+      const done = await t.publish(id);
+      expect(done.error?.code).toBe('VIDEO_UPSCALE_OUTPUT_INVALID');
+      expect(done.state).toBe('failed');
+      expect(done.outputs.some((o) => o.assetId)).toBe(false);
+      expect(await t.history()).toEqual([]);
+      expect(await t.outputHolders(id)).toEqual([]);
+      expect(t.commands).toHaveLength(2);
+    },
+  );
+
+  it.each([true, false])(
+    'rebuilds the 1080P request on 429 and follows the final audio strategy (native first %s)',
+    async (nativeFirst) => {
+      const models = nativeFirst ? [happyHorse, fallback] : [fallback, happyHorse];
+      const t = await setup(
+        hd,
+        sourceVideo,
+        measuredVideo(4.5, 1920, 1080, !nativeFirst),
+        'success',
+        models,
+      );
+      t.f.upstream.mockResolvedValueOnce(
+        Response.json({ error: { message: 'busy' } }, { status: 429 }),
+      );
+      const { id } = await t.submit();
+      const done = await t.publish(id);
+      expect(done).toMatchObject({
+        state: 'completed',
+        mode: nativeFirst ? 'video_ref' : 'video_edit',
+      });
+      expect(t.f.upstream.mock.calls.map(([, options]) => options?.method)).toEqual([
+        'POST',
+        'POST',
+        'GET',
+      ]);
+      const posts = t.f.upstream.mock.calls
+        .slice(0, 2)
+        .map(([, options]) => JSON.parse(String(options?.body)));
+      expect(posts.map((p) => p.model)).toEqual(models);
+      const edit = posts[nativeFirst ? 0 : 1];
+      expect(edit.parameters).toEqual({
+        audio_setting: 'origin',
+        resolution: '1080P',
+        watermark: true,
+      });
+      const ref = posts[nativeFirst ? 1 : 0];
+      expect(ref).toMatchObject({
+        resolution: '1080p',
+        duration: 5,
+        ratio: 'adaptive',
+        generate_audio: false,
+      });
+      expect(t.commands.map((c) => c.operation)).toEqual(
+        nativeFirst ? ['media.probe', 'media.probe', 'audio.remux'] : ['media.probe'],
+      );
+      expect(await t.history()).toHaveLength(1);
+    },
+  );
+
+  it('uses a declared duration above 15 seconds without adding undeclared audio, ratio or watermark fields', async () => {
+    const t = await setup(
+      hd,
+      measuredVideo(16.4, 854, 480, true),
+      measuredVideo(17, 1920, 1080, false),
+      'success',
+      [fallback],
+    );
+    await t.f.pool.query(
+      `UPDATE mio_provider_model_routes SET param_spec=jsonb_set(param_spec,'{parameters}',
+       (param_spec->'parameters') || '{"ratios":[],"durations":[18,17],"generateAudio":false,"watermark":false}'::jsonb)
+       WHERE raw_model_id=$1 AND operation='video.generate'`,
+      [fallback],
+    );
+    const { id } = await t.submit();
+    expect((await t.publish(id)).state).toBe('completed');
+    const payload = JSON.parse(String(t.f.upstream.mock.calls[0]![1]?.body));
+    expect(payload).toMatchObject({ duration: 17, resolution: '1080p' });
+    for (const field of ['ratio', 'generate_audio', 'watermark'])
+      expect(payload).not.toHaveProperty(field);
+    expect(t.commands.at(-1)?.operation).toBe('audio.remux');
+  });
+
+  it.each([hd, uhd] as const)(
+    'skips a short %s fallback and uses the next route within its maximum tolerance',
+    async (scene) => {
+      const last = 'doubao-seedance-2-0-260128';
+      const t = await setup(
+        scene,
+        measuredVideo(12.004, 854, 480, false),
+        measuredVideo(12, 3840, 2160, false),
+        'success',
+        [seedance, fallback, last],
+      );
+      await t.f.pool.query(
+        `UPDATE mio_provider_model_routes SET param_spec=jsonb_set(param_spec,'{parameters,referenceDurations}',
+         CASE WHEN raw_model_id=$1 THEN '[4,10]'::jsonb ELSE '[4,12]'::jsonb END)
+       WHERE raw_model_id IN ($1,$2) AND operation='video.generate'`,
+        [fallback, last],
+      );
+      t.f.upstream.mockResolvedValueOnce(
+        Response.json({ error: { message: 'busy' } }, { status: 429 }),
+      );
+      const { id } = await t.submit();
+      expect((await t.publish(id)).state).toBe('completed');
+      const posts = t.f.upstream.mock.calls
+        .filter(([, options]) => options?.method === 'POST')
+        .map(([, options]) => JSON.parse(String(options?.body)));
+      expect(posts).toMatchObject([
+        { model: seedance, duration: 13 },
+        { model: last, duration: 12 },
+      ]);
+      expect(await t.history()).toHaveLength(1);
+    },
+  );
+
+  it('does not send an MP4 to a fallback accepting only QuickTime', async () => {
+    const t = await setup(uhd, sourceVideo, resultVideo);
+    await t.f.pool.query(
+      `UPDATE mio_provider_model_routes SET param_spec=jsonb_set(param_spec,'{parameters,allowedInputMedia,video}','["video/quicktime"]')
+       WHERE raw_model_id=$1 AND operation='video.generate'`,
+      [fallback],
+    );
+    t.f.upstream.mockResolvedValueOnce(
+      Response.json({ error: { message: 'unavailable' } }, { status: 429 }),
+    );
+    const { id } = await t.submit();
+    expect((await t.read(id)).state).toBe('rejected');
+    expect(t.f.upstream.mock.calls.map(([, options]) => options?.method)).toEqual(['POST']);
+    expect(await t.history()).toEqual([]);
+  });
+
+  it.each([429, 404, 503])(
+    'switches once after an explicit %d response and queries the new task',
+    async (status) => {
+      const t = await setup(uhd, sourceVideo, resultVideo);
+      t.f.upstream.mockResolvedValueOnce(
+        Response.json({ error: { message: 'unavailable' } }, { status }),
+      );
+      const { id } = await t.submit();
+      const done = await t.publish(id);
+      expect(done.state).toBe('completed');
+      expect(t.f.upstream.mock.calls.map(([, options]) => options?.method)).toEqual([
+        'POST',
+        'POST',
+        'GET',
+      ]);
+      expect(
+        t.f.upstream.mock.calls
+          .slice(0, 2)
+          .map(([, options]) => JSON.parse(String(options?.body)).model),
+      ).toEqual([seedance, fallback]);
+      expect(await t.history()).toHaveLength(1);
+    },
+  );
+
+  it.each(['timeout', 'unknown', '400', '401'])(
+    'does not resubmit %s on replay or recovery',
+    async (failure) => {
+      const t = await setup(uhd, sourceVideo, resultVideo);
+      if (failure === 'timeout')
+        t.f.upstream.mockRejectedValueOnce(new DOMException('timeout', 'TimeoutError'));
+      else if (failure === 'unknown') t.f.upstream.mockResolvedValueOnce(Response.json({}));
+      else
+        t.f.upstream.mockResolvedValueOnce(
+          Response.json(
+            { error: { message: '  参考视频\n未通过校验  ' } },
+            { status: Number(failure) },
+          ),
+        );
+      const { id } = await t.submit();
+      const job = await t.read(id);
+      expect(job.state).toBe(failure === '400' || failure === '401' ? 'rejected' : 'unknown');
+      if (failure === '400')
+        expect(job.error).toEqual({ code: 'VIDEO_REJECTED', message: '参考视频 未通过校验' });
+      const replay = await t.f.postRequest(t.body);
+      expect(replay.status).toBe(200);
+      expect(await replay.json()).toMatchObject({ id, state: job.state });
+      const conflict = await t.f.postRequest({ ...t.body, sceneKey: hd });
+      expect(conflict.status).toBe(409);
+      expect(await conflict.json()).toMatchObject({ error: { code: 'REQUEST_CONFLICT' } });
+      expect((await t.f.recover(id)).status).toBe(409);
+      expect(await t.f.execution.claim()).toBeUndefined();
+      expect(t.f.upstream.mock.calls.map(([, options]) => options?.method)).toEqual(['POST']);
+      expect(await t.history()).toEqual([]);
     },
   );
 });

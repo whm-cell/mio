@@ -1,5 +1,6 @@
 import { ApplicationError } from '@mio/foundation/errors';
 import { isUuidV4 } from '@mio/foundation/identifiers';
+import { createLogger } from '@mio/foundation/logging';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -28,6 +29,7 @@ import type { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import {
   AUDIO_INSPECTION_LIMITS,
+  AUDIO_MAX_OUTPUT_BYTES,
   AUDIO_MIME_TYPES,
   AUDIO_VIDEO_REFERENCE,
   COMPUTE_MAX_MEDIA_BYTES,
@@ -35,6 +37,7 @@ import {
 import type {
   AudioInspectCommandV1,
   AudioInspection,
+  AudioPrivateObject,
   VideoProbeMetadataV1,
 } from '@mio/compute-contracts';
 import { isVideoTrack, videoDisplayGeometry } from '../video-display.ts';
@@ -46,6 +49,7 @@ const VIDEO_PROBE_PREFIX = '.video-probe-';
 const VIDEO_PROBE_SUFFIX = '.media';
 const PROCESS_STDOUT_LIMIT = 64 * 1024;
 const PROCESS_STDERR_LIMIT = 256 * 1024;
+const STDERR_PREVIEW_BYTES = 512;
 const MP4_PROBE_INPUT = [
   '-protocol_whitelist',
   'file',
@@ -180,7 +184,7 @@ export function requireSpace(directory: string, incomingBytes = 0): void {
   }
 }
 
-/** Reserve both the worker-directory budget and filesystem safety margin before a probe download. */
+/** Count unwritten inputs and reserved outputs once against both disk budgets. */
 export function requireProbeSpace(
   directory: string,
   expectedBytes: number,
@@ -369,14 +373,30 @@ export async function drainProbeInput(
 }
 
 type ProcessResult = {
+  binary: 'ffmpeg' | 'ffprobe';
   stdout: string;
   stderrBytes: number;
+  stderrPreview: string;
   exitCode: number | null;
   aborted: boolean;
 };
 
+// Keep these two diagnostics local. The shared LogContext excludes subprocess output.
+export function logMediaDiagnostic(
+  fields:
+    | { missing: string[] }
+    | Pick<ProcessResult, 'binary' | 'exitCode' | 'stderrBytes' | 'stderrPreview'>,
+): void {
+  const log = createLogger('worker', 'media', (line) => {
+    if (!process.stderr.listenerCount('error')) process.stderr.once('error', () => {});
+    process.stderr.write(JSON.stringify({ ...JSON.parse(line), ...fields }) + '\n');
+  });
+  if ('missing' in fields) log.error('CAPABILITY_UNAVAILABLE');
+  else log.warn('VIDEO_PROBE_SOURCE_INVALID');
+}
+
 async function runProcess(
-  binary: string,
+  binary: ProcessResult['binary'],
   args: string[],
   signal: AbortSignal,
   onSpawn?: (pid: number) => void,
@@ -387,6 +407,7 @@ async function runProcess(
   let stdout = '';
   let captureError: unknown;
   let stderrBytes = 0;
+  const stderrHead = Buffer.alloc(STDERR_PREVIEW_BYTES);
   child.stdout.on('data', (data: Buffer) => {
     if (captureStdout) {
       if (captureError !== undefined) return;
@@ -402,6 +423,7 @@ async function runProcess(
     if (stdout.length > PROCESS_STDOUT_LIMIT) child.kill('SIGKILL');
   });
   child.stderr.on('data', (data: Buffer) => {
+    if (stderrBytes < stderrHead.length) data.copy(stderrHead, stderrBytes);
     stderrBytes += data.length;
     if (stderrBytes > PROCESS_STDERR_LIMIT) child.kill('SIGKILL');
   });
@@ -416,7 +438,12 @@ async function runProcess(
     if (child.pid && onSpawn) onSpawn(child.pid);
     const result = await new Promise<ProcessResult>((resolvePromise, reject) => {
       child.once('error', reject);
-      child.once('close', (exitCode) => resolvePromise({ stdout, stderrBytes, exitCode, aborted }));
+      child.once('close', (exitCode) => {
+        const stderrPreview = new TextDecoder().decode(stderrHead.subarray(0, stderrBytes), {
+          stream: true,
+        });
+        resolvePromise({ binary, stdout, stderrBytes, stderrPreview, exitCode, aborted });
+      });
     });
     if (captureError !== undefined) throw captureError;
     return result;
@@ -680,13 +707,34 @@ async function readFragmentSampleCounts(
   }
 }
 
-function requireCleanProbe(result: ProcessResult): void {
+function requireCleanProbe(result: ProcessResult, path: string): void {
   if (result.aborted) throw new MediaError('EXECUTION_TIMEOUT');
-  if (result.stderrBytes > PROCESS_STDERR_LIMIT || result.stdout.length > PROCESS_STDOUT_LIMIT)
-    throw new MediaError('SOURCE_INVALID');
+  const { binary, exitCode, stderrBytes } = result;
+  const overLimit =
+    stderrBytes > PROCESS_STDERR_LIMIT || result.stdout.length > PROCESS_STDOUT_LIMIT;
   // A process killed outside the local time and output limits did not finish validating the source.
-  if (result.exitCode === null) throw new MediaError('PROBE_FAILED');
-  if (result.exitCode !== 0 || result.stderrBytes !== 0) throw new MediaError('SOURCE_INVALID');
+  if (!overLimit && exitCode === null) throw new MediaError('PROBE_FAILED');
+  if (!overLimit && exitCode === 0 && stderrBytes === 0) return;
+
+  let preview = result.stderrPreview.replaceAll(path, '<input>');
+  if (stderrBytes > STDERR_PREVIEW_BYTES) {
+    // The bounded head may end in the middle of the input path.
+    for (let i = Math.max(0, preview.length - path.length); i < preview.length; i++) {
+      if (path.startsWith(preview.slice(i))) {
+        preview = preview.slice(0, i) + '<input>';
+        break;
+      }
+    }
+  }
+  const sanitized = Buffer.alloc(STDERR_PREVIEW_BYTES);
+  const length = sanitized.write(preview.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ').trim());
+  logMediaDiagnostic({
+    binary,
+    exitCode,
+    stderrBytes,
+    stderrPreview: sanitized.toString('utf8', 0, length),
+  });
+  throw new MediaError('SOURCE_INVALID');
 }
 
 interface VideoPacketTime {
@@ -726,7 +774,7 @@ async function scanMp4Packets(
       for (const line of lines) readRecord(line);
     },
   );
-  requireCleanProbe(result);
+  requireCleanProbe(result, path);
   if (remainder) throw new MediaError('SOURCE_INVALID');
 }
 
@@ -866,7 +914,7 @@ async function decodeVideoProbe(
     ],
     signal,
   );
-  requireCleanProbe(result);
+  requireCleanProbe(result, path);
 }
 
 /** Inspect the staged MP4 using one signal for box reads, demux and frame checks. */
@@ -891,7 +939,7 @@ export async function probeVideoFile(
       ],
       signal,
     );
-    requireCleanProbe(metadata);
+    requireCleanProbe(metadata, path);
     const media = JSON.parse(metadata.stdout) as {
       streams?: (ProbeStream & { index?: number; id?: string; time_base?: string })[];
       format?: { duration?: string };
@@ -1096,7 +1144,9 @@ export function prepareAudioDirectory(directory: string): string {
   )
     throw new Error('AUDIO_DIRECTORY_INVALID');
   for (const filename of readdirSync(path)) {
-    const suffix = ['.input', '.voice-reference.mp3'].find((part) => filename.endsWith(part));
+    const suffix = ['.input', '.voice-reference.mp3', '.private.mp3'].find((part) =>
+      filename.endsWith(part),
+    );
     if (suffix && isUuidV4(filename.slice(0, -suffix.length))) rmSync(join(path, filename));
   }
   return path;
@@ -1109,17 +1159,17 @@ type AudioProbe = {
 
 const audioDemuxers = ['-protocol_whitelist', 'file', '-format_whitelist', 'mp3,wav,mov,flac'];
 
-export function voiceReferencePath(directory: string, executionId: string) {
+export function privateAudioPath(directory: string, executionId: string) {
   if (!isUuidV4(executionId)) throw new Error('ATTEMPT_ID_INVALID');
-  return join(resolve(directory), executionId + '.voice-reference.mp3');
+  return join(resolve(directory), executionId + '.private.mp3');
 }
 
-export function readVoiceReference(directory: string, executionId: string) {
-  return createReadStream(voiceReferencePath(directory, executionId));
+export function readPrivateAudio(directory: string, executionId: string) {
+  return createReadStream(privateAudioPath(directory, executionId));
 }
 
 export function removeAudioFiles(directory: string, executionId: string) {
-  rmSync(voiceReferencePath(directory, executionId), { force: true });
+  rmSync(privateAudioPath(directory, executionId), { force: true });
   removeFiles(directory, executionId);
 }
 
@@ -1176,20 +1226,24 @@ async function probeAudio(
 /** Count decoded samples through EOF. Stop early only when the duration is already invalid. */
 export async function inspectAudio(
   directory: string,
-  command: AudioInspectCommandV1,
+  source: {
+    inspectionId: string;
+    purpose: AudioInspectCommandV1['purpose'];
+    input: AudioInspectCommandV1['input'] | AudioPrivateObject;
+  },
   objectSha256: string | null,
   signal: AbortSignal,
 ): Promise<AudioInspection> {
-  const input = paths(directory, command.inspectionId).input;
+  const input = paths(directory, source.inspectionId).input;
   const digest = await fileDigest(input, signal);
   if (
-    digest.size !== command.input.sizeBytes ||
+    digest.size !== source.input.sizeBytes ||
     (objectSha256 !== null && digest.sha256 !== objectSha256) ||
-    (command.input.sha256 !== undefined && digest.sha256 !== command.input.sha256)
+    (source.input.sha256 !== undefined && digest.sha256 !== source.input.sha256)
   )
     throw new MediaError('INPUT_CHANGED');
   return {
-    ...(await inspectAudioFile(input, command.purpose, signal)),
+    ...(await inspectAudioFile(input, source.purpose, signal)),
     sizeBytes: digest.size,
     sha256: digest.sha256,
   };
@@ -1265,7 +1319,34 @@ export async function makeVoiceReference(
   durationMs: number,
   signal: AbortSignal,
 ) {
-  const { minDurationMs, targetDurationMs, maxDurationMs } = AUDIO_VIDEO_REFERENCE;
+  return encodePrivateMp3(
+    [input],
+    [
+      '-map',
+      '0:a:0',
+      '-t',
+      String(Math.min(durationMs, AUDIO_VIDEO_REFERENCE.targetDurationMs) / 1000),
+      '-ar',
+      '32000',
+      '-ac',
+      '1',
+      '-b:a',
+      '128k',
+    ],
+    output,
+    AUDIO_VIDEO_REFERENCE,
+    signal,
+  );
+}
+
+/** Only fixed worker plans supply filters. All sources must already be private local files. */
+export async function encodePrivateMp3(
+  inputs: readonly string[],
+  plan: readonly string[],
+  output: string,
+  limits: { minDurationMs: number; maxDurationMs: number },
+  signal: AbortSignal,
+) {
   const result = await runProcess(
     'ffmpeg',
     [
@@ -1274,25 +1355,12 @@ export async function makeVoiceReference(
       '-v',
       'error',
       '-xerror',
-      '-err_detect',
-      'explode',
-      ...audioDemuxers,
-      '-i',
-      input,
-      '-map',
-      '0:a:0',
+      ...inputs.flatMap((input) => ['-err_detect', 'explode', ...audioDemuxers, '-i', input]),
+      ...plan,
       '-map_metadata',
       '-1',
-      '-t',
-      String(Math.min(durationMs, targetDurationMs) / 1000),
-      '-ar',
-      '32000',
-      '-ac',
-      '1',
       '-c:a',
       'libmp3lame',
-      '-b:a',
-      '128k',
       '-fflags',
       '+bitexact',
       '-f',
@@ -1306,9 +1374,11 @@ export async function makeVoiceReference(
   if (result.exitCode !== 0) throw new MediaError('OUTPUT_INVALID');
   const verifiedDurationMs = await decodedAudioDuration(
     output,
-    minDurationMs,
-    maxDurationMs,
+    limits.minDurationMs,
+    limits.maxDurationMs,
     signal,
   );
-  return { durationMs: verifiedDurationMs, ...(await fileDigest(output, signal)) };
+  const digest = await fileDigest(output, signal);
+  if (digest.size > AUDIO_MAX_OUTPUT_BYTES) throw new MediaError('OUTPUT_INVALID');
+  return { durationMs: verifiedDurationMs, ...digest };
 }

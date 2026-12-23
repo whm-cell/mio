@@ -4,6 +4,7 @@ import type { IncomingHttpHeaders, IncomingMessage } from 'node:http';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type {
   AudioInspectCommandV1,
+  AudioPrivateObject,
   ComputeCommandV1,
   MediaInputSnapshot,
   VideoProbeCommandV1,
@@ -18,10 +19,10 @@ import {
   fileDigest,
   paths,
   readOutput,
-  readVoiceReference,
+  readPrivateAudio,
 } from './media.ts';
 import type { MediaFiles } from './media-files.ts';
-import type { MediaDigest } from './media-journal.ts';
+import type { MediaDigest, MediaOutputDigest } from './media-journal.ts';
 
 export interface CosConfig {
   bucket: string;
@@ -155,7 +156,7 @@ export class ObjectStore {
   }
 
   async downloadAudio(
-    input: AudioInspectCommandV1['input'],
+    input: AudioInspectCommandV1['input'] | AudioPrivateObject,
     directory: string,
     inspectionId: string,
     signal: AbortSignal,
@@ -230,7 +231,7 @@ export class ObjectStore {
     files: MediaFiles,
     name: string,
     signal: AbortSignal,
-  ): Promise<void> {
+  ): Promise<MediaDigest> {
     return this.#readMedia(input.key, input.etag, signal, (stream) =>
       files.receive(name, stream, input.sizeBytes, signal),
     );
@@ -316,11 +317,11 @@ export class ObjectStore {
     await this.#put(key, readOutput(directory, attemptId), actual, 'video/mp4', signal);
   }
 
-  async publishVoiceReference(
+  async publishPrivateAudio(
     key: string,
     directory: string,
     executionId: string,
-    digest: MediaDigest & { md5: string },
+    digest: MediaOutputDigest,
     expiresAt: number,
     signal: AbortSignal,
   ): Promise<string> {
@@ -330,7 +331,7 @@ export class ObjectStore {
       try {
         await this.#put(
           key,
-          readVoiceReference(directory, executionId),
+          readPrivateAudio(directory, executionId),
           digest,
           'audio/mpeg',
           signal,
@@ -350,19 +351,18 @@ export class ObjectStore {
     key: string,
     files: MediaFiles,
     name: string,
-    digest: MediaDigest,
+    digest: MediaOutputDigest,
     contentType: string,
     signal: AbortSignal,
-  ): Promise<void> {
+  ): Promise<{ etag: string }> {
     await this.#waitForUpload(key, signal);
-    const actual = await fileDigest(files.path(name), signal);
-    if (actual.size !== digest.size || actual.sha256 !== digest.sha256)
-      throw new Error('OUTPUT_MISMATCH');
     signal.throwIfAborted();
     try {
-      await this.#put(key, files.stream(name), actual, contentType, signal, 'private');
+      return await this.#put(key, files.stream(name), digest, contentType, signal, 'private');
     } catch (error) {
       const status = (error as { statusCode?: number } | undefined)?.statusCode;
+      if (status === HTTP_STATUS.CONFLICT)
+        throw new Error('STORAGE_OBJECT_EXISTS', { cause: error });
       if ([400, 401, 403, 404].includes(status ?? 0))
         throw new Error('STORAGE_WRITE_REJECTED', { cause: error });
       throw error;
@@ -372,12 +372,16 @@ export class ObjectStore {
   async #put(
     key: string,
     body: Readable,
-    digest: MediaDigest & { md5: string },
+    digest: MediaOutputDigest,
     contentType: string,
     signal: AbortSignal,
     acl?: 'private',
-  ): Promise<void> {
-    const abort = () => body.destroy();
+  ): Promise<{ etag: string }> {
+    // The SDK aborts its sender on a body error. Its listener may not yet be attached.
+    const abort = () => {
+      body.once('error', () => {});
+      body.destroy(new Error('UPLOAD_UNKNOWN'));
+    };
     signal.addEventListener('abort', abort, { once: true });
     try {
       if (signal.aborted) throw new Error('UPLOAD_UNKNOWN');
@@ -400,7 +404,16 @@ export class ObjectStore {
       void settled.then(() => {
         if (this.#pendingUploads.get(key) === settled) this.#pendingUploads.delete(key);
       });
-      await within(() => request, signal);
+      const { statusCode, ETag } = await within(() => request, signal);
+      if (
+        statusCode !== HTTP_STATUS.OK ||
+        typeof ETag !== 'string' ||
+        !ETag ||
+        ETag.length > 256 ||
+        /[\x00-\x20\x7f]/.test(ETag)
+      )
+        throw new Error('UPLOAD_UNKNOWN');
+      return { etag: ETag };
     } finally {
       signal.removeEventListener('abort', abort);
       body.destroy();

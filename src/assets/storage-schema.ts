@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS mio_asset_holders (
   PRIMARY KEY(owner_id,holder_type,holder_id,asset_id),
   FOREIGN KEY(owner_id,asset_id) REFERENCES mio_assets(owner_id,id)
 );
+ALTER TABLE mio_asset_holders ADD COLUMN IF NOT EXISTS awaiting_recovery boolean;
 CREATE INDEX IF NOT EXISTS mio_asset_holders_asset ON mio_asset_holders(owner_id,asset_id);
 CREATE TABLE IF NOT EXISTS mio_storage_objects (
   owner_id text NOT NULL, object_key text NOT NULL, size_bytes bigint NOT NULL CHECK(size_bytes>0),
@@ -133,7 +134,9 @@ INSERT INTO mio_storage_setup(version) VALUES(1) ON CONFLICT DO NOTHING;
 /** Never repairs structures or takes row locks during startup. */
 export async function checkStorageSchema(pool: Pick<Pool, 'query'>): Promise<void> {
   await pool.query('SELECT asset_kind,storage_class FROM mio_assets LIMIT 0');
-  await pool.query('SELECT owner_id,asset_id,holder_type,holder_id FROM mio_asset_holders LIMIT 0');
+  await pool.query(
+    'SELECT owner_id,asset_id,holder_type,holder_id,awaiting_recovery FROM mio_asset_holders LIMIT 0',
+  );
   await pool.query('SELECT owner_id,object_key,size_bytes FROM mio_storage_objects LIMIT 0');
   await pool.query(
     'SELECT owner_id,used_bytes,object_count,waterline_epoch,acknowledged_version,calculated_at FROM mio_storage_usage LIMIT 0',

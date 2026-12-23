@@ -22,6 +22,9 @@ export function makeAudioRouteFixture(
       ? {}
       : {
           paramSpec: {
+            ...(operation === 'audio.clone'
+              ? { allowedSampleTypes: ['audio/mpeg', 'audio/wav', 'audio/mp4'] }
+              : {}),
             speed: { min: 0.5, max: 2, default: 1 },
             volume: { min: 0.01, max: 10, default: 1 },
             pitch: { min: -12, max: 12, default: 0 },

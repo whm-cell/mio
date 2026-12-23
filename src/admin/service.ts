@@ -1,8 +1,26 @@
+import { createLogger } from '@mio/foundation/logging';
+import { readOfficialAudio } from '../audio/voices/official-preview.ts';
+import type { AssetObjectStore } from '../assets/contracts.ts';
+import { exportFormatPatch, previewFormatPatch, publishFormatPatch } from './input-format-patch.ts';
+import type { FormatPatchItem } from './input-format-patch.ts';
+import { fetchInputFormats } from '../integrations/input-formats.ts';
+import type { FormatTarget } from '../integrations/input-formats.ts';
+import { fetchModelAutofill } from '../integrations/model-autofill.ts';
+import type { AutofillTarget } from '../integrations/model-autofill.ts';
 import { createCreationRetentionSnapshot } from './creation-logs.ts';
 import { createDramaSettingsSnapshot, validateDramaSettingsUpdate } from './drama-settings.ts';
 import { validateMaterialAuthUpdate } from './material-auth-settings.ts';
 import type { MaterialAuthRuntime } from './material-auth-settings.ts';
 import { validateDynamicSceneUpdate } from './dynamic-models.ts';
+import {
+  importVoices,
+  parseVoice,
+  parseVoicePatch,
+  prepareVoicePreview,
+  publication,
+  voiceIds,
+} from './voice-library.ts';
+import type { PreparePreview } from './voice-library.ts';
 import {
   createSiteDisplayHandler,
   createSiteDisplaySnapshot,
@@ -45,11 +63,18 @@ import {
   validateRouteImportPayload,
 } from '../providers/onelink/router.ts';
 import { AUDIO_ROUTES, resolveAudioRoute } from '../providers/onelink/audio.ts';
+import { mediaProtocols } from './media-protocols.ts';
 import { videoRouteRuntimeAvailable } from '../providers/onelink/video-route.ts';
 import { VOICE_DRIVER } from '../providers/onelink/voices.ts';
 import { findDynamicSceneDefinition } from '../providers/scene-routing.ts';
 import type { ProviderService } from '../providers/service.ts';
-import { AdminError, SMS_BYPASS_CODE_PATTERN, isAuthSmsMode } from './contracts.ts';
+import {
+  AdminError,
+  SMS_BYPASS_CODE_PATTERN,
+  adminErrorFromProvider,
+  isAuthSmsMode,
+  isValidRawModelId,
+} from './contracts.ts';
 import type {
   AdminAccountView,
   AdminAuthRuntimeDefaults,
@@ -58,6 +83,7 @@ import type {
   AdminDiscoveryCandidateItem,
   AdminDynamicSceneView,
   AdminGlobalSettingsView,
+  AdminModelAutofillResult,
   AdminModelCatalogItem,
   AdminModelSceneBindingRef,
   AdminOneLinkModelSpecsResult,
@@ -73,7 +99,7 @@ import type {
   MonitoringWindow,
 } from './contracts.ts';
 import { decryptProbeKey, encryptProbeKey, maskProbeKeyHint } from './credentials.ts';
-import type { AdminStore, CustomProviderPolicyPort } from './store.ts';
+import type { AdminStore, CustomProviderPolicyPort, HomeExampleAudit } from './store.ts';
 import type { UserAudit } from '../auth/account.ts';
 
 const USERNAME_PATTERN = /^[A-Za-z0-9_.-]{3,64}$/;
@@ -188,15 +214,6 @@ function validateOneLinkSsoUpdate(input: {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
-function isValidRawModelId(value: unknown): value is string {
-  return (
-    typeof value === 'string' &&
-    value.length > 0 &&
-    Buffer.byteLength(value, 'utf8') <= 256 &&
-    !/[\u0000-\u001f\u007f]/.test(value)
-  );
 }
 
 function validateApiKeyFormat(apiKey: unknown): string {
@@ -451,9 +468,7 @@ function validateTemplatePayload(input: {
       'template',
     );
   } catch (error) {
-    if (error instanceof ProviderError) {
-      throw new AdminError(error.status, error.code);
-    }
+    if (error instanceof ProviderError) throw adminErrorFromProvider(error);
     throw error;
   }
   const snapshot = serializeRouteInputSnapshot(validated);
@@ -513,6 +528,8 @@ export function createAdminService(
   oneLinkSso?: AdminOneLinkSsoRuntimeOptions,
   customProviderPolicy?: CustomProviderPolicyPort,
   materialAuth: MaterialAuthRuntime = { available: false, environmentOrigin: null },
+  preparePreview?: PreparePreview,
+  voiceObjects?: Pick<AssetObjectStore, 'readAudio' | 'delete'>,
 ) {
   const creationRetention = createCreationRetentionSnapshot(store);
   const storagePolicy = createStoragePolicySnapshot(store);
@@ -672,6 +689,11 @@ export function createAdminService(
       return store.recordUserOperation(principal.admin, userId, entry);
     },
 
+    recordHomeExampleRequest(principal: AdminPrincipal, entry: HomeExampleAudit) {
+      assertOpen();
+      return store.recordHomeExampleRequest(principal.admin, entry);
+    },
+
     recordAnnouncementOperation(
       actor: { id: string; username: string },
       action: string,
@@ -824,6 +846,54 @@ export function createAdminService(
       } finally {
         activeModelRequests.delete(task);
       }
+    },
+
+    async fetchInputFormats(targets: readonly FormatTarget[]) {
+      assertOpen();
+      const task = store
+        .modelRoutes()
+        .then((rows) => fetchInputFormats(targets, rows, cancellation.signal, transport));
+      activeModelRequests.add(task);
+      try {
+        return { items: await task };
+      } finally {
+        activeModelRequests.delete(task);
+      }
+    },
+
+    async fetchModelAutofill(
+      targets: readonly AutofillTarget[],
+    ): Promise<AdminModelAutofillResult> {
+      assertOpen();
+      const routes = targets.some((target) => !target.draft)
+        ? store.modelRoutes()
+        : Promise.resolve([]);
+      const task = routes.then((rows) =>
+        fetchModelAutofill(targets, rows, cancellation.signal, transport),
+      );
+      activeModelRequests.add(task);
+      try {
+        const { items } = await task;
+        return { fetchedAt: utcISOString(), items };
+      } finally {
+        activeModelRequests.delete(task);
+      }
+    },
+
+    async exportInputFormats() {
+      assertOpen();
+      return exportFormatPatch(await store.modelRoutes());
+    },
+    async previewInputFormats(items: readonly FormatPatchItem[]) {
+      assertOpen();
+      return previewFormatPatch(await store.modelRoutes(), items);
+    },
+    async publishInputFormats(
+      principal: AdminPrincipal,
+      items: readonly (FormatPatchItem & { expectedDeclarationVersion: number })[],
+    ) {
+      assertOpen();
+      return publishFormatPatch(await store.modelRoutes(), items, principal, providers);
     },
 
     async fetchOneLinkModelSpecs(input: {
@@ -1031,6 +1101,80 @@ export function createAdminService(
         rawModelId: input.rawModelId,
         deletedRoutesCount,
       };
+    },
+
+    readVoiceLibrary() {
+      assertOpen();
+      return store.readVoiceLibrary();
+    },
+
+    readVoiceAudit(id: string) {
+      assertOpen();
+      return store.readVoiceAudit(id);
+    },
+
+    async readVoicePreview(id: string) {
+      assertOpen();
+      const file = await store.readVoicePreview(id);
+      return readOfficialAudio(voiceObjects, file);
+    },
+
+    publishVoices(principal: AdminPrincipal, input: Record<string, unknown>) {
+      assertOpen();
+      return store.publishVoices(
+        principal.admin,
+        voiceIds(input.ids),
+        publication(input.published),
+      );
+    },
+
+    createVoice(principal: AdminPrincipal, input: Record<string, unknown>) {
+      assertOpen();
+      return store.createVoice(principal.admin, parseVoice(input));
+    },
+
+    importVoices(principal: AdminPrincipal, input: Record<string, unknown>) {
+      assertOpen();
+      const published = input.published === undefined ? false : publication(input.published);
+      return importVoices(input.items, (voices) =>
+        store.insertVoices(principal.admin, voices, published),
+      );
+    },
+
+    updateVoice(principal: AdminPrincipal, id: string, input: Record<string, unknown>) {
+      assertOpen();
+      return store.updateVoice(principal.admin, id, parseVoicePatch(input));
+    },
+
+    async replaceVoicePreview(
+      principal: AdminPrincipal,
+      id: string,
+      input: Record<string, unknown>,
+    ) {
+      assertOpen();
+      // Never send a missing voice for conversion or hold a transaction during audio processing.
+      await store.assertVoiceExists(id);
+      const preview = await prepareVoicePreview(input, preparePreview);
+      let unused = [preview.preview.key];
+      if (preview.sample) unused.push(preview.sample.key);
+      try {
+        const saved = await store.replaceVoicePreview(principal.admin, id, preview);
+        unused = saved.previousKeys;
+        return saved.voice;
+      } finally {
+        // Recheck after commit or rollback, including an ambiguous commit response.
+        if (voiceObjects && unused.length) {
+          try {
+            const keys = await store.unusedVoiceKeys(unused);
+            await Promise.all(
+              keys.map((key) => voiceObjects.delete(key, AbortSignal.timeout(10000))),
+            );
+          } catch {
+            // A failed cleanup must not report a committed replacement as failed.
+            createLogger('app', 'admin').warn('OFFICIAL_VOICE_OBJECT_CLEANUP_FAILED');
+          }
+        }
+      }
     },
 
     async listModels(filters: {
@@ -1321,7 +1465,9 @@ export function createAdminService(
         (input.route !== undefined && !isPlainObject(input.route)) ||
         (input.routes !== undefined && !Array.isArray(input.routes))
       ) {
-        throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ROUTE_INVALID');
+        throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ROUTE_INVALID', 'ROUTE_INVALID', {
+          publicMessage: 'Provide either a route object or a routes array.',
+        });
       }
       const payload = input.routes ?? [input.route];
       try {
@@ -1340,7 +1486,10 @@ export function createAdminService(
                 version > 2_147_483_647,
             ))
         ) {
-          throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ROUTE_INVALID');
+          throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ROUTE_INVALID', 'ROUTE_INVALID', {
+            publicMessage:
+              'Use expectedDeclarationVersions only with routes and supply one integer from 1 to 2147483647 per route.',
+          });
         }
         return await providers.importRouteEntries(
           entries,
@@ -1353,9 +1502,7 @@ export function createAdminService(
           expectedVersions,
         );
       } catch (error) {
-        if (error instanceof ProviderError) {
-          throw new AdminError(error.status, error.code);
-        }
+        if (error instanceof ProviderError) throw adminErrorFromProvider(error);
         throw error;
       }
     },
@@ -1381,7 +1528,7 @@ export function createAdminService(
           input.operation,
         )
         .catch((error: unknown) => {
-          if (error instanceof ProviderError) throw new AdminError(error.status, error.code);
+          if (error instanceof ProviderError) throw adminErrorFromProvider(error);
           throw error;
         });
       if (deleted.length === 0) {
@@ -1426,9 +1573,43 @@ export function createAdminService(
           unchanged: result.unchanged > 0,
         };
       } catch (error) {
-        if (error instanceof ProviderError) {
-          throw new AdminError(error.status, error.code);
-        }
+        if (error instanceof ProviderError) throw adminErrorFromProvider(error);
+        throw error;
+      }
+    },
+
+    previewMediaRoute(input: { route?: unknown }) {
+      assertOpen();
+      try {
+        const entry = validateModelRouteEntry(input.route);
+        if (entry.operation !== 'image.generate' && entry.operation !== 'video.generate')
+          throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ROUTE_INVALID');
+        const { operation, driver, submitPath, queryPathTemplate, capabilityMetadata } = entry;
+        const protocol = mediaProtocols.find(
+          (p) =>
+            p.operation === operation &&
+            p.driver === driver &&
+            p.submitPath === submitPath &&
+            p.modelIds.includes(entry.rawModelId),
+        );
+        const image = capabilityMetadata.image;
+        const runtimeAvailable =
+          operation === 'video.generate'
+            ? videoRouteRuntimeAvailable(entry)
+            : Boolean(
+                image &&
+                (!entry.paramSpec.requiresAsync || image.async?.operations.includes('generate')),
+              );
+        return {
+          driver,
+          submitPath,
+          queryPathTemplate,
+          runtimeAvailable,
+          supportedModes: capabilityMetadata.video?.modes ?? image?.modes ?? [],
+          requiredInputs: protocol?.requiredInputs ?? [],
+        };
+      } catch (error) {
+        if (error instanceof ProviderError) throw adminErrorFromProvider(error);
         throw error;
       }
     },
@@ -1437,6 +1618,7 @@ export function createAdminService(
       assertOpen();
       const items = await store.listTemplates();
       return {
+        mediaProtocols,
         drivers: {
           chat: [...CHAT_PROFILES],
           image: [...IMAGE_DRIVERS],

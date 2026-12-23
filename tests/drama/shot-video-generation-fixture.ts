@@ -204,9 +204,11 @@ export async function nativeShotVideoFixture(
       return Response.json({
         id,
         status,
+        ...(status === 'failed' ? { error: { message: '视频参考素材比例不符合要求' } } : {}),
         content: { video_url: 'https://supplier.invalid/result.mp4' },
       });
     });
+    const media = f.dramaMedia;
     const runNative = createVideoRunner(
       executor,
       () => providers,
@@ -238,6 +240,7 @@ export async function nativeShotVideoFixture(
       {
         protocol: createVideoProtocol,
         transport,
+        ...(media && { media }),
         references: (row, signal) =>
           resolver.resolve(
             row.owner_id,
@@ -288,6 +291,7 @@ export async function nativeShotVideoFixture(
     return {
       owner,
       actor,
+      rawModelId,
       modelRef,
       capabilitiesVersion,
       native,

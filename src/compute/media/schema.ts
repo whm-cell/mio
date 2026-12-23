@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS mio_media_jobs (
   UNIQUE(owner_id,request_id)
 );
 ALTER TABLE mio_media_jobs ADD COLUMN IF NOT EXISTS business_context jsonb;
+ALTER TABLE mio_media_jobs ADD COLUMN IF NOT EXISTS automatic_derivative boolean;
 CREATE INDEX IF NOT EXISTS mio_media_jobs_owner ON mio_media_jobs(owner_id,created_at DESC);
 CREATE INDEX IF NOT EXISTS mio_media_jobs_active ON mio_media_jobs(owner_id)
   WHERE state NOT IN ('succeeded','failed','cancelled');
@@ -30,6 +31,9 @@ CREATE INDEX IF NOT EXISTS mio_media_source_probe_lookup ON mio_media_jobs
   (owner_id,(inputs->0->>'assetId'),(inputs->0->>'key'),(state='succeeded') DESC,created_at DESC,id DESC)
   WHERE operation='media.probe' AND business_context IS NOT NULL AND parameters->>'sourceRanges'='true'
     AND state IN ('accepted','queued','running','succeeded');
+CREATE INDEX IF NOT EXISTS mio_media_waveform_lookup ON mio_media_jobs
+  (owner_id,(inputs->0->>'assetId'),(inputs->0->>'key'),created_at ASC,id ASC)
+  WHERE operation='audio.waveform' AND business_context IS NOT NULL AND state='succeeded';
 CREATE TABLE IF NOT EXISTS mio_media_outbox (
   id uuid PRIMARY KEY, job_id uuid NOT NULL REFERENCES mio_media_jobs(id),
   command jsonb NOT NULL, lease_id uuid, lease_until timestamptz, sent_at timestamptz,
@@ -69,7 +73,7 @@ CREATE INDEX IF NOT EXISTS mio_media_files_order ON mio_media_files(job_id,ordin
 
 export async function checkMediaSchema(pool: Pick<Pool, 'query'>): Promise<void> {
   await pool.query(
-    'SELECT id,owner_id,request_id,request_hash,operation,parameters,inputs,business_context,profile,state,attempt,attempt_id,command_id,cancel_requested,error_code,stage,progress,data,created_at,updated_at FROM mio_media_jobs LIMIT 0',
+    'SELECT id,owner_id,request_id,request_hash,operation,parameters,inputs,business_context,automatic_derivative,profile,state,attempt,attempt_id,command_id,cancel_requested,error_code,stage,progress,data,created_at,updated_at FROM mio_media_jobs LIMIT 0',
   );
   await pool.query(
     'SELECT id,job_id,command,lane,lease_id,lease_until,sent_at,created_at FROM mio_media_outbox LIMIT 0',

@@ -1,3 +1,6 @@
+import { createHomeExamples, type HomeExamples } from './home-examples/service.ts';
+import { checkHomeExamplesSchema } from './home-examples/schema.ts';
+import { createHomeExamplesHandler } from './home-examples/http.ts';
 import { createDramaStore } from './drama/store.ts';
 import { createDramaService } from './drama/service.ts';
 import { createDramaHandler } from './drama/http.ts';
@@ -78,10 +81,11 @@ import {
 } from './custom-providers/storage/policy.ts';
 import { readAssetConfig, readMediaGcConfig } from './assets/config.ts';
 import { createAssetStore } from './assets/store.ts';
+import { checkUploadCanvas } from './canvas/media-bindings.ts';
 import type { AssetStore } from './assets/store.ts';
 import type { AssetObjectStore } from './assets/contracts.ts';
 import { createAudioHandler } from './audio/http.ts';
-import { createAudioJobService } from './audio/jobs/service.ts';
+import { createAudioJobService, readWorkbenchJobs } from './audio/jobs/service.ts';
 import type { AudioJobService } from './audio/jobs/service.ts';
 import { createAudioMediaClient } from './audio/media.ts';
 import { createAssetService } from './assets/service.ts';
@@ -90,6 +94,7 @@ import { createAssetHandler } from './assets/http.ts';
 import { createAssetLibraryStore } from './asset-library/store.ts';
 import { createAssetLibraryService } from './asset-library/service.ts';
 import { createAssetLibraryHandler } from './asset-library/http.ts';
+import { downloadName } from './asset-library/download-paths.ts';
 import { createPersonalLibraryHandler } from './personal-library/http.ts';
 import { createCanvasHandler } from './canvas/http.ts';
 import { createCanvasService } from './canvas/service.ts';
@@ -133,11 +138,14 @@ import { createGenerationStore } from './generations/image/store.ts';
 import { createPublicHttpsDownloader } from './integrations/outbound/http.ts';
 import { createGenerationService } from './generations/image/service.ts';
 import type { GenerationService } from './generations/image/service.ts';
+import { createCreationHandler } from './creation-sessions/http.ts';
+import { createCreationService } from './creation-sessions/service.ts';
 import { createGenerationHandler } from './generations/image/http.ts';
 import { createVideoGenerationService } from './generations/video/service.ts';
 import { createVideoGenerationHandler } from './generations/video/http.ts';
 import { createVideoExecutor } from './generations/video/executor.ts';
 import { createVideoMaterializer, createVideoCleanup } from './generations/video/media.ts';
+import { checkWanMedia } from './generations/video/wan-media.ts';
 import { createVideoInputResolver } from './generations/video/inputs.ts';
 import { createVideoProtocol } from './integrations/onelink/video/index.ts';
 import { readAdminConfig } from './admin/config.ts';
@@ -405,6 +413,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         assetIds: await read(),
       })) ?? Promise.resolve();
     let derivatives: ReturnType<typeof startAssetDerivatives> | undefined;
+    const derivativesEnabled = Boolean(computeConfig);
+    const wakeDerivatives = () => derivatives?.wake();
     let audio: AudioJobService | undefined;
     let audioAssetDelivery: ReturnType<typeof startAudioAssetDelivery> | undefined;
     const closeAudioAssetDelivery = () => audioAssetDelivery?.close();
@@ -435,29 +445,33 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       },
     );
     if (assetConfig) {
-      const store = await createAssetStore(assetConfig.databaseURL, Boolean(computeConfig));
+      // Opening the canvas store starts its copy worker. Check installation at request time
+      // so the asset schema is validated before that worker can consume queued operations.
+      const store = await createAssetStore(
+        assetConfig.databaseURL,
+        derivativesEnabled,
+        (client, owner, canvasId) => canvasStore && checkUploadCanvas(client, owner, canvasId),
+      );
       try {
         storage = await createStorageAccounting(assetConfig.databaseURL, getStoragePolicy);
         const objects = createCosStorage(assetConfig);
         assetResources = { store, objects };
-        const wakeDerivatives = () => derivatives?.wake();
         const acquired = (assets = createAssetService(store, objects, wakeDerivatives));
         const libraryStore = await createAssetLibraryStore(
           assetConfig.databaseURL,
-          Boolean(computeConfig),
+          derivativesEnabled,
         );
         const library = (assetLibrary = createAssetLibraryService(
           libraryStore,
           objects,
-          Boolean(computeConfig),
+          derivativesEnabled,
           true,
           wakeDerivatives,
+          providerConfig ? () => onelinkProviders!.enabledInputTypes() : undefined,
         ));
         canvasStore = await openCanvasStore(assetConfig.databaseURL, Boolean(computeConfig));
         const canvas = canvasStore;
-        vision = createConversationVision((owner, id, expected, signal) =>
-          acquired.readVisionSource(owner, id, expected, signal),
-        );
+        vision = createConversationVision(acquired.readVisionSource);
         ctx.effect(
           () => () =>
             closeWithVideo(
@@ -561,7 +575,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     let prompts: PromptRuntime | undefined;
     let compute: ReturnType<typeof createComputeService> | undefined;
     if (computeConfig && assetConfig && assetResources) {
-      const store = await createComputeStore(assetConfig.databaseURL);
+      const store = await createComputeStore(
+        assetConfig.databaseURL,
+        derivativesEnabled,
+        wakeDerivatives,
+      );
       let ownedCompute: ReturnType<typeof createComputeService> | undefined;
       try {
         const acquired =
@@ -595,7 +613,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     }
     let media: ReturnType<typeof createMediaService> | undefined;
     if (computeConfig && assetConfig && assetResources) {
-      const store = await createMediaStore(assetConfig.databaseURL, wakeCanvasMedia);
+      const store = await createMediaStore(
+        assetConfig.databaseURL,
+        wakeCanvasMedia,
+        derivativesEnabled,
+        wakeDerivatives,
+      );
       try {
         const acquired = (media = createMediaService(
           store,
@@ -808,7 +831,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           ctx.webServer.register({
             kind: 'prefix',
             path: '/api/v1/audio',
-            handler: createAudioHandler(acquired, auth.identity, authConfig.origins, ownedAudio),
+            handler: createAudioHandler(
+              acquired,
+              auth.identity,
+              authConfig.origins,
+              ownedAudio,
+              assetResources?.objects,
+            ),
           }),
         );
       } catch (error) {
@@ -824,6 +853,30 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         }
         throw error;
       }
+    }
+    let examplesAdmin: HomeExamples['management'] | undefined;
+    if (assetResources) {
+      const { pool } = assetResources.store;
+      await checkHomeExamplesSchema(pool);
+      const examples = createHomeExamples({
+        pool,
+        objects: assetResources.objects,
+        voices:
+          onelinkProviders?.exampleVoices ??
+          (async () => {
+            throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VOICE_UNAVAILABLE');
+          }),
+        media,
+      });
+      examplesAdmin = examples.management;
+      ctx.effect(() => () => examples.close());
+      ctx.effect(() =>
+        ctx.webServer.register({
+          kind: 'prefix',
+          path: '/api/v1/home-examples',
+          handler: createHomeExamplesHandler(examples, auth.identity, authConfig.origins),
+        }),
+      );
     }
     if (adminConfig && onelinkProviders && providerConfig) {
       const store = await createAdminStore(adminConfig, oneLinkSsoConfig?.environment);
@@ -851,6 +904,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               },
               { read: readCustomProviderPolicy, write: writeCustomProviderPolicy },
               { available: Boolean(materialConfig), environmentOrigin },
+              audio?.preparePreview,
+              assetResources?.objects,
             ));
         ctx.effect(
           () => () =>
@@ -903,7 +958,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               computeHandler,
               notifications,
               auth,
-              auth,
+              examplesAdmin,
             ),
           }),
         );
@@ -989,6 +1044,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           image: async (id) => canvasExecutions?.wakeDownstream(id),
           video: wakeCanvasMedia,
         },
+        derivativesEnabled,
+        wakeDerivatives,
       );
       let ownedGenerations: GenerationService | undefined;
       let videoAdmission: ReturnType<typeof createVideoGenerationService> | undefined;
@@ -1029,14 +1086,18 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             ),
             {
               protocol: createVideoProtocol,
+              ...(media ? { media } : {}),
               cleanup: createVideoCleanup(objects, generationConfig.dataDirectory),
-              references: (row, signal) =>
-                inputs.resolve(
+              references: async (row, signal) => {
+                if (row.route_snapshot.route.driver === 'wanxiang-videos')
+                  await checkWanMedia(media, row.owner_id, row.id, row.command, signal);
+                return inputs.resolve(
                   row.owner_id,
                   row.command.inputSnapshot,
                   signal,
                   row.command.inputObjects,
-                ),
+                );
+              },
             },
             generationConfig.dataDirectory,
           );
@@ -1066,6 +1127,24 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             handler: createGenerationHandler(acquired, auth.identity, authConfig.origins),
           }),
         );
+        const creation = await createCreationService(
+          store.pool,
+          acquired,
+          ownedVideoGenerations,
+          audio ?? {
+            workbenchJobs: (owner, ids) =>
+              readWorkbenchJobs(onelinkProviders!.audioStore, owner, ids),
+          },
+          assetLibrary!,
+          assetResources.objects,
+          media,
+        );
+        const creationHandler = createCreationHandler(creation, auth.identity, authConfig.origins);
+        for (const path of ['/api/v1/creation/sessions', '/api/v1/creation/turns']) {
+          ctx.effect(() =>
+            ctx.webServer.register({ kind: 'prefix', path, handler: creationHandler }),
+          );
+        }
         const videoHandler = createVideoGenerationHandler(
           ownedVideoGenerations,
           auth.identity,
@@ -1119,12 +1198,15 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       onelinkProviders &&
       audio &&
       assetConfig &&
+      assetResources &&
       generationConfig?.videoEnabled &&
       computeConfig
     ) {
       const policy = admin;
-      const store = await createCreationLogStore(assetConfig.databaseURL, () =>
-        policy.getCreationLogRetentionDays(),
+      const store = await createCreationLogStore(
+        assetConfig.databaseURL,
+        () => policy.getCreationLogRetentionDays(),
+        { downloadName, signDownload: assetResources.objects.downloadUrl },
       );
       creationLogs = store;
       try {
@@ -1306,10 +1388,14 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     if (assetConfig) {
       const store = await createDramaStore(
         assetConfig.databaseURL,
-        async (ownerId, voiceRef) => {
+        async (ownerId, voiceRef, use) => {
           if (!providers)
             throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'VOICE_UNAVAILABLE');
           const voice = await providers.voices.get(ownerId, voiceRef);
+          // Ownership checks still apply. An unavailable legacy, private or
+          // custom voice must keep the existing validation behavior.
+          if (use === 'retain-official' && 'modelRefs' in voice && Array.isArray(voice.modelRefs))
+            return;
           if (!voice.available || !voice.generationAvailable)
             throw new DramaError(HTTP_STATUS.CONFLICT, 'VOICE_UNAVAILABLE');
         },
@@ -1333,7 +1419,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           images: () => generations,
           ...(admin ? { subjectImageConcurrency: admin.getSubjectImageConcurrency } : {}),
           audio: () => audio,
-          voiceReferenceAssets: () => onelinkProviders?.audioStore.voiceReferenceAssets,
+          speechRecords: () => onelinkProviders?.audioStore.speechRecords,
+          voiceReferenceAssets: () =>
+            audio?.voiceReferenceAssets ?? onelinkProviders?.audioStore.voiceReferenceAssets,
           videos: () =>
             videoGenerations && providers && generationConfig?.videoEnabled && computeConfig
               ? videoGenerations
@@ -1490,8 +1578,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     for (const path of [
       '/api/v1/me/wechat',
       '/api/v1/me/onelink',
-      '/api/v1/me/trial-eligibility',
-      '/api/v1/me/trial-reminder/dismiss',
+      '/api/v1/me/trial',
+      '/api/v1/me/trial/dismiss-reminder',
     ]) {
       ctx.effect(() => ctx.webServer.register({ kind: 'exact', path, handler: authHandler }));
     }

@@ -21,7 +21,7 @@ import {
 } from 'node:fs';
 import type * as Fs from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
   parseVideoProbeCommandV1,
@@ -67,14 +67,16 @@ function runWorkerCommand(root: string, action: 'init' | 'start') {
   const mainUrl = new URL('../src/main.ts', import.meta.url).href;
   const script = `
     process.argv = [process.execPath, 'worker', ${JSON.stringify(action)}];
+    process.on('newListener', (event) => {
+      if (event === 'SIGTERM') queueMicrotask(() => process.emit('SIGTERM'));
+    });
     await import(${JSON.stringify(mainUrl)});
-    process.emit('SIGTERM');
   `;
   return spawnSync(process.execPath, ['--input-type=module', '-e', script], {
     encoding: 'utf8',
     timeout: 5_000,
     env: {
-      PATH: root,
+      PATH: action === 'init' ? root : process.env.PATH,
       MIO_COMPUTE_DIRECTORY: root,
       MIO_COMPUTE_INSTANCE_ID: 'probe-test',
       // Broker rejects this protocol locally, before opening any sockets.
@@ -227,6 +229,7 @@ function mockFreeSpace(bytes: number): void {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   vi.mocked(statfsSync).mockReset();
   vi.mocked(spawn).mockReset();
   for (const path of directories.splice(0)) rmSync(path, { recursive: true, force: true });
@@ -409,6 +412,53 @@ it('probes the streamed local file and returns source identity and media metadat
     journal.close();
   }
 });
+
+it.each(['ffprobe', 'ffmpeg'])(
+  'keeps a bounded redacted %s diagnostic local and publishes only SOURCE_INVALID',
+  async (binary) => {
+    const root = directory();
+    const file = fixture(root);
+    const originalPath = process.env.PATH!;
+    writeFileSync(
+      join(root, binary),
+      `#!${process.execPath}
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+const result = spawnSync('${binary}', args, { env: { PATH: ${JSON.stringify(originalPath)} }, stdio: 'inherit' });
+const input = args.includes('-i') ? args[args.indexOf('-i') + 1] : args.at(-1);
+process.stderr.write('${binary}' === 'ffprobe'
+  ? '诊断\\n\\t' + input + '\\0' + input + '\\r' + '中'.repeat(200) + 'private-tail'
+  : 'x'.repeat(480) + input + 'private-tail');
+process.exitCode = result.status ?? 1;
+`,
+      { mode: 0o700 },
+    );
+    vi.stubEnv('PATH', root + delimiter + originalPath);
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const event = await inspectFixture(root, file);
+    expect(event).toMatchObject({
+      type: 'video.probe.result',
+      state: 'failed',
+      errorCode: 'SOURCE_INVALID',
+    });
+    expect(JSON.stringify(event)).not.toMatch(/stderr|diagnostic|private-tail|stack|video-probe/);
+    expect(stderr).toHaveBeenCalledOnce();
+    const log = JSON.parse(String(stderr.mock.calls[0]![0]));
+    expect(log).toMatchObject({
+      level: 'warn',
+      service: 'worker',
+      component: 'media',
+      event: 'VIDEO_PROBE_SOURCE_INVALID',
+      binary,
+      exitCode: 0,
+    });
+    expect(log.stderrBytes).toBeGreaterThan(512);
+    expect(Buffer.byteLength(log.stderrPreview)).toBeLessThanOrEqual(512);
+    expect(log.stderrPreview).toMatch(
+      binary === 'ffprobe' ? /^诊断 <input> <input> 中+$/ : /^x{480}<input>$/,
+    );
+  },
+);
 
 it.each(['attached-cover', 'truncated-mp4', 'corrupt-mp4', 'mov', '3gp'] as const)(
   'rejects a real %s fixture whose FFprobe header still looks like video',

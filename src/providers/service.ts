@@ -41,12 +41,17 @@ import {
   resolveModelDefault,
   runnableImageModelCandidates,
   scenePreflightError,
+  modelDisplayName,
   modelReference,
   modelReferenceKey,
   legacyReference,
 } from './catalog.ts';
 import { resolveChatRoute, validateRouteImportPayload } from './onelink/router.ts';
-import type { ResolvedImageRoute, ValidatedModelRoute } from './onelink/router.ts';
+import type {
+  ResolvedImageRoute,
+  ResolvedVideoRoute,
+  ValidatedModelRoute,
+} from './onelink/router.ts';
 import { videoCapabilityModes } from './onelink/video-route.ts';
 import { findDynamicSceneDefinition, readySceneBindingModels } from './scene-routing.ts';
 import type {
@@ -109,10 +114,34 @@ function imageModelSnapshot(modelId: string, modelKey: string, adaptation: Resol
   };
 }
 
+function videoAccountSnapshot(row: ProviderSceneAccountRow) {
+  const account = serializeCredentialSnapshot(row);
+  return {
+    ...account,
+    credential: Object.freeze(account.credential),
+    defaultVideoWatermark: row.default_video_watermark,
+    providerRevision: row.revision,
+    catalogVersion: row.catalog_version,
+  };
+}
+
+function videoModelSnapshot(modelId: string, modelKey: string, adaptation: ResolvedVideoRoute) {
+  return {
+    modelRef: modelReference(modelKey),
+    modelId,
+    modelKey,
+    vendor: adaptation.vendor,
+    profile: adaptation.profile,
+    route: adaptation.route,
+    adaptationVersion: adaptation.declarationVersion,
+  };
+}
+
 type SceneState =
   | {
       resolution: Extract<PlatformSceneRouteResolution, { ok: true }>;
       snapshot: () => SceneImageAdmissionSnapshot;
+      snapshotVideo: () => readonly VideoAdmissionSnapshot[];
     }
   | { resolution: { readonly ok: false; readonly code: 'SCENE_NOT_FOUND' } }
   | {
@@ -179,20 +208,10 @@ export function createProviderService(
         reason === 'PROVIDER_NOT_CONFIGURED' ? HTTP_STATUS.NOT_FOUND : HTTP_STATUS.CONFLICT,
         reason,
       );
-    const credentialSnapshot = serializeCredentialSnapshot(row!);
     return Object.freeze({
-      ...credentialSnapshot,
-      credential: Object.freeze({ ...credentialSnapshot.credential }),
-      modelRef: modelReference(model!.model_key),
-      modelId: model!.raw_model_id,
-      modelKey: model!.model_key,
-      vendor: route!.vendor,
-      profile: route!.profile,
-      route: route!.route,
-      defaultVideoWatermark: row!.default_video_watermark,
-      providerRevision: row!.revision,
-      catalogVersion: row!.catalog_version,
-      adaptationVersion: route!.declarationVersion,
+      ...videoAccountSnapshot(row!),
+      ...videoModelSnapshot(model!.raw_model_id, model!.model_key, route!),
+      modelName: modelDisplayName(model!.raw_model_id, row!.models[0], model),
       capabilitiesVersion,
     });
   };
@@ -333,9 +352,9 @@ export function createProviderService(
     const binding = state.scene_bindings[0];
     const preflightError = scenePreflightError(provider, binding);
     if (preflightError) return { resolution: { ok: false, code: preflightError }, scene, binding };
-    const ready = Array.from(readySceneBindingModels(binding!, scene, videoRuntime));
-    if (ready.length === 0)
-      return { resolution: { ok: false, code: 'SCENE_MODEL_UNAVAILABLE' }, scene, binding };
+    const ready = readySceneBindingModels(binding!, scene, videoRuntime);
+    if (typeof ready === 'string')
+      return { resolution: { ok: false, code: ready }, scene, binding };
     const revision = binding!.revision;
     const candidates = ready.map(({ model, route }) => ({
       rawModelId: model.raw_model_id,
@@ -349,17 +368,43 @@ export function createProviderService(
       resolution: { ok: true, scene, revision, candidates },
       snapshot: () => ({
         ...imageAccountSnapshot(provider!),
+        providerKind: 'onelink',
         sceneKey,
         bindingRevision: revision,
         candidates: candidates.map(
-          ({ rawModelId, modelKey, modelRef, priority, isFallback }, index) => ({
-            ...imageModelSnapshot(rawModelId, modelKey, ready[index]!.image!),
-            modelRef,
-            priority,
-            isFallback,
-          }),
+          ({ rawModelId, modelKey, modelRef, priority, isFallback }, index) => {
+            const { declaration } = ready[index]!;
+            if (declaration?.operation !== 'image.generate')
+              throw sceneRouteError('SCENE_NOT_FOUND');
+            return {
+              ...imageModelSnapshot(rawModelId, modelKey, declaration),
+              modelRef,
+              priority,
+              isFallback,
+            };
+          },
         ),
       }),
+      snapshotVideo: () => {
+        const account = videoAccountSnapshot(provider!);
+        return ready.map(({ model, declaration }) => {
+          if (declaration?.operation !== 'video.generate') throw sceneRouteError('SCENE_NOT_FOUND');
+          return Object.freeze({
+            ...account,
+            providerKind: 'onelink' as const,
+            ...videoModelSnapshot(model.raw_model_id, model.model_key, declaration),
+            capabilitiesVersion: capabilityVersion([
+              'video-scene-v1',
+              sceneKey,
+              revision,
+              account.providerConfigId,
+              account.providerRevision,
+              model.model_key,
+              declaration.declarationVersion,
+            ]),
+          });
+        });
+      },
     };
   };
   const importRouteEntries = (
@@ -417,6 +462,8 @@ export function createProviderService(
       return {
         ...imageAccountSnapshot(row),
         ...imageModelSnapshot(model.raw_model_id, model.model_key, adaptation),
+        // Same precedence as the catalog, including an explicit empty personal override.
+        modelName: row.models[0]?.display_name ?? model.display_label ?? model.raw_model_id,
       };
     },
     async snapshotSceneImage(
@@ -425,6 +472,22 @@ export function createProviderService(
     ): Promise<SceneImageAdmissionSnapshot> {
       const state = await readScene(actor, sceneKey, 'image.generate');
       if ('snapshot' in state) return state.snapshot();
+      throw sceneRouteError(state.resolution.code);
+    },
+    async snapshotSceneVideo(
+      actor: Pick<ProviderPrincipal, 'userId'>,
+      sceneKey: string,
+    ): Promise<readonly VideoAdmissionSnapshot[]> {
+      const state = await readScene(actor, sceneKey, 'video.generate');
+      if ('snapshotVideo' in state) return state.snapshotVideo();
+      if ('scene' in state && state.resolution.code === 'SCENE_MODEL_CAPABILITY_MISMATCH') {
+        throw new ProviderError(HTTP_STATUS.CONFLICT, state.resolution.code, undefined, {
+          publicMessage:
+            state.scene.sceneKey === 'video.subtitle_remove'
+              ? '视频去字幕场景绑定的模型不支持视频编辑和原声保留，请联系管理员检查配置'
+              : `${state.scene.label} 场景绑定的模型不支持该清晰度或视频超清能力，请联系管理员检查配置`,
+        });
+      }
       throw sceneRouteError(state.resolution.code);
     },
     openImageSnapshot(ownerId: string, snapshot: AccountCredentialSnapshot): string {
@@ -559,7 +622,8 @@ export function createProviderService(
         { ownerId: actor.userId, providerId: row.id, credentialVersion: row.credential_version },
         config,
       );
-      const { cacheRetention, reasoning, streamIdleTimeoutMs } = adaptation.capabilityMetadata;
+      const { cacheRetention, reasoning, streamIdleTimeoutMs, allowedInputImageTypes } =
+        adaptation.capabilityMetadata;
       const frozenReasoning =
         reasoning?.supported && reasoning.efforts
           ? Object.freeze({ ...reasoning, efforts: Object.freeze([...reasoning.efforts]) })
@@ -578,6 +642,9 @@ export function createProviderService(
         maxOutputTokens: adaptation.maxOutputTokens,
         capabilityVersion: `onelink-text:${adaptation.declarationVersion}`,
         inputModalities: Object.freeze([...adaptation.inputModalities]),
+        ...(allowedInputImageTypes && {
+          allowedInputImageTypes: Object.freeze([...allowedInputImageTypes]),
+        }),
         imageBudget: Object.freeze({ ...adaptation.imageBudget }),
         ...(adaptation.contextWindow ? { contextWindow: adaptation.contextWindow } : {}),
         ...(cacheRetention !== undefined ? { cacheRetention } : {}),
@@ -593,6 +660,10 @@ export function createProviderService(
     ) {
       assertOpen();
       await store.recordVerification(actor.userId, snapshot, evidence);
+    },
+    enabledInputTypes() {
+      assertOpen();
+      return store.enabledInputTypes();
     },
     importRouteEntries,
     async importRoutes(input: unknown, actor?: RouteRevisionActor) {

@@ -11,7 +11,9 @@
 - PUT 使用 5 分钟签名和服务端在申请阶段直接生成的不可变最终对象键 `mio/raw/<assetId>/<attemptId>`（存入 `mio_assets.staging_key`）；所有文件类型均签入声明长度、`Host`、`x-cos-acl: private` 与 `x-cos-forbid-overwrite: true`（调用方通过响应 `uploadHeaders` 原样发送），部署桶须保持未启用版本控制以使禁止覆盖头生效。完成确认在数据库事务外执行单次 `HEAD` 核验对象存在、实际大小等于声明长度且 ETag 合法，不再执行整文件读、前缀读、ACL 补写或 `staging → raw` 桶内复制。浏览器需对应精准 Origin 的 COS CORS（允许 `PUT` 及上述签发请求头）；禁止通配公开权限。签名和请求映射以官方 SDK 和真实 COS 验证为准。
 - 完成确认在事务外 `HEAD` 通过后，于短 PG 事务内冻结 `source_etag`、登记 `state='ready'`、`raw_key=staging_key` 并标记 `staging_deleted_at=now()`。通用上传沿用抢占租约，过期抢占可重试，旧执行者不能更改获胜登记；ETag 是 COS 条件标识，不是防碰撞内容证明。未完成或取消的直传对象不再执行桶内复制，也不产生复制孤儿。
 - 未完成上传在 24 小时后过期；服务启动及之后每分钟扫描最多 100 条属于本服务、已过期且不在有效抢占内的待清理记录，逐项删除未完成直传键（`state<>'ready'` 且 `raw_key IS NULL` 的 `mio/raw/<assetId>/<attemptId>`）、历史遗留独立 `mio/staging/<assetId>`（`staging_key<>raw_key`）及注销加速清理的视频暂存键。绝不选择或删除 `state='ready'` 且 `staging_key=raw_key` 的正式对象；离线、积压、失败和活跃抢占会延迟清理，失败稍后重试；不扫描桶、不删除未知对象、已登记正式 raw 或成品。
-- 下载只对本人已登记资产签发 5 分钟 URL，并要求 attachment 响应；不持久化 URL，普通下载字节不经 A。inline 预览与播放签名（原件预览、封面、静态头像、音频播放与 HLS 分片）统一签入 `response-cache-control=private, max-age=300` 以启用浏览器私有缓存。桶权限、接口和网络规则不能将临时 URL 或对象键当作用户身份。
+- 下载只对本人已登记资产签发 attachment URL，默认 300 秒。仅[创作日志原件下载](../apis/notifications.md#get-apiv1notificationsiddownloads)在校验本人日志保留窗口、活动历史和原件可用性后签发 86400 秒（24 小时）链接。签名 URL 不持久化，下载字节不经 A。部署启用短期 `MIO_COS_SESSION_TOKEN` 时，令牌提前到期会截断链接的实际有效期。`q-sign-time` 的结束时间只表示签名截止时间。需要完整 24 小时窗口的部署应核实使用长期受限子账号凭据。
+- inline 预览与播放签名（原件预览、封面、静态头像、音频播放与 HLS 分片）统一签入 `response-cache-control=private, max-age=600` 以启用浏览器私有缓存。签名使用相同的 Host、对象键与响应参数，从当前 Unix 秒向下取整至 600 秒边界，有效窗为 1200 秒。PUT 保留独立 300 秒短签。桶权限、接口和网络规则不能将临时 URL 或对象键当作用户身份。
+- 图片缩略图使用 `mio/thumbnails/<assetId>.webp`、private ACL 和禁止覆盖的 PUT，核对长度、类型、SHA-256 和 ETag。符合规格的直传图片和媒体处理产出的内容图片在首次 ready 后按 ETag 条件读取，生成图直接使用物化字节。内部派生文件不触发缩略图处理。写入前按精确键预留延迟 GC，登记时转为持有，丢失回执或登记回滚仍可回收。资产清扫及注销一并收回副本。规格与回退见[资产预览](../apis/assets.md#get-apiv1asset-history)。
 - 对话视觉输入和检查经资产服务只读本人 ready 的 original/derived 图片，按完整登记键 HEAD，再以 raw ETag 的 `If-Match` 有界流读取并核对实际长度和 SHA-256；每次重读重新核对归属、状态和键。raw ETag 与 staging 复制源 ETag 各自取值，不能互换。读取取消、大小超限时销毁 SDK 流；非 2xx 与长度不符不能作为成功正文。内存预览不修改 COS 原件，不向 DSH 日志写入字节、签名 URL 或对象键。
 - 图片素材登记使用相同条件流读取机制，独立上限为 20 MiB。按本人 ready 的 immutable raw 或受控 derived 键冻结实际 ETag、长度及 SHA-256。视觉输入仍为 10 MiB。
 - MP4 和 MOV 素材登记的独立上限为 50 MiB。HEAD 核对本人 ready 原件的长度及 ETag，随后用该 ETag 发送 `If-Match` 和 `Range` 读取不超过 1024 字节。适配器验证 206、内容范围和实际读取长度。服务只读取此范围以核验容器签名。
@@ -27,11 +29,11 @@
 
 个人库申请在单次事务中复核目标活动目录并签发服务端直传最终键 `mio/raw/<assetId>/<attemptId>` 和精确长度，支持五后缀、严格 MIME 与 `1..20,971,520` 字节；所有文件类型均绑定 `x-cos-acl: private` 与 `x-cos-forbid-overwrite: true`（响应返回 `uploadHeaders`）；通用资产上限仍为 1 GiB。
 
-确认采用两段式无长锁流程：先做短只读预检（不持账号锁或行锁），再于数据库事务外执行单次 `HEAD` 核对对象存在、真实长度与声明长度一致且 ETag 合法——不执行 `readImage`/`sharp` 解码、`readPrefix` 魔数读取、`ensureAudioPrivate` 或 `copy` 桶内复制，也不预写 `mio_asset_gc_objects` 孤儿定位；随后进入短 PG 写入事务，在账号计量锁与上传绑定行锁下与取消互斥并复核目标活动目录，原子提交 `state='ready'`、`raw_key=staging_key`、`source_etag`、`staging_deleted_at=now()`、首次个人库文件（`width/height` 为 null）、`personal_item` 持有（交接引导持有）及视频 `ordinary` 派生意图（提交后立即唤醒异步派生调度器）；衍生失败不影响原件下载。取消保留原 24 小时未完成对象清理期限，避免仍有效的五分钟 PUT 重建；取消/失败/过期不进入资产回收站。公共 HTTP 与状态码见[个人上传契约](../apis/assets.md#post-apiv1personal-libraryuploads)。
+确认采用两段式无长锁流程：先做短只读预检（不持账号锁或行锁），再于数据库事务外执行单次 `HEAD` 核对对象存在、真实长度与声明长度一致且 ETag 合法——不执行 `readImage`/`sharp` 解码、`readPrefix` 魔数读取、`ensureAudioPrivate` 或 `copy` 桶内复制，也不预写 `mio_asset_gc_objects` 孤儿定位；随后进入短 PG 写入事务，在账号计量锁与上传绑定行锁下与取消互斥并复核目标活动目录，原子提交 `state='ready'`、`raw_key=staging_key`、`source_etag`、`staging_deleted_at=now()`、首次个人库文件（`width/height` 为 null）、`personal_item` 持有（交接引导持有）及视频 `poster` 和 `ordinary` 派生意图（提交后立即唤醒异步派生调度器）；符合规格的图片在事务提交后另行读取一次生成缩略图，衍生失败不影响原件下载。取消保留原 24 小时未完成对象清理期限，避免仍有效的五分钟 PUT 重建；取消/失败/过期不进入资产回收站。公共 HTTP 与状态码见[个人上传契约](../apis/assets.md#post-apiv1personal-libraryuploads)。
 
 ### 私有 HLS 读取
 
-Worker 把预览、封面、主/子清单、分片及内部 manifest 按明确的 private ACL 写入绑定当前任务与 attempt 的对象键。A 每次请求均经数据库核验已登记的当前 attempt、本人身份与未进入 GC 认领态；主清单请求读取并校验 `master.m3u8` 后重写变体路径，子清单请求直接凭已登记播放包元数据校验子清单身份（不再重复从 COS 下载 `master.m3u8`），并对已校验的不可变清单行维护按对象键、ETag、SHA-256 与长度索引的有界进程内 LRU 缓存（仍每次执行数据库归属与 GC 检查）。对同一播放包逐个经验证的 MPEG-TS 对象签发 HTTPS inline GET，请求响应类型为 `video/mp2t` 且携带 `response-cache-control=private, max-age=300`。分片签名按开始时点加 300 秒并有档位上限，具体见[播放契约](../apis/compute.md#私有-hls)。现行音频 inline 签名和可下载资产的 attachment 签名仍使用 300 秒。A 不持久化签名，也不代理分片字节。部署须让 COS CORS 接受实际播放器的精确 Origin 和分片 GET。
+Worker 把预览、封面、主/子清单、分片及内部 manifest 按明确的 private ACL 写入绑定当前任务与 attempt 的对象键。A 每次请求均经数据库核验已登记的当前 attempt、本人身份与未进入 GC 认领态；主清单请求读取并校验 `master.m3u8` 后重写变体路径，子清单请求直接凭已登记播放包元数据校验子清单身份（不再重复从 COS 下载 `master.m3u8`），并对已校验的不可变清单行维护按对象键、ETag、SHA-256 与长度索引的有界进程内 LRU 缓存（仍每次执行数据库归属与 GC 检查）。对同一播放包逐个经验证的 MPEG-TS 对象签发 HTTPS inline GET，请求响应类型为 `video/mp2t` 且携带 `response-cache-control=private, max-age=600`。分片和音频按上述内联时间窗签名，长片续签见[播放契约](../apis/compute.md#私有-hls)。A 不持久化签名，也不代理分片字节。部署须让 COS CORS 接受实际播放器的精确 Origin 和分片 GET。
 
 ### 音频对象的私有访问
 
@@ -61,8 +63,10 @@ Worker 把预览、封面、主/子清单、分片及内部 manifest 按明确�
 
 普通媒体清扫默认只扫描。发布方先核对七类持有和云端私有配置，还有开放回收批次、跨库引用、归档作品、跨账号画布授权和计算派生包。`MIO_ASSETS_MEDIA_GC_DELETE_ENABLED=true` 只用于通过干跑审阅的部署，须注入与签名身份不同的 `MIO_ASSETS_MEDIA_GC_COS_SECRET_ID` 和 `MIO_ASSETS_MEDIA_GC_COS_SECRET_KEY`。短期凭据另注入 `MIO_ASSETS_MEDIA_GC_COS_SESSION_TOKEN`。账号注销的启用条件沿现有配置。
 
-清扫身份需要私有桶精确对象的 `HeadObject` 和 `DeleteObject` 权限。策略按实际服务控制的 `mio/raw`、`mio/derived`、`mio/media` 对象资源收敛，浏览器签名身份、`mio/staging` 清理与独立审计前缀权限按现有约定管理。清扫只使用已登记并原子冻结的对象键。关联的 Worker 预览、封面、HLS 清单、分片与内部 manifest 使用同一精确键 journal。波形、探测等已成功且无登记媒体输出的任务，从当前 attempt 的成功入箱回执取得确切 manifest 键，随最后一个输入回收。部署需验证受限身份可对目标对象核实权威 `404`，并保留候选与干跑核对证据。每页扫描记录资产 ID、归属和候选、受保护、暂不可核对等结论。
+清扫身份需要私有桶精确对象的 `HeadObject` 和 `DeleteObject` 权限。策略按实际服务控制的 `mio/raw`、`mio/derived`、`mio/media`、`mio/thumbnails` 对象资源收敛，浏览器签名身份、`mio/staging` 清理与独立审计前缀权限按现有约定管理。清扫只使用已登记并原子冻结的对象键。关联的 Worker 预览、封面、HLS 清单、分片与内部 manifest 使用同一精确键 journal。波形、探测等已成功且无登记媒体输出的任务，从当前 attempt 的成功入箱回执取得确切 manifest 键，随最后一个输入回收。部署需验证受限身份可对目标对象核实权威 `404`，并保留候选与干跑核对证据。每页扫描记录资产 ID、归属和候选、受保护、暂不可核对等结论。
 
 同一媒体数据库事务锁定资产、核对持有和冻结对象，再记认领。COS I/O 在事务结束后按冻结键执行。超时、回执丢失或数据库中断均沿共享租约重试，直到有权 HEAD 证实对象不存在。账号注销和普通清扫在同一对象键仲裁。普通清扫的认领只由专用身份处理。若该开关关闭，已有认领及关联注销回执保留，恢复同一开关后按原键继续。生产启用前先用隔离可丢弃对象验证可读、认领后绑定 404、对象确认不存在以及超时恢复。
+
+[MiniMax 官方音色](../apis/admin.md#get-apiv1adminvoice-library)的完整 MP3 与短样本仅存在项目私有 COS。数据库保存对象键、ETag、SHA-256、大小、时长与版本。2 至 5 秒的原件可同时承担两种用途。管理端按管理员会话、用户端按本人可用 `voiceRef` 读取完整音频，均由后端校验后返回。替换时提交元数据后按目录当前引用回收旧对象，回滚时只清理未绑定的新对象。个人漫剧资产仍按原有版本和持有规则管理。
 
 上传暂存期只决定未完成上传对象（`raw_key IS NULL` 的直传键与历史 `mio/staging`）到期。按正式直传协议完成的原件，以及已生成等待个人资料采用的标准化头像，以精确原生引导持有保持可用。实际采用后按已保存位置及其释放判断能否回收。作品预留、失败任务和生成成品不获得这种原生身份。音频任务通过同一 providers 快照核对在途输出、已确认输入、试听和配音记录。手工试听导入中已登记的 `voice-preview.mp3` 在发布至 outbox 交接之间保留确切的引导持有，移交完成后由实际音色位置持有。最终失败的普通音频任务若无记录、音色或其他实际使用，可进入清扫。

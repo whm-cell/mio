@@ -721,6 +721,15 @@ it.each([
   },
 );
 
+it('passes the intelligent duration sentinel to route-specific admission', async () => {
+  const service = bridge();
+  const tools = setup(service);
+  await tools
+    .get('submit_video_job')!
+    .execute({ modelRef: MODEL_REF, prompt: 'test', durationSeconds: -1 }, exec());
+  expect(vi.mocked(service.createVideo).mock.calls[0]?.[1].parameters.durationSeconds).toBe(-1);
+});
+
 it('fails closed on invalid parameters and forged presentation metadata', async () => {
   const invalid = bridge();
   const invalidTools = setup(invalid);

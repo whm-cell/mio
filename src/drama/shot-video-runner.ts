@@ -167,11 +167,12 @@ export class ShotVideoRunner {
     videos: DramaVideos,
     onCapacityRefusal?: () => void,
   ): Promise<void> {
-    if (task.input.edit && !task.input.edit.source) {
+    const edit = task.input.edit;
+    if (edit && edit !== 'upscale' && !edit.source) {
       const media = this.media?.();
       if (!media) return;
       try {
-        const prepared = await probeShotVideoEdit(media, task.ownerId, task.input);
+        const prepared = await probeShotVideoEdit(media, task.ownerId, task.input, edit);
         if (!prepared) return;
         await this.store.storyboard.db.writeOnSession(client, task.ownerId, (tx) =>
           tx.query('UPDATE mio_drama_tasks SET input=$2 WHERE id=$1', [
@@ -191,6 +192,7 @@ export class ShotVideoRunner {
             ...task.output[index]!,
             status: 'failed',
             errorCode: error.code,
+            errorMessage: error.publicMessage ?? null,
           },
           videos,
         );
@@ -214,13 +216,23 @@ export class ShotVideoRunner {
     );
     if (found.job === null) {
       if (found.status === 'pending') onCapacityRefusal?.();
-      if (!dispatch && result.status === found.status && result.errorCode === found.errorCode)
+      if (
+        !dispatch &&
+        result.status === found.status &&
+        result.errorCode === found.errorCode &&
+        (result.errorMessage ?? null) === found.errorMessage
+      )
         return;
       return this.results.save(
         client,
         task,
         index,
-        { ...result, status: found.status, errorCode: found.errorCode },
+        {
+          ...result,
+          status: found.status,
+          errorCode: found.errorCode,
+          errorMessage: found.errorMessage,
+        },
         videos,
       );
     }
@@ -249,6 +261,7 @@ export class ShotVideoRunner {
       jobId: job.id,
       status,
       errorCode,
+      errorMessage: status === 'failed' ? (job.error?.message ?? null) : null,
       ...(recovered === undefined
         ? {}
         : {
@@ -267,6 +280,7 @@ export class ShotVideoRunner {
         result.jobId === next.jobId &&
         result.status === next.status &&
         result.errorCode === next.errorCode &&
+        (result.errorMessage ?? null) === next.errorMessage &&
         (recovered === undefined || recovered.nativeState === job.state) &&
         (!conflict || !fresh)
       )
@@ -288,7 +302,7 @@ export class ShotVideoRunner {
       }
       const media = this.media?.();
       const final =
-        edit && request.parameters.mode === 'video_ref'
+        edit && edit !== 'upscale' && request.parameters.mode === 'video_ref'
           ? media && (await finishShotVideoEdit(media, task.ownerId, edit, request, job))
           : job;
       if (!final) {
@@ -304,6 +318,7 @@ export class ShotVideoRunner {
       }
       const publishHistory =
         edit !== undefined &&
+        edit !== 'upscale' &&
         request.history.publish === false &&
         final.outputs[0]?.assetId === registered[0]?.assetId;
       return await this.results.finish(client, task, index, next, videos, final, publishHistory);
@@ -311,12 +326,17 @@ export class ShotVideoRunner {
       if (task.input.edit && error instanceof HttpError && !outputUnavailable(error)) {
         if (retryableAdmission(error)) return;
         const status = error.code === 'SHOT_VIDEO_EDIT_MEDIA_UNKNOWN' ? 'unknown' : 'failed';
-        if (result.status !== status || result.errorCode !== error.code)
+        const errorMessage = status === 'failed' ? (error.publicMessage ?? null) : null;
+        if (
+          result.status !== status ||
+          result.errorCode !== error.code ||
+          (result.errorMessage ?? null) !== errorMessage
+        )
           return this.results.save(
             client,
             task,
             index,
-            { ...next, status, errorCode: error.code },
+            { ...next, status, errorCode: error.code, errorMessage },
             videos,
           );
         return;
@@ -328,7 +348,12 @@ export class ShotVideoRunner {
         client,
         task,
         index,
-        { ...unrecoverable, status: 'failed', errorCode: error.code },
+        {
+          ...unrecoverable,
+          status: 'failed',
+          errorCode: error.code,
+          errorMessage: error.publicMessage ?? null,
+        },
         videos,
       );
     }

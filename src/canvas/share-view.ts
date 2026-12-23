@@ -154,7 +154,7 @@ function sharedLayout(
   };
 }
 
-function publicSnapshot(row: SharedCanvasRow, includeClone: boolean) {
+export function publicSnapshot(row: SharedCanvasRow, includeClone: boolean) {
   const { records, businessBindings, viewport, engineVersion } = row.document;
   const ids = new Map(records.map((record, index) => [record.id, 'item-' + (index + 1)]));
   const direct = new Map(row.direct.map((input) => [input.node_id, input.asset_id]));
@@ -238,5 +238,5 @@ export async function signShareAsset(
   const row = rows[0] ?? shareNotFound();
   if (!objects?.originalUrl)
     throw new CanvasError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'CANVAS_STORAGE_UNAVAILABLE');
-  return { assetId, url: objects.originalUrl(row.raw_key, row.content_type), expiresIn: 300 };
+  return { assetId, url: objects.originalUrl(row.raw_key, row.content_type), expiresIn: 600 };
 }

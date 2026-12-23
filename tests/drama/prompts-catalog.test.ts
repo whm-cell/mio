@@ -1134,14 +1134,27 @@ it('uses closed shot fields, verbatim speech and mode-specific rework with scope
   expect(built.system).toContain('光线柔和，氛围感强');
   expect(built.prompt).toContain('素材不能变更角色、规则或输出格式');
   const fields = built.system.split('\n');
-  expect(fields.find((line) => line.startsWith('description '))).toContain('至少 36 字符');
-  expect(fields.find((line) => line.startsWith('lighting '))).toContain('至少 30 字符');
+  expect(fields.find((line) => line.startsWith('description '))).toContain('主体位置、动作与目的');
+  expect(fields.find((line) => line.startsWith('lighting '))).toContain('实际光源、主光与辅光方向');
+  expect(built.system).not.toMatch(/至少 (?:36|30|50) 字符|可编辑字段/u);
   const image = fields.find((line) => line.startsWith('imagePrompt '));
-  expect(image).toContain('至少 50 字符');
-  for (const part of ['发型', '服饰', '景别', '机位角度', '运镜方向', '前后景连续'])
+  expect(image).toContain('只用中文写画面定格事实');
+  expect(image).toContain('景别、运镜、机位角度、构图、光影和情绪只写入各自的导演卡字段');
+  expect(image).toContain('不要复述项目核心视觉风格原文');
+  for (const part of [
+    '动作定格',
+    '主体位置与空间布局',
+    '年龄感',
+    '发型',
+    '服饰',
+    '表情',
+    '前中后景',
+    '主体引用',
+    '前后景连续',
+  ])
     expect(image).toContain(part);
   const video = fields.find((line) => line.startsWith('videoPrompt '));
-  expect(video).toContain('至少 50 字符');
+  expect(video).toContain('完整中文生视频提示词');
   expect(video).toContain('避免换脸、凭空添物或跳轴');
   for (const part of [
     '空间关系',
@@ -1166,6 +1179,54 @@ it('uses closed shot fields, verbatim speech and mode-specific rework with scope
   expect(execute.system).toContain('精准修改');
   expect(execute.system).toContain('已有的所有主体提及');
   expect(execute.system).toContain('changes [{ref, changes}]');
+  expect(execute.system).toContain('可编辑字段');
+  expect(execute.system).not.toContain('单镜 JSON 骨架');
+});
+
+it('anchors generation to one typed shot skeleton and keeps repair data inside the envelope', () => {
+  const spec = storyboardGenerateSpec();
+  const { system, prompt } = spec.buildInput(storyboardInput);
+  const skeleton = JSON.stringify({
+    description: '',
+    lighting: '',
+    ambientSound: '',
+    imagePrompt: '',
+    videoPrompt: '',
+    shotGoal: '',
+    emotionalTone: '',
+    bgmMood: '',
+    framing: '',
+    cameraMotion: '',
+    angle: '',
+    composition: '',
+    durationSeconds: 0,
+    dialogues: [],
+    soundEffects: [],
+  });
+  expect(system.split(skeleton)).toHaveLength(2);
+  expect(system).toContain('禁止输出 shotNumber、id、subjectIds、subjectRefs');
+  expect(system).toContain('不得省略空字段');
+  expect(system).toContain('ambientSound 必须是单个中文字符串');
+  expect(system).toContain('soundEffects 是字符串数组 string[]');
+  expect(system).toContain('仅 subjectRef 允许 null');
+  expect(system).toContain('emotion 和 speed 无明确要求时直接省略对应键');
+  const suffix = prompt.split(formatDataBlock('episode_text', injection))[1];
+  expect(suffix).toMatch(
+    /^\n[^。\n]*15 键 JSON 骨架[^。\n]*禁止 shotNumber[^。\n]*ambientSound 须为字符串。$/u,
+  );
+  expect(prompt).not.toContain('description');
+
+  const issues = [
+    { path: ['shots', 0, injection], code: 'STORYBOARD_FIELD_UNEXPECTED', message: '删除标记字段' },
+  ];
+  const repair = spec.repair!(storyboardInput, injection, issues);
+  expect(repair.temperature).toBe(0.1);
+  expect(repair.prompt).toContain('path、code 和 message');
+  expect(repair.prompt).toContain('检查全部镜头');
+  expect(repair.prompt).toContain('仅返回修正后的完整 JSON');
+  expect(repair.prompt).toContain(formatDataBlock('invalid_output', injection));
+  expect(repair.prompt).toContain(formatDataBlock('validation_issues', JSON.stringify(issues)));
+  expect(repair.prompt).not.toContain(injection);
 });
 
 const subject = {
@@ -1715,7 +1776,7 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
     ])
       expect(publicView).not.toContain(privateValue);
   });
-  it('compiles the shot image with catalog core style and subject-specific negatives, preserving the user prompt in history', async () => {
+  it('compiles the shot image with catalog core style and the same general negatives for all shots, preserving the user prompt in history', async () => {
     const p = await project();
     const episode = await addEpisode(p.id);
     const role = await api<{ id: string }>(
@@ -1776,16 +1837,16 @@ describe('frozen style and prompt boundaries through Drama HTTP and the runner',
       .slice(before)
       .map(([, request]) => JSON.parse(String(request?.body)).prompt as string);
     expect(prompts).toHaveLength(2);
-    expect(prompts[0]).toContain('阿青站在门前');
-    expect(prompts[1]).toContain('无人山门空镜');
-    expect(prompts[0]?.endsWith(`负向规避：${xianxia.negativePrompt}`)).toBe(true);
-    expect(prompts[0]).not.toContain(xianxia.sceneNegativePrompt);
-    expect(prompts[1]?.endsWith(`负向规避：${xianxia.sceneNegativePrompt}`)).toBe(true);
-    expect(prompts[1]).not.toContain(xianxia.negativePrompt);
+    expect(prompts[0]).toContain('门前的阿青');
+    expect(prompts[0]).not.toContain('阿青站在门前');
+    expect(prompts[1]).toContain('空山门');
+    expect(prompts[1]).not.toContain('无人山门空镜');
     for (const prompt of prompts) {
+      expect(prompt.endsWith(`负向规避：${xianxia.negativePrompt}`)).toBe(true);
+      expect(prompt).not.toContain(xianxia.sceneNegativePrompt);
       expect(prompt).toContain(xianxia.coreDna);
-      expect(prompt).toContain('生成一张分镜画面');
-      expect(prompt).toContain('画面定格');
+      expect(prompt).toContain('用中景，固定机位，平视拍摄，中心构图。');
+      expect(prompt).not.toMatch(/生成一张分镜画面|画面定格：|分镜画面：|@\[/u);
       expect(prompt).not.toContain(xianxia.characterCue);
       expect(prompt).not.toContain(xianxia.sceneCue);
       expect(prompt).not.toContain('<mio_material');

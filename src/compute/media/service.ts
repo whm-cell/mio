@@ -60,24 +60,34 @@ export function createMediaService(
     );
     return action;
   };
-  const view = ({ business_context: business, ...job }: MediaJobViewRow) => ({
-    jobId: job.id,
-    requestId: job.request_id,
-    operation: job.operation,
-    profile: job.profile,
-    inputs: job.inputs.map((input) => ({ assetId: input.assetId })),
-    parameters: job.parameters,
-    status: job.state,
-    attempt: job.attempt,
-    stage: job.stage,
-    progress: job.progress,
-    errorCode: job.error_code,
-    cancelRequested: job.cancel_requested,
-    data: job.data,
-    outputs: business ? job.outputs.filter((file) => businessOutput(file, business)) : job.outputs,
-    createdAt: job.created_at.toISOString(),
-    updatedAt: job.updated_at.toISOString(),
-  });
+  const view = ({ business_context: business, ...job }: MediaJobViewRow) => {
+    // Canvas results and history use the original ordinal even when a preview precedes the output.
+    const outputs: (MediaJobViewRow['outputs'][number] & { ordinal?: number })[] = business
+      ? job.outputs.flatMap((file, ordinal) =>
+          businessOutput(file, business)
+            ? [business.context?.contextType === 'canvas' ? { ...file, ordinal } : file]
+            : [],
+        )
+      : job.outputs;
+    return {
+      jobId: job.id,
+      requestId: job.request_id,
+      operation: job.operation,
+      profile: job.profile,
+      inputs: job.inputs.map((input) => ({ assetId: input.assetId })),
+      parameters: job.parameters,
+      status: job.state,
+      attempt: job.attempt,
+      stage: job.stage,
+      progress: job.progress,
+      errorCode: job.error_code,
+      cancelRequested: job.cancel_requested,
+      data: job.data,
+      outputs,
+      createdAt: job.created_at.toISOString(),
+      updatedAt: job.updated_at.toISOString(),
+    };
+  };
   const owned = async (actor: Pick<AssetPrincipal, 'userId'>, id: string, business = false) => {
     if (!isUuidV4(id)) throw new MediaError(HTTP_STATUS.NOT_FOUND, 'JOB_NOT_FOUND');
     const job = await store.ownerView(id, actor.userId);
@@ -224,6 +234,19 @@ export function createMediaService(
           : view({ ...created.job, outputs: [] }),
     };
   }
+  function recover(actor: Pick<AssetPrincipal, 'userId'>, id: string, business: boolean) {
+    return admit(async (signal) => {
+      if (!isUuidV4(id)) throw new MediaError(HTTP_STATUS.NOT_FOUND, 'JOB_NOT_FOUND');
+      signal.throwIfAborted();
+      const job = await store.control(actor.userId, id, 'recover', business);
+      dispatch.wake();
+      if (job.state === 'reconciling' && !job.cancel_requested) {
+        const original = await store.recoveryResult(job);
+        if (original) await receive(original);
+      }
+      return owned(actor, id, business);
+    });
+  }
   return {
     create(actor: AssetPrincipal, value: unknown, origin?: 'canvas') {
       return admit(async (signal) => {
@@ -318,17 +341,10 @@ export function createMediaService(
       });
     },
     recover(actor: AssetPrincipal, id: string) {
-      return admit(async (signal) => {
-        if (!isUuidV4(id)) throw new MediaError(HTTP_STATUS.NOT_FOUND, 'JOB_NOT_FOUND');
-        signal.throwIfAborted();
-        const job = await store.control(actor.userId, id, 'recover');
-        dispatch.wake();
-        if (job.state === 'reconciling' && !job.cancel_requested) {
-          const original = await store.recoveryResult(job);
-          if (original) await receive(original);
-        }
-        return owned(actor, id);
-      });
+      return recover(actor, id, false);
+    },
+    recoverForBusiness(actor: Pick<AssetPrincipal, 'userId'>, id: string) {
+      return recover(actor, id, true);
     },
     close(): Promise<void> {
       if (closing) return closing;

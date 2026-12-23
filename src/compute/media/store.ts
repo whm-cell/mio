@@ -341,11 +341,12 @@ export class MediaStore {
       };
     });
   }
-  async control(owner: string, id: string, action: 'cancel' | 'recover') {
+  async control(owner: string, id: string, action: 'cancel' | 'recover', business = false) {
     const { updated, cancelled } = await computeTransaction(this.pool, async (client) => {
       const job = (
         await client.query<MediaJobRow>(
-          'SELECT * FROM mio_media_jobs WHERE id=$1 AND owner_id=$2 AND business_context IS NULL FOR UPDATE',
+          `SELECT * FROM mio_media_jobs WHERE id=$1 AND owner_id=$2
+             AND ${business ? 'business_context IS NOT NULL' : 'business_context IS NULL'} FOR UPDATE`,
           [id, owner],
         )
       ).rows[0];

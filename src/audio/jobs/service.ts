@@ -394,9 +394,10 @@ export function createAudioJobService(
         checkSegmentedAudio(text, segments, admission.capabilities);
       } else if (source === 'workbench' || source === 'canvas')
         checkAudioMarkers(text, admission.capabilities);
-      voice = history
-        ? await providers.resolveAudioVoice(actor.userId, voiceRef, admission, 'admitted-shot')
-        : await providers.resolveAudioVoice(actor.userId, voiceRef, admission);
+      voice =
+        source === undefined && history !== undefined
+          ? await providers.resolveAudioVoice(actor.userId, voiceRef, admission, 'admitted-shot')
+          : await providers.resolveAudioVoice(actor.userId, voiceRef, admission);
     } catch (error) {
       if (
         error instanceof AudioError ||
@@ -439,8 +440,9 @@ export function createAudioJobService(
     actor: { userId: string },
     input: ReturnType<typeof decodeAudioCreate> & { creationTurnId?: string },
     source: TtsSource,
+    history?: AudioBusinessHistory,
   ) {
-    const result = await createTts(actor, input, input.params, input.hash, undefined, source);
+    const result = await createTts(actor, input, input.params, input.hash, history, source);
     return { created: result.created, job: view(result.row) };
   }
 
@@ -636,9 +638,20 @@ export function createAudioJobService(
           : null;
       });
     },
-    create(actor: { userId: string }, value: unknown, origin?: { source: 'workbench' | 'canvas' }) {
+    create(
+      actor: { userId: string },
+      value: unknown,
+      origin?: { source: 'workbench' } | { source: 'canvas'; history?: AudioBusinessHistory },
+    ) {
       const source = origin?.source ?? 'tool';
-      return track(async () => submitTts(actor, decodeAudioCreate(value, source), source));
+      return track(async () =>
+        submitTts(
+          actor,
+          decodeAudioCreate(value, source),
+          source,
+          origin?.source === 'canvas' ? origin.history : undefined,
+        ),
+      );
     },
     createJob(
       actor: { userId: string },

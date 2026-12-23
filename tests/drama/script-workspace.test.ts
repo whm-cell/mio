@@ -1366,6 +1366,26 @@ it('clears stale draft structure after manual text/restore while retaining the p
   });
 });
 
+it('persists and reloads a normalized 300,000-code-point manuscript sent as escaped JSON', async () => {
+  const p = await project('旧稿');
+  const path = base(p.id) + '/script';
+  const body = JSON.stringify({
+    requestId: randomUUID(),
+    baseRevision: 2,
+    text: '\ufeff🌙\r\n尾',
+  }).replace('🌙', '\\ud83c\\udf19'.repeat(299_998));
+  expect(Buffer.byteLength(body)).toBeGreaterThan(2 * 1024 * 1024);
+  expect(Buffer.byteLength(body)).toBeLessThan(4 * 1024 * 1024);
+  const response = await fetch(f.origin + path + '/text', {
+    method: 'PUT',
+    headers: { origin: f.origin, cookie: f.owner.cookie, 'content-type': 'application/json' },
+    body,
+  });
+  const text = '🌙'.repeat(299_998) + '\n尾';
+  expect(await json(response)).toMatchObject({ revision: 3, text });
+  expect(await json(await call(path))).toMatchObject({ revision: 3, text, activeTasks: [] });
+});
+
 it('rejects oversized context and invalid HTTP fields before model dispatch', async () => {
   const p = await project();
   const path = `${base(p.id)}/script`;
@@ -1396,15 +1416,19 @@ it('rejects oversized context and invalid HTTP fields before model dispatch', as
     400,
     'BODY_INVALID',
   );
-  await error(
-    await call(
-      `${path}/text`,
-      { requestId: randomUUID(), baseRevision: 2, text: '剧'.repeat(90000) },
-      'PUT',
-    ),
-    413,
-    'BODY_TOO_LARGE',
+  const rejected = await call(
+    `${path}/text`,
+    { requestId: randomUUID(), baseRevision: 2, text: '剧'.repeat(300_001) },
+    'PUT',
   );
+  expect(await json(rejected, 413)).toMatchObject({
+    error: { code: 'SCRIPT_TOO_LARGE', message: '剧本正文超过 30 万字符，请精简内容后重试。' },
+  });
+  expect(await json(await call(path))).toMatchObject({
+    text: p.workspace.text,
+    revision: 2,
+    activeTasks: [],
+  });
   await confirm(p.id);
   await f.pool.query(
     `UPDATE mio_drama_structures SET data=jsonb_set(data,'{scriptDesign,worldSetting}',to_jsonb(repeat('界',23000))) WHERE project_id=$1`,
@@ -1812,10 +1836,8 @@ it('keeps dialogue context bytes and published numbering while projecting out sc
   );
 });
 
-async function completedDialogue(
-  path: string,
+async function completedScriptTurn(
   conversationId: string,
-  workspace: Pick<WorkspaceRow, 'revision'>,
   userText: string,
   reply: string,
   ending?: 'max-tokens',
@@ -1840,11 +1862,29 @@ async function completedDialogue(
       { timeout: 12000 },
     )
     .toBe('completed');
+  return turnRequestId;
+}
+
+async function completedDialogue(
+  path: string,
+  conversationId: string,
+  workspace: Pick<WorkspaceRow, 'revision'>,
+  userText: string,
+  reply: string,
+  ending?: 'max-tokens',
+  reasoningEffort?: 'low' | 'high',
+) {
   const input = {
     requestId: randomUUID(),
     baseRevision: workspace.revision,
     conversationId,
-    turnRequestId,
+    turnRequestId: await completedScriptTurn(
+      conversationId,
+      userText,
+      reply,
+      ending,
+      reasoningEffort,
+    ),
   };
   const response = await json<ScriptWorkspaceRow & { applied: boolean }>(
     await call(path + '/adoptions', input),
@@ -2111,43 +2151,75 @@ it('adopts unchanged scene estimates and narration and restores the requested du
   ).toMatchObject({ dialogueSettings: adopted.dialogueSettings });
 });
 
-it('rejects a continuation whose combined UTF-8 text exceeds 256 KiB', async () => {
+it('rejects a continuation whose combined manuscript exceeds 300,000 code points', async () => {
   const p = await project('## 第1集：起程\n旧正文');
   const path = `${base(p.id)}/script`;
   const { conversationId } = await json<{ conversationId: string }>(
     await call(path + '/dialogue', { modelRef: chat.modelRef }),
     201,
   );
-  const conversation = `/api/v1/conversations/${conversationId}`;
-  const turnRequestId = 'overflow-continuation';
-  f.respond('## 第2集：到站\n一段续写');
-  await json(
-    await call(conversation + '/messages', { requestId: turnRequestId, text: '接着写' }),
-    202,
+  const turnRequestId = await completedScriptTurn(
+    conversationId,
+    '接着写',
+    '## 第2集：到站\n一段续写',
   );
-  await expect
-    .poll(
-      async () =>
-        (await json<{ status: string }>(await call(conversation + '/requests/' + turnRequestId)))
-          .status,
-    )
-    .toBe('completed');
   const headline = '## 第1集：起程\n';
-  const text = headline + 'a'.repeat(256 * 1024 - Buffer.byteLength(headline));
+  const text = headline + 'a'.repeat(300_000 - headline.length);
   await json(await call(path + '/text', { requestId: randomUUID(), baseRevision: 3, text }, 'PUT'));
   const revisions = await json(await call(path + '/revisions'));
+  const rejected = await call(path + '/adoptions', {
+    requestId: randomUUID(),
+    baseRevision: 4,
+    conversationId,
+    turnRequestId,
+  });
+  expect(await json(rejected, 413)).toMatchObject({
+    error: { code: 'SCRIPT_TOO_LARGE', message: '剧本正文超过 30 万字符，请精简内容后重试。' },
+  });
+  expect(await json(await call(path))).toMatchObject({ text, revision: 4 });
+  expect(await json(await call(path + '/revisions'))).toEqual(revisions);
+});
+
+it('rejects a scene change that pushes one episode over 256 KiB without changing the draft', async () => {
+  const p = await project();
+  const path = base(p.id) + '/script';
+  await confirm(p.id);
+  const { conversationId } = await json<{ conversationId: string }>(
+    await call(path + '/dialogue', { modelRef: chat.modelRef }),
+    201,
+  );
+  const { data } = await json<ActiveStructure>(await call(path + '/structure'));
+  const first = '### 第1场：长场\n';
+  const last = '\n### 第2场：终章\n完';
+  const text = first + 'a'.repeat(256 * 1024 - Buffer.byteLength(first + last)) + last;
+  const draft = await json<WorkspaceRow>(
+    await call(
+      path + '/structure',
+      {
+        requestId: randomUUID(),
+        baseRevision: 4,
+        operations: [{ op: 'update', itemId: data.items[0]!.itemId, changes: { text } }],
+      },
+      'PATCH',
+    ),
+  );
+  const before = await json(await call(path));
+  const turnRequestId = await completedScriptTurn(
+    conversationId,
+    '只改第1集第2场',
+    '### 第2场：终章\n完。',
+  );
   await error(
     await call(path + '/adoptions', {
       requestId: randomUUID(),
-      baseRevision: 4,
+      baseRevision: draft.revision,
       conversationId,
       turnRequestId,
     }),
     413,
-    'SCRIPT_TOO_LARGE',
+    'STRUCTURE_TOO_LARGE',
   );
-  expect(await json(await call(path))).toMatchObject({ text, revision: 4 });
-  expect(await json(await call(path + '/revisions'))).toEqual(revisions);
+  expect(await json(await call(path))).toEqual(before);
 });
 
 it('requires all configured episodes and keeps an interrupted model turn out of manuscript history', async () => {
@@ -2229,6 +2301,11 @@ it('uses the hand-edited current structure in the conversation and preserves unc
         operations: [
           {
             op: 'update',
+            itemId: old.items[0]!.itemId,
+            changes: { text: '## 第1集：门前\r\n  第一行\r\n第二行  ' },
+          },
+          {
+            op: 'update',
             itemId: old.items[1]!.itemId,
             changes: { text: '阿青发现钥匙是少年亲手交给他的。' },
           },
@@ -2250,6 +2327,7 @@ it('uses the hand-edited current structure in the conversation and preserves unc
   expect(captured).toContain('阿青发现钥匙是少年亲手交给他的。');
   expect(captured).not.toContain('旧整稿出现旧钥匙。');
   expect(response).toMatchObject({ applied: true, revision: 6 });
+  expect(response.text).toContain('第一行\n第二行');
   const after = (await json<ActiveStructure>(await call(path + '/structure'))).data;
   expect(after.items).toEqual([
     before.items[0],
@@ -2407,7 +2485,7 @@ it('uses direct formal episode edits until the linked working item has its own b
   expect(snapshot).not.toContain(formal);
 });
 
-it('refuses to adopt a partial source when combined formal bodies exceed manuscript storage', async () => {
+async function longFormalDraft(body: string) {
   const p = await project('');
   const path = base(p.id) + '/script';
   const originals: EpisodeRow[] = [];
@@ -2421,11 +2499,7 @@ it('refuses to adopt a partial source when combined formal bodies exceed manuscr
       201,
     );
     const text =
-      '### 第1场：长场\n' +
-      '字'.repeat(47_000) +
-      '\n\n### 第2场：结尾\n独有句子留在第' +
-      number +
-      '集。';
+      '### 第1场：长场\n' + body + '\n\n### 第2场：结尾\n独有句子留在第' + number + '集。';
     originals.push(
       await json(
         await call(
@@ -2444,26 +2518,38 @@ it('refuses to adopt a partial source when combined formal bodies exceed manuscr
     await call(path + '/dialogue', { modelRef: chat.modelRef }),
     201,
   );
+  return { p, path, conversationId, originals };
+}
+
+it('retains every formal episode when a continuation exceeds 256 KiB in total', async () => {
+  const { path, conversationId, originals } = await longFormalDraft('字'.repeat(47_000));
+  const continuation = '## 第3集：下一天\n阿青给信使送回原信。';
+  const result = await completedDialogue(
+    path,
+    conversationId,
+    { revision: 3 },
+    '续写下一集',
+    '\ufeff' + continuation.replace('\n', '\r\n'),
+  );
+  const text = [
+    ...originals.map(
+      ({ episodeNumber, title, text }) => '## 第' + episodeNumber + '集：' + title + '\n' + text,
+    ),
+    continuation,
+  ].join('\n\n');
+  expect(Buffer.byteLength(text)).toBeGreaterThan(256 * 1024);
+  expect(result).toMatchObject({ applied: true, text, revision: 4 });
+  expect(await json(await call(path))).toMatchObject({ text, revision: 4 });
+});
+
+it('refuses to adopt a partial source when combined formal bodies exceed manuscript storage', async () => {
+  const { p, path, conversationId, originals } = await longFormalDraft('a'.repeat(150_000));
   const revisions = await json(await call(path + '/revisions'));
-  const conversation = '/api/v1/conversations/' + conversationId;
   for (const [userText, reply] of [
     ['续写下一集', '## 第3集：下一天\n阿青给信使送回原信。'],
     ['只改第2集第2场', '### 第2场：新版结尾\n阿青把收到的钥匙装回盒子。'],
   ] as const) {
-    const turnRequestId = randomUUID();
-    f.respond(reply);
-    await json(
-      await call(conversation + '/messages', { requestId: turnRequestId, text: userText }),
-      202,
-    );
-    await expect
-      .poll(
-        async () =>
-          (await json<{ status: string }>(await call(conversation + '/requests/' + turnRequestId)))
-            .status,
-        { timeout: 12000 },
-      )
-      .toBe('completed');
+    const turnRequestId = await completedScriptTurn(conversationId, userText, reply);
     expect(promptMessages(f.modelRequests.at(-1)!.body).join('\n')).toContain(
       '独有句子留在第2集。',
     );

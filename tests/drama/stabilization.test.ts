@@ -12,6 +12,7 @@ import { withDramaTaskLock } from '../../src/drama/media-task-lock.ts';
 import { createDramaService } from '../../src/drama/service.ts';
 import type { DramaPorts } from '../../src/drama/service.ts';
 import { emptyCreationForm, shotDirectorMeta } from '../../src/drama/storyboard-contracts.ts';
+import { MAX_EPISODE_TEXT_BYTES } from '../../src/drama/structure-limits.ts';
 import { DramaStore } from '../../src/drama/store.ts';
 import type { DramaConversations } from '../../src/drama/dialogue.ts';
 import type { DramaImages } from '../../src/drama/subject-images.ts';
@@ -19,6 +20,7 @@ import type { DramaProviders } from '../../src/drama/tasks.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
 import type { PromptExecution } from '../../src/prompts/runner.ts';
 import { authDatabase } from '../support/auth-database.ts';
+import { episodeDraft, scriptBlueprint } from './script-plan-fixture.ts';
 
 const modelRef = 'drama-stabilization-fixture';
 const voice = async () => {};
@@ -310,6 +312,74 @@ function conversations(
   };
 }
 
+it('settles only editable structures when a completed split reaches the episode byte limit', async () => {
+  const { actor, ownerId, project, workspace } = await scene();
+  const texts = ['🗝'.repeat(MAX_EPISODE_TEXT_BYTES / 4), '雨'.repeat(60_000)];
+  const saved = await store.scripts.text(ownerId, project.id, {
+    requestId: randomUUID(),
+    baseRevision: workspace.revision,
+    text: texts.join(''),
+  });
+  const items = texts.map((text, index) => ({
+    ...episodeDraft(index + 1),
+    text,
+    summary: '调查钥匙',
+    itemId: randomUUID(),
+  }));
+  for (const oversized of [true, false]) {
+    const task = await store.tasks.create(
+      actor,
+      project.id,
+      'script_confirm',
+      null,
+      {
+        requestId: randomUUID(),
+        baseRevision: saved.revision,
+        modelRef,
+      },
+      providers(),
+    );
+    const session = await pool.connect();
+    try {
+      const row = await store.tasks.claim(session, task.id);
+      if (row?.action !== 'script_confirm') throw new Error('expected a claimed confirmation');
+      await store.tasks.settle(
+        session,
+        row,
+        'succeeded',
+        {
+          schema: 'mio.drama.structure.v1',
+          ...scriptBlueprint,
+          items: oversized ? [{ ...items[0]!, text: texts[0] + 'x' }, items[1]!] : items,
+        },
+        null,
+        null,
+      );
+    } finally {
+      session.release();
+    }
+    const result = await store.tasks.get(ownerId, project.id, task.id);
+    if (oversized) {
+      expect(result).toMatchObject({
+        state: 'failed',
+        errorCode: 'STRUCTURE_OUTPUT_TOO_LARGE',
+        settledRevision: null,
+      });
+      const unchanged = await store.scripts.get(ownerId, project.id);
+      expect(unchanged.revision).toBe(saved.revision);
+      expect(unchanged.structure?.data).toBeFalsy();
+    } else {
+      expect(result).toMatchObject({ state: 'succeeded', settledRevision: saved.revision + 1 });
+    }
+  }
+  const edited = await store.scripts.patch(ownerId, project.id, {
+    requestId: randomUUID(),
+    baseRevision: saved.revision + 1,
+    operations: [{ op: 'update', itemId: items[1]!.itemId, changes: { text: '雨停了。' } }],
+  });
+  expect(edited.structure.items.map(({ text }) => text)).toEqual([texts[0], '雨停了。']);
+});
+
 it('adopts without pinning the owner lock and replays before checking a newer revision', async () => {
   const { actor, ownerId, project, workspace } = await scene();
   const conversationId = randomUUID();
@@ -378,7 +448,7 @@ it('adopts without pinning the owner lock and replays before checking a newer re
     adopt(
       conversations(async () => ({
         userText: '重写整稿',
-        text: '## 第1集：山城\n' + '字'.repeat(87382),
+        text: '## 第1集：山城\n' + '字'.repeat(300_001),
       })),
       {
         ...staleInput,

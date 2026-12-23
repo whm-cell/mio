@@ -125,21 +125,29 @@ function scriptSpec<TInput, TOutput>(
 }
 
 export const structureBlueprintSpec = scriptSpec<
-  { readonly sharedContext: string; readonly verifiedSubjects?: readonly StructureSubject[] },
+  {
+    readonly sharedContext: string;
+    readonly verifiedSubjects?: readonly StructureSubject[];
+    readonly referencedSubjects?: readonly StructureSubject[];
+  },
   ScriptBlueprint
 >(
   'drama.script_confirm@v1',
   LONG_STRUCTURED_OUTPUT_BUDGET,
   0.2,
   ({ sharedContext, verifiedSubjects }) => ({
-    system: verifiedSubjects === undefined ? scriptBlueprintSystem : longScriptDesignSystem,
+    system:
+      verifiedSubjects === undefined
+        ? scriptBlueprintSystem
+        : longScriptDesignSystem(verifiedSubjects.length),
     sharedContext,
     prompt:
       verifiedSubjects === undefined
         ? '通读原稿，提取剧本设计和主体库。'
         : '综合按原始顺序列出的各片段事实，形成完整剧本设计。保留最末片段的转折和结果。',
   }),
-  (raw, { verifiedSubjects }) => parseBlueprint(raw, verifiedSubjects),
+  (raw, { verifiedSubjects, referencedSubjects }) =>
+    parseBlueprint(raw, verifiedSubjects, referencedSubjects),
 );
 
 export const structureBlueprintCharacterAuditSpec = scriptSpec<
@@ -240,12 +248,12 @@ export const scriptLongOutlinesSpec = scriptSpec(
   'drama.script_long_outlines@v1',
   STRUCTURED_OUTPUT_BUDGET,
   0.3,
-  (input: StructureOutlinesInput & { readonly partCount: number }) => ({
+  (input: StructureOutlinesInput & { readonly partBytes: readonly number[] }) => ({
     system: longScriptOutlinesSystem,
     sharedContext: input.sharedContext,
     prompt: [
-      '根据全部片段事实选择各集的结束片段，保留原有事件及其顺序。',
-      'partCount: ' + input.partCount,
+      'partCount: ' + input.partBytes.length,
+      'partBytes: ' + JSON.stringify(input.partBytes),
       'episodeCount: ' +
         input.episodeCount +
         '；episodeDurationSeconds: ' +
@@ -253,7 +261,7 @@ export const scriptLongOutlinesSpec = scriptSpec(
       formatDataBlock('instruction', input.instruction),
     ].join('\n'),
   }),
-  (raw, input) => parseOutlines(raw, input.subjectNames, input.episodeCount, input.partCount),
+  (raw, input) => parseOutlines(raw, input.subjectNames, input.episodeCount, input.partBytes),
 );
 
 export const formalEpisodeScriptSpec = scriptSpec<EpisodeScriptGenerationPlan, string>(

@@ -1,5 +1,9 @@
 import { UNTRUSTED_MATERIAL_DECLARATION } from '../../prompts/envelope.ts';
-import { MAX_DRAMA_EPISODES } from '../script-contracts.ts';
+import {
+  MAX_DRAMA_EPISODES,
+  MAX_EPISODE_TEXT_BYTES,
+  MAX_STRUCTURE_SUBJECTS,
+} from '../script-contracts.ts';
 
 const scriptDesignFields = [
   'scriptDesign 恰含四个独立的中文字符串，各写 1～3 句核心要点：',
@@ -23,12 +27,16 @@ export const scriptBlueprintSystem = [
   '非角色的 displayRole 必须为空字符串。每个 description 写 1～2 句覆盖固定子项，无事实依据的子项写“无”。所有文本使用可编辑中文，不凭空新增人物、世界规则或剧情。',
 ].join('\n');
 
-export const longScriptDesignSystem = [
-  UNTRUSTED_MATERIAL_DECLARATION,
-  '你是剧本事实分析师。依据各片段事实和已由原文核验的主体名称提炼全剧设计，遵循原有因果、转折和结局。主体名单已冻结，按原有名称写设计。',
-  '仅输出严格 JSON 对象，唯一根字段为 scriptDesign。',
-  ...scriptDesignFields,
-].join('\n');
+export function longScriptDesignSystem(subjectCount: number) {
+  return [
+    UNTRUSTED_MATERIAL_DECLARATION,
+    '你是剧本事实分析师。依据各片段事实和已由原文核验的主体名称提炼全剧设计，遵循原有因果、转折和结局。主体名单已冻结，按原有名称写设计。',
+    subjectCount > MAX_STRUCTURE_SUBJECTS
+      ? `仅输出严格 JSON 对象，根字段为 scriptDesign 和 subjects。从已识别主体中精选推动全剧主线的核心主体，连同分集已引用主体去重后最多 ${MAX_STRUCTURE_SUBJECTS} 项。subjects 是不重复的对象数组，每项仅含 kind 和 name，两个字段必须逐字匹配同一项，禁止改名、改类或新增。`
+      : '仅输出严格 JSON 对象，唯一根字段为 scriptDesign。',
+    ...scriptDesignFields,
+  ].join('\n');
+}
 
 export const scriptBlueprintCharacterAuditSystem = [
   UNTRUSTED_MATERIAL_DECLARATION,
@@ -88,7 +96,7 @@ export const longScriptOutlinesSystem = [
     '每个大纲只含 episodeNumber、title、keyPlotPoints、characters、scenes、props、cliffhanger。',
     '每个大纲只含 episodeNumber、title、keyPlotPoints、characters、scenes、props、cliffhanger、endPart。',
   ),
-  '输入原稿是顺序编号的原文片段事实。endPart 表示本集结束所使用的片段编号（从 1 开始、含该片段）。首集从片段 1 开始，之后每集从上一集 endPart 加一开始，最后一集用完全部片段。每集至少使用一个片段，不重叠、不跳过。',
+  `按序分配全部片段，每集至少一片，不重复、不遗漏。endPart 是本集末片编号，从 1 开始，逐集递增，末集须为 partCount。partBytes 依次给出每片字节数，每集合计最多 ${MAX_EPISODE_TEXT_BYTES} 字节。`,
 ].join('\n');
 
 export const formalEpisodeScriptSystem = [

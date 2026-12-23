@@ -944,7 +944,7 @@ export function createGenerationAdmission(
               ...(edit && edit.editPrompt !== active.input.prompt
                 ? { editPrompt: edit.editPrompt }
                 : {}),
-              ...(workbench && intent.aspect_ratio !== undefined
+              ...(intent.aspect_ratio !== undefined
                 ? { requestedAspectRatio: intent.aspect_ratio }
                 : {}),
             }

@@ -24,6 +24,7 @@ import {
   storyboardHeaders,
   storyboardShotRow,
   storyboardWorkbook,
+  wordDocument,
 } from './import-formats-fixture.ts';
 
 let f: Awaited<ReturnType<typeof dramaFixture>>;
@@ -600,12 +601,13 @@ it('does not read pending, mislabeled or oversized originals', async () => {
   const large = await f.uploadOriginal(
     '过大.txt',
     'text/plain',
-    Buffer.alloc(16 * 1024 * 1024 + 1),
+    Buffer.alloc(10 * 1024 * 1024 + 1),
   );
+  const largeTable = await f.uploadOriginal('过大.xlsx', xlsx, Buffer.alloc(16 * 1024 * 1024 + 1));
   const checks = [
     [pending, 404, 'ASSET_NOT_FOUND'],
     [wrong, 400, 'IMPORT_INVALID'],
-    [large, 413, 'IMPORT_TOO_LARGE', '导入文件超过 16 MiB'],
+    [large, 413, 'IMPORT_TOO_LARGE', '剧本文件超过 10 MB，请减小文件后重新上传。'],
   ] as const;
   const heads = f.objects.head.mock.calls.length;
   const reads = f.objects.readMedia.mock.calls.length;
@@ -613,13 +615,80 @@ it('does not read pending, mislabeled or oversized originals', async () => {
     expect(
       await json(await call(route, { requestId: randomUUID(), baseRevision: 1, assetId }), status),
     ).toMatchObject({ error: { code, message } });
+  const workbook = (assetId: string) =>
+    call(p.path + '/storyboard-imports', { requestId: randomUUID(), baseRevision: 1, assetId });
+  expect(await json(await workbook(largeTable), 413)).toMatchObject({
+    error: { code: 'IMPORT_TOO_LARGE', message: '导入文件超过 16 MiB' },
+  });
   expect(f.objects.head).toHaveBeenCalledTimes(heads);
   expect(f.objects.readMedia).toHaveBeenCalledTimes(reads);
+  const invalidTable = await f.uploadOriginal('损坏.xlsx', xlsx, Buffer.alloc(16 * 1024 * 1024));
+  expect(await json(await workbook(invalidTable), 400)).toMatchObject({
+    error: { code: 'IMPORT_INVALID' },
+  });
   expect(await json(await call(p.path + '/script'))).toMatchObject({
     stage: 'draft',
     revision: 1,
     sources: [],
   });
+});
+
+it('admits a 10 MiB document and keeps the prior revision when the next manuscript is too long', async () => {
+  const p = await project('完整剧本');
+  const path = p.path + '/script';
+  const text = '春'.repeat(90_000);
+  const paragraph = '<w:p><w:r><w:t>' + text + '</w:t></w:r></w:p>';
+  const padding = 10 * 1024 * 1024 - wordDocument(paragraph + '<!---->').length;
+  const bytes = wordDocument(paragraph + '<!--' + ' '.repeat(padding) + '-->');
+  expect(bytes.length).toBe(10 * 1024 * 1024);
+  const assetId = await f.uploadOriginal(
+    '春.docx',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    bytes,
+  );
+  const saved = await json<UploadedScript>(
+    await call(path + '/sources', { requestId: randomUUID(), baseRevision: 1, assetId }),
+    201,
+  );
+  expect(saved).toMatchObject({
+    text,
+    revision: 2,
+    source: { assetId, summary: { textBytes: Buffer.byteLength(text) } },
+  });
+  const tooLong = await f.uploadOriginal(
+    '长篇.txt',
+    'text/plain',
+    Buffer.from('剧'.repeat(300_001)),
+  );
+  expect(
+    await json(
+      await call(path + '/sources', {
+        requestId: randomUUID(),
+        baseRevision: 2,
+        assetId: tooLong,
+      }),
+      413,
+    ),
+  ).toMatchObject({
+    error: { code: 'SCRIPT_TOO_LARGE', message: '剧本正文超过 30 万字符，请精简内容后重试。' },
+  });
+  expect(await json(await call(path))).toMatchObject({
+    text,
+    revision: 2,
+    stage: 'draft',
+    sources: [saved.source],
+    activeTasks: [],
+  });
+  expect(
+    (
+      await f.pool.query('SELECT revision FROM mio_drama_script_revisions WHERE project_id=$1', [
+        p.id,
+      ])
+    ).rows,
+  ).toEqual([{ revision: 2 }]);
+  expect(
+    (await f.pool.query('SELECT id FROM mio_drama_tasks WHERE project_id=$1', [p.id])).rows,
+  ).toEqual([]);
 });
 
 it('fences import tables and drains shots, versions and sources before releasing account holds', async () => {

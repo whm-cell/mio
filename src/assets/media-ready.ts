@@ -47,6 +47,35 @@ export async function retireUnpublishedObjects(
   );
 }
 
+export async function extendTemporaryObjects(
+  client: AssetTransaction,
+  owner: string,
+  keys: readonly string[],
+  temporaryForMs: number,
+) {
+  await client.query(
+    "SELECT pg_advisory_xact_lock_shared(hashtextextended('mio:closed-account:'||$1,0))",
+    [owner],
+  );
+  if ((await client.query('SELECT 1 FROM mio_closed_accounts WHERE user_id=$1', [owner])).rowCount)
+    throw new Error('ACCOUNT_DELETED');
+  await client.query(
+    "SELECT pg_advisory_xact_lock(hashtextextended('mio:asset-gc:'||k,0)) FROM unnest($1::text[]) k ORDER BY k",
+    [keys],
+  );
+  // A lost HEAD after DELETE can put a missing object back into pending with attempts > 0.
+  const updated = await client.query(
+    `UPDATE mio_asset_gc_objects g SET
+       next_attempt_at=GREATEST(g.next_attempt_at,clock_timestamp()+$3::integer*interval '1 millisecond')
+     WHERE g.owner_id=$1 AND g.object_key=ANY($2::text[]) AND g.state='pending'
+       AND g.attempts=0 AND g.media_asset_id IS NULL
+       AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_requests r WHERE r.object_key=g.object_key)
+       AND NOT EXISTS(SELECT 1 FROM mio_assets a WHERE a.raw_key=g.object_key)`,
+    [owner, keys, temporaryForMs + accountWriteWindowMs],
+  );
+  if (updated.rowCount !== keys.length) throw new Error('ASSET_GC_CLOSED');
+}
+
 function thumbnailSkipped(assetId: string) {
   process.stderr.write(
     JSON.stringify({

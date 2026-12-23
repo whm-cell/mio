@@ -55,7 +55,7 @@ export interface AudioCapabilities {
       })
     | null;
   emotions?: string[];
-  maxSegmentRequests?: number;
+  supportsSegmentedSynthesis?: true;
   textMarkers?: { pause: boolean; interjections: string[]; segmentedEmotion: false };
 }
 export interface AudioAdmission extends AccountCredentialSnapshot {

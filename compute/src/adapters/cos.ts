@@ -1,3 +1,5 @@
+import { AUDIO_MAX_MANIFEST_BYTES } from '@mio/compute-contracts';
+import { sha256Bytes } from '@mio/foundation/hash';
 import { epochMs } from '@mio/foundation/time';
 import COS from 'cos-nodejs-sdk-v5';
 import type { IncomingHttpHeaders, IncomingMessage } from 'node:http';
@@ -174,6 +176,33 @@ export class ObjectStore {
       },
     );
     return sha256;
+  }
+
+  async readAudioManifest(input: AudioPrivateObject, signal: AbortSignal): Promise<Uint8Array> {
+    return this.#readMedia(
+      input.key,
+      input.etag,
+      signal,
+      async (stream) => {
+        const bytes = Buffer.alloc(Math.min(input.sizeBytes, AUDIO_MAX_MANIFEST_BYTES));
+        let offset = 0;
+        const abort = () => stream.destroy(new Error('EXECUTION_TIMEOUT'));
+        signal.addEventListener('abort', abort, { once: true });
+        try {
+          for await (const chunk of stream) {
+            if (offset + chunk.length > bytes.length) throw new Error('INPUT_TOO_LARGE');
+            bytes.set(chunk, offset);
+            offset += chunk.length;
+          }
+        } finally {
+          signal.removeEventListener('abort', abort);
+        }
+        if (offset !== input.sizeBytes || sha256Bytes(bytes) !== input.sha256)
+          throw new Error('INPUT_CHANGED');
+        return bytes;
+      },
+      (headers) => (matchesObjectHeaders(headers, input) ? undefined : new Error('INPUT_CHANGED')),
+    );
   }
 
   async #readMedia<T>(

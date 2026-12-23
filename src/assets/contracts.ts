@@ -90,6 +90,12 @@ export interface AssetObjectStore {
     sha256: string,
     signal: AbortSignal,
   ): Promise<{ key: string; sizeBytes: number; sha256: string; etag: string; contentType: string }>;
+  putAudioManifest?(
+    key: string,
+    bytes: Uint8Array,
+    sha256: string,
+    signal: AbortSignal,
+  ): Promise<{ etag: string }>;
   putArchive?(
     key: string,
     bytes: Uint8Array,
@@ -115,7 +121,7 @@ export interface AssetObjectStore {
   delete(key: string, signal: AbortSignal): Promise<void>;
 }
 
-/** Bound caller wait even when a HEAD implementation ignores the optional signal. */
+/** Bound caller wait even when an object operation ignores the optional signal. */
 export async function waitForObjectHead<T>(
   read: () => Promise<T>,
   signal?: AbortSignal,

@@ -1,22 +1,25 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rm, truncate, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import {
+  AUDIO_COMPOSE_WRITE_WINDOW_MS,
   AUDIO_INSPECT_PROFILE,
+  AUDIO_MAX_MANIFEST_BYTES,
   AUDIO_MAX_MESSAGE_BYTES,
   AUDIO_MAX_OUTPUT_BYTES,
   AUDIO_MAX_SAMPLE_BYTES,
-  AUDIO_MAX_SEGMENT_REQUESTS,
   AUDIO_PRIVATE_WRITE_WINDOW_MS,
   audioVideoReferenceKey,
   parseAudioCommandV1,
+  parseAudioComposeManifestV1,
   parseAudioInspectCommandV1,
   parseAudioInspectResultV1,
   parseAudioResultV1,
   type AudioComposeCommandV1,
+  type AudioComposeManifestV1,
   type AudioInspectCommandV1,
   type AudioResultV1,
 } from '@mio/compute-contracts';
@@ -71,6 +74,8 @@ function command(sizeBytes = 100): AudioInspectCommandV1 {
 
 function fixture(body: Buffer, objectDigest?: string | null, slots?: ResourceSlots) {
   const sha256 = createHash('sha256').update(body).digest('hex');
+  const readAudioManifest =
+    vi.fn<ConstructorParameters<typeof AudioWorker>[0]['readAudioManifest']>();
   const downloadAudio = vi.fn<ConstructorParameters<typeof AudioWorker>[0]['downloadAudio']>(
     async (input, path, inspectionId, signal) => {
       await drainInput(Readable.from([body]), path, inspectionId, input.sizeBytes, signal);
@@ -90,7 +95,7 @@ function fixture(body: Buffer, objectDigest?: string | null, slots?: ResourceSlo
   const scratch = prepareAudioDirectory(directory);
   const stop = new AbortController();
   const worker = new AudioWorker(
-    { downloadAudio, publishPrivateAudio },
+    { readAudioManifest, downloadAudio, publishPrivateAudio },
     { publishAudio },
     directory,
     scratch,
@@ -98,7 +103,23 @@ function fixture(body: Buffer, objectDigest?: string | null, slots?: ResourceSlo
     slots,
   );
   const req = command(body.length);
-  return { worker, req, downloadAudio, publishAudio, publishPrivateAudio, sha256, scratch, stop };
+  function compose(manifest = composition(body.length, sha256)) {
+    const { request, bytes } = manifestRequest(manifest);
+    readAudioManifest.mockResolvedValue(bytes);
+    return request;
+  }
+  return {
+    worker,
+    req,
+    compose,
+    readAudioManifest,
+    downloadAudio,
+    publishAudio,
+    publishPrivateAudio,
+    sha256,
+    scratch,
+    stop,
+  };
 }
 
 it('parses exact resource identities and applies purpose-specific bounds before I/O', () => {
@@ -406,12 +427,10 @@ it.each(['queued', 'in-flight'] as const)(
   },
 );
 
-function composition(sizeBytes: number, sha256: string, count = 2): AudioComposeCommandV1 {
+function composition(sizeBytes: number, sha256: string, count = 2): AudioComposeManifestV1 {
   return {
     version: 1,
-    type: 'audio.compose.request',
     jobId: randomUUID(),
-    messageId: randomUUID(),
     outputKey: command().input.key,
     inputs: Array.from({ length: count }, () => ({
       key: command().input.key,
@@ -419,27 +438,50 @@ function composition(sizeBytes: number, sha256: string, count = 2): AudioCompose
       sizeBytes,
       sha256,
     })),
-    expiresAt: Date.now() + AUDIO_PRIVATE_WRITE_WINDOW_MS,
   };
 }
 
+function manifestRequest(manifest: AudioComposeManifestV1) {
+  const bytes = Buffer.from(JSON.stringify(manifest));
+  const request: AudioComposeCommandV1 = {
+    version: 1,
+    type: 'audio.compose.request',
+    jobId: manifest.jobId,
+    outputKey: manifest.outputKey,
+    messageId: randomUUID(),
+    manifest: {
+      key: command().input.key,
+      sizeBytes: bytes.length,
+      etag: '"manifest"',
+      sha256: createHash('sha256').update(bytes).digest('hex'),
+    },
+    expiresAt: Date.now() + AUDIO_COMPOSE_WRITE_WINDOW_MS,
+  };
+  return { bytes, request };
+}
+
 it('bounds private source and destination identities, including the largest escaped audio envelopes', () => {
-  expect(AUDIO_MAX_SEGMENT_REQUESTS).toBe(3);
   expect(AUDIO_MAX_MESSAGE_BYTES).toBe(8192);
   expect(AUDIO_MAX_OUTPUT_BYTES).toBe(100 * 1024 ** 2);
   expect(AUDIO_PRIVATE_WRITE_WINDOW_MS).toBe(120_000);
-  const request = composition(AUDIO_MAX_OUTPUT_BYTES, 'f'.repeat(64), AUDIO_MAX_SEGMENT_REQUESTS);
-  request.expiresAt = Number.MAX_SAFE_INTEGER;
+  expect(AUDIO_COMPOSE_WRITE_WINDOW_MS).toBe(600_000);
+  expect(AUDIO_MAX_MANIFEST_BYTES).toBe(2 * 1024 ** 2);
+  const manifest = composition(AUDIO_MAX_OUTPUT_BYTES, 'f'.repeat(64), 34);
   const etag = '"'.repeat(256);
-  for (const source of request.inputs) source.etag = etag;
-  const first = request.inputs[0]!;
+  for (const source of manifest.inputs) source.etag = etag;
+  const { request, bytes } = manifestRequest(manifest);
+  request.expiresAt = Number.MAX_SAFE_INTEGER;
+  request.manifest.etag = etag;
+  const first = manifest.inputs[0]!;
+  expect(bytes.length).toBeGreaterThan(AUDIO_MAX_MESSAGE_BYTES);
+  expect(parseAudioComposeManifestV1(bytes, request)).toEqual(manifest);
   const result = {
     version: 1,
     type: 'audio.compose.result',
     messageId: randomUUID(),
     commandId: request.messageId,
     jobId: request.jobId,
-    inputs: request.inputs,
+    manifest: request.manifest,
     outputKey: request.outputKey,
     state: 'succeeded',
     output: { sizeBytes: AUDIO_MAX_OUTPUT_BYTES, sha256: first.sha256, etag },
@@ -450,28 +492,44 @@ it('bounds private source and destination identities, including the largest esca
   expect(parseAudioResultV1(result)).toEqual(result);
   expect(() => parseAudioInspectCommandV1(request)).toThrow('AUDIO_MESSAGE_INVALID');
   expect(() => parseAudioInspectResultV1(result)).toThrow('AUDIO_MESSAGE_INVALID');
+  const invalidFields = [
+    { sizeBytes: 0 },
+    { sizeBytes: AUDIO_MAX_OUTPUT_BYTES + 1 },
+    { sizeBytes: 1.1 },
+    { etag: 'bad\n' },
+    { etag: 'x'.repeat(257) },
+    { sha256: undefined },
+    { sha256: 'x'.repeat(64) },
+    { key: 'https://external.test' },
+    { key: first.key + '/more' },
+    { url: 'https://external.test' },
+    { data: 'base64' },
+  ];
   for (const change of [
-    { outputKey: first.key },
-    { outputKey: 'https://external.test/path' },
-    { outputKey: 'mio/raw/../audio' },
-    { outputKey: 'mio/raw/' + randomUUID() + '/voice-reference.mp3' },
+    { version: 2 },
+    { jobId: randomUUID() },
+    { outputKey: command().input.key },
+    { secret: 'hidden' },
     { inputs: [] },
     { inputs: [first] },
     { inputs: [first, first] },
-    { inputs: [...request.inputs, { ...first, key: command().input.key }] },
-    ...[
-      { sizeBytes: 0 },
-      { sizeBytes: AUDIO_MAX_OUTPUT_BYTES + 1 },
-      { sizeBytes: 1.1 },
-      { etag: 'bad\n' },
-      { etag: 'x'.repeat(257) },
-      { sha256: undefined },
-      { sha256: 'x'.repeat(64) },
-      { key: 'https://external.test' },
-      { key: first.key + '/more' },
-      { url: 'https://external.test' },
-      { data: 'base64' },
-    ].map((field) => ({ inputs: [{ ...first, ...field }, request.inputs[1]] })),
+    { inputs: [...manifest.inputs, first] },
+    ...[...invalidFields, { key: request.outputKey }, { key: request.manifest.key }].map(
+      (field) => ({ inputs: [{ ...first, ...field }, manifest.inputs[1]] }),
+    ),
+  ])
+    expect(() =>
+      parseAudioComposeManifestV1(Buffer.from(JSON.stringify({ ...manifest, ...change })), request),
+    ).toThrow('AUDIO_MESSAGE_INVALID');
+  for (const change of [
+    { outputKey: request.manifest.key },
+    { outputKey: 'https://external.test/path' },
+    { outputKey: 'mio/raw/../audio' },
+    { outputKey: 'mio/raw/' + randomUUID() + '/voice-reference.mp3' },
+    { inputs: manifest.inputs },
+    ...[...invalidFields, { sizeBytes: AUDIO_MAX_MANIFEST_BYTES + 1 }].map((field) => ({
+      manifest: { ...request.manifest, ...field },
+    })),
     { inspectionId: randomUUID() },
     { secret: 'hidden' },
     { input: command().input },
@@ -493,13 +551,13 @@ it('bounds private source and destination identities, including the largest esca
     expect(() => parseAudioResultV1({ ...result, ...change })).toThrow('AUDIO_MESSAGE_INVALID');
 });
 
-it('reserves all three downloads and the MP3 at admission, including other pending encodes', async () => {
+it('reserves the MP3 and one download at a time, including other pending encodes', async () => {
   const slots = new ResourceSlots({ total: 3, encode: 2, probe: 1 });
   const f = fixture(wave(1), null, slots);
-  const request = () => composition(AUDIO_MAX_OUTPUT_BYTES, f.sha256, 3);
+  const request = () => f.compose(composition(AUDIO_MAX_OUTPUT_BYTES, f.sha256, 3));
   const sparse = join(directory, 'occupied');
   await writeFile(sparse, '');
-  const floor = 10 * 1024 ** 3 - 400 * 1024 ** 2;
+  const floor = 10 * 1024 ** 3 - 2 * AUDIO_MAX_OUTPUT_BYTES;
   await truncate(sparse, floor + 1);
   await f.worker.handle(request(), vi.fn());
   expect(f.downloadAudio).not.toHaveBeenCalled();
@@ -539,6 +597,31 @@ it('reserves all three downloads and the MP3 at admission, including other pendi
   expect(await readdir(f.scratch)).toEqual([]);
 });
 
+it('rejects changed or invalid manifests before downloading any segment', async () => {
+  const f = fixture(wave(1));
+  const manifest = composition(f.req.input.sizeBytes, f.sha256, 4);
+  const request = f.compose(manifest);
+  const ack = vi.fn();
+  f.readAudioManifest
+    .mockRejectedValueOnce(new Error('INPUT_CHANGED'))
+    .mockResolvedValueOnce(Buffer.from('{'))
+    .mockResolvedValueOnce(Buffer.from(JSON.stringify({ ...manifest, jobId: randomUUID() })));
+  for (const errorCode of ['AUDIO_INPUT_CHANGED', 'AUDIO_INPUT_INVALID', 'AUDIO_INPUT_INVALID']) {
+    await f.worker.handle(request, ack);
+    expect(parseAudioResultV1(f.publishAudio.mock.lastCall![0])).toMatchObject({
+      state: 'failed',
+      jobId: request.jobId,
+      manifest: request.manifest,
+      outputKey: request.outputKey,
+      errorCode,
+    });
+  }
+  expect(ack).toHaveBeenCalledTimes(3);
+  expect(f.downloadAudio).not.toHaveBeenCalled();
+  expect(f.publishPrivateAudio).not.toHaveBeenCalled();
+  expect(await readdir(f.scratch)).toEqual([]);
+});
+
 function mp3(seconds: number) {
   return execFileSync(
     'ffmpeg',
@@ -559,10 +642,102 @@ function mp3(seconds: number) {
   );
 }
 
+// A seekable output lets FFmpeg record gapless delay and padding in the MP3 header.
+function gaplessMp3(samples: number) {
+  const path = join(directory, 'source.mp3');
+  execFileSync(
+    'ffmpeg',
+    [
+      '-nostdin',
+      '-v',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=320:sample_rate=48000',
+      '-af',
+      `atrim=end_sample=${samples}`,
+      '-c:a',
+      'libmp3lame',
+      '-n',
+      path,
+    ],
+    { timeout: 10_000 },
+  );
+  return readFile(path);
+}
+
+it('streams 51 MP3s in order through a single gapless output and releases each source before the next read', async () => {
+  // The last frame begins at sample 3,140,399, where floating-point N/SR/TB loses a sample.
+  const samples = 61_591;
+  const body = await gaplessMp3(samples);
+  const f = fixture(body);
+  const manifest = composition(body.length, f.sha256, 51);
+  const request = f.compose(manifest);
+  const download = f.downloadAudio.getMockImplementation()!;
+  const publish = f.publishPrivateAudio.getMockImplementation()!;
+  f.downloadAudio.mockImplementation(async (...args) => {
+    const result = await download(...args);
+    const files = await readdir(f.scratch);
+    expect(files.filter((file) => !file.endsWith('.private.mp3'))).toEqual([`${args[2]}.input`]);
+    expect(files.length).toBeLessThanOrEqual(2);
+    return result;
+  });
+  f.publishPrivateAudio.mockImplementation(async (...args) => {
+    expect(await readdir(f.scratch)).toEqual([`${args[2]}.private.mp3`]);
+    const pcm = execFileSync(
+      'ffmpeg',
+      [
+        '-nostdin',
+        '-v',
+        'error',
+        '-xerror',
+        '-i',
+        privateAudioPath(f.scratch, args[2]),
+        '-f',
+        's16le',
+        'pipe:1',
+      ],
+      { maxBuffer: 16 * 1024 ** 2, timeout: 10_000 },
+    );
+    expect(pcm.length).toBe(samples * manifest.inputs.length * 2 * 2);
+    return publish(...args);
+  });
+  const ack = vi.fn();
+  await f.worker.handle(request, ack);
+  expect(f.readAudioManifest).toHaveBeenCalledExactlyOnceWith(
+    request.manifest,
+    expect.any(AbortSignal),
+  );
+  expect(f.downloadAudio.mock.calls.map(([input]) => input)).toEqual(manifest.inputs);
+  expect(f.publishPrivateAudio).toHaveBeenCalledOnce();
+  const result = parseAudioResultV1(f.publishAudio.mock.calls[0]![0]);
+  expect(result).toMatchObject({
+    state: 'succeeded',
+    manifest: request.manifest,
+    outputKey: request.outputKey,
+  });
+  expect(result).not.toHaveProperty('inputs');
+  expect(ack).toHaveBeenCalledOnce();
+  expect(await readdir(f.scratch)).toEqual([]);
+}, 45_000);
+
+it('accepts sub-millisecond LAME padding when composing two 48 kHz MP3s', async () => {
+  // 2 × 7,500 samples leave 24 samples in the last 1,152-sample frame.
+  const f = fixture(await gaplessMp3(7_500));
+  await f.worker.handle(f.compose(), vi.fn());
+  expect(f.downloadAudio).toHaveBeenCalledTimes(2);
+  expect(f.publishAudio.mock.calls[0]![0]).toMatchObject({
+    type: 'audio.compose.result',
+    state: 'succeeded',
+  });
+  expect(f.publishPrivateAudio).toHaveBeenCalledOnce();
+});
+
 it('rejects over one hour of decoded MP3 instead of trimming or publishing the first part', async () => {
   const body = mp3(1801);
   const f = fixture(body);
-  await f.worker.handle(composition(body.length, f.sha256), vi.fn());
+  await f.worker.handle(f.compose(composition(body.length, f.sha256, 3)), vi.fn());
   expect(f.downloadAudio).toHaveBeenCalledTimes(2);
   expect(f.publishPrivateAudio).not.toHaveBeenCalled();
   expect(f.publishAudio.mock.calls[0]![0]).toMatchObject({
@@ -577,11 +752,14 @@ it('never skips damaged, substituted or non-MP3 private audio', async () => {
   for (const [body, code] of [
     [wave(1), 'AUDIO_INPUT_INVALID'],
     [Buffer.from('invalid mp3'), 'AUDIO_INPUT_INVALID'],
+    [mp3(1).fill(0xff, 500, 650), 'AUDIO_INPUT_INVALID'],
+    [await gaplessMp3(24), 'AUDIO_DURATION_INVALID'],
     [mp3(1), 'AUDIO_INPUT_CHANGED'],
   ] as const) {
     const f = fixture(body, null);
-    const request = composition(body.length, f.sha256);
-    if (code === 'AUDIO_INPUT_CHANGED') request.inputs[1]!.sha256 = '0'.repeat(64);
+    const manifest = composition(body.length, f.sha256);
+    if (code === 'AUDIO_INPUT_CHANGED') manifest.inputs[1]!.sha256 = '0'.repeat(64);
+    const request = f.compose(manifest);
     const ack = vi.fn();
     await f.worker.handle(request, ack);
     expect(f.downloadAudio).toHaveBeenCalledTimes(code === 'AUDIO_INPUT_CHANGED' ? 2 : 1);
@@ -590,7 +768,7 @@ it('never skips damaged, substituted or non-MP3 private audio', async () => {
     expect(reply).toMatchObject({
       state: 'failed',
       errorCode: code,
-      inputs: request.inputs,
+      manifest: request.manifest,
       outputKey: request.outputKey,
     });
     expect(ack).toHaveBeenCalledOnce();
@@ -598,17 +776,65 @@ it('never skips damaged, substituted or non-MP3 private audio', async () => {
   }
 });
 
+it('stops a live encoder and decoder, releases scratch and leaves interrupted work unacked', async () => {
+  const slots = new ResourceSlots();
+  const f = fixture(mp3(300), undefined, slots);
+  const ack = vi.fn();
+  const work = f.worker.handle(f.compose(), ack);
+  try {
+    await vi.waitFor(
+      async () => {
+        const [active] = slots.snapshot().active;
+        const output = privateAudioPath(f.scratch, active!.executionId);
+        expect((await stat(output)).size).toBeGreaterThan(0);
+      },
+      { timeout: 5000 },
+    );
+  } finally {
+    f.stop.abort();
+    await expect(work).rejects.toBe(f.stop.signal.reason);
+  }
+  expect(f.downloadAudio).toHaveBeenCalledOnce();
+  expect(f.publishPrivateAudio).not.toHaveBeenCalled();
+  expect(f.publishAudio).not.toHaveBeenCalled();
+  expect(ack).not.toHaveBeenCalled();
+  expect(slots.available('encode')).toBe(true);
+  expect(await readdir(f.scratch)).toEqual([]);
+});
+
+it('fails the composition when the non-overwriting encoder exits while receiving PCM', async () => {
+  const slots = new ResourceSlots();
+  const f = fixture(mp3(8), undefined, slots);
+  const request = f.compose();
+  const read = f.readAudioManifest.getMockImplementation()!;
+  f.readAudioManifest.mockImplementationOnce(async (...args) => {
+    const [active] = slots.snapshot().active;
+    await writeFile(privateAudioPath(f.scratch, active!.executionId), 'occupied');
+    return read(...args);
+  });
+  await f.worker.handle(request, vi.fn());
+  expect(f.publishAudio.mock.calls[0]![0]).toMatchObject({
+    state: 'failed',
+    errorCode: 'AUDIO_COMPOSITION_UNAVAILABLE',
+  });
+  expect(f.publishPrivateAudio).not.toHaveBeenCalled();
+  expect(f.downloadAudio).toHaveBeenCalledOnce();
+  expect(slots.available('encode')).toBe(true);
+  expect(await readdir(f.scratch)).toEqual([]);
+});
+
 it('expires queued and in-flight work against the original private write deadline', async () => {
   const slots = new ResourceSlots();
   const held = slots.acquire('encode')!;
   const body = mp3(0.4);
   const f = fixture(body, null, slots);
-  const request = composition(body.length, f.sha256);
+  const request = f.compose();
   try {
     await f.worker.handle({ ...request, expiresAt: Date.now() + 30 }, vi.fn());
     await f.worker.handle({ ...request, expiresAt: Date.now() - 1 }, vi.fn());
     await f.worker.handle({ ...request, expiresAt: Number.MAX_SAFE_INTEGER }, vi.fn());
     expect(slots.snapshot().waiting.encode).toBe(0);
+    expect(f.readAudioManifest).not.toHaveBeenCalled();
     expect(f.downloadAudio).not.toHaveBeenCalled();
   } finally {
     held();
@@ -640,7 +866,7 @@ it('holds the encode slot through result confirmation and leaves an interrupted 
   const slots = new ResourceSlots();
   const body = mp3(0.6);
   const f = fixture(body, undefined, slots);
-  const request = composition(body.length, f.sha256, 3);
+  const request = f.compose(composition(body.length, f.sha256, 3));
   const ack = vi.fn();
   const confirm = Promise.withResolvers<void>();
   f.publishAudio.mockReturnValueOnce(confirm.promise);
@@ -685,9 +911,7 @@ it('propagates an unexpected worker error without acknowledging a result or reta
   });
   f.downloadAudio.mockRejectedValueOnce(unexpected);
   const ack = vi.fn();
-  await expect(f.worker.handle(composition(f.req.input.sizeBytes, f.sha256), ack)).rejects.toBe(
-    unexpected,
-  );
+  await expect(f.worker.handle(f.compose(), ack)).rejects.toBe(unexpected);
   expect(ack).not.toHaveBeenCalled();
   expect(f.publishAudio).not.toHaveBeenCalled();
   expect(f.publishPrivateAudio).not.toHaveBeenCalled();

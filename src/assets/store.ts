@@ -10,6 +10,7 @@ import { checkAssetSchema } from './schema.ts';
 import { AssetError } from './contracts.ts';
 import {
   enqueueVideoDerivativeIntents,
+  extendTemporaryObjects,
   retireUnpublishedObjects,
   thumbnailForReadyAsset,
 } from './media-ready.ts';
@@ -118,6 +119,15 @@ export class AssetStore {
         .rowCount,
     );
   }
+  async extendTemporaryObjects(owner: string, keys: readonly string[], temporaryForMs: number) {
+    for (let offset = 0; offset < keys.length; offset += 500) {
+      const batch = keys.slice(offset, offset + 500);
+      await transaction(this.pool, (client) =>
+        extendTemporaryObjects(client, owner, batch, temporaryForMs),
+      );
+    }
+  }
+
   async rememberObject(owner: string, key: string, temporary?: { temporaryForMs: number }) {
     const client = await this.pool.connect();
     try {

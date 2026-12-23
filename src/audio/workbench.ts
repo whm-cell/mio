@@ -1,5 +1,4 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { AUDIO_MAX_SEGMENT_REQUESTS } from '@mio/compute-contracts';
 import { AudioError, audioRuns } from './contracts.ts';
 import type { AudioCapabilities, AudioOperation, AudioSegment } from './contracts.ts';
 
@@ -122,22 +121,20 @@ export function workbenchAudioCapabilities(
 ): AudioCapabilities {
   if (operation !== 'tts') return capabilities;
   const observed = modelId === 'speech-2.8-turbo';
+  const supportsMp3 = observed && capabilities.formats.includes('mp3');
   return {
     ...capabilities,
-    voiceModify:
-      observed && capabilities.formats.includes('mp3')
-        ? {
-            pitch: modificationRange,
-            intensity: modificationRange,
-            timbre: modificationRange,
-            soundEffects: ['spacious_echo', 'auditorium_echo', 'lofi_telephone', 'robotic'],
-            formats: ['mp3'],
-          }
-        : null,
+    voiceModify: supportsMp3
+      ? {
+          pitch: modificationRange,
+          intensity: modificationRange,
+          timbre: modificationRange,
+          soundEffects: ['spacious_echo', 'auditorium_echo', 'lofi_telephone', 'robotic'],
+          formats: ['mp3'],
+        }
+      : null,
     emotions: observed ? [...emotions] : [],
-    ...(observed && capabilities.formats.includes('mp3')
-      ? { maxSegmentRequests: AUDIO_MAX_SEGMENT_REQUESTS }
-      : {}),
+    ...(supportsMp3 ? { supportsSegmentedSynthesis: true } : {}),
     textMarkers: {
       pause: observed,
       interjections: observed ? [...verifiedInterjections] : [],
@@ -188,8 +185,7 @@ export function checkSegmentedAudio(
 ) {
   const runs = audioRuns(segments);
   if (
-    !capabilities.maxSegmentRequests ||
-    runs.length > capabilities.maxSegmentRequests ||
+    capabilities.supportsSegmentedSynthesis !== true ||
     runs.some(
       (part) => part.emotion !== undefined && !capabilities.emotions?.includes(part.emotion),
     )

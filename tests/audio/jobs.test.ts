@@ -234,7 +234,7 @@ it('migrates a queued d0e344b0 workbench job twice without rewriting it or autho
   ).toEqual([{ data_type: 'jsonb', is_nullable: 'YES', column_default: null }]);
   const receipt = await store.request(actor.userId, requestId);
   expect(receipt).toMatchObject({ id, digest, status: 'queued', input: { text, parameters } });
-  expect(receipt!.capabilities).not.toHaveProperty('maxSegmentRequests');
+  expect(receipt!.capabilities).not.toHaveProperty('supportsSegmentedSynthesis');
   const job = (await store.claim())!;
   expect(job.id).toBe(id);
   expect(job.input).toEqual(input);
@@ -327,14 +327,15 @@ it('rejects segments from the legacy tool and an unsupported workbench model bef
   });
 }, 90_000);
 
-async function claimSegmentedJob(confirmed = 0) {
+async function claimSegmentedJob(confirmed = 0, count = 2) {
   const { actor, providers, modelRef, voiceRef } = await providerFixture('speech-2.8-turbo');
   cleanup.push(() => providers.close());
   const store = providers.audioStore;
   const admission = await providers.snapshotAudio(actor, modelRef, 'tts');
-  expect(admission.capabilities.maxSegmentRequests).toBe(3);
+  expect(admission.capabilities.supportsSegmentedSynthesis).toBe(true);
   const voice = await providers.resolveAudioVoice(actor.userId, voiceRef, admission);
   const body = segmentedInput(modelRef, voiceRef);
+  body.segments = Array.from({ length: count }, (_, i) => body.segments[i % 2]!);
   const { requestId, ...input } = body;
   const { hash, text } = decodeAudioCreate(body, 'workbench');
   const receipt = await store.create(
@@ -356,21 +357,23 @@ async function claimSegmentedJob(confirmed = 0) {
   expect(receipt.job).not.toHaveProperty('segment_progress');
   const job = (await store.claim())!;
   expect(job.id).toBe(receipt.job.id);
-  expect(job.input).toMatchObject({ ...input, text: '你好再见' });
+  expect(job.input).toMatchObject({
+    ...input,
+    text: body.segments.map((entry) => entry.text).join(''),
+  });
   expect(job.segment_progress).toEqual({
     intent: null,
     confirmed: 0,
-    parts: [
-      { assetId: expect.any(String), key: expect.any(String) },
-      { assetId: expect.any(String), key: expect.any(String) },
-    ],
+    parts: body.segments.map(() => ({ assetId: expect.any(String), key: expect.any(String) })),
     outputKey: expect.any(String),
+    manifestKey: expect.any(String),
   });
   const keys = [
     ...job.segment_progress!.parts.map((part) => part.key),
     job.segment_progress!.outputKey!,
+    job.segment_progress!.manifestKey!,
   ];
-  expect(new Set([...keys, job.output_key]).size).toBe(4);
+  expect(new Set([...keys, job.output_key]).size).toBe(count + 3);
   for (let index = 0; index < confirmed; index++) {
     await store.beginSegment(job, index);
     expect(await store.confirmSegment(job, index)).toBe(false);
@@ -387,6 +390,22 @@ async function segmentState(job: AudioJobRow) {
     )
   ).rows[0];
 }
+
+it('assigns a private manifest once when claiming a queued legacy segment plan', async () => {
+  const { store, job } = await claimSegmentedJob();
+  await pool.query(
+    "UPDATE mio_audio_jobs SET segment_progress=segment_progress-'manifestKey',lease_until=NULL,lease_id=NULL WHERE id=$1",
+    [job.id],
+  );
+  const claimed = (await store.claim())!;
+  const key = claimed.segment_progress!.manifestKey;
+  expect(key).toMatch(/^mio\/raw\/[0-9a-f-]{36}\/[0-9a-f-]{36}$/);
+  expect(claimed.segment_progress).toEqual({ ...job.segment_progress, manifestKey: key });
+  await expireAudioLease(claimed);
+  const next = (await store.claim())!;
+  expect(next.segment_progress).toEqual(claimed.segment_progress);
+  await store.cancel(job.owner_id, job.id);
+});
 
 const leaseLost = { status: 409, code: 'AUDIO_LEASE_LOST' };
 it.each([0, 1])('blocks intent %i when cancellation commits first', async (index) => {
@@ -547,25 +566,98 @@ it('fences a replaced lease, then expires a confirmed segment without retrying o
   expect(await store.claim()).toBeUndefined();
 });
 
-it.each([0, 1])(
-  'does not authorize segment %i with too little time left on a live lease',
-  async (index) => {
-    const { store, job } = await claimSegmentedJob(index);
-    await pool.query(
-      "UPDATE mio_audio_jobs SET lease_until=clock_timestamp()+interval '1 minute' WHERE id=$1",
-      [job.id],
+it('renews each live intent and confirmation across more than one lease without shortening it', async () => {
+  const { store, job } = await claimSegmentedJob();
+  const age = async () => {
+    // Advance two controlled 20 minute windows while the lease is still valid.
+    const elapsed = await pool.query(
+      "UPDATE mio_audio_jobs SET lease_until=lease_until-interval '20 minutes' WHERE id=$1 AND lease_id=$2",
+      [job.id, job.lease_id],
     );
-    await expect(store.beginSegment(job, index)).rejects.toMatchObject(leaseLost);
-    await store.defer({ ...job, status: 'submitted' }, 'failed', 'AUDIO_LEASE_LOST', null);
-    expect(await segmentState(job)).toMatchObject({
-      status: 'failed',
-      error_code: 'AUDIO_PROCESSING_UNAVAILABLE',
-      no_output: true,
-      segment_progress: { confirmed: index, intent: null },
-    });
-    expect(await store.claim()).toBeUndefined();
-  },
-);
+    expect(elapsed.rowCount).toBe(1);
+  };
+  const lease = async () =>
+    (
+      await pool.query(
+        "SELECT lease_until, lease_until >= clock_timestamp()+interval '29 minutes 55 seconds' AS renewed FROM mio_audio_jobs WHERE id=$1",
+        [job.id],
+      )
+    ).rows[0];
+  await age();
+  await store.beginSegment(job, 0);
+  expect((await lease()).renewed).toBe(true);
+  await age();
+  expect(await store.confirmSegment(job, 0)).toBe(false);
+  expect((await lease()).renewed).toBe(true);
+  await pool.query(
+    "UPDATE mio_audio_jobs SET lease_until=clock_timestamp()+interval '45 minutes' WHERE id=$1",
+    [job.id],
+  );
+  const extended = (await lease()).lease_until;
+  await store.beginSegment(job, 1);
+  expect((await lease()).lease_until).toEqual(extended);
+  expect(await store.confirmSegment(job, 1)).toBe(false);
+  expect((await lease()).lease_until).toEqual(extended);
+  expect(await segmentState(job)).toMatchObject({
+    status: 'submitted',
+    segment_progress: { confirmed: 2, intent: null },
+  });
+  await store.defer(
+    { ...job, status: 'submitted' },
+    'failed',
+    'AUDIO_PROCESSING_UNAVAILABLE',
+    null,
+  );
+  expect(await store.claim()).toBeUndefined();
+});
+
+it('keeps 4101 segment keys until every account GC chunk is durable and replays a partial enqueue', async () => {
+  const { job, keys } = await claimSegmentedJob(0, 4101);
+  const owner = job.owner_id;
+  const provider = new AccountDomainStore(pool);
+  const media = new AccountDomainStore(assetPool);
+  const gc = createAssetGc(
+    media,
+    {
+      uploadUrl: () => '',
+      downloadUrl: () => '',
+      copy: async () => {},
+      delete: async () => {},
+      head: async () => {
+        throw new Error('no physical reads during enqueue');
+      },
+    },
+    true,
+  );
+  const finalizedAt = new Date();
+  await revokeDeletedAccount(provider, owner, finalizedAt);
+  await media.closeAccount(owner, finalizedAt);
+  const enqueue = gc.enqueue;
+  const batches = vi
+    .spyOn(gc, 'enqueue')
+    .mockImplementationOnce(enqueue)
+    .mockRejectedValueOnce(new Error('second chunk unavailable'));
+  const remove = () => deleteProviderAccount(provider, owner, gc, async () => {});
+  const receipts = async () =>
+    (
+      await assetPool.query<{ object_key: string }>(
+        'SELECT object_key FROM mio_asset_gc_requests WHERE owner_id=$1 ORDER BY object_key',
+        [owner],
+      )
+    ).rows.map((row) => row.object_key);
+  await expect(remove()).rejects.toThrow('second chunk unavailable');
+  expect((await segmentState(job)).segment_progress).toEqual(job.segment_progress);
+  expect(await receipts()).toHaveLength(4000);
+  await remove();
+  expect(batches.mock.calls.map(([user, chunk]) => [user, chunk.length])).toEqual([
+    [owner, 4000],
+    [owner, 104],
+    [owner, 4000],
+    [owner, 104],
+  ]);
+  expect(await receipts()).toEqual([...keys, job.output_key].sort());
+  expect(await segmentState(job)).toBeUndefined();
+}, 30_000);
 
 it('stops a closed account between segments and reclaims an in-flight private write by exact key', async () => {
   const { store, job, keys } = await claimSegmentedJob(1);
@@ -737,7 +829,8 @@ async function fixture(modelId = 'audio-job-' + randomUUID(), allowedSampleTypes
       storage,
       { inspect, close: async () => {} },
       {
-        rememberObject: (owner, key) => assets.rememberObject(owner, key),
+        rememberObject: (owner, key, options) => assets.rememberObject(owner, key, options),
+        extendTemporaryObjects: (owner, keys, ms) => assets.extendTemporaryObjects(owner, keys, ms),
         owned: (id, owner) => assets.owned(id, owner),
         checkAudioPublicationIdentity: (input) => assets.checkAudioPublicationIdentity(input),
         publishAudio,

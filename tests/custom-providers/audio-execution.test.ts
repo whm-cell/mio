@@ -779,7 +779,7 @@ it('does not advertise or dispatch workbench segments through a custom TTS route
   const { modelRef, requestId, voiceRef, mode } = f.body;
   const models = await (await f.request('/api/v1/audio/models?operation=tts')).json();
   const item = models.items.find((entry: { modelRef: string }) => entry.modelRef === modelRef);
-  expect(item.parameters).not.toHaveProperty('maxSegmentRequests');
+  expect(item.parameters).not.toHaveProperty('supportsSegmentedSynthesis');
   const response = await f.request('/api/v1/audio/jobs', 'POST', {
     modelRef,
     requestId,

@@ -96,8 +96,8 @@ export const AUDIO_LEASE_MS = 30 * 60 * 1000;
 export const SEGMENT_POST_MS = 180_000;
 export const SEGMENT_DOWNLOAD_MS = 90_000;
 export const SEGMENT_PUT_MS = 60_000;
-// Reserve compose, bounded readback, inspection, and publication before each paid request.
-const finishingMs = 180_000 + 60_000 + 180_000 + 180_000;
+const renewSegmentLease =
+  "GREATEST(lease_until, clock_timestamp()+$4::integer*interval '1 millisecond')";
 const noIntent = "(segment_progress IS NOT NULL AND segment_progress->>'intent' IS NULL)";
 const segmentLease = `id=$1 AND lease_id=$2 AND lease_until>clock_timestamp()
   AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=mio_audio_jobs.owner_id)`;
@@ -107,6 +107,7 @@ export interface SegmentProgress {
   intent: number | null;
   parts: { assetId: string; key: string }[];
   outputKey: string | null;
+  manifestKey?: string | null;
 }
 function newProgress(parts: readonly AudioSegment[]): SegmentProgress {
   const runs = audioRuns(parts);
@@ -119,6 +120,7 @@ function newProgress(parts: readonly AudioSegment[]): SegmentProgress {
     intent: null,
     parts: runs.map(ref),
     outputKey: runs.length > 1 ? ref().key : null,
+    manifestKey: runs.length > 1 ? ref().key : null,
   };
 }
 
@@ -582,6 +584,10 @@ export function createAudioStore(
         return (
           await q<AudioJobRow>(
             `UPDATE mio_audio_jobs SET lease_id=$1,lease_until=now()+$2::integer*interval '1 millisecond',
+             segment_progress=CASE WHEN status='queued' AND segment_progress->>'outputKey' IS NOT NULL
+                 AND NOT (segment_progress ? 'manifestKey')
+               THEN segment_progress || jsonb_build_object('manifestKey','mio/raw/'||gen_random_uuid()||'/'||gen_random_uuid())
+               ELSE segment_progress END,
              updated_at=now() WHERE id=(
                SELECT id FROM mio_audio_jobs WHERE status IN ('queued','materializing')
                AND (lease_until IS NULL OR lease_until<=now())
@@ -601,16 +607,14 @@ export function createAudioStore(
     async beginSegment(job: AudioJobRow, index: number) {
       const count = job.segment_progress!.parts.length;
       if (index < 0 || index >= count) throw new AudioError(409, 'AUDIO_LEASE_LOST');
-      const remaining =
-        (count - index) * (SEGMENT_POST_MS + SEGMENT_DOWNLOAD_MS + SEGMENT_PUT_MS) + finishingMs;
       const updated = await query(
         `UPDATE mio_audio_jobs
-           SET status='submitted',segment_progress=jsonb_set(segment_progress,'{intent}',to_jsonb($3::integer)),updated_at=clock_timestamp()
+           SET status='submitted',segment_progress=jsonb_set(segment_progress,'{intent}',to_jsonb($3::integer)),
+               lease_until=${renewSegmentLease},updated_at=clock_timestamp()
          WHERE ${segmentLease} AND NOT cancel_requested AND ${noIntent}
            AND (segment_progress->>'confirmed')::integer=$3
-           AND status=CASE WHEN $3=0 THEN 'queued' ELSE 'submitted' END
-           AND lease_until>clock_timestamp()+$4::integer*interval '1 millisecond'`,
-        [job.id, job.lease_id, index, remaining],
+           AND status=CASE WHEN $3=0 THEN 'queued' ELSE 'submitted' END`,
+        [job.id, job.lease_id, index, AUDIO_LEASE_MS],
       );
       if (!updated.rowCount) throw new AudioError(409, 'AUDIO_LEASE_LOST');
     },
@@ -618,10 +622,10 @@ export function createAudioStore(
       const updated = await query<{ cancel_requested: boolean }>(
         `UPDATE mio_audio_jobs
            SET segment_progress=segment_progress||jsonb_build_object('intent',NULL,'confirmed',$3::integer+1),
-               updated_at=clock_timestamp()
+               lease_until=${renewSegmentLease},updated_at=clock_timestamp()
          WHERE ${segmentLease} AND status='submitted' AND (segment_progress->>'intent')::integer=$3
          RETURNING cancel_requested`,
-        [job.id, job.lease_id, index],
+        [job.id, job.lease_id, index, AUDIO_LEASE_MS],
       );
       if (!updated.rowCount) throw new AudioError(409, 'AUDIO_LEASE_LOST');
       return updated.rows[0]!.cancel_requested;

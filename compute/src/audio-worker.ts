@@ -6,15 +6,16 @@ import type {
   AudioInspectFailure,
   AudioInspectResultV1,
   AudioInspection,
+  AudioPrivateObject,
   AudioResultV1,
   WorkerExecutionIdentity,
 } from '@mio/compute-contracts';
 import {
-  AUDIO_INSPECTION_LIMITS,
+  AUDIO_COMPOSE_WRITE_WINDOW_MS,
   AUDIO_MAX_OUTPUT_BYTES,
-  AUDIO_PRIVATE_WRITE_WINDOW_MS,
   AUDIO_VIDEO_REFERENCE,
   audioVideoReferenceKey,
+  parseAudioComposeManifestV1,
 } from '@mio/compute-contracts';
 import { createId } from '@mio/foundation/identifiers';
 import type { ObjectStore } from './adapters/cos.ts';
@@ -30,6 +31,8 @@ import {
 import type { Broker } from './adapters/rabbitmq.ts';
 import { composePrivateAudio } from './plans/audio.ts';
 import { ResourceSlots } from './resource-slots.ts';
+
+type AudioStore = Pick<ObjectStore, 'downloadAudio' | 'readAudioManifest' | 'publishPrivateAudio'>;
 
 function failureCode<T extends 'AUDIO_INSPECTION_TIMEOUT' | 'AUDIO_COMPOSITION_TIMEOUT'>(
   error: unknown,
@@ -55,6 +58,8 @@ function failureCode<T extends 'AUDIO_INSPECTION_TIMEOUT' | 'AUDIO_COMPOSITION_T
     }
   }
   const failure = error as { statusCode?: number; message?: string } | null;
+  if (timeout === 'AUDIO_COMPOSITION_TIMEOUT' && failure?.message === 'AUDIO_MESSAGE_INVALID')
+    return 'AUDIO_INPUT_INVALID';
   if (
     failure?.statusCode === 412 ||
     failure?.statusCode === 404 ||
@@ -81,7 +86,7 @@ function failureCode<T extends 'AUDIO_INSPECTION_TIMEOUT' | 'AUDIO_COMPOSITION_T
 }
 
 export class AudioWorker {
-  private readonly store: Pick<ObjectStore, 'downloadAudio' | 'publishPrivateAudio'>;
+  private readonly store: AudioStore;
   private readonly broker: Pick<Broker, 'publishAudio'>;
   private readonly directory: string;
   private readonly scratch: string;
@@ -90,7 +95,7 @@ export class AudioWorker {
   private readonly reservations = new Map<string, number>();
 
   constructor(
-    store: Pick<ObjectStore, 'downloadAudio' | 'publishPrivateAudio'>,
+    store: AudioStore,
     broker: Pick<Broker, 'publishAudio'>,
     directory: string,
     scratch: string,
@@ -177,40 +182,42 @@ export class AudioWorker {
     }
   }
 
-  private async compose(command: AudioComposeCommandV1, executionId: string, signal: AbortSignal) {
-    const sources = command.inputs.map((input) => {
+  private async *segments(
+    inputs: readonly AudioPrivateObject[],
+    executionId: string,
+    signal: AbortSignal,
+  ) {
+    for (const input of inputs) {
+      signal.throwIfAborted();
       const id = createId();
-      return { input, id, path: paths(this.scratch, id).input };
-    });
-    const output = privateAudioPath(this.scratch, executionId);
-    const totalBytes = command.inputs.reduce(
-      (sum, source) => sum + source.sizeBytes,
-      AUDIO_MAX_OUTPUT_BYTES,
-    );
-    requireProbeSpace(this.directory, totalBytes, this.reservations);
-    for (const source of sources) this.reservations.set(source.path, source.input.sizeBytes);
-    this.reservations.set(output, AUDIO_MAX_OUTPUT_BYTES);
-    try {
-      let durationMs = 0;
-      for (const { input, id } of sources) {
+      const path = paths(this.scratch, id).input;
+      requireProbeSpace(this.directory, input.sizeBytes, this.reservations);
+      this.reservations.set(path, input.sizeBytes);
+      try {
         this.slots.phase(executionId, 'downloading');
         const objectSha256 = await this.store.downloadAudio(input, this.scratch, id, signal);
         this.slots.phase(executionId, 'processing');
-        const facts = await inspectAudio(
-          this.scratch,
-          { input, inspectionId: id, purpose: 'output' },
-          objectSha256,
-          signal,
-        );
-        if (facts.format !== 'mp3' || facts.codec !== 'mp3') throw new MediaError('INPUT_INVALID');
-        durationMs += facts.durationMs;
-        if (durationMs > AUDIO_INSPECTION_LIMITS.output.maxDurationMs)
-          throw new MediaError('INPUT_TOO_LONG');
+        yield { path, input, objectSha256 };
+      } finally {
+        this.reservations.delete(path);
+        removeAudioFiles(this.scratch, id);
       }
+    }
+  }
+
+  private async compose(command: AudioComposeCommandV1, executionId: string, signal: AbortSignal) {
+    this.slots.phase(executionId, 'downloading');
+    const { inputs } = parseAudioComposeManifestV1(
+      await this.store.readAudioManifest(command.manifest, signal),
+      command,
+    );
+    const output = privateAudioPath(this.scratch, executionId);
+    requireProbeSpace(this.directory, AUDIO_MAX_OUTPUT_BYTES, this.reservations);
+    this.reservations.set(output, AUDIO_MAX_OUTPUT_BYTES);
+    try {
       const digest = await composePrivateAudio(
-        sources.map((file) => file.path),
+        (active) => this.segments(inputs, executionId, active),
         output,
-        durationMs,
         signal,
       );
       if (epochMs() >= command.expiresAt) throw new MediaError('EXECUTION_TIMEOUT');
@@ -227,8 +234,6 @@ export class AudioWorker {
       return { etag, sha256: digest.sha256, sizeBytes: digest.size };
     } finally {
       this.reservations.delete(output);
-      for (const source of sources) this.reservations.delete(source.path);
-      for (const source of sources) removeAudioFiles(this.scratch, source.id);
       removeAudioFiles(this.scratch, executionId);
     }
   }
@@ -258,16 +263,16 @@ export class AudioWorker {
           messageId: createId(),
           commandId: command.messageId,
           jobId: command.jobId,
-          inputs: command.inputs,
+          manifest: command.manifest,
           outputKey: command.outputKey,
         };
         const remaining = command.expiresAt - epochMs();
         const signal = AbortSignal.any([
           this.stop,
-          AbortSignal.timeout(Math.max(0, Math.min(AUDIO_PRIVATE_WRITE_WINDOW_MS, remaining))),
+          AbortSignal.timeout(Math.max(0, Math.min(AUDIO_COMPOSE_WRITE_WINDOW_MS, remaining))),
         ]);
         try {
-          if (remaining <= 0 || remaining > AUDIO_PRIVATE_WRITE_WINDOW_MS)
+          if (remaining <= 0 || remaining > AUDIO_COMPOSE_WRITE_WINDOW_MS)
             throw new MediaError('EXECUTION_TIMEOUT');
           release = await this.slots.wait('encode', signal, execution);
           signal.throwIfAborted();

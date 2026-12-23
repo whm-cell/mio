@@ -7,6 +7,11 @@ import { Readable, type Writable } from 'node:stream';
 import {
   AUDIO_COMMAND_QUEUE,
   AUDIO_RESULT_QUEUE,
+  AUDIO_COMPOSE_WRITE_WINDOW_MS,
+  AUDIO_MAX_MESSAGE_BYTES,
+  parseAudioComposeCommandV1,
+  parseAudioComposeManifestV1,
+  parseAudioComposeResultV1,
   RESULT_QUEUE,
   type AudioComposeCommandV1,
   type AudioComposeResultV1,
@@ -260,6 +265,7 @@ async function privateAudioStore() {
     objects.set(key, { body, sha256, etag });
     return { key, etag, sha256, sizeBytes: body.length };
   });
+  const manifestKey = input().key;
   const putObject = vi.fn(async (request: Record<string, unknown>) => {
     const key = String(request.Key);
     if (objects.has(key)) throw Object.assign(new Error('CONFLICT'), { statusCode: 409 });
@@ -271,7 +277,7 @@ async function privateAudioStore() {
     expect(request).toMatchObject({
       ACL: 'private',
       ContentLength: body.length,
-      ContentType: 'audio/mpeg',
+      ContentType: key === manifestKey ? 'application/json' : 'audio/mpeg',
       'x-cos-meta-sha256': sha256,
       Headers: {
         'x-cos-forbid-overwrite': 'true',
@@ -282,6 +288,8 @@ async function privateAudioStore() {
     return { statusCode: 200, ETag: etag };
   });
   const reads: string[] = [];
+  const responseHeaders: Record<string, string> = {};
+  vi.resetModules();
   vi.doMock('cos-nodejs-sdk-v5', () => ({
     default: class {
       putObject = putObject;
@@ -308,6 +316,7 @@ async function privateAudioStore() {
             etag: item.etag,
             'content-length': String(item.body.length),
             'x-cos-meta-sha256': item.sha256,
+            ...responseHeaders,
           },
         });
         done(null, { statusCode: 200 });
@@ -316,21 +325,133 @@ async function privateAudioStore() {
   }));
   try {
     const { ObjectStore } = await import('../../compute/src/adapters/cos.ts');
-    const store = new ObjectStore({
+    const { createCosStorage } = await import('../../src/integrations/cos.ts');
+    const config = {
       bucket: 'fixture',
       region: 'fixture',
       secretId: 'fixture',
       secretKey: 'fixture',
-    });
-    return { store, inputs, objects, reads, putObject };
+    };
+    const store = new ObjectStore(config);
+    const mio = createCosStorage({ ...config, databaseURL: 'fixture' });
+    const jobId = randomUUID(),
+      outputKey = input().key;
+    const writeManifest = async (sources: typeof inputs) => {
+      const body = Buffer.from(JSON.stringify({ version: 1, jobId, outputKey, inputs: sources }));
+      const sha256 = createHash('sha256').update(body).digest('hex');
+      const { etag } = await mio.putAudioManifest!(
+        manifestKey,
+        body,
+        sha256,
+        AbortSignal.timeout(5000),
+      );
+      return {
+        jobId,
+        outputKey,
+        manifest: { key: manifestKey, etag, sha256, sizeBytes: body.length },
+      };
+    };
+    return { store, mio, inputs, objects, reads, putObject, writeManifest, responseHeaders };
   } finally {
     vi.doUnmock('cos-nodejs-sdk-v5');
   }
 }
 
+it('keeps shared audio PUTs pending and tracked until the actual COS write settles', async () => {
+  const { mio, putObject } = await privateAudioStore();
+  const body = Buffer.from('private object');
+  const digest = createHash('sha256').update(body).digest('hex');
+  for (const manifest of [false, true]) {
+    const key = input().key;
+    const stop = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const late = Promise.withResolvers<{ statusCode: number; ETag: string }>();
+    putObject.mockImplementationOnce(() => {
+      started.resolve();
+      return late.promise;
+    });
+    const writing = manifest
+      ? mio.putAudioManifest!(key, body, digest, stop.signal)
+      : mio.putAudio!(key, body, 'mp3', digest, stop.signal);
+    await started.promise;
+    const timeout = new DOMException('deadline', 'TimeoutError');
+    stop.abort(timeout);
+    try {
+      await expect(
+        Promise.race([writing, new Promise((resolve) => setImmediate(resolve, 'pending'))]),
+      ).resolves.toBe('pending');
+      expect(mio.hasPendingWrites!(key)).toBe(true);
+    } finally {
+      late.resolve({ statusCode: 200, ETag: '"late"' });
+      await expect(writing).rejects.toBe(timeout);
+    }
+    expect(mio.hasPendingWrites!(key)).toBe(false);
+  }
+  expect(putObject).toHaveBeenCalledTimes(2);
+});
+
+it('moves 34 sources out of the 8 KiB envelope and rejects changed private manifest bytes', async () => {
+  const { store, objects, inputs, writeManifest, putObject, responseHeaders } =
+    await privateAudioStore();
+  const sources = Array.from({ length: 34 }, (_, index) => ({
+    ...inputs[index % 2]!,
+    key: input().key,
+    etag: '"' + randomUUID() + '"',
+  }));
+  const { jobId, outputKey, manifest } = await writeManifest(sources);
+  expect(putObject).toHaveBeenCalledOnce();
+  const envelope = {
+    version: 1,
+    type: 'audio.compose.request',
+    messageId: randomUUID(),
+    jobId,
+    outputKey,
+    expiresAt: Date.now() + AUDIO_COMPOSE_WRITE_WINDOW_MS,
+  };
+  expect(Buffer.byteLength(JSON.stringify({ ...envelope, inputs: sources }))).toBeGreaterThan(
+    AUDIO_MAX_MESSAGE_BYTES,
+  );
+  const command = parseAudioComposeCommandV1({ ...envelope, manifest });
+  const result = parseAudioComposeResultV1({
+    version: 1,
+    type: 'audio.compose.result',
+    jobId,
+    outputKey,
+    manifest,
+    commandId: command.messageId,
+    messageId: randomUUID(),
+    state: 'failed',
+    errorCode: 'AUDIO_INPUT_CHANGED',
+  });
+  for (const message of [command, result]) {
+    expect(message).not.toHaveProperty('inputs');
+    expect(Buffer.byteLength(JSON.stringify(message))).toBeLessThanOrEqual(AUDIO_MAX_MESSAGE_BYTES);
+  }
+  const read = () => store.readAudioManifest(manifest, AbortSignal.timeout(5000));
+  expect(parseAudioComposeManifestV1(await read(), command).inputs).toEqual(sources);
+  const original = objects.get(manifest.key)!;
+  responseHeaders.etag = '"different"';
+  await expect(read()).rejects.toThrow('INPUT_CHANGED');
+  delete responseHeaders.etag;
+  const damaged = Buffer.from(original.body);
+  damaged[5] = 0;
+  for (const change of [
+    { sha256: '0'.repeat(64) },
+    { body: original.body.subarray(1) },
+    { body: Buffer.concat([original.body, Buffer.of(1)]) },
+    { body: damaged },
+  ]) {
+    objects.set(manifest.key, { ...original, ...change });
+    await expect(read()).rejects.toThrow('INPUT_CHANGED');
+  }
+  responseHeaders['content-length'] = String(manifest.sizeBytes);
+  objects.set(manifest.key, { ...original, body: Buffer.concat([original.body, Buffer.of(1)]) });
+  await expect(read()).rejects.toThrow('INPUT_TOO_LARGE');
+});
+
 it('binds a composition to ordered inputs and one private MP3 across RabbitMQ redelivery', async () => {
   await withLocalTestBroker(async ({ appBrokerUrl, workerBrokerUrl, userA, userB }) => {
-    const { store, inputs, objects, reads, putObject } = await privateAudioStore();
+    const { store, inputs, objects, reads, putObject, writeManifest } = await privateAudioStore();
     const client = createAudioMediaClient({
       brokerURL: appBrokerUrl,
       brokerUser: userA,
@@ -344,7 +465,7 @@ it('binds a composition to ordered inputs and one private MP3 across RabbitMQ re
     const stop = new AbortController();
     const worker = new AudioWorker(store, first, root, scratch, stop.signal);
     const replacement = new AudioWorker(store, second, root, scratch, stop.signal);
-    const request = { jobId: randomUUID(), inputs, outputKey: input().key };
+    const request = await writeManifest(inputs);
     const droppedAck = Promise.withResolvers<AudioComposeCommandV1>();
     const redelivered = Promise.withResolvers<void>();
     const failure = Promise.withResolvers<never>();
@@ -353,8 +474,8 @@ it('binds a composition to ordered inputs and one private MP3 across RabbitMQ re
       await first.consumeBufferedAudio(async (command) => {
         if (command.type !== 'audio.compose.request') throw new Error('EXPECTED_COMPOSITION');
         expect(command).toMatchObject(request);
-        expect(command.expiresAt).toBeGreaterThanOrEqual(sentAt + 120_000);
-        expect(command.expiresAt).toBeLessThanOrEqual(Date.now() + 120_000);
+        expect(command.expiresAt).toBeGreaterThanOrEqual(sentAt + AUDIO_COMPOSE_WRITE_WINDOW_MS);
+        expect(command.expiresAt).toBeLessThanOrEqual(Date.now() + AUDIO_COMPOSE_WRITE_WINDOW_MS);
         const rejected: AudioComposeResultV1 = {
           ...request,
           version: 1,
@@ -379,13 +500,12 @@ it('binds a composition to ordered inputs and one private MP3 across RabbitMQ re
           { jobId: randomUUID() },
           { commandId: randomUUID() },
           { outputKey: input().key },
-          { inputs: inputs.toReversed() },
           ...[
             { key: input().key },
             { sha256: '1'.repeat(64) },
             { sizeBytes: 5 },
             { etag: '"wrong"' },
-          ].map((difference) => ({ inputs: [{ ...inputs[0]!, ...difference }, inputs[1]!] })),
+          ].map((difference) => ({ manifest: { ...request.manifest, ...difference } })),
         ])
           await first.publishAudio({ ...rejected, ...wrong, messageId: randomUUID() });
         // Drop the first delivery's ACK after the actual success publication.
@@ -431,8 +551,12 @@ it('binds a composition to ordered inputs and one private MP3 across RabbitMQ re
         state: 'succeeded',
         output: { sha256: result.sha256, etag: result.etag, sizeBytes: result.sizeBytes },
       });
-      expect(reads).toEqual([...inputs, ...inputs].map((item) => item.key));
-      expect(putObject).toHaveBeenCalledOnce();
+      const files = [request.manifest.key, ...inputs.map((item) => item.key)];
+      expect(reads).toEqual([...files, ...files]);
+      expect(putObject.mock.calls.map(([request]) => request.Key)).toEqual([
+        request.manifest.key,
+        request.outputKey,
+      ]);
       expect(await readdir(scratch)).toEqual([]);
       const pcm = execFileSync(
         'ffmpeg',

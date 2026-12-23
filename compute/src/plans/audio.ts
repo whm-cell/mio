@@ -5,7 +5,13 @@ import type {
   MediaProbe,
   SubtitleCue,
 } from '@mio/compute-contracts';
-import { encodePrivateMp3, MediaError } from '../adapters/media.ts';
+import {
+  decodePrivateMp3,
+  encodePrivateMp3,
+  MediaError,
+  PCM_BYTES_PER_MS,
+  type PrivateAudioSegment,
+} from '../adapters/media.ts';
 import type {
   LocalMediaFile,
   MediaExecutionContext,
@@ -184,26 +190,29 @@ function concatFilter(count: number, preparation: string) {
   );
 }
 
-/** Decode directly into the filter graph. At 192 kbit/s even one hour fits the MP3 budget. */
+/** Keep fractional milliseconds until the final gapless MP3 has been decoded for verification. */
 export async function composePrivateAudio(
-  inputs: readonly string[],
+  sources: (signal: AbortSignal) => AsyncIterable<PrivateAudioSegment>,
   output: string,
-  durationMs: number,
   signal: AbortSignal,
 ) {
-  const filter = concatFilter(
-    inputs.length,
-    'aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,asetpts=N/SR/TB',
-  );
-  const encoded = await encodePrivateMp3(
-    inputs,
-    ['-filter_complex_threads', '2', '-filter_complex', filter, '-map', '[out]', '-b:a', '192k'],
-    output,
-    AUDIO_INSPECTION_LIMITS.output,
-    signal,
-  );
-  // Each separately decoded duration rounds to milliseconds, as does the final decode.
-  if (Math.abs(encoded.durationMs - durationMs) > inputs.length)
+  const { minDurationMs, maxDurationMs } = AUDIO_INSPECTION_LIMITS.output;
+  let totalBytes = 0;
+  async function* pcm(active: AbortSignal) {
+    for await (const source of sources(active)) {
+      const start = totalBytes;
+      for await (const chunk of decodePrivateMp3(source, active)) {
+        totalBytes += chunk.length;
+        if (totalBytes > maxDurationMs * PCM_BYTES_PER_MS) throw new MediaError('INPUT_TOO_LONG');
+        yield chunk;
+      }
+      if (totalBytes - start < minDurationMs * PCM_BYTES_PER_MS)
+        throw new MediaError('INPUT_TOO_LONG');
+    }
+  }
+  const encoded = await encodePrivateMp3(pcm, output, signal);
+  const expectedMs = totalBytes / PCM_BYTES_PER_MS;
+  if (encoded.durationMs < expectedMs - 1 || encoded.durationMs > expectedMs + 2)
     throw new MediaError('OUTPUT_INVALID');
   return encoded;
 }

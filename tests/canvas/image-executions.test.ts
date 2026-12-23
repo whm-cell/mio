@@ -220,6 +220,24 @@ it('upscales only the explicit source while freezing the linked text and output 
       prompt: '<mio_material name="text">恢复 &lt;原图&gt; 细节</mio_material>',
     });
     expect(sent).not.toHaveProperty('aspect_ratio');
+    const history = (
+      await f.pool.query(
+        'SELECT display_prompt,source_snapshot FROM mio_asset_history WHERE context_id=$1',
+        [firstCanvasId],
+      )
+    ).rows;
+    expect(history).toEqual([
+      {
+        display_prompt: null,
+        source_snapshot: {
+          ...rows[0].prepared.history.sourceSnapshot,
+          sceneKey,
+          parameters: { size: '4K', aspect_ratio: '16:9' },
+        },
+      },
+    ]);
+    expect(JSON.stringify(history)).not.toContain(source.assetId);
+    expect(JSON.stringify(history)).not.toContain('mio_material');
     expect(vi.mocked(f.objects.readImage!).mock.calls.map(([key]) => key)).toEqual([source.key]);
   } finally {
     await api?.stopExecutions();
@@ -647,6 +665,7 @@ it('freezes ordered selected sources, materializes four outputs, and preserves a
           nodeId: first,
           operation: 'image.generate',
           modelRef: f.modelRef,
+          parameters: { n: 4 },
           usedInputs: sources,
         },
       })),

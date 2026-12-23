@@ -22,6 +22,7 @@ import type {
 } from './script-contracts.ts';
 import type { EpisodeDraft } from './structure-spec-episode.ts';
 import { episodeSubjectNames } from './structure-spec-episode.ts';
+import { blueprintSubjectCount } from './structure-spec-blueprint.ts';
 import {
   episodeRegenerateSpec,
   formalEpisodeScriptSpec,
@@ -165,7 +166,10 @@ function episodeWithSource(
 
 async function extractLongBlueprint(
   run: RunStage,
-  plan: ScriptPromptSource & { readonly instruction?: string },
+  plan: ScriptPromptSource & {
+    readonly instruction?: string;
+    readonly structure?: ScriptStructure;
+  },
   ends: readonly number[],
   snapshot: ChatRuntimeSnapshot,
   headingGuide = '',
@@ -191,15 +195,21 @@ async function extractLongBlueprint(
     if (result.status !== 'succeeded') return taskFailure(result);
     facts.push(result.value.facts);
     if (!existingBlueprint) for (const subject of result.value.subjects) addSubject(subject);
-    if (subjects.size > MAX_STRUCTURE_SUBJECTS)
-      return { state: 'failed', error: 'STRUCTURE_OUTPUT_TOO_LARGE' };
     offset = end;
   }
 
   if (existingBlueprint) return { state: 'succeeded', facts, blueprint: existingBlueprint };
   const verifiedSubjects = [...subjects.values()];
+  const referencedSubjects = plan.structure ? retainReferencedSubjects(plan.structure, []) : [];
+  const subjectCount = blueprintSubjectCount(verifiedSubjects, referencedSubjects);
+  const names = (list: readonly StructureSubject[]) =>
+    JSON.stringify(list.map(({ kind, name }) => ({ kind, name })));
   const knownNames =
-    '\n已识别主体：' + JSON.stringify(verifiedSubjects.map(({ kind, name }) => ({ kind, name })));
+    '\n已识别主体：' +
+    names(verifiedSubjects) +
+    (subjectCount > MAX_STRUCTURE_SUBJECTS && referencedSubjects.length
+      ? '\n分集已引用主体：' + names(referencedSubjects)
+      : '');
   const instruction = plan.instruction
     ? '\n' + formatDataBlock('instruction', plan.instruction)
     : '';
@@ -210,6 +220,7 @@ async function extractLongBlueprint(
         text: text + headingGuide + knownNames,
       }) + instruction,
     verifiedSubjects,
+    referencedSubjects,
   });
   const blueprintText = compactPartFacts(facts, (text) =>
     scriptPromptFits(snapshot, structureBlueprintSpec, finalizeBlueprint(text)),
@@ -247,6 +258,9 @@ async function compileLongScript(
   );
   if (result.state !== 'succeeded') return result;
   const { facts, blueprint } = result;
+  const partBytes = ends.map((end, index) =>
+    Buffer.byteLength(plan.text.slice(index === 0 ? 0 : ends[index - 1]!, end)),
+  );
   const input = (text: string) => ({
     sharedContext: structureSharedContext(
       { project: plan.project, text: text + headingGuide },
@@ -257,7 +271,7 @@ async function compileLongScript(
     episodeCount: titled.length || plan.episodeCount,
     episodeDurationSeconds: plan.episodeDurationSeconds,
     instruction: plan.instruction,
-    partCount: ends.length,
+    partBytes,
   });
   const text = compactPartFacts(facts, (summary) =>
     titled.length

@@ -71,6 +71,12 @@ import type { HistoryQuery, HistoryCursor, MediaType } from '../asset-library/co
 import type { AudioParameters } from '../audio/contracts.ts';
 import { STORYBOARD_SHOT_FIELDS } from './imports/index.ts';
 import {
+  countCodePoints,
+  MAX_SCRIPT_CODE_POINTS,
+  normalizeScriptText,
+  scriptTooLarge,
+} from './imports/limits.ts';
+import {
   emptyCreationForm,
   SHOT_SPEECH_MAX_SPEED,
   SHOT_SPEECH_MIN_SPEED,
@@ -127,8 +133,11 @@ function revision(value: unknown): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) invalid();
   return value;
 }
-function text(value: unknown, max: number, required = false, label?: string): string {
+function assertText(value: unknown): asserts value is string {
   if (typeof value !== 'string' || !value.isWellFormed() || value.includes('\u0000')) invalid();
+}
+function text(value: unknown, max: number, required = false, label?: string): string {
+  assertText(value);
   if (Array.from(value).length > max)
     invalid(label ? label + '不能超过 ' + max + ' 字' : undefined);
   if (required && !value.trim()) invalid();
@@ -249,13 +258,17 @@ function patchEpisode(body: Record<string, unknown>): EpisodePatch {
         }),
   };
 }
-function scriptInput(body: Record<string, unknown>): ScriptInput {
+function workspaceScriptInput(body: Record<string, unknown>): ScriptInput {
   keys(body, ['requestId', 'baseRevision', 'text']);
-  return {
-    requestId: uuid(body.requestId),
-    baseRevision: revision(body.baseRevision),
-    text: scriptText(body.text),
-  };
+  const input = revisionInput(body);
+  assertText(body.text);
+  const text = normalizeScriptText(body.text);
+  if (countCodePoints(text) > MAX_SCRIPT_CODE_POINTS) scriptTooLarge();
+  return { ...input, text };
+}
+function episodeScriptInput(body: Record<string, unknown>): ScriptInput {
+  keys(body, ['requestId', 'baseRevision', 'text']);
+  return { ...revisionInput(body), text: episodeScriptText(body.text) };
 }
 function importInput(body: Record<string, unknown>): ScriptImportInput {
   keys(body, ['requestId', 'baseRevision', 'assetId']);
@@ -300,10 +313,11 @@ function object(value: unknown): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) invalid();
   return value as Record<string, unknown>;
 }
-function scriptText(value: unknown): string {
+function episodeScriptText(value: unknown): string {
   if (typeof value === 'string' && Buffer.byteLength(value) > MAX_EPISODE_TEXT_BYTES)
     throw new RequestBodyError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'BODY_TOO_LARGE');
-  return text(value, MAX_EPISODE_TEXT_BYTES);
+  assertText(value);
+  return value;
 }
 const structureItemFields = [
   'title',
@@ -465,7 +479,7 @@ function structureOperation(value: unknown): StructureOperation {
       itemId: uuid(item.itemId),
       title: text(item.title, 100, true),
       summary: text(item.summary, 3000),
-      text: scriptText(item.text),
+      text: episodeScriptText(item.text),
       ...episodeDetails(item),
     };
     return { op, index: operation.index, item: { ...emptyEpisodeDetails, ...provided } };
@@ -490,7 +504,7 @@ function structureOperation(value: unknown): StructureOperation {
     changes: {
       ...(changes.title === undefined ? {} : { title: text(changes.title, 100, true) }),
       ...(changes.summary === undefined ? {} : { summary: text(changes.summary, 3000) }),
-      ...(changes.text === undefined ? {} : { text: scriptText(changes.text) }),
+      ...(changes.text === undefined ? {} : { text: episodeScriptText(changes.text) }),
       ...episodeDetails(changes),
     },
   };
@@ -2059,7 +2073,7 @@ async function dispatch(
     case 'workspace':
       return service.run((store) => store.scripts.get(ownerId, id));
     case 'workspace-text':
-      return service.run((store) => store.scripts.text(ownerId, id, scriptInput(body)));
+      return service.run((store) => store.scripts.text(ownerId, id, workspaceScriptInput(body)));
     case 'script-sources':
       return service.importScript(ownerId, id, 'upload', importInput(body));
     case 'storyboard-imports':
@@ -2146,7 +2160,7 @@ async function dispatch(
         return service.run((store) => store.episodes.patch(ownerId, id, patchEpisode(body)));
       return service.run((store) => store.episodes.remove(ownerId, id, deleteInput(body)));
     case 'script':
-      return service.run((store) => store.episodes.script(ownerId, id, scriptInput(body)));
+      return service.run((store) => store.episodes.script(ownerId, id, episodeScriptInput(body)));
     case 'operation':
       return service.run((store) => store.copies.get(ownerId, id));
     case 'styles':
@@ -2215,7 +2229,8 @@ export function createDramaHandler(
       if (request.headers.cookie) headers.set('cookie', request.headers.cookie);
       const actor = await identity(headers);
       if (!actor) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
-      const body = writing ? await readJsonBody(request, 2 * 1024 * 1024, true) : {};
+      const limit = selected.kind === 'workspace-text' ? 4 * 1024 * 1024 : 2 * 1024 * 1024;
+      const body = writing ? await readJsonBody(request, limit, true) : {};
       const result = await dispatch(service, selected, method, actor.userId, url, body, actor);
       const asyncTask =
         [

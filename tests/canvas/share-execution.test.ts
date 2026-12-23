@@ -74,7 +74,14 @@ it('rejects granted media consumption before admission and keeps recipient-owned
           preflightForBusiness: provider,
           reserveForBusiness: provider,
         },
-        media: { create: provider, get: provider, recover: provider },
+        media: {
+          create: provider,
+          get: provider,
+          recover: provider,
+          createForBusiness: provider,
+          getForBusiness: provider,
+          recoverForBusiness: provider,
+        },
       },
     },
   );

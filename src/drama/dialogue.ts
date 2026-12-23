@@ -23,7 +23,13 @@ import type {
   ScriptWorkspaceRow,
   StructureSubject,
 } from './script-contracts.ts';
-import { MAX_EPISODE_TEXT_BYTES, structureFitsBudget } from './structure-limits.ts';
+import { structureFitsBudget } from './structure-limits.ts';
+import {
+  countCodePoints,
+  MAX_SCRIPT_CODE_POINTS,
+  normalizeScriptText,
+  scriptTooLarge,
+} from './imports/limits.ts';
 import type { PoolClient, StyleSnapshot } from './database.ts';
 import type { DialogueEpisode, ScriptWorkspace } from './script-workspace.ts';
 import { editable } from './script-workspace.ts';
@@ -202,21 +208,17 @@ async function dialogueSnapshot(
 }
 
 function applyStructure(
-  current: ScriptStructure | null,
+  current: ScriptStructure,
   episodes: readonly DialogueEpisode[],
+  previous: ReturnType<typeof dialogueEpisodes>,
   text: string,
-  kind: ReturnType<typeof readDialogueTurn>['existing']['scope']['kind'],
-): ScriptStructure | null {
-  if (!current || kind === 'draft' || kind === 'rewrite') return null;
+): ScriptStructure {
   const next = dialogueEpisodes(text);
   const items = current.items.map((item, index) => {
     const replacement = next[index]!;
-    const prior = episodes[index]!;
-    const effective = prior.text ?? item.text;
-    if (
-      replacement.text === dialogueEpisodeBody(effective).trim() &&
-      replacement.title === prior.title
-    )
+    const prior = previous[index]!;
+    const effective = episodes[index]!.text ?? item.text;
+    if (replacement.text === prior.text && replacement.title === prior.title)
       return effective === item.text ? item : { ...item, text: effective };
     return { ...item, title: replacement.title || item.title, text: replacement.text };
   });
@@ -353,7 +355,7 @@ export class DramaDialogue {
           client,
           actor.userId,
           projectId,
-          MAX_EPISODE_TEXT_BYTES,
+          null,
           undefined,
           true,
         );
@@ -361,22 +363,21 @@ export class DramaDialogue {
         const turns = readDialogueTurn(body.userText, workspace.dialogueSettings);
         const turn = numbered.length || workspace.text.trim() ? turns.existing : turns.initial;
         if (turn.scope.kind === 'discussion') return { ...workspace, applied: false };
-        if (turn.scope.kind !== 'rewrite' && numbered.some(({ text }) => text === null))
-          throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'SCRIPT_TOO_LARGE');
-        const previous = numbered.length ? episodeDraft(numbered) : workspace.text;
-        const text = applyDialogueTurn(previous, body.text, turn);
+        // Parse headings on normalized inputs. The merge adds only LF separators.
+        const previous = normalizeScriptText(
+          numbered.length ? episodeDraft(numbered) : workspace.text,
+        );
+        const text = applyDialogueTurn(previous, normalizeScriptText(body.text), turn);
         if (text === null) return { ...workspace, applied: false };
-        if (
-          current &&
-          turn.scope.kind !== 'rewrite' &&
-          dialogueEpisodes(previous).length !== current.items.length
-        )
-          return { ...workspace, applied: false };
-        if (Buffer.byteLength(text) > MAX_EPISODE_TEXT_BYTES)
-          throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'SCRIPT_TOO_LARGE');
-        const updated = applyStructure(current, numbered, text, turn.scope.kind);
-        if (updated && !structureFitsBudget(updated))
-          throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'STRUCTURE_TOO_LARGE');
+        if (countCodePoints(text) > MAX_SCRIPT_CODE_POINTS) scriptTooLarge();
+        let updated: ScriptStructure | null = null;
+        if (current && turn.scope.kind !== 'rewrite' && turn.scope.kind !== 'draft') {
+          const prior = dialogueEpisodes(previous);
+          if (prior.length !== current.items.length) return { ...workspace, applied: false };
+          updated = applyStructure(current, numbered, prior, text);
+          if (!structureFitsBudget(updated))
+            throw new DramaError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'STRUCTURE_TOO_LARGE');
+        }
         const dialogueSettings: ScriptDialogueSettings = {
           episodeCount:
             turn.scope.kind === 'append'

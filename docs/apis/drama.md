@@ -8,7 +8,7 @@
 
 局部涂抹重绘沿用漫剧显式迁移。迁移为 `mio_drama_tasks` 增加可空 `scene_key`，使 `model_ref` 可空，并用数据库约束要求两列恰有一列填写。重复执行保留存量任务及原模型引用。启动只读检查两列和约束。
 
-身份只来自登录 Cookie，资源只按本人 owner 查询，服务 Bearer 不提供用户身份。他人资源统一 404。GET 提供 Origin 时须精确允许；所有写入（含 DELETE）要求允许的 Origin、`application/json` 对象正文，并在读取正文前完成单次会话鉴权。正文上限 2 MiB、10 秒；未知字段、非法 UTF-8、NUL、缺必填字段快速失败。查询参数不允许重复；项目列表、主体列表和主体同源历史接受各自白名单查询参数。OPTIONS 无需身份、要求允许的 Origin，204 并返回准确允许方法。
+身份只来自登录 Cookie，资源只按本人 owner 查询，服务 Bearer 不提供用户身份。他人资源统一 404。GET 提供 Origin 时须精确允许；所有写入（含 DELETE）要求允许的 Origin、`application/json` 对象正文，并在读取正文前完成单次会话鉴权。正文读取限时 10 秒。仅 `PUT /api/v1/drama-projects/{id}/script/text` 的 JSON 正文上限为 4 MiB，其他写入仍为 2 MiB。未知字段、非法 UTF-8、NUL、缺必填字段快速失败。查询参数不允许重复；项目列表、主体列表和主体同源历史接受各自白名单查询参数。OPTIONS 无需身份、要求允许的 Origin，204 并返回准确允许方法。
 
 成功为 JSON；所有响应 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 和服务端 `X-Request-Id`。错误统一 `{error:{code,message,requestId}}`，不泄露数据库、对象键、供应商 ID 或私有提示词。鉴权后有可公开的校验或拒绝原因时，`message` 返回具体说明，否则等于 `code`。共同错误：400 BODY_INVALID/QUERY_INVALID；401 UNAUTHORIZED；403 ORIGIN_DENIED/ORIGIN_REQUIRED/ACCOUNT_DELETED；404 NOT_FOUND/PROJECT_NOT_FOUND/EPISODE_NOT_FOUND/STYLE_NOT_FOUND/OPERATION_NOT_FOUND/ASSET_NOT_FOUND/VOICE_NOT_FOUND；405 METHOD_NOT_ALLOWED；408 BODY_TIMEOUT；409 REQUEST_CONFLICT/REVISION_CONFLICT/PROJECT_ARCHIVED/EPISODE_STATUS_CONFLICT/SCRIPT_REQUIRED/EPISODE_NUMBER_CONFLICT/STYLE_IN_USE/VOICE_UNAVAILABLE；413 BODY_TOO_LARGE；415 JSON_REQUIRED；503 DRAMA_UNAVAILABLE/VOICE_UNAVAILABLE。
 
@@ -269,7 +269,7 @@
 
 本期实现 `mio_drama_tasks`、`mio_drama_script_revisions`、`mio_drama_structures`。对话设定为 {episodeCount,episodeDurationSeconds}，数值可空，null 表示自动。随工作区正文及不可变修订保存，恢复历史稿时一并恢复。现有数据库用 drama 显式增量迁移增加字段，原有记录默认自动。所有 D2a 写操作除创建/复用对话外均携带 `requestId` 和工作区 `baseRevision`，不使用 Project 或 Episode 的 revision。同作用域同输入重放首次响应，任务的最新状态另由 GET 查询。
 
-`Script={stage,text,revision,conversationId,dialogueSettings,structure,sources,activeTasks}`，stage 为 `draft | dialogue | structured | published`；sources 为最新一次导入的 `[ScriptSource]`（无导入时为空数组），activeTasks 仅含 pending/running 的 `{id,state}`。`structure` 为 null 或 `{revision,data,publishedRevision,publishedData}`；data 是当前结构草稿（可空），publishedData 是最后发布快照（可空），两者分别保留 revision。手改整稿、采纳新的整稿及恢复纯文本修订会清空当前结构并保留发布快照和正式分集。正文 UTF-8 最多 256 KiB，超限 413 BODY_TOO_LARGE；published 阶段允许直接编辑或重新提取蓝图。修改整稿、编辑分集、确认、重新分集、单集重写或采纳前仍须先 reopen，否则 409 SCRIPT_PUBLISHED。
+`Script={stage,text,revision,conversationId,dialogueSettings,structure,sources,activeTasks}`，stage 为 `draft | dialogue | structured | published`；sources 为最新一次导入的 `[ScriptSource]`（无导入时为空数组），activeTasks 仅含 pending/running 的 `{id,state}`。`structure` 为 null 或 `{revision,data,publishedRevision,publishedData}`；data 是当前结构草稿（可空），publishedData 是最后发布快照（可空），两者分别保留 revision。手改整稿、采纳新的整稿及恢复纯文本修订会清空当前结构并保留发布快照和正式分集。整篇剧本在手工保存、文档导入和对话采纳时去掉开头的 BOM，将 CRLF、CR 统一为 LF，再按 Unicode 码点计数，最多 300,000 个。超限返回 `413 SCRIPT_TOO_LARGE`，提示「剧本正文超过 30 万字符，请精简内容后重试。」保存或导入失败保留原正文和修订号，不启动拆集。published 阶段允许直接编辑或重新提取蓝图。修改整稿、编辑分集、确认、重新分集、单集重写或采纳前仍须先 reopen，否则 409 SCRIPT_PUBLISHED。
 
 ScriptStructure 使用 `mio.drama.structure.v1`，包含 `schema`、`scriptDesign`、`subjects` 和 `items`。草稿、已发布快照、修订和结构化任务输出使用该结构。整包最多 8 MiB。
 
@@ -285,11 +285,15 @@ ScriptStructure 使用 `mio.drama.structure.v1`，包含 `schema`、`scriptDesig
 
 结构化任务受理时冻结输入、所选 `modelRef`、去除密钥的 `ChatRuntimeSnapshot` 和 `templateVersion`。新受理任务需要路由显式声明 `maxOutputTokens`，缺失返回 409 `MODEL_MAX_OUTPUT_TOKENS_REQUIRED`。剧本任务使用 `drama.script_confirm@v1`、`drama.script_resplit@v1`、`drama.episode_regenerate@v1`、`drama.script_blueprint_refresh@v1`、`drama.episode_script_generate@v1`。Mio 向 SDK 提交冻结的 `maxOutputTokens` 与模板预算的较小值。蓝图提取、分集正文、单集重写、正式集正文生成与分镜生成的模板预算为 32,768 tokens。蓝图角色审计、分集大纲、长稿片段事实、长稿连续大纲、蓝图更新、主体发现、主体视觉卡、主体字段整理、分镜返工和工作簿补词的预算为 16,384 tokens。规划时从窗口扣除系统与共享输入的估算、单次有效输出预算及 1024 tokens 余量。有修复的模板须为首轮和修复各预留一份有效输出预算。
 
-剧本确认依次提取蓝图、生成全量大纲、为每集生成正文。冻结蓝图前用完整原稿查漏角色，新增角色需有包含名字的原文证据，已提取的蓝图成员继续保留。失败或未知的审计沿同一任务结算。确认沿用当前有效设定，自动集数由模型按剧情拆集。按集号验证连续大纲，以固定上限 4 并发执行每集正文。每集请求复用相同系统提示、已解析的项目风格、冻结蓝图和完整原稿，末条请求包含本集大纲及上一集的摘要与集尾停点。完稿后优先按标题复用已有条目 ID，其余按顺序复用可用 ID。模型须有 `contextWindow`，缺失为 409 MODEL_CONTEXT_WINDOW_REQUIRED。出站前核对原文及修复预算。确认的完整原文超出所选窗口时，受理前冻结覆盖全稿的片段，逐片提取事实与名册，新增主体须有包含原名的本片段连续原文。综合设计从全部片段提炼并沿用已核验名册。连续的原有分集标题在目标集数匹配且未指示重写时原样采用，所属正文按原文保留，首个标题前的原文也收入第一集。其他长稿按模型给出的连续片段范围分集，结算前核对没有跳过或重叠，原文逐字保留。重新分集的当前正文超预算时复用分片与连续覆盖模式，使用现行已修改的分集正文，沿用冻结蓝图，并按新目标分集。放不下最小片段与修复预算时受理返回 409 MODEL_CONTEXT_BUDGET_INSUFFICIENT。
+剧本确认依次提取蓝图、生成全量大纲、为每集生成正文。冻结蓝图前用完整原稿查漏角色，新增角色需有包含名字的原文证据，已提取的蓝图成员继续保留。失败或未知的审计沿同一任务结算。确认沿用当前有效设定，自动集数由模型按剧情拆集。按集号验证连续大纲，以固定上限 4 并发执行每集正文。每集请求复用相同系统提示、已解析的项目风格、冻结蓝图和完整原稿，末条请求包含本集大纲及上一集的摘要与集尾停点。完稿后优先按标题复用已有条目 ID，其余按顺序复用可用 ID。模型须有 `contextWindow`，缺失为 409 MODEL_CONTEXT_WINDOW_REQUIRED。出站前核对原文及修复预算。
+
+确认的完整原文超出所选窗口时，受理前冻结覆盖全稿的片段。每片同时满足模型提示预算与 256 KiB UTF-8 上限。逐片提取事实与名册时，新增主体须提供包含原名的本片段连续原文。汇总去重后不超过 54 项时，模型只返回 `scriptDesign`，保留全部已核验主体。超过 54 项时，模型还须在 `subjects` 中精选最多 54 个核心主体。每项仅含 `kind` 和 `name`，须精确匹配同一条已核验记录，不得重复。服务端沿用原记录的定位和描述。刷新蓝图时，精选名单还须与已有分集引用的主体合并去重，合计最多 54 项。
+
+原稿有连续分集标题、目标集数匹配且未指示重写时，若每集正文均在 256 KiB 以内，沿用原有标题和正文，首个标题前的原文计入第一集。任一集超限或不满足上述条件时，按模型给出的连续片段范围分集，不跳过或重叠，原文逐字保留。指定集数时，若原片段组合无法满足单集字节上限，分片计划会在完整码点之间补充分界。重新分集的当前正文超预算时复用分片与连续覆盖模式，使用现行已修改的分集正文，沿用冻结蓝图，并按新目标分集。放不下最小片段与修复预算时受理返回 409 MODEL_CONTEXT_BUDGET_INSUFFICIENT。
 
 执行沿用无会话 PromptRuntime、`maxRetries=0` 和每次结构化调用的一次校验修复预算。每次出站前按已冻结的精确型号复核目录和 chat 路由。队列首个调用、各步骤与分块、主体查漏和补词及修复尝试均适用。目录型号缺失、型号下架、chat 路由停用、路由缺失或适配未就绪分别以 `MODEL_NOT_FOUND`、`MODEL_HIDDEN`、`MODEL_ROUTE_DISABLED`、`ADAPTER_PENDING` 结算 `failed`。失效后的尝试零出站，已出站的并行调用继续收敛。预算调整后继续使用受理时冻结的设置。
 
-大纲与单集正文均校验严格 JSON，只接受各层约定的字段。大纲仅返回 `episodes` 根字段，各集从 1 连续编号，有指定集数时须恰好命中。大纲不含 `text`，单集正文须含非空 `text`。生成标题原始值最多 400 UTF-8 字节，去除首尾空白后为 1–100 字。长稿大纲另含严格递增的 `endPart`，最后一集结束于原稿最后一个片段。分集修复输入最多携带 20 条诊断，给出字段或数组索引、具体修改要求及适用的蓝图候选名称。
+大纲与单集正文均校验严格 JSON，只接受各层约定的字段。大纲仅返回 `episodes` 根字段，各集从 1 连续编号，有指定集数时须恰好命中。大纲不含 `text`，单集正文须含非空 `text`。生成标题原始值最多 400 UTF-8 字节，去除首尾空白后为 1–100 字。长稿大纲另含严格递增的 `endPart`，最后一集结束于原稿最后一个片段。按 `partBytes` 校验每集连续片段的总字节数，超过 256 KiB 时要求修复分界。任务结算时复核完整结构，超限按 `STRUCTURE_OUTPUT_TOO_LARGE` 失败，不写入工作区。分集修复输入最多携带 20 条诊断，给出字段或数组索引、具体修改要求及适用的蓝图候选名称。
 
 首轮及修复轮的结果均未通过校验时，在各自已有的 `structured` 和 `structured-repair` 观测附加 `validationIssues`，每轮最多 10 条 `{path,code,message}`。诊断采用固定字段和消息，未知路径分量及额外字段名以 `*` 显示。两轮观测照常保留 HTTP 状态、用量和终止原因。服务日志记录任务 ID、action、阶段和同样脱敏的摘要。附加摘要写入失败时，任务仍按已确定的校验结果结算，保留原出站观测。主体校验可一次向修复模型指出多个主体的字段错误，包含主体序号、名称及具体修改要求。引文先匹配连续原文，未命中时才折叠换行与连续空白，保持标点和完整名称边界。
 
@@ -299,7 +303,7 @@ ScriptStructure 使用 `mio.drama.structure.v1`，包含 `schema`、`scriptDesig
 - `STRUCTURE_FIELD_REQUIRED` 或 `STRUCTURE_FIELD_UNEXPECTED` 表示字段缺失或多余，`STRUCTURE_EPISODE_NUMBER_INVALID` 表示集号与条目位置不符。
 - `STRUCTURE_TITLE_INVALID`、`STRUCTURE_TEXT_INVALID`、`STRUCTURE_PLOT_POINTS_INVALID` 或 `STRUCTURE_CLIFFHANGER_INVALID` 分别对应标题、正文、要点或钩子不满足要求。
 - `STRUCTURE_SUBJECT_LIST_INVALID` 表示主体列表类型错误，`STRUCTURE_SUBJECT_UNKNOWN` 或 `STRUCTURE_SUBJECT_DUPLICATE` 表示数组成员与同类蓝图名称不匹配或重复。
-- `STRUCTURE_END_PART_INVALID` 表示长稿结束片段编号越界、未递增或最后一集未覆盖原稿末尾。JSON 解析错误保留 `INVALID_JSON`。
+- `STRUCTURE_END_PART_INVALID` 表示长稿结束片段编号越界、未递增、单集覆盖的片段合计超过 256 KiB 或最后一集未覆盖原稿末尾。JSON 解析错误保留 `INVALID_JSON`。
 
 任一次调用输出截断以 `MODEL_OUTPUT_TRUNCATED` 结束该调用，出站未知沿原任务结算。蓝图或大纲无法完成时结束任务。有任何一集确定失败时停止启动新集，等已启动的集保存观测及成功的逐集正文，部分结果保留在任务内。模型调用或校验导致的分集失败返回 `SCRIPT_DAG_EPISODES_INCOMPLETE`，出站资格失效使用前述具体错误码。仅存在不确定出站时结算 unknown。意外执行异常优先交由 worker 按 unknown/EXECUTION_INTERRUPTED 结算。
 
@@ -323,11 +327,11 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 身份：active 项目所有者。
 
-输入：`{requestId,baseRevision,text}`，text 可空，最多 256 KiB。
+输入：`{requestId,baseRevision,text}`，text 可空，按整篇剧本规则规范化后最多 300,000 个 Unicode 码点。完整 JSON 请求体最多 4 MiB。
 
 成功：200 工作区 `{stage,text,revision,conversationId}`，追加 manual 修订；已在 dialogue 则保持，否则进入 draft。
 
-错误：409 SCRIPT_PUBLISHED；其余见共同约定。
+错误：整篇超限返回 `413 SCRIPT_TOO_LARGE`，请求体超限返回 `413 BODY_TOO_LARGE`，已发布返回 `409 SCRIPT_PUBLISHED`。其余见共同约定。
 
 副作用：清空当前结构草稿、保留最后发布快照和已有分集；不调用模型，不新增媒体历史。
 
@@ -337,13 +341,13 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 `ScriptSource={id,assetId,kind,summary,createdAt,filename,contentType,size}`。`kind` 为 `upload` 或 `xlsx_import`，`size` 为原件字节数，`summary` 分别为 `{textBytes}` 或 `{episodeCount,shotCount}`。源文件持有与导入修订在同一事务保存。私有原件通过 `POST /api/v1/assets/resolve` 传入 `{assetIds:[assetId],dramaProjectId}`，从返回单项的 `downloadUrl` 下载。归档及有效副本都可重签。成功的同参重放返回原结果且无需再读对象。
 
-读取只接受 ready 的普通直传原件。原件最多 16 MiB，解压或解码累计最多 32 MiB。读取核对已登记长度，通过固定私有对象的当前 ETag 条件读取并按长度终止。格式、内容或版本不符分别返回 `400 IMPORT_INVALID`、`409 REVISION_CONFLICT`。原件或展开超过上限为 `413 IMPORT_TOO_LARGE`，原件未 ready、已被 GC 认领、他人原件或仅由其他项目持有为 `404 ASSET_NOT_FOUND`；原件长度或读前 ETag 变化为 `409 ASSET_SIZE_MISMATCH/ASSET_SOURCE_CHANGED`。资产读取暂不可用返回 `503 ASSET_STORAGE_UNAVAILABLE`。
+读取只接受 ready 的普通直传原件。剧本文档原件最多 10 MiB，超出时提示「剧本文件超过 10 MB，请减小文件后重新上传。」分镜表格原件最多 16 MiB。解压或解码累计最多 32 MiB。读取核对已登记长度，通过固定私有对象的当前 ETag 条件读取并按长度终止。格式、内容或版本不符分别返回 `400 IMPORT_INVALID`、`409 REVISION_CONFLICT`。原件或展开超过上限为 `413 IMPORT_TOO_LARGE`，原件未 ready、已被 GC 认领、他人原件或仅由其他项目持有为 `404 ASSET_NOT_FOUND`；原件长度或读前 ETag 变化为 `409 ASSET_SIZE_MISMATCH/ASSET_SOURCE_CHANGED`。资产读取暂不可用返回 `503 ASSET_STORAGE_UNAVAILABLE`。
 
 ## POST /api/v1/drama-projects/{id}/script/sources
 
 身份：active 项目所有者。
 
-输入：共同导入参数。支持 UTF-8 `.txt`（`text/plain`）和 `.md/.markdown`（`text/plain`、`text/markdown` 或 `text/x-markdown`）、`.docx`（OOXML Word MIME）、`.pdf`（`application/pdf`）的可提取文本。正文上限 256 KiB UTF-8。
+输入：共同导入参数。支持 UTF-8 `.txt`（`text/plain`）和 `.md/.markdown`（`text/plain`、`text/markdown` 或 `text/x-markdown`）、`.docx`（OOXML Word MIME）、`.pdf`（`application/pdf`）的可提取文本。按整篇剧本规则规范化后最多 300,000 个 Unicode 码点。
 
 成功：201 `{stage,text,revision,conversationId,source}`。
 
@@ -413,7 +417,7 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 错误：无当前结构返回 409 STRUCTURE_REQUIRED，工作区版本不匹配返回 409 REVISION_CONFLICT，模型与预算错误同 confirm。
 
-受理时按现行分集正文和当前蓝图核算单次请求预算。能容纳时单轮提取，不追加角色查漏。超出窗口则在出站前冻结覆盖全文的片段边界，逐段提取事实与有原文证据的主体，按首次出现顺序合并同类同名主体，再按预算压缩片段事实并结合本轮指令汇总设计。该路径不生成大纲和分集正文，沿用既有主体数量、设计长度和占位词校验。
+受理时按现行分集正文和当前蓝图核算单次请求预算。能容纳时单轮提取，不追加角色查漏。超出窗口则在出站前冻结覆盖全文的片段边界，逐段提取事实与有原文证据的主体，按首次出现顺序合并同类同名主体，再按预算压缩片段事实并结合本轮指令汇总设计。合并后超过 54 项时沿用长稿确认的主体精选规则。该路径不生成大纲和分集正文，沿用既有主体数量、设计长度和占位词校验。
 
 副作用：允许在 published 阶段直接提交。成功结算时只更新四项设计与名册，保留仍被引用的主体、分集条目及当前阶段。已发布时在同一事务内同步 `data`、`publishedData` 及两者的修订号，不改正式分集、集号、分镜版本和镜头。任务失败或版本冲突不覆盖工作区，已导入的分镜表仍可使用。
 
@@ -563,7 +567,7 @@ GET Task 的 scriptProgress 可能包含 completedEpisodeNumbers、failedEpisode
 
 成功：201 工作区及 applied。applied=true 对应一条 dialogue 修订。讨论、范围不明、响应未交付所需正文、重复结果或输出截断返回 applied=false，并保留当前正文、设定与 revision。max-tokens 仍带 truncation。
 
-错误：409 SCRIPT_CONVERSATION_MISMATCH/SCRIPT_PUBLISHED；指定请求非 completed 为 409 CONVERSATION_TURN_NOT_COMPLETED，无持久输入关联为 409 CONVERSATION_TURN_CORRELATION_MISSING；原生日志中该轮缺失、未成功结束或无非空正文为 409 CONVERSATION_TURN_UNAVAILABLE；合并后正文超过 256 KiB 为 413 SCRIPT_TOO_LARGE；归属或请求不存在沿对话 404，读取端口不可用为 503 CONVERSATION_TURN_UNAVAILABLE。
+错误：409 SCRIPT_CONVERSATION_MISMATCH/SCRIPT_PUBLISHED；指定请求非 completed 为 409 CONVERSATION_TURN_NOT_COMPLETED，无持久输入关联为 409 CONVERSATION_TURN_CORRELATION_MISSING；原生日志中该轮缺失、未成功结束或无非空正文为 409 CONVERSATION_TURN_UNAVAILABLE；合并后的整篇正文规范化后超过 300,000 个 Unicode 码点返回 `413 SCRIPT_TOO_LARGE`，更新后的结构中任一单集正文超过 256 KiB 或整体结构超限返回 `413 STRUCTURE_TOO_LARGE`。归属或请求不存在沿对话 404，读取端口不可用为 503 CONVERSATION_TURN_UNAVAILABLE。
 
 副作用：校验 owner、purpose、completed receipt 和持久 input_message_id。使用该原生用户消息判断写入范围，并读取同轮持久、非 interrupted 的助手正文。首稿和明确重写整稿要求连续集号、非空正文及指定集数。自动集数的整稿重写须覆盖至少现有集数，明确指定了更少的集数时可合并。整稿操作须直接指向全稿，例如「重写整稿，改成一集」或「把全剧压成一集」。撤回、冲突和无法确定全稿范围的追加要求保留为对话。续写从已有最大集号加一，仅追加新正文并跳过重复正文。局改须唯一定位指定集或场，保留其他集正文、条目 ID 与顺序。采纳与重放保持原有工作区锁和幂等事务。写入不调用模型、不新增 U1 历史，正式分集仍由发布更新。
 

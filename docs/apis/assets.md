@@ -110,7 +110,9 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 成功：200 `{items,nextCursor}`。条目为 `{historyId,taskId,outputIndex,assetId,mediaType,contentType,size,displayName,displayPrompt,transcript,completedAt,sourceSnapshot,sourceDeleted,available,preview}`；同任务的多输出共享 `taskId`，`outputIndex` 保留原始序号（含 0）。`contentType` 和 `size` 为原件 MIME 和字节数。原件不可用时二者和 `preview` 均为 null。仅列出 `state=active`，按真实单输出 `completedAt DESC NULLS LAST, historySeq DESC` 排序，游标保留 PG 微秒精度。只有旧库迁移可有 `completedAt=null`，统一排在已知时间之后，不用创建或恢复时间替代；`nextCursor=null` 表示无下一页。来源已删除仍保留历史及只读来源快照，以 `sourceDeleted=true` 表示不可跳转，不内连接活跃项目过滤历史。
 
-图片历史的 `sourceSnapshot.parameters` 显示当次生效值。重新编辑时，以 [OneLink 模型目录](providers.md#get-apiv1providersonelinkmodels) 的 `items[].image.parameters` 筛选可以传给新请求的字段和值，并按[图片提交契约](compute.md#post-apiv1computeimages)使用新的 `requestId`。
+图片历史的 `sourceSnapshot.parameters` 显示当次生效值。非工作台普通图片含 `n`，按实际保存 `aspect_ratio`、`size`，模型见 `sourceSnapshot.modelRef`。场景路由以 `sourceSnapshot.sceneKey` 标识，展示实际档位 `size` 和请求时指定的 `aspect_ratio`，缺失的参数省略。重新编辑时，以 [OneLink 模型目录](providers.md#get-apiv1providersonelinkmodels) 的 `items[].image.parameters` 筛选可以传给新请求的字段和值，并按[图片提交契约](compute.md#post-apiv1computeimages)使用新的 `requestId`。
+
+画布、漫剧等非工作台来源的视频只展示生效的标量参数，如 `mode`、`ratio`、`resolution`、`durationSeconds`、`generateAudio`，保留 `false` 和零值。配音有生效参数时按原字段保存，如 `format`、`speed`、`volume`、`pitch`。这类来源的 `parameters` 不含提示词、分段文本、输入素材或资产引用。提示词读取顶层 `displayPrompt`，音频台词读取 `transcript`。展示参数不授予原输入的重签权限。
 
 错误：400 QUERY_INVALID；其余沿本域共同约定。
 

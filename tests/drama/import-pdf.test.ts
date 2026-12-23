@@ -1,6 +1,6 @@
 import { deflateSync } from 'node:zlib';
 import { expect, it } from 'vitest';
-import { MAX_SCRIPT_BYTES } from '../../src/drama/imports/limits.ts';
+import { parseScriptDocument } from '../../src/drama/imports/index.ts';
 import { readPdfScript } from '../../src/drama/imports/pdf.ts';
 
 type ObjectBody = string | Buffer;
@@ -244,11 +244,47 @@ it('returns an invalid import for an image-only PDF, damaged content and an encr
 
 it('applies the script limit to normal uncompressed text', () => {
   expect(
-    readPdfScript(singlePage(`BT /F1 12 Tf (${'a'.repeat(MAX_SCRIPT_BYTES)}) Tj ET`)),
-  ).toHaveLength(MAX_SCRIPT_BYTES);
-  const pdf = singlePage(`BT /F1 12 Tf (${'a'.repeat(MAX_SCRIPT_BYTES + 1)}) Tj ET`);
-  expect(() => readPdfScript(pdf)).toThrow(
+    parseScriptDocument('稿.pdf', singlePage(`BT /F1 12 Tf (${'a'.repeat(300_000)}) Tj ET`)),
+  ).toHaveLength(300_000);
+  const pdf = singlePage(`BT /F1 12 Tf (${'a'.repeat(300_001)}) Tj ET`);
+  expect(() => parseScriptDocument('稿.pdf', pdf)).toThrow(
     expect.objectContaining({ status: 413, code: 'SCRIPT_TOO_LARGE' }),
+  );
+});
+
+function compressedTextPdf(text: string) {
+  const hex = Buffer.from(text, 'utf16le').swap16().toString('hex');
+  return tablePdf([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 612 792] >>',
+    '<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>',
+    stream(`/Span << /ActualText <feff${hex}> >> BDC BT /F1 12 Tf (Text) Tj ET EMC`, {
+      flate: true,
+    }),
+    latinFont,
+  ]);
+}
+
+it('extracts 90,000 Chinese characters from a compressed PDF under 256 KiB', () => {
+  const text = '山'.repeat(90_000);
+  const pdf = compressedTextPdf(text);
+  expect(pdf.length).toBeLessThan(256 * 1024);
+  expect(parseScriptDocument('稿.pdf', pdf)).toBe(text);
+});
+
+it('counts PDF code points after removing the leading BOM and normalizing CRLF', () => {
+  const read = (body: string) =>
+    parseScriptDocument('稿.pdf', compressedTextPdf('\ufeff' + body + '\r\n尾'));
+  for (const size of [299_999, 300_000]) {
+    const body = '🌙'.repeat(size - 2);
+    expect(read(body)).toBe(body + '\n尾');
+  }
+  expect(() => read('🌙'.repeat(299_999))).toThrow(
+    expect.objectContaining({
+      status: 413,
+      code: 'SCRIPT_TOO_LARGE',
+      publicMessage: '剧本正文超过 30 万字符，请精简内容后重试。',
+    }),
   );
 });
 

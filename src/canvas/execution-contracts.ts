@@ -1,4 +1,6 @@
 import type { MediaRequest } from '@mio/compute-contracts';
+import type { AudioBusinessHistory } from '../audio/jobs/store.ts';
+import type { MediaBusinessContext } from '../compute/media/model.ts';
 import type { ImageRequestParameters } from '../generations/image/contracts.ts';
 import type { ImageBusinessHistory, ImageRouteTarget } from '../generations/image/execution.ts';
 import type { VideoBusinessCreateRequest } from '../generations/video/business.ts';
@@ -121,6 +123,7 @@ export type PreparedMediaExecution =
       readonly operation: 'audio.generate';
       /** Older accepted executions predate model-specific marker validation. */
       readonly origin?: { readonly source: 'canvas' };
+      readonly history?: AudioBusinessHistory;
       readonly request: {
         readonly requestId: string;
         readonly modelRef: string;
@@ -132,6 +135,7 @@ export type PreparedMediaExecution =
     }
   | {
       readonly operation: MediaEditOperation;
+      readonly business?: MediaBusinessContext;
       readonly request: Extract<MediaRequest, { operation: 'video.trim' | 'frames.extract' }>;
       readonly destination: MediaEditTarget;
       readonly inputAssetIds: readonly string[];

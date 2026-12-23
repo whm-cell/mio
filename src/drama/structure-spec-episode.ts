@@ -284,14 +284,15 @@ export function parseOutlines(
   raw: string,
   legal: SubjectNames,
   episodeCount: number | null,
-  partCount: number,
+  partBytes: readonly number[],
 ): ParseResult<readonly LongEpisodeOutline[]>;
 export function parseOutlines(
   raw: string,
   legal: SubjectNames,
   episodeCount: number | null,
-  partCount?: number,
+  partBytes?: readonly number[],
 ): ParseResult<readonly (EpisodeOutline | LongEpisodeOutline)[]> {
+  const partCount = partBytes?.length;
   const label = partCount === undefined ? '分集大纲' : '长稿分集大纲';
   const parsed = parseEpisodeJson(raw, label);
   if (!parsed.ok) return parsed;
@@ -333,7 +334,17 @@ export function parseOutlines(
             countIsValid && episodeNumber === list.length,
             validation,
           );
-    if (endPart !== undefined) previousEndPart = endPart;
+    if (endPart !== undefined && partBytes !== undefined) {
+      previousEndPart = endPart;
+      let bytes = 0;
+      for (let part = precedingEnd; part < endPart; part++) bytes += partBytes[part]!;
+      if (bytes > MAX_EPISODE_TEXT_BYTES)
+        validation.report(
+          ['endPart'],
+          'STRUCTURE_END_PART_INVALID',
+          `的片段 ${precedingEnd + 1}～${endPart} 共 ${bytes} 字节。请调整分集边界，使每集不超过 ${MAX_EPISODE_TEXT_BYTES} 字节。`,
+        );
+    }
     const details = parseDetails(item, legal, validation);
     if (issues.length > 0 || title === undefined || details === undefined) continue;
     const outline = { ...details, episodeNumber, title };

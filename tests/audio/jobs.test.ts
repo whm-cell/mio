@@ -1023,14 +1023,85 @@ it('distinguishes a different OneLink registration model from absent or unavaila
   ).toEqual([]);
 });
 
+it('checks canvas markers and resolves a canvas voice strictly even with business history', async () => {
+  const f = await fixture();
+  const origin = {
+    source: 'canvas' as const,
+    history: {
+      context: { projectId: randomUUID(), contextType: 'canvas', contextId: randomUUID() },
+      sourceLabel: '画布配音',
+      sourceSnapshot: { nodeId: 'voice' },
+    },
+  };
+  const resolve = vi.spyOn(f.providers, 'resolveAudioVoice');
+  await expect(
+    f.jobs.create(f.actor, { ...f.body, text: '甲<#0#>乙' }, origin),
+  ).rejects.toMatchObject({
+    code: 'AUDIO_TEXT_MARKER_INVALID',
+  });
+  expect(resolve).not.toHaveBeenCalled();
+  expect(f.submit).not.toHaveBeenCalled();
+  const { job } = await f.jobs.create(f.actor, f.body, origin);
+  expect(resolve).toHaveBeenCalledExactlyOnceWith(
+    f.actor.userId,
+    f.voiceRef,
+    expect.objectContaining({ modelRef: f.modelRef }),
+  );
+  await f.settled(job.jobId, 'ready');
+  await expect(f.jobs.create(f.actor, f.body, origin)).resolves.toMatchObject({ created: false });
+  await expect(f.jobs.create(f.actor, f.body, { source: 'canvas' })).rejects.toMatchObject({
+    code: 'REQUEST_CONFLICT',
+  });
+  expect(f.submit).toHaveBeenCalledOnce();
+});
+
+it('rejects a canvas voice unpublished between resolution and the admission transaction', async () => {
+  const f = await fixture();
+  const official = randomUUID();
+  await pool.query(
+    `WITH catalog AS (
+       INSERT INTO mio_official_voices(id,upstream_id,name,published)
+       SELECT $1,upstream_id,name,true FROM mio_provider_voices WHERE id=$2 RETURNING id
+     ) UPDATE mio_provider_voices SET official_voice_id=(SELECT id FROM catalog) WHERE id=$2`,
+    [official, f.voiceRef],
+  );
+  const resolve = f.providers.resolveAudioVoice;
+  vi.spyOn(f.providers, 'resolveAudioVoice').mockImplementationOnce(async (...args) => {
+    const voice = await resolve(...args);
+    await pool.query('UPDATE mio_official_voices SET published=false WHERE id=$1', [official]);
+    return voice;
+  });
+  await expect(
+    f.jobs.create(f.actor, f.body, {
+      source: 'canvas',
+      history: {
+        context: { projectId: randomUUID(), contextType: 'canvas', contextId: randomUUID() },
+        sourceLabel: '画布配音',
+        sourceSnapshot: { nodeId: 'voice' },
+      },
+    }),
+  ).rejects.toMatchObject({ status: 409, code: 'VOICE_UNAVAILABLE' });
+  expect(
+    (await pool.query('SELECT id FROM mio_audio_jobs WHERE owner_id=$1', [f.actor.userId])).rows,
+  ).toEqual([]);
+  expect(f.submit).not.toHaveBeenCalled();
+});
+
 it('publishes one native TTS history with the frozen shot context and waits for its delivery', async () => {
   const f = await fixture();
+  const resolve = vi.spyOn(f.providers, 'resolveAudioVoice');
   const history = {
     context: { projectId: randomUUID(), contextType: 'drama_shot', contextId: randomUUID() },
     sourceLabel: '镜头对白配音',
     sourceSnapshot: { dialogueIndex: 0, speaker: '阿平' },
   };
   const receipt = await f.jobs.createBusinessAudio(f.actor, f.body, history);
+  expect(resolve).toHaveBeenCalledExactlyOnceWith(
+    f.actor.userId,
+    f.voiceRef,
+    expect.objectContaining({ modelRef: f.modelRef }),
+    'admitted-shot',
+  );
   const ready = await f.settled(receipt.jobId, 'ready');
   expect(await f.jobs.findBusinessAudio(f.actor, f.body.requestId)).toMatchObject({
     jobId: receipt.jobId,
@@ -1080,6 +1151,7 @@ it('publishes one native TTS history with the frozen shot context and waits for 
       context_id: history.context.contextId,
       source_snapshot: {
         ...history.sourceSnapshot,
+        parameters,
         kind: 'tts',
         modelRef: f.modelRef,
         voiceRef: f.voiceRef,

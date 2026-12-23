@@ -270,6 +270,7 @@ it('commits a ready record and media event together, preserving real completion 
     durationSeconds: 1.25,
     completedAt: record.completed_at.toISOString(),
   });
+  expect(event.payload.history!.sourceSnapshot).not.toHaveProperty('parameters');
   await media.query(`CREATE FUNCTION reject_audio_history() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN RAISE EXCEPTION 'media history fault'; END $$;
     CREATE TRIGGER reject_audio_history BEFORE INSERT ON mio_asset_history

@@ -94,7 +94,7 @@ it('keeps trusted business prompts private, hashes metadata into replay, and pre
       {
         display_prompt: history.displayPrompt,
         context_id: history.context.contextId,
-        source_snapshot: history.sourceSnapshot,
+        source_snapshot: { ...history.sourceSnapshot, modelRef: f.modelRef, parameters: { n: 1 } },
         completed_at: rows[0]!.created_at,
       },
     ]);
@@ -116,11 +116,16 @@ it('keeps trusted business prompts private, hashes metadata into replay, and pre
     expect(
       (
         await f.pool.query(
-          'SELECT display_prompt FROM mio_asset_history WHERE business_task_id=$1',
+          'SELECT display_prompt,source_snapshot FROM mio_asset_history WHERE business_task_id=$1',
           [edit.jobId],
         )
       ).rows,
-    ).toEqual([{ display_prompt: null }]);
+    ).toEqual([
+      {
+        display_prompt: null,
+        source_snapshot: { ...history.sourceSnapshot, modelRef: f.modelRef, parameters: { n: 1 } },
+      },
+    ]);
     const ordinary = await service.createImage(f.actor, randomUUID(), f.modelRef, {
       prompt: '普通生图',
     });
@@ -254,6 +259,22 @@ it.each([
         ...(kling ? { n: 1 } : {}),
       });
       expect(rows[0].admitted.operation).toBe('image.generate');
+      expect(
+        (
+          await f.pool.query(
+            'SELECT source_snapshot FROM mio_asset_history WHERE business_task_id=$1',
+            [job.jobId],
+          )
+        ).rows,
+      ).toEqual([
+        {
+          source_snapshot: {
+            ...history.sourceSnapshot,
+            modelRef: f.asyncModelRef,
+            parameters: { n: 1 },
+          },
+        },
+      ]);
 
       const replay = createGenerationAdmission(f.store, f.objects.head, () => undefined);
       await expect(

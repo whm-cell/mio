@@ -188,7 +188,10 @@ export async function readDramaImportFile(
     );
   }
   if (file.size > maxBytes) {
-    const publicMessage = `导入文件超过 ${maxBytes / 1024 / 1024} MiB`;
+    const publicMessage =
+      kind === 'upload'
+        ? '剧本文件超过 10 MB，请减小文件后重新上传。'
+        : `导入文件超过 ${maxBytes / 1024 / 1024} MiB`;
     throw new AssetLibraryError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'IMPORT_TOO_LARGE', publicMessage, {
       publicMessage,
     });

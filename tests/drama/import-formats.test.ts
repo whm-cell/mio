@@ -20,6 +20,7 @@ describe('剧本原件', () => {
     expect(parseScriptDocument('script.TXT', Buffer.from('\ufeff场景一\r\n下雨\r落幕'))).toBe(
       '场景一\n下雨\n落幕',
     );
+    expect(parseScriptDocument('script.TXT', Buffer.from('\ufeff\ufeff原稿'))).toBe('\ufeff原稿');
     expect(parseScriptDocument('script.md', Buffer.from('# 场景一  \n灯亮\n'))).toBe(
       '# 场景一  \n灯亮\n',
     );
@@ -64,14 +65,44 @@ describe('剧本原件', () => {
     );
   });
 
-  it('按 UTF-8 字节校验正文大小，并在解压时强制预算', () => {
-    const within = '剧'.repeat(87_381) + '!';
-    expect(parseScriptDocument('剧本.md', Buffer.from(within))).toBe(within);
-    expect(() => parseScriptDocument('剧本.md', Buffer.from(within + '!'))).toThrow(
+  it.each(['txt', 'md', 'docx'])('%s 去除首个 BOM、统一换行后按码点限制正文', (ext) => {
+    const read = (body: string) => {
+      const bytes =
+        ext === 'docx'
+          ? wordDocument(
+              '<w:p><w:r><w:t>\ufeff' + body + '&#13;</w:t><w:t>&#10;终</w:t></w:r></w:p>',
+              true,
+            )
+          : Buffer.from('\ufeff' + body + '\r\n终');
+      return parseScriptDocument('剧本.' + ext, bytes);
+    };
+    for (const size of [299_999, 300_000]) {
+      const body = '🌙'.repeat(size - 2);
+      expect(read(body)).toBe(body + '\n终');
+    }
+    expect(() => read('🌙'.repeat(299_999))).toThrow(
       expect.objectContaining({
         status: 413,
         code: 'SCRIPT_TOO_LARGE',
-        publicMessage: '剧本正文超过 256 KiB',
+        publicMessage: '剧本正文超过 30 万字符，请精简内容后重试。',
+      }),
+    );
+  });
+
+  it('提取原件不足 256 KiB 的压缩 Word 中的 9 万汉字', () => {
+    const text = '剧'.repeat(90_000);
+    const bytes = wordDocument('<w:p><w:r><w:t>' + text + '</w:t></w:r></w:p>', true);
+    expect(bytes.length).toBeLessThan(256 * 1024);
+    expect(parseScriptDocument('剧本.docx', bytes)).toBe(text);
+  });
+
+  it('在解压时强制 32 MiB 预算', () => {
+    const bomb = wordDocument(' '.repeat(32 * 1024 * 1024), true);
+    expect(() => parseScriptDocument('剧本.docx', bomb)).toThrow(
+      expect.objectContaining({
+        status: 413,
+        code: 'IMPORT_TOO_LARGE',
+        publicMessage: 'Office 解压内容超过 32 MiB',
       }),
     );
     expect(() => inflatePart(deflateSync(Buffer.from('短文本')), 2)).toThrow(

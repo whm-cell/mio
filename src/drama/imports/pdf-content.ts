@@ -1,4 +1,9 @@
-import { importTooLarge, invalidImport, MAX_SCRIPT_BYTES, scriptTooLarge } from './limits.ts';
+import {
+  importTooLarge,
+  invalidImport,
+  MAX_EXTRACTED_SCRIPT_UNITS,
+  scriptTooLarge,
+} from './limits.ts';
 import { PdfStream } from './pdf-document.ts';
 import type { PdfDocument } from './pdf-document.ts';
 import { actualPdfText, readPdfFont } from './pdf-fonts.ts';
@@ -25,15 +30,15 @@ const INLINE_COMPONENTS = new Map([
 
 export class PdfScriptText {
   readonly #parts: string[] = [];
-  #bytes = 0;
+  #units = 0;
   #pending = '';
   #endsInWhitespace = true;
 
   append(text: string): void {
     if (text.length === 0) return;
     const separator = this.#pending === ' ' && /^\s/.test(text) ? '' : this.#pending;
-    this.#bytes += Buffer.byteLength(text) + separator.length;
-    if (this.#bytes > MAX_SCRIPT_BYTES) scriptTooLarge();
+    this.#units += text.length + separator.length;
+    if (this.#units > MAX_EXTRACTED_SCRIPT_UNITS) scriptTooLarge();
     if (separator) this.#parts.push(separator);
     this.#parts.push(text);
     this.#endsInWhitespace = /\s$/.test(text);
@@ -41,7 +46,7 @@ export class PdfScriptText {
   }
 
   newline(): void {
-    if (this.#bytes > 0) this.#pending = '\n';
+    if (this.#units > 0) this.#pending = '\n';
   }
 
   wordSpace(): void {

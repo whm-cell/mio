@@ -1,7 +1,12 @@
 import { verifyDramaImportFile } from '../asset-library/project-files.ts';
 import type { DramaImportKind } from '../asset-library/project-files.ts';
 import type { AssetLibraryService } from '../asset-library/service.ts';
-import { IMPORT_MAX_BYTES, parseScriptDocument, parseStoryboardWorkbook } from './imports/index.ts';
+import {
+  IMPORT_MAX_BYTES,
+  SCRIPT_IMPORT_MAX_BYTES,
+  parseScriptDocument,
+  parseStoryboardWorkbook,
+} from './imports/index.ts';
 import type { RevisionInput } from './script-contracts.ts';
 import type { ScriptWorkspace } from './script-workspace.ts';
 import { editable } from './script-workspace.ts';
@@ -51,7 +56,8 @@ export class ScriptImportStore {
     });
     if (prior !== undefined) return prior;
 
-    const file = await read(ownerId, projectId, input.assetId, kind, IMPORT_MAX_BYTES);
+    const maxBytes = kind === 'upload' ? SCRIPT_IMPORT_MAX_BYTES : IMPORT_MAX_BYTES;
+    const file = await read(ownerId, projectId, input.assetId, kind, maxBytes);
     const parsed =
       kind === 'upload'
         ? { kind, text: parseScriptDocument(file.filename, file.bytes) }

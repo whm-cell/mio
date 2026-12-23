@@ -141,21 +141,67 @@ function parseSubjects(raw: unknown, source?: string): ParseResult<readonly Stru
   return { ok: true, value: subjects };
 }
 
+export function blueprintSubjectCount(
+  subjects: readonly StructureSubject[],
+  referenced: readonly StructureSubject[] = [],
+): number {
+  if (!referenced.length) return subjects.length;
+  // Both the verified roster and the selected subset are already unique.
+  const remaining = new Set(referenced.map(({ kind, name }) => JSON.stringify([kind, name])));
+  for (const { kind, name } of subjects) remaining.delete(JSON.stringify([kind, name]));
+  return subjects.length + remaining.size;
+}
+
 export function parseBlueprint(
   raw: string,
   verifiedSubjects?: readonly StructureSubject[],
+  referencedSubjects: readonly StructureSubject[] = [],
 ): ParseResult<ScriptBlueprint> {
   if (Buffer.byteLength(raw) > MAX_STRUCTURE_BYTES)
     return invalidStructure([], '输出超过结构大小上限。');
   const parsed = extractStrictJson(raw);
   if (!parsed.ok) return parsed;
   const value = parsed.value;
-  const fields = verifiedSubjects === undefined ? ['scriptDesign', 'subjects'] : ['scriptDesign'];
+  const designOnly =
+    verifiedSubjects !== undefined &&
+    blueprintSubjectCount(verifiedSubjects, referencedSubjects) <= MAX_STRUCTURE_SUBJECTS;
+  const fields = designOnly ? ['scriptDesign'] : ['scriptDesign', 'subjects'];
   if (!exactFields(value, fields)) return invalidStructure([], `请仅提供 ${fields.join(' 和 ')}。`);
   const design = parseDesign(value.scriptDesign);
   if (!design.ok) return design;
-  if (verifiedSubjects !== undefined)
+  if (designOnly)
     return { ok: true, value: { scriptDesign: design.value, subjects: verifiedSubjects } };
+  if (verifiedSubjects !== undefined) {
+    const selection = value.subjects;
+    if (!Array.isArray(selection) || selection.length > MAX_STRUCTURE_SUBJECTS)
+      return invalidStructure(
+        ['subjects'],
+        `请从已识别主体中精选最多 ${MAX_STRUCTURE_SUBJECTS} 项。`,
+      );
+    const available = new Map(
+      verifiedSubjects.map((subject) => [JSON.stringify([subject.kind, subject.name]), subject]),
+    );
+    const subjects: StructureSubject[] = [];
+    for (const [index, entry] of selection.entries()) {
+      if (!exactFields(entry, ['kind', 'name']))
+        return invalidStructure(['subjects', index], '每项仅提供 kind 和 name。');
+      const key = JSON.stringify([entry.kind, entry.name]);
+      const subject = available.get(key);
+      if (!subject)
+        return invalidStructure(
+          ['subjects', index],
+          '请逐字匹配已识别主体的 kind 和 name，且不可重复选择。',
+        );
+      available.delete(key);
+      subjects.push(subject);
+    }
+    if (blueprintSubjectCount(subjects, referencedSubjects) > MAX_STRUCTURE_SUBJECTS)
+      return invalidStructure(
+        ['subjects'],
+        `精选主体与分集已引用主体合计去重后最多 ${MAX_STRUCTURE_SUBJECTS} 项。`,
+      );
+    return { ok: true, value: { scriptDesign: design.value, subjects } };
+  }
   const subjects = parseSubjects(value.subjects);
   if (!subjects.ok) return subjects;
   return { ok: true, value: { scriptDesign: design.value, subjects: subjects.value } };

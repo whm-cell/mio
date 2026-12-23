@@ -474,7 +474,8 @@ export function createAudioStore(
           );
           if (!route.rows.length) throw new AudioError(409, 'AUDIO_OPERATION_UNAVAILABLE');
           // A shot's frozen lines were already admitted together before this per-line job.
-          if (kind === 'tts' && input.voiceSource === 'system' && !input.history) {
+          const admittedShot = input.source === undefined && input.history !== undefined;
+          if (kind === 'tts' && input.voiceSource === 'system' && !admittedShot) {
             const voice = await q<{ published: boolean }>(
               `SELECT o.published FROM mio_provider_voices v JOIN mio_official_voices o ON o.id=v.official_voice_id
                WHERE v.provider_id=$1 AND v.id=$2 FOR SHARE OF o`,
@@ -1015,6 +1016,7 @@ async function publish(q: AudioQuery, job: AudioJobRow, inspection: AudioInspect
             kind: job.kind,
             modelRef: job.input.modelRef,
             voiceRef,
+            ...(job.input.parameters === undefined ? {} : { parameters: job.input.parameters }),
           },
       ...(workbench
         ? { context: { contextType: 'workbench' } }

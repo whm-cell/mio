@@ -448,7 +448,7 @@ export class DramaTaskStore {
                   ),
                 }
               : output;
-          if (task.action === 'episode_regenerate' && !structureFitsBudget(structure)) {
+          if (!structureFitsBudget(structure)) {
             finalState = 'failed';
             finalError = 'STRUCTURE_OUTPUT_TOO_LARGE';
           } else {

@@ -194,6 +194,8 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 成功：200 `{items,nextCursor}`。条目字段、排序和 `historyId` 与 [U1 生成历史](assets.md#get-apiv1asset-history)一致，只包含当前画布上下文中的活动历史。游标随画布上下文封装，仅可在相同账号、画布与媒体筛选条件下接着读取。
 
+新建配音任务在原生音频就绪且历史投递至媒体库后才显示成功，列入音频。投递期间画布执行保持运行中，不能永久删除来源。视频抽帧和裁剪在计算产物确认时分别列入图片和视频。与画布生图、生视频相同，`sourceSnapshot` 保存执行时的画布标题、项目和画布 ID、源节点、操作及 `usedInputs`。配音保留模型、音色和生效参数。抽帧、裁剪另记 `targetNodeId`，`parameters` 分别保存 `timestampSeconds` 或 `startSeconds`、`endSeconds`。历史按 [资产展示参数](assets.md#get-apiv1asset-history)读取，视频编辑和图片编辑的 `displayPrompt` 为 `null`。
+
 错误：404 `CANVAS_NOT_FOUND`，其他见共同约定。
 
 副作用：只读。使用 [U1 删除接口](assets.md#post-apiv1asset-historydeletions)回收历史。回收和恢复同时反映在全局历史与画布历史。画布继续保留整批节点结果，包括四图中的所有输出。将活动历史选入当前画布或本人另一张画布时，使用节点结果写入接口和条目的 `assetId`，保存节点结果及对应持有。
@@ -470,6 +472,6 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 配音以冻结的选中正文和请求台词提交本人已选音色。画布不接收整段或选区情绪和效果器参数。停顿和语气词按当前配音型号声明提供。新执行在音频任务准入时校验合并正文中的停顿和语气词。标记不符合型号要求时执行失败，错误码为 `AUDIO_TEXT_MARKER_INVALID`，不调用供应商。已就绪输出以原始台词保存 `transcript`，可再次作为视频的普通音频参考。视频生成服务在首次物化时登记带项目 ID、画布上下文和冻结来源快照的 U1 历史，`displayPrompt` 保存用户可见原文，`video_edit` 固定为 `null`。模型请求使用独立的 `providerPrompt`，有序上游正文转义封装为素材块。重复拉取与恢复沿同一原生任务及冻结身份关联输出。
 
-抽帧和裁剪以源节点当前已选的普通视频提交原生媒体计算。新目标由给定的 `targetNodeId` 原子创建。活动目标须提供与当前一致的 `expectedTargetOutputVersion`，并具备匹配的节点类型。结算在最新保存的文档上添加所需的下游边、节点、结果与媒体持有，源节点及其结果保持原样。目标手选已变更时，只追加新批次。若源或目标的生命周期在执行期间改变，执行以 `CANVAS_MEDIA_TARGET_CHANGED` 收敛。若新增边会形成启用连线环或使文档超出保存规模，执行分别以 `CANVAS_MEDIA_EDGE_CYCLE` 或 `CANVAS_MEDIA_DOCUMENT_LIMIT` 收敛，原文档无增量。媒体计算已确认的产物继续通过原生统一历史查询，编辑历史的 `displayPrompt` 为 null。[媒体计算接口](compute.md#post-apiv1computemedia)
+抽帧和裁剪以源节点当前已选的普通视频提交原生媒体计算。新目标由给定的 `targetNodeId` 原子创建。活动目标须提供与当前一致的 `expectedTargetOutputVersion`，并具备匹配的节点类型。结算在最新保存的文档上添加所需的下游边、节点、结果与媒体持有，源节点及其结果保持原样。目标手选已变更时，只追加新批次。若源或目标的生命周期在执行期间改变，执行以 `CANVAS_MEDIA_TARGET_CHANGED` 收敛。若新增边会形成启用连线环或使文档超出保存规模，执行分别以 `CANVAS_MEDIA_EDGE_CYCLE` 或 `CANVAS_MEDIA_DOCUMENT_LIMIT` 收敛，原文档无增量。媒体计算确认的产物进入统一历史，即使后续节点挂载失败也保留。新执行通过画布执行接口恢复，公开媒体计算接口不允许查询、恢复或取消这些业务任务。发版前已受理、未冻结业务上下文的任务继续使用原通道。[媒体计算接口](compute.md#post-apiv1computemedia)
 
 生成及裁剪视频挂入画布时触发幂等的 `video.derivatives (profile=canvas)`。已确认的 6 秒分片经原有 `/api/v1/compute/media/{id}/hls` 鉴权消费。资产解析按画布返回可用播放入口。HLS 附属派生文件无独立生成历史。

@@ -659,7 +659,11 @@ it('T06 T08 T11 T12 sends two ordered requests from a turn, reads back one compl
         display_prompt: '你好再见',
         transcript: '你好再见',
         output_index: 0,
-        source_snapshot: { ...input, text: '你好再见' },
+        source_snapshot: {
+          ...input,
+          text: '你好再见',
+          voiceSnapshot: { name: '测试音色', source: 'system' },
+        },
       },
     ]);
     expect((await f.providerPool.query('SELECT asset_id FROM mio_audio_records')).rows).toEqual([

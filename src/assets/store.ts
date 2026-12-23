@@ -190,6 +190,26 @@ export class AssetStore {
     return row;
   }
 
+  async avatarTarget(owner: string, id: string) {
+    const { rows } = await this.pool.query<{
+      raw_key: string;
+      content_type: string;
+      size_bytes: string;
+      thumbnail_key: string | null;
+    }>(
+      `SELECT a.raw_key,a.content_type,a.size_bytes,t.thumbnail_key
+       FROM mio_assets a
+       LEFT JOIN mio_asset_thumbnails t ON t.asset_id=a.id AND t.owner_id=a.owner_id
+         AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects g WHERE g.object_key=t.thumbnail_key
+           AND g.state IN ('pending','deleting','deleted'))
+       WHERE a.owner_id=$1 AND a.id=$2 AND a.state='ready' AND a.raw_key IS NOT NULL
+         AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects g WHERE g.object_key=a.raw_key
+           AND g.state IN ('pending','deleting','deleted'))`,
+      [owner, id],
+    );
+    return rows[0];
+  }
+
   /** Uploaded originals carry a staging ETag. Generated raw assets have no separate staging key. */
   async readyOwned(ownerId: string, ids: readonly string[]) {
     return (

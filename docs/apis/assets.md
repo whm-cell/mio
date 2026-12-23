@@ -16,7 +16,9 @@ AssetView 是 `{assetId,status,filename,contentType,size,createdAt,downloadUrl?,
 
 [素材登记](materials.md#post-apiv1materialsgroupsidmaterials)复用本域的 ready 原件和已登记 derived 图片；不要求客户端重传已知 assetId。内部 `readMaterialSource` 使用独立 20 MiB 上限（视觉 `readVisionSource` 仍为 10 MiB，通用资产仍为 1 GiB），按 raw ETag 的 If-Match 读取并冻结 SHA-256/大小/键；`materialUrl` 重新核对归属、ready 与 raw HEAD 后签发 600 秒无 attachment 的供应商 GET。该 URL 不进入公开 AssetView、日志或永久文件身份；原上传 URL 不得覆盖 ready raw。
 
-头像读取独立于通用下载签名：认证装配仅调用 `verifyAvatar`、`avatarUrl` 和 `normalizeAvatar`。静态头像核验本人 ready 元数据及实际 HEAD 大小、类型；签名只允许 JPEG/PNG/WebP，采用私有桶剩余有效期 600–1200 秒的 HTTPS inline URL，不落库。GIF 转换直接在主服务 A 执行，复用 `mio_assets` 保存不可变的静态 WebP，设置 private ACL；版本化确定性资产 ID 和对象键支持重试、并发恢复与重启复用，不新增表、队列或计算任务。完成登记再次核对原件快照仍为本人 ready。转换细节及前端接口见[头像转换](auth.md#post-apiv1meprofileavatarnormalize)，不改变通用 AssetView 的 attachment 下载语义。
+绑定非空头像时，`verifyAvatar` 核验本人 ready 资产及实际 COS HEAD 大小、类型。[同源头像入口](auth.md#get-apiv1meavatarassetid)读取时只查数据库，要求本人原图已 ready、有原件键、类型为 JPEG/PNG/WebP、大小为 1 字节至 1 GiB，且原件未进入 GC 的 `pending`、`deleting` 或 `deleted` 状态。优先签发同一用户、同一资产已登记的 WebP 缩略图，缩略图缺失或处于上述 GC 状态时签发原图。签名沿用私有桶 HTTPS inline 地址，剩余有效期 600–1200 秒，不落库。
+
+GIF 转换直接在主服务 A 执行，复用 `mio_assets` 保存不可变的静态 WebP，设置 private ACL；版本化确定性资产 ID 和对象键支持重试、并发恢复与重启复用，不新增表、队列或计算任务。完成登记再次核对原件快照仍为本人 ready。转换细节及前端接口见[头像转换](auth.md#post-apiv1meprofileavatarnormalize)，不改变通用 AssetView 的 attachment 下载语义。
 
 ## GET /api/v1/me/storage-usage
 
@@ -111,6 +113,8 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 成功：200 `{items,nextCursor}`。条目为 `{historyId,taskId,outputIndex,assetId,mediaType,contentType,size,displayName,displayPrompt,transcript,completedAt,sourceSnapshot,sourceDeleted,available,preview}`；同任务的多输出共享 `taskId`，`outputIndex` 保留原始序号（含 0）。`contentType` 和 `size` 为原件 MIME 和字节数。原件不可用时二者和 `preview` 均为 null。仅列出 `state=active`，按真实单输出 `completedAt DESC NULLS LAST, historySeq DESC` 排序，游标保留 PG 微秒精度。只有旧库迁移可有 `completedAt=null`，统一排在已知时间之后，不用创建或恢复时间替代；`nextCursor=null` 表示无下一页。来源已删除仍保留历史及只读来源快照，以 `sourceDeleted=true` 表示不可跳转，不内连接活跃项目过滤历史。
 
 图片历史的 `sourceSnapshot.parameters` 显示当次生效值。非工作台普通图片含 `n`，按实际保存 `aspect_ratio`、`size`，模型见 `sourceSnapshot.modelRef`。场景路由以 `sourceSnapshot.sceneKey` 标识，展示实际档位 `size` 和请求时指定的 `aspect_ratio`，缺失的参数省略。重新编辑时，以 [OneLink 模型目录](providers.md#get-apiv1providersonelinkmodels) 的 `items[].image.parameters` 筛选可以传给新请求的字段和值，并按[图片提交契约](compute.md#post-apiv1computeimages)使用新的 `requestId`。
+
+配音与复刻试听在结算时将非空音色名及来源保存为 `sourceSnapshot.voiceSnapshot`，结构为 `{name,source}`，与音频记录共用当次快照。复刻试听的 `source` 为 `voice_cloning`。全站与项目上下文历史均保留已有的非空音色名。当前页有音色名缺失的音频生成记录时，按本人和有效的任务 UUID v4 一次批量查询音频记录，仅在资产 ID 一致且名称非空时补入响应，旧记录的 `source` 可为 `null`。查询不回写历史，不为截取、变速等 `compute.media` 产物补音色。
 
 画布、漫剧等非工作台来源的视频只展示生效的标量参数，如 `mode`、`ratio`、`resolution`、`durationSeconds`、`generateAudio`，保留 `false` 和零值。配音有生效参数时按原字段保存，如 `format`、`speed`、`volume`、`pitch`。这类来源的 `parameters` 不含提示词、分段文本、输入素材或资产引用。提示词读取顶层 `displayPrompt`，音频台词读取 `transcript`。展示参数不授予原输入的重签权限。
 

@@ -1155,6 +1155,7 @@ it('publishes one native TTS history with the frozen shot context and waits for 
         kind: 'tts',
         modelRef: f.modelRef,
         voiceRef: f.voiceRef,
+        voiceSnapshot: { name: '测试音色', source: 'system' },
       },
     },
   ]);
@@ -2055,7 +2056,16 @@ it('clones an authorized ready sample then reuses its stable voice reference for
     expect.any(AbortSignal),
   );
   const tts = await f.jobs.create(f.actor, { ...f.body, voiceRef: ready.voiceRef });
-  await f.settled(tts.job.jobId, 'ready');
+  const synthesized = await f.settled(tts.job.jobId, 'ready');
+  const ids = [job.jobId, tts.job.jobId];
+  const voiceSnapshot = { name: '我的音色', source: 'voice_cloning' };
+  expect(await f.baseStore.voiceSnapshotsByJobIds(f.actor.userId, ids)).toEqual(
+    new Map([
+      [job.jobId, { assetId: ready.assetIds[0], voiceSnapshot }],
+      [tts.job.jobId, { assetId: synthesized.assetIds[0], voiceSnapshot }],
+    ]),
+  );
+  expect(await f.baseStore.voiceSnapshotsByJobIds(randomUUID(), ids)).toEqual(new Map());
   expect(
     (
       await pool.query(
@@ -3114,13 +3124,15 @@ it.each(['before-settlement', 'after-tts'] as const)(
       }
       const histories = (
         await assetPool.query(
-          'SELECT business_task_id,context_type FROM mio_asset_history WHERE owner_id=$1 ORDER BY context_type NULLS FIRST',
+          `SELECT business_task_id,context_type,source_snapshot->'voiceSnapshot' AS voice
+           FROM mio_asset_history WHERE owner_id=$1 ORDER BY context_type NULLS FIRST`,
           [f.actor.userId],
         )
       ).rows;
+      const voice = { name: '工作台音色', source: 'voice_cloning' };
       expect(histories).toEqual([
-        { business_task_id: jobId, context_type: null },
-        ...(ttsId ? [{ business_task_id: ttsId, context_type: 'workbench' }] : []),
+        { business_task_id: jobId, context_type: null, voice },
+        ...(ttsId ? [{ business_task_id: ttsId, context_type: 'workbench', voice }] : []),
       ]);
     } finally {
       finish.resolve();

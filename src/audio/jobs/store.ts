@@ -231,6 +231,21 @@ export function createAudioStore(
     assetOutbox: createAudioAssetOutbox(query, transaction),
     owned,
     request,
+    async voiceSnapshotsByJobIds(owner: string, jobIds: readonly string[]) {
+      const { rows } = await query<{
+        jobId: string;
+        assetId: string;
+        voiceSnapshot: { name: string | null; source: string | null };
+      }>(
+        `SELECT job_id AS "jobId",asset_id AS "assetId",
+          jsonb_build_object('name',voice_snapshot->'name','source',voice_snapshot->'source') AS "voiceSnapshot"
+         FROM mio_audio_records WHERE owner_id=$1 AND job_id=ANY($2::uuid[])`,
+        [owner, jobIds],
+      );
+      return new Map(
+        rows.map(({ jobId, assetId, voiceSnapshot }) => [jobId, { assetId, voiceSnapshot }]),
+      );
+    },
     async speechRecords(owner: string, recordIds: readonly string[]) {
       const { rows } = await query<
         Pick<AudioRecordRow, 'recordId' | 'assetId' | 'voiceRef' | 'voiceSnapshot' | 'modelRef'> & {
@@ -946,6 +961,10 @@ async function publish(q: AudioQuery, job: AudioJobRow, inspection: AudioInspect
     voiceRef = voice.id;
     cloneUsable = voice.deleted_at === null;
   }
+  const voiceSnapshot = {
+    name: job.input.voiceName ?? job.input.name,
+    source: job.kind === 'clone' ? 'voice_cloning' : (job.input.voiceSource ?? 'catalog'),
+  };
   const record = (
     await q<{ id: string; completed_at: Date }>(
       `INSERT INTO mio_audio_records(id,job_id,owner_id,asset_id,kind,text,parameters,voice_ref,voice_snapshot,model_ref,duration_ms,format,completed_at)
@@ -962,10 +981,7 @@ async function publish(q: AudioQuery, job: AudioJobRow, inspection: AudioInspect
         job.input.text,
         JSON.stringify(job.input.parameters ?? null),
         voiceRef,
-        JSON.stringify({
-          name: job.input.voiceName ?? job.input.name,
-          source: job.kind === 'clone' ? 'voice_cloning' : (job.input.voiceSource ?? 'catalog'),
-        }),
+        JSON.stringify(voiceSnapshot),
         job.input.modelRef,
         inspection.durationMs,
         inspection.format,
@@ -1002,22 +1018,20 @@ async function publish(q: AudioQuery, job: AudioJobRow, inspection: AudioInspect
       displayPrompt: job.input.text,
       transcript: job.input.text,
       sourceLabel: history?.sourceLabel ?? (job.kind === 'clone' ? '复刻试听' : '配音'),
-      sourceSnapshot: workbench
-        ? {
-            modelRef: job.input.modelRef,
-            voiceRef,
-            text: job.input.text,
-            ...(job.input.segments && { segments: job.input.segments }),
-            mode: job.input.mode,
-            parameters: job.input.parameters,
-          }
-        : {
-            ...history?.sourceSnapshot,
-            kind: job.kind,
-            modelRef: job.input.modelRef,
-            voiceRef,
-            ...(job.input.parameters === undefined ? {} : { parameters: job.input.parameters }),
-          },
+      sourceSnapshot: {
+        ...(workbench
+          ? {
+              text: job.input.text,
+              ...(job.input.segments && { segments: job.input.segments }),
+              mode: job.input.mode,
+            }
+          : { ...history?.sourceSnapshot, kind: job.kind }),
+        modelRef: job.input.modelRef,
+        voiceRef,
+        ...(job.input.parameters === undefined ? {} : { parameters: job.input.parameters }),
+        ...(typeof voiceSnapshot.name === 'string' &&
+          voiceSnapshot.name.trim() && { voiceSnapshot }),
+      },
       ...(workbench
         ? { context: { contextType: 'workbench' } }
         : history === undefined

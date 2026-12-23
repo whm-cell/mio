@@ -114,12 +114,17 @@ export function createAvatarOperations(
       }
     },
     async avatarUrl(owner: AssetPrincipal, id: string): Promise<string | null> {
-      try {
-        const row = await verify(owner, id);
-        return objects.avatarInlineUrl?.(row.raw_key!, row.content_type.toLowerCase()) ?? null;
-      } catch {
-        return null;
-      }
+      const row = await store.avatarTarget(owner.userId, id);
+      if (!row) return null;
+      const contentType = row.content_type.toLowerCase();
+      const size = Number(row.size_bytes);
+      if (!STATIC_TYPES.has(contentType) || !(size >= 1 && size <= MAX_ASSET_BYTES)) return null;
+      stop.throwIfAborted();
+      if (!objects.avatarInlineUrl) throw new AssetError(503, 'ASSET_UNAVAILABLE');
+      const target = row.thumbnail_key
+        ? { key: row.thumbnail_key, contentType: 'image/webp' }
+        : { key: row.raw_key, contentType };
+      return objects.avatarInlineUrl(target.key, target.contentType);
     },
     async normalizeAvatar(
       owner: AssetPrincipal,

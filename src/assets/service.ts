@@ -274,11 +274,7 @@ export function createAssetService(
       }
     },
     async avatarUrl(actor: AssetPrincipal, id: string) {
-      try {
-        return await admit(() => avatars.avatarUrl(actor, id));
-      } catch {
-        return null;
-      }
+      return admit(() => avatars.avatarUrl(actor, id));
     },
     normalizeAvatar(actor: AssetPrincipal, sourceId: string) {
       return admit(() =>

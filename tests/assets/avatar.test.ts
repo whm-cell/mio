@@ -130,6 +130,7 @@ it('verifies owner, state, actual size and static type independently of download
   expect(await service.avatarUrl({ ...owner, userId: 'other' }, input.id)).toBeNull();
   await pool.query("UPDATE mio_assets SET state='pending' WHERE id=$1", [input.id]);
   expect(await service.verifyAvatar(owner, input.id)).toBe('not_ready');
+  expect(await service.avatarUrl(owner, input.id)).toBeNull();
   await pool.query("UPDATE mio_assets SET state='ready',size_bytes=size_bytes+1 WHERE id=$1", [
     input.id,
   ]);
@@ -142,10 +143,44 @@ it('verifies owner, state, actual size and static type independently of download
     throw new Error('signing down');
   };
   expect(await service.verifyAvatar(owner, input.id)).toBe('ok');
-  expect(await service.avatarUrl(owner, input.id)).toBeNull();
+  await expect(service.avatarUrl(owner, input.id)).rejects.toThrow('signing down');
+  delete objects.avatarInlineUrl;
+  await expect(service.avatarUrl(owner, input.id)).rejects.toThrow('ASSET_UNAVAILABLE');
   vi.mocked(objects.head).mockRejectedValue(new Error('storage down'));
   expect(await service.verifyAvatar(owner, input.id)).toBe('unavailable');
+});
+
+it('signs only ready static metadata, preferring an unclaimed WebP thumbnail without HEAD', async () => {
+  const input = await source(Buffer.from('png'), 'IMAGE/PNG');
+  const thumbnail = `mio/thumbnails/${input.id}.webp`;
+  const rawUrl = `https://private.invalid/${input.key}?type=image/png`;
+  expect(await service.avatarUrl(owner, input.id)).toBe(rawUrl);
+  await pool.query(
+    `INSERT INTO mio_asset_thumbnails(asset_id,owner_id,thumbnail_key,content_type,size_bytes,width,height)
+     VALUES($1,$2,$3,'image/webp',2,1,1)`,
+    [input.id, owner.userId, thumbnail],
+  );
+  expect(await service.avatarUrl(owner, input.id)).toBe(
+    `https://private.invalid/${thumbnail}?type=image/webp`,
+  );
+  await pool.query("UPDATE mio_assets SET content_type='image/gif' WHERE id=$1", [input.id]);
   expect(await service.avatarUrl(owner, input.id)).toBeNull();
+  await pool.query("UPDATE mio_assets SET content_type='image/png' WHERE id=$1", [input.id]);
+  for (const state of ['pending', 'deleting', 'deleted']) {
+    await pool.query(
+      `INSERT INTO mio_asset_gc_objects(object_key,owner_id,state) VALUES($1,$2,$3)
+       ON CONFLICT(object_key) DO UPDATE SET state=EXCLUDED.state`,
+      [thumbnail, owner.userId, state],
+    );
+    expect(await service.avatarUrl(owner, input.id)).toBe(rawUrl);
+  }
+  await pool.query('DELETE FROM mio_asset_gc_objects WHERE object_key=$1', [thumbnail]);
+  await pool.query(
+    "INSERT INTO mio_asset_gc_objects(object_key,owner_id,state) VALUES($1,$2,'pending')",
+    [input.key, owner.userId],
+  );
+  expect(await service.avatarUrl(owner, input.id)).toBeNull();
+  expect(objects.head).not.toHaveBeenCalled();
 });
 
 it('normalizes only the first frame, publishes a private-ready WebP and reuses it after restart', async () => {
@@ -335,10 +370,10 @@ it('reconciles an immutable PUT race and rejects a conflicting recovered object'
   expect((await pool.query('SELECT count(*) FROM mio_assets')).rows[0].count).toBe('3');
 });
 
-it('returns null/unavailable on stopped avatar reads and rejects additional normalization', async () => {
+it('reports unavailability on stopped avatar reads and rejects additional normalization', async () => {
   const input = await source(await animation());
   await service.close();
-  expect(await service.avatarUrl(owner, input.id)).toBeNull();
+  await expect(service.avatarUrl(owner, input.id)).rejects.toThrow('ASSET_UNAVAILABLE');
   expect(await service.verifyAvatar(owner, input.id)).toBe('unavailable');
   expect(() => service.normalizeAvatar(owner, input.id)).toThrow('ASSET_UNAVAILABLE');
 });

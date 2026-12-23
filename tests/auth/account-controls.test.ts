@@ -850,7 +850,13 @@ it('migrates an existing populated auth user table cleanly and wires /api/v1/me/
     expect(displayedLarge.status).toBe(200);
     const displayed = await displayedLarge.json();
     expect(displayed.avatarAssetId).toBe(largeImage);
-    expect(new URL(displayed.avatarUrl).pathname).toBe('/' + largeKey);
+    expect(displayed.avatarUrl).toBe(`/api/v1/me/avatar/${largeImage}`);
+    const redirect = await originalFetch(pluginOrigin + displayed.avatarUrl, {
+      headers: { origin: pluginOrigin, cookie: pluginCookie },
+      redirect: 'manual',
+    });
+    expect(redirect.status).toBe(302);
+    expect(new URL(redirect.headers.get('location')!).pathname).toBe('/' + largeKey);
     avatarHead.mockResolvedValueOnce({
       statusCode: 200,
       ETag: 'large-static-avatar',

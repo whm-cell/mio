@@ -4,7 +4,13 @@ import { createLogger } from '@mio/foundation/logging';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { lockAssetOwner } from '../asset-library/references.ts';
 import { transaction } from '../generations/transaction.ts';
-import { requireEditor, type Editor } from './edit-lease.ts';
+import {
+  checkEditor,
+  lockManagedProject,
+  type Editor,
+  type ManagedProject,
+  type Management,
+} from './edit-lease.ts';
 import { CanvasError } from './contracts.ts';
 import {
   advanceCanvasOrder,
@@ -128,12 +134,12 @@ export class CanvasStore {
     scope: string,
     requestId: string,
     fingerprint: string,
-    action: (client: PoolClient) => Promise<T>,
+    action: (client: PoolClient, project?: ManagedProject) => Promise<T>,
     {
       grantCanvasId,
       grantProjectId,
       editor,
-    }: { grantCanvasId?: string; grantProjectId?: string; editor?: Editor } = {},
+    }: { grantCanvasId?: string; grantProjectId?: string; editor?: Editor | Management } = {},
   ): Promise<T> {
     return transaction(this.pool, async (client) => {
       if (grantCanvasId === undefined && grantProjectId === undefined)
@@ -149,10 +155,14 @@ export class CanvasStore {
             throw new CanvasError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
         }
       }
-      if (editor) await requireEditor(client, owner, editor, true);
+      let project: ManagedProject | undefined;
+      if (editor) {
+        if ('scope' in editor) project = await lockManagedProject(client, owner, editor);
+        else await checkEditor(client, owner, editor, 'lock');
+      }
       const previous = await this.replay<T>(client, owner, scope, requestId, fingerprint);
       if (previous !== undefined) return previous;
-      const result = await action(client);
+      const result = await action(client, project);
       await client.query(
         `INSERT INTO mio_canvas_requests(owner_id,scope,request_id,fingerprint,response)
           VALUES($1,$2,$3,$4,$5::jsonb)`,
@@ -243,6 +253,10 @@ export class CanvasStore {
       )
     ).rows[0];
     if (!row) throw new CanvasError(HTTP_STATUS.NOT_FOUND, 'PROJECT_NOT_FOUND');
+    await client.query(
+      'UPDATE mio_canvases SET edit_token=NULL,edit_until=NULL WHERE owner_id=$1 AND project_id=$2 AND edit_token IS NOT NULL',
+      [owner, projectId],
+    );
     return { id: projectId, archivedAt: row.archived_at.toISOString() };
   }
 
@@ -329,7 +343,7 @@ export class CanvasStore {
     if (archivedAt !== null) return { id: canvasId, archivedAt: archivedAt.toISOString() };
     const row = (
       await client.query<{ archived_at: Date }>(
-        `UPDATE mio_canvases c SET archived_at=now()
+        `UPDATE mio_canvases c SET archived_at=now(),edit_token=NULL,edit_until=NULL
           WHERE c.owner_id=$1 AND c.id=$2 AND EXISTS(
             SELECT 1 FROM mio_canvases other WHERE other.owner_id=c.owner_id
               AND other.project_id=c.project_id AND other.id<>c.id AND other.archived_at IS NULL

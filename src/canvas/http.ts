@@ -596,14 +596,14 @@ function write(
       );
     case 'projectPurge':
     case 'canvasPurge':
-      return service.purge(owner, target.kind, target.id, requestBody(body, []));
+      return service.purge(owner, target.kind, target.id, requestBody(body, []), token);
     case 'project':
       return method === 'DELETE'
-        ? service.archiveProject(owner, target.id, requestBody(body, []))
+        ? service.archiveProject(owner, target.id, requestBody(body, []), token)
         : service.renameProject(owner, target.id, requestBody(body, ['name']), label(body.name));
     case 'canvas':
       return method === 'DELETE'
-        ? service.archiveCanvas(owner, target.id, requestBody(body, []))
+        ? service.archiveCanvas(owner, target.id, requestBody(body, []), token)
         : service.patchCanvas(owner, target.id, parsePatch(body), token);
     case 'results':
       return service.appendResult(owner, target.id, target.nodeId, resultInput(body), token);

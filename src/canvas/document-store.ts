@@ -1,8 +1,8 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { markHistorySourcesDeleted } from '../asset-library/history.ts';
-import { ownedCanvas } from './store.ts';
-import { advanceCanvasOrder, ownedProject } from './project-store.ts';
+import type { ManagedProject } from './edit-lease.ts';
+import { advanceCanvasOrder } from './project-store.ts';
 import { handoffAssetBootstrap } from '../asset-library/references.ts';
 import type { InputPosition, NodeKind, ParsedDocument } from './contracts.ts';
 import { CanvasError } from './contracts.ts';
@@ -194,13 +194,14 @@ export async function purgeCanvasScope(
   owner: string,
   id: string,
   wholeProject: boolean,
+  project: ManagedProject | undefined,
 ) {
-  const projectId = wholeProject ? id : (await ownedCanvas(client, owner, id)).project_id;
-  const project = await ownedProject(client, owner, projectId);
-  const { rows } = await client.query<{ id: string; archived_at: Date | null }>(
-    'SELECT id,archived_at FROM mio_canvases WHERE owner_id=$1 AND project_id=$2 ORDER BY id FOR UPDATE',
-    [owner, projectId],
-  );
+  if (!project)
+    throw new CanvasError(
+      HTTP_STATUS.NOT_FOUND,
+      wholeProject ? 'PROJECT_NOT_FOUND' : 'CANVAS_NOT_FOUND',
+    );
+  const { id: projectId, canvases: rows } = project;
   if (
     !wholeProject &&
     !project.archived_at &&

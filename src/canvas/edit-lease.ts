@@ -9,38 +9,84 @@ export type LeaseInput = {
   token: string;
   expectedHolderId?: string;
 };
-export type Editor = { canvasId: string; token: string | undefined };
+export type Editor = { action: 'content' | 'rename'; canvasId: string; token: string | undefined };
+export type Management = { scope: 'canvas' | 'project'; id: string; token: string | undefined };
+export type ManagedProject = {
+  id: string;
+  archived_at: Date | null;
+  canvases: readonly { id: string; archived_at: Date | null }[];
+};
 
 // Evaluate expiry after the row lock has been granted, even if the transaction had to wait.
 async function activeToken(
   database: Pick<Pool, 'query'>,
   owner: string,
   canvasId: string,
-  lock: boolean,
+  mode: 'check' | 'content' | 'rename',
 ) {
   const { rows } = await database.query<{ active: boolean; token: string | null }>(
     `WITH target AS MATERIALIZED (
       SELECT archived_at,edit_token,edit_until FROM mio_canvases
-      WHERE owner_id=$1 AND id=$2 ${lock ? 'FOR UPDATE' : ''}
+      WHERE owner_id=$1 AND id=$2 ${mode === 'check' ? '' : 'FOR UPDATE'}
     ) SELECT archived_at IS NULL AS active,
         CASE WHEN edit_until>clock_timestamp() THEN edit_token END AS token FROM target`,
     [owner, canvasId],
   );
   const row = rows[0];
+  if (mode === 'rename') return row?.token ?? null;
   if (!row) throw new CanvasError(HTTP_STATUS.NOT_FOUND, 'CANVAS_NOT_FOUND');
   if (!row.active) throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_ARCHIVED');
   return row.token;
 }
 
-export async function requireEditor(
+export async function checkEditor(
   database: Pick<Pool, 'query'>,
   owner: string,
   editor: Editor,
-  lock: boolean,
+  mode: 'check' | 'lock',
 ) {
-  const token = await activeToken(database, owner, editor.canvasId, lock);
-  if (token === null || token !== editor.token)
+  const token = await activeToken(
+    database,
+    owner,
+    editor.canvasId,
+    mode === 'check' ? mode : editor.action,
+  );
+  if (editor.action === 'rename') {
+    if (token !== null && token !== editor.token)
+      throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_EDIT_OCCUPIED');
+  } else if (token === null || token !== editor.token) {
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_EDIT_LOST');
+  }
+}
+
+// A purged target may still have an idempotent receipt. Check that receipt before returning 404.
+export async function lockManagedProject(
+  client: Pick<Pool, 'query'>,
+  owner: string,
+  { scope, id, token }: Management,
+): Promise<ManagedProject | undefined> {
+  const projectId =
+    scope === 'project'
+      ? '$2'
+      : '(SELECT project_id FROM mio_canvases WHERE owner_id=$1 AND id=$2)';
+  const project = (
+    await client.query<{ id: string; archived_at: Date | null }>(
+      `SELECT id,archived_at FROM mio_canvas_projects WHERE owner_id=$1 AND id=${projectId} FOR UPDATE`,
+      [owner, id],
+    )
+  ).rows[0];
+  if (!project) return;
+  const { rows } = await client.query<{ id: string; archived_at: Date | null; occupied: boolean }>(
+    `WITH locked AS MATERIALIZED (
+      SELECT id,archived_at,edit_token,edit_until FROM mio_canvases
+      WHERE owner_id=$1 AND project_id=$2 ORDER BY id FOR UPDATE
+    ) SELECT id,archived_at,archived_at IS NULL AND edit_token IS NOT NULL
+      AND edit_until>clock_timestamp() AND edit_token IS DISTINCT FROM $3 AS occupied FROM locked`,
+    [owner, project.id, token],
+  );
+  if (rows.some((row) => row.occupied))
+    throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_EDIT_OCCUPIED');
+  return { ...project, canvases: rows };
 }
 
 export function updateLease(pool: Pool, owner: string, canvasId: string, input: LeaseInput) {
@@ -53,7 +99,7 @@ export function updateLease(pool: Pool, owner: string, canvasId: string, input: 
     );
     if (!rows[0]) throw new CanvasError(HTTP_STATUS.NOT_FOUND, 'CANVAS_NOT_FOUND');
     if (!rows[0].active) throw new CanvasError(HTTP_STATUS.CONFLICT, 'PROJECT_ARCHIVED');
-    const current = await activeToken(client, owner, canvasId, true);
+    const current = await activeToken(client, owner, canvasId, 'content');
     const { action, token, expectedHolderId } = input;
     if (action === 'renew' || action === 'release') {
       if (current !== token) return { granted: false };

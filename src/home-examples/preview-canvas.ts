@@ -1,5 +1,5 @@
 import type { AssetObjectStore } from '../assets/contracts.ts';
-import type { NodeKind } from '../canvas/contracts.ts';
+import type { CanvasRecord, NodeKind } from '../canvas/contracts.ts';
 import { publicSnapshot } from '../canvas/share-view.ts';
 import { HOME_EXAMPLE_OWNER_ID as system, type AssetTransaction } from './contracts.ts';
 import { savedDisplay } from './canvas-display.ts';
@@ -79,7 +79,7 @@ export async function previewCanvas(
     // Derive public keys from the same filtered source as publicSnapshot. Metadata uses original IDs.
     const frozen = displayMeta[row.id];
     const byPublicId = new Map(records.map((record, ordinal) => ['item-' + (ordinal + 1), record]));
-    const publicRecords = snapshot.document.records.map((record) => {
+    const publicRecords: CanvasRecord[] = snapshot.document.records.map((record) => {
       if (record.type === 'canvasGroup') return record;
       const original = byPublicId.get(record.id)!;
       const display = frozen?.[original.id] ?? savedDisplay(original.props, previewText);

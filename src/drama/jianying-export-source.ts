@@ -1,6 +1,6 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { loadDramaProjectMedia } from '../asset-library/project-files.ts';
+import { loadProjectMedia } from '../asset-library/project-files.ts';
 import { AssetLibraryError } from '../asset-library/contracts.ts';
 import { compositionDraft } from './composition-model.ts';
 import type { JianyingExportInput } from './composition-contracts.ts';
@@ -45,7 +45,12 @@ async function media(
 ) {
   if (!assetIds.length) throw new DramaError(HTTP_STATUS.CONFLICT, 'JIANYING_MEDIA_REQUIRED');
   try {
-    const sources = await loadDramaProjectMedia(client, ownerId, projectId, assetIds);
+    const sources = await loadProjectMedia(
+      client,
+      ownerId,
+      { type: 'drama_project', id: projectId },
+      assetIds,
+    );
     return sources.map((asset) => ({ ...asset, width: null, height: null, durationSeconds: null }));
   } catch (error) {
     if (error instanceof AssetLibraryError && error.code === 'ASSET_NOT_FOUND')

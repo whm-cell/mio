@@ -3,7 +3,7 @@ import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import { aggregateMedia } from './media-dispatch.ts';
 import type { ExpectedReferenceMedia } from '../asset-library/references.ts';
-import { loadDramaProjectMedia } from '../asset-library/project-files.ts';
+import { loadProjectMedia } from '../asset-library/project-files.ts';
 import type {
   VideoBusinessCreateRequest,
   VideoBusinessPreflight,
@@ -130,7 +130,12 @@ export class ShotVideoStore {
           shot.id,
           input.candidateId,
         );
-        const [asset] = await loadDramaProjectMedia(client, ownerId, scene.project.id, [assetId]);
+        const [asset] = await loadProjectMedia(
+          client,
+          ownerId,
+          { type: 'drama_project', id: scene.project.id },
+          [assetId],
+        );
         const { edit, request } = await planShotVideoEdit(ownerId, shot, input, asset!, videos);
         return {
           scene,

@@ -35,7 +35,14 @@ export interface CanvasMediaPorts {
   readonly media?:
     | Pick<
         ReturnType<typeof createMediaService>,
-        'create' | 'get' | 'recover' | 'createForBusiness' | 'getForBusiness' | 'recoverForBusiness'
+        | 'create'
+        | 'get'
+        | 'recover'
+        | 'createForBusiness'
+        | 'getForBusiness'
+        | 'recoverForBusiness'
+        | 'findForBusiness'
+        | 'findSucceededWaveform'
       >
     | undefined;
 }

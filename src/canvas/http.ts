@@ -6,6 +6,7 @@ import { isValidModelRef } from '../providers/model-ref.ts';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { AssetPrincipal } from '../assets/contracts.ts';
 import type { AssetLibraryService } from '../asset-library/service.ts';
+import { mediaTerminal, type MediaJobRow } from '../compute/media/model.ts';
 import { PERSONAL_SELECTION_LIMIT } from '../personal-library/contracts.ts';
 import {
   allowJsonWrite,
@@ -65,7 +66,7 @@ type Route =
       id: string;
       methods: readonly ['POST'];
     }
-  | { kind: 'lease'; id: string; methods: readonly ['POST'] }
+  | { kind: 'lease' | 'waveform'; id: string; methods: readonly ['POST'] }
   | { kind: 'canvasOrder'; id: string; methods: readonly ['PUT'] }
   | { kind: 'share'; id: string; methods: readonly ['GET', 'PUT'] }
   | { kind: 'sharedCanvas'; token: string; methods: readonly ['GET'] }
@@ -122,6 +123,8 @@ function route(path: string): Route | undefined {
       return { kind: 'canvasOrder', id, methods: ['PUT'] };
     if (resource === 'canvases' && area === 'edit-lease')
       return { kind: 'lease', id, methods: ['POST'] };
+    if (resource === 'canvases' && area === 'media-waveforms')
+      return { kind: 'waveform', id, methods: ['POST'] };
     if (resource === 'canvases' && area === 'copies')
       return { kind: 'canvasCopy', id, methods: ['POST'] };
     if (resource === 'canvases' && area === 'share')
@@ -559,6 +562,13 @@ function write(
   switch (target.kind) {
     case 'lease':
       return service.updateLease(owner, target.id, leaseInput(body));
+    case 'waveform':
+      return service.mediaWaveform(
+        owner,
+        target.id,
+        requestBody(body, ['assetId']),
+        uuid(body.assetId),
+      );
     case 'projectImport':
       return service.importProject(owner, parseProjectImport(body));
     case 'projectCopy':
@@ -697,9 +707,11 @@ export function createCanvasHandler(
         method !== 'POST' ||
         target.kind === 'lease' ||
         target.kind === 'projectPurge' ||
-        target.kind === 'canvasPurge'
+        target.kind === 'canvasPurge' ||
+        (target.kind === 'waveform' && mediaTerminal(result as Pick<MediaJobRow, 'state'>))
           ? HTTP_STATUS.OK
           : target.kind === 'executions' ||
+              target.kind === 'waveform' ||
               target.kind === 'recovery' ||
               target.kind === 'cancel' ||
               target.kind === 'canvasCopy' ||

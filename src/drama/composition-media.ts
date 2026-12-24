@@ -1,6 +1,6 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
-import { loadDramaProjectMedia } from '../asset-library/project-files.ts';
+import { loadWaveformSource, requestWaveform } from '../compute/media/waveform.ts';
 import type { CompositionRenderInput, MediaWaveformInput } from './composition-contracts.ts';
 import {
   buildRenderSnapshot,
@@ -14,20 +14,6 @@ import type { CompositionStore } from './composition-store.ts';
 import { DramaError } from './contracts.ts';
 import { checkRevision } from './database.ts';
 import type { DramaMedia } from './shot-media-contracts.ts';
-
-type MediaJob = NonNullable<Awaited<ReturnType<DramaMedia['findForBusiness']>>>;
-
-function waveformView(assetId: string, job: MediaJob) {
-  const succeeded = job.status === 'succeeded';
-  return {
-    jobId: job.jobId,
-    assetId,
-    state: job.status,
-    errorCode: job.errorCode,
-    peaks: succeeded ? job.data.waveform! : null,
-    durationSeconds: succeeded ? job.data.probe!.durationSeconds : null,
-  };
-}
 
 export class CompositionMediaStore {
   private readonly compositions: CompositionStore;
@@ -100,7 +86,7 @@ export class CompositionMediaStore {
 
   async waveform(ownerId: string, projectId: string, input: MediaWaveformInput, media: DramaMedia) {
     const { db } = this.compositions;
-    const { nativeRequestId, active, key } = await db.write(ownerId, async (client) => {
+    const { nativeRequestId, active, source } = await db.write(ownerId, async (client) => {
       const project = await db.project(client, ownerId, projectId);
       const saved = await db.replay(
         client,
@@ -114,31 +100,18 @@ export class CompositionMediaStore {
           return { nativeRequestId: createId() };
         },
       );
-      const [asset] = await loadDramaProjectMedia(client, ownerId, projectId, [input.assetId]);
-      if (!/^(audio|video)\//i.test(asset!.contentType))
-        throw new DramaError(HTTP_STATUS.BAD_REQUEST, 'MEDIA_INPUT_INVALID');
-      return { ...saved, active: project.status === 'active', key: asset!.key };
+      const source = await loadWaveformSource(
+        client,
+        ownerId,
+        { type: 'drama_project', id: projectId },
+        input.assetId,
+      );
+      return { ...saved, active: project.status === 'active', source };
     });
-    const actor = { userId: ownerId };
-    const previous = await media.findForBusiness(actor, nativeRequestId);
-    if (previous !== null) return waveformView(input.assetId, previous);
-    const reused = await media.findSucceededWaveform(ownerId, input.assetId, key);
-    if (reused !== null) return waveformView(input.assetId, reused);
-    if (!active) throw new DramaError(HTTP_STATUS.CONFLICT, 'PROJECT_ARCHIVED');
-    const { job } = await media.createForBusiness(
-      actor,
-      {
-        requestId: nativeRequestId,
-        operation: 'audio.waveform',
-        inputs: [{ assetId: input.assetId }],
-        parameters: {},
-      },
-      {
-        context: { projectId, contextType: 'drama_waveform', contextId: input.assetId },
-        output: null,
-      },
-    );
-    return waveformView(input.assetId, job);
+    return requestWaveform(media, ownerId, nativeRequestId, source, () => {
+      if (!active) throw new DramaError(HTTP_STATUS.CONFLICT, 'PROJECT_ARCHIVED');
+      return { projectId, contextType: 'drama_waveform', contextId: input.assetId };
+    });
   }
 
   round(media: DramaMedia): Promise<void> {

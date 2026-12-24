@@ -1,5 +1,6 @@
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { createId } from '@mio/foundation/identifiers';
 import type { ChatRuntimeSnapshot } from '../providers/contracts.ts';
 import { assertSceneRouteAvailable } from '../providers/service.ts';
 import type { SceneRouteProvider } from '../providers/service.ts';
@@ -7,6 +8,7 @@ import type { AssetObjectStore, AssetPrincipal } from '../assets/contracts.ts';
 import type { AssetLibraryService } from '../asset-library/service.ts';
 import type { HistoryQuery } from '../asset-library/contracts.ts';
 import { canonicalMedia } from '../compute/media/model.ts';
+import { loadWaveformSource, requestWaveform } from '../compute/media/waveform.ts';
 import { checkEditor, updateLease, type LeaseInput } from './edit-lease.ts';
 import { CanvasError } from './contracts.ts';
 import type { OwnCopy } from './copy-store.ts';
@@ -137,6 +139,39 @@ export function createCanvasService(
     canvases: (owner: string, projectId: string, query: PageInput, archived = false) =>
       store.canvases(owner, projectId, query, archived),
     canvas: (owner: string, canvasId: string) => store.canvas(owner, canvasId),
+    async mediaWaveform(owner: string, canvasId: string, requestId: string, assetId: string) {
+      const port = media().media;
+      if (!port) throw new CanvasError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'CANVAS_MEDIA_UNAVAILABLE');
+      const authorize = async (db: Parameters<typeof ownedCanvas>[0]) => {
+        const canvas = await ownedCanvas(db, owner, canvasId);
+        requireActive(canvas);
+        const source = await loadWaveformSource(
+          db,
+          owner,
+          { type: 'canvas', id: canvasId },
+          assetId,
+        );
+        return { projectId: canvas.project_id, source };
+      };
+      let admitted: Awaited<ReturnType<typeof authorize>> | undefined;
+      const { nativeRequestId } = await store.write(
+        owner,
+        'POST media-waveforms:' + canvasId,
+        requestId,
+        fingerprint(assetId),
+        async (client) => {
+          admitted = await authorize(client);
+          return { nativeRequestId: createId() };
+        },
+      );
+      // A replay skips the admission callback. Its receipt grants no access to removed positions.
+      const { projectId, source } = admitted ?? (await authorize(store.pool));
+      return requestWaveform(port, owner, nativeRequestId, source, () => ({
+        projectId,
+        contextType: 'canvas',
+        contextId: canvasId,
+      }));
+    },
     async generationHistory(
       actor: AssetPrincipal,
       canvasId: string,

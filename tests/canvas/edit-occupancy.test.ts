@@ -181,11 +181,12 @@ it.each(['archive', 'purge'] as const)(
       const sibling = randomUUID();
       await acquire(f, target.other, sibling);
       if (editor) await acquire(f, target.first, editor);
+      const options = editor ? { editor } : {};
       const [project, verb, request] = command({ scope: 'project', action }, target);
-      await occupied(await f.rawRequest(project, verb, request, { editor }));
+      await occupied(await f.rawRequest(project, verb, request, options));
 
       const [path, method, body] = command({ scope: 'canvas', action }, target);
-      const result = await f.rawRequest(path, method, body, { editor });
+      const result = await f.rawRequest(path, method, body, options);
       expect(result.status).toBe(200);
       expect(await result.json()).toEqual(
         action === 'archive'

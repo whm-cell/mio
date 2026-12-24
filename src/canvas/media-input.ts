@@ -107,7 +107,12 @@ export function parseMediaExecution(
       },
     };
   }
-  if (operation !== 'video.extract_frame' && operation !== 'video.trim') return;
+  if (
+    operation !== 'video.extract_frame' &&
+    operation !== 'video.trim' &&
+    operation !== 'clip.render'
+  )
+    return;
   const { targetNodeId, expectedTargetOutputVersion, ...time } = parameters;
   if (
     modelRef !== undefined ||
@@ -122,6 +127,11 @@ export function parseMediaExecution(
   )
     return invalidBody();
 
+  if (operation === 'clip.render') {
+    if (identity.expectedOutputVersion !== 0 || Object.keys(parameters).length !== 1)
+      return invalidBody();
+    return { ...identity, operation, parameters: { targetNodeId } };
+  }
   const target = {
     targetNodeId,
     ...(expectedTargetOutputVersion === undefined ? {} : { expectedTargetOutputVersion }),

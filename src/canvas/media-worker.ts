@@ -10,6 +10,7 @@ import { readReservedVideoMaterials } from '../materials/video-references.ts';
 import { mediaOperations } from './execution-contracts.ts';
 import type {
   ExecutionRow,
+  MediaEditOperation,
   MediaOperation,
   PreparedMediaExecution,
 } from './execution-contracts.ts';
@@ -119,7 +120,7 @@ function audioOutcome(job: AudioJobView): ExecutionOutcome {
 
 function mediaOutcome(
   job: MediaJob,
-  operation: 'video.extract_frame' | 'video.trim',
+  operation: MediaEditOperation | 'clip.render',
 ): ExecutionOutcome {
   const frame = operation === 'video.extract_frame';
   const outputs =
@@ -255,7 +256,7 @@ async function runMedia(
       return { ...outcome, status: 'running' as const, outputs: [] };
     return outcome;
   }
-  if (prepared.operation === 'video.extract_frame' || prepared.operation === 'video.trim') {
+  if ('destination' in prepared) {
     const media = ports.media!;
     const { request, business } = prepared;
     const get = (jobId: string) =>

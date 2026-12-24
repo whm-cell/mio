@@ -29,7 +29,7 @@ import { mediaOperations, remoteImageOperations } from './execution-contracts.ts
 import { nativeMediaCheckpoint } from './media-recovery.ts';
 import { materializeMediaTarget } from './media-topology.ts';
 import type { createVideoGenerationService } from '../generations/video/service.ts';
-import { prepareMedia, prepareVideo } from './prepare-media.ts';
+import { prepareClip, prepareMedia, prepareVideo } from './prepare-media.ts';
 import { authorizeCanvasMedia, enqueueCanvasDerivatives } from './media-bindings.ts';
 import {
   canvasGenerationHistory,
@@ -135,13 +135,15 @@ async function executionTarget(
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'OUTPUT_VERSION_CONFLICT');
   const { operation } = input;
   const kind =
-    operation === 'text.generate'
-      ? 'text'
-      : operation === 'audio.generate'
-        ? 'audio'
-        : operation.startsWith('video.')
-          ? 'video'
-          : 'image';
+    operation === 'clip.render'
+      ? 'clip'
+      : operation === 'text.generate'
+        ? 'text'
+        : operation === 'audio.generate'
+          ? 'audio'
+          : operation.startsWith('video.')
+            ? 'video'
+            : 'image';
   if (node.node_type !== kind) invalidBody();
   return { canvas, node, kind };
 }
@@ -206,6 +208,7 @@ export async function preflightVideoExecution(
   };
 }
 
+/** The CanvasStore.write transaction holds this owner's accounting lock through admission. */
 export async function createExecution(
   store: CanvasStore,
   client: PoolClient,
@@ -236,7 +239,7 @@ export async function createExecution(
   const id = video?.prepared.request.requestId ?? createId();
   const mediaEdit = operation === 'video.extract_frame' || operation === 'video.trim';
   const sources =
-    operation === 'image.transform' || mediaEdit
+    operation === 'image.transform' || mediaEdit || operation === 'clip.render'
       ? []
       : await readExecutionSources(
           client,
@@ -247,7 +250,7 @@ export async function createExecution(
           operation !== 'video.generate',
           operation === 'image.smart_upscale' || operation === 'image.outpaint',
         );
-  const usedInputs = sources.map(usedInput);
+  let usedInputs = sources.map(usedInput);
   if (mediaEdit) {
     if (node.current_result_id === null)
       throw new CanvasError(HTTP_STATUS.CONFLICT, 'UPSTREAM_RESULT_REQUIRED');
@@ -289,6 +292,8 @@ export async function createExecution(
       );
     await video.reserve?.(client);
     prepared = video.prepared;
+  } else if (input.operation === 'clip.render') {
+    ({ prepared, usedInputs } = await prepareClip(client, owner, canvas, id, input));
   } else if (input.operation === 'audio.generate' || mediaEdit) {
     prepared = await prepareMedia(client, owner, canvas, id, input, sources, usedInputs);
   } else {
@@ -322,7 +327,7 @@ export async function createExecution(
       owner,
       [{ type: 'canvas_execution', id, assetIds: prepared.inputAssetIds }],
       undefined,
-      { source: `canvas:${canvasId}` },
+      { source: `canvas:${canvasId}`, ownerLocked: true },
     );
   const row = (
     await client.query<ExecutionRow>(
@@ -644,7 +649,11 @@ export function settleExecution(store: CanvasStore, row: ExecutionRow, outcome: 
         canRecover = false;
       } else {
         const added = await appendExecutionBatch(client, row, outcome.outputs, destination);
-        if (row.operation === 'video.generate' || row.operation === 'video.trim') {
+        if (
+          row.operation === 'video.generate' ||
+          row.operation === 'video.trim' ||
+          row.operation === 'clip.render'
+        ) {
           await enqueueCanvasDerivatives(
             client,
             row.owner_id,
@@ -675,9 +684,13 @@ export function settleExecution(store: CanvasStore, row: ExecutionRow, outcome: 
     ) {
       const prepared = row.prepared;
       if ('inputAssetIds' in prepared && prepared.inputAssetIds.length > 0)
-        await replaceAssetHolders(client, row.owner_id, [
-          { type: 'canvas_execution', id: row.id, assetIds: [] },
-        ]);
+        await replaceAssetHolders(
+          client,
+          row.owner_id,
+          [{ type: 'canvas_execution', id: row.id, assetIds: [] }],
+          undefined,
+          { ownerLocked: true },
+        );
       if (
         outcome.downstreamId === null &&
         prepared.operation === 'video.generate' &&

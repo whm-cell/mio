@@ -258,7 +258,8 @@ export async function appendExecutionBatch(
           },
         ],
   );
-  if (holds.length > 0) await replaceAssetHolders(client, owner, holds, undefined, { work });
+  if (holds.length > 0)
+    await replaceAssetHolders(client, owner, holds, undefined, { work, ownerLocked: true });
   const results = added
     .sort((left, right) => left.output_index - right.output_index)
     .map((row) => ({ ...row, used_inputs: execution.used_inputs }));

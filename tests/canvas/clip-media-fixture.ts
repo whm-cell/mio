@@ -13,7 +13,7 @@ import { dramaFixture } from '../drama/fixture.ts';
 
 /** Feed the plugin's captured commands to the worker using the same isolated objects on both sides. */
 export async function clipMediaFixture() {
-  const f = await dramaFixture({ imports: true, media: true });
+  const f = await dramaFixture({ imports: true, media: true, materials: true });
   onTestFinished(f.close);
   await migrateCanvasSchema(f.database.url);
   await f.reload();

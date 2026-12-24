@@ -14,6 +14,24 @@ import { authorizeCanvasMedia } from './media-bindings.ts';
 import type { CanvasRow } from './rows.ts';
 import type { ImageRouteTarget } from '../generations/image/execution.ts';
 
+// Bound the aggregate before materializing potentially hundreds of large results in the app.
+export function executionTextSQL(includeText: boolean) {
+  const limit = 2 * 1024 * 1024;
+  return `${includeText ? `CASE WHEN COALESCE(sum(octet_length(r.text_body)) OVER (),0)<=${limit} THEN r.text_body END` : 'NULL::text'} AS text,
+      COALESCE(sum(octet_length(r.text_body)) OVER (),0)>${limit} AS oversized`;
+}
+
+export function executionSnapshotTooLarge(): never {
+  throw new CanvasError(
+    HTTP_STATUS.PAYLOAD_TOO_LARGE,
+    'CANVAS_EXECUTION_SNAPSHOT_TOO_LARGE',
+    undefined,
+    {
+      publicMessage: '关联的上游文本总大小超出 2MB 上限，请减少连线或精简文本',
+    },
+  );
+}
+
 export async function readExecutionSources(
   client: Pick<PoolClient, 'query'>,
   owner: string,
@@ -32,8 +50,7 @@ export async function readExecutionSources(
     }
   >(
     `SELECT n.node_id AS "nodeId",n.current_result_id AS "resultId",n.output_version AS "outputVersion",
-      ${includeText ? 'CASE WHEN COALESCE(sum(octet_length(r.text_body)) OVER (),0)<=$4 THEN r.text_body END' : 'NULL::text'} AS text,
-      COALESCE(sum(octet_length(r.text_body)) OVER (),0)>$4 AS oversized,
+      ${executionTextSQL(includeText)},
       r.asset_id AS "assetId",r.material_id AS "materialId",n.node_type AS "nodeType",
       r.granted_asset_id IS NOT NULL AS granted
       FROM mio_canvases c
@@ -41,7 +58,7 @@ export async function readExecutionSources(
         SELECT jsonb_object_agg(i.source_id,jsonb_build_array(i.rank,i.position) ORDER BY i.rank DESC) AS sources
         FROM (
           SELECT value->'props' AS props FROM jsonb_array_elements(c.document->'records')
-          WHERE $5 AND value->>'id'=$3 LIMIT 1
+          WHERE $4 AND value->>'id'=$3 LIMIT 1
         ) target CROSS JOIN LATERAL (
           SELECT source_id,0 AS rank,ordinal AS position
             FROM jsonb_array_elements_text(target.props->'videoSourceIds') WITH ORDINALITY v(source_id,ordinal)
@@ -60,22 +77,14 @@ export async function readExecutionSources(
         AND r.node_id=n.node_id AND r.id=n.current_result_id
       CROSS JOIN LATERAL (SELECT target.sources->n.node_id AS position) s
       WHERE c.owner_id=$1 AND c.id=$2 AND b.edge->>'toId'=$3 AND (b.edge->>'enabled')::boolean
-        AND (NOT $6 OR n.node_type='text')
+        AND (NOT $5 OR n.node_type='text')
       ORDER BY (s.position->>0)::integer,(s.position->>1)::bigint,(b.edge->>'order')::integer,b.ord`,
-    [owner, canvasId, nodeId, 2 * 1024 * 1024, videoOrder, textOnly],
+    [owner, canvasId, nodeId, videoOrder, textOnly],
   );
   requireProcessableCanvasMedia(rows.some((source) => source.granted));
   return rows.map(
     ({ resultId, oversized, nodeId, nodeType, outputVersion, text, assetId, materialId }) => {
-      if (oversized)
-        throw new CanvasError(
-          HTTP_STATUS.PAYLOAD_TOO_LARGE,
-          'CANVAS_EXECUTION_SNAPSHOT_TOO_LARGE',
-          undefined,
-          {
-            publicMessage: '关联的上游文本总大小超出 2MB 上限，请减少连线或精简文本',
-          },
-        );
+      if (oversized) executionSnapshotTooLarge();
       if (resultId === null)
         throw new CanvasError(HTTP_STATUS.CONFLICT, 'UPSTREAM_RESULT_REQUIRED');
       return { resultId, nodeId, nodeType, outputVersion, text, assetId, materialId };

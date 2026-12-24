@@ -167,6 +167,7 @@ export class CanvasError extends HttpError<
   | 'PROJECT_ARCHIVED'
   | 'LAST_ACTIVE_CANVAS'
   | 'NODE_TYPE_CONFLICT'
+  | 'CANVAS_NODE_EXISTS'
   | 'BODY_INVALID'
   | 'QUERY_INVALID'
   | 'ACCOUNT_DELETED'

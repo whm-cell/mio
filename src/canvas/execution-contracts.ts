@@ -16,7 +16,7 @@ export const remoteImageOperations = [
 ] as const;
 export type RemoteImageOperation = (typeof remoteImageOperations)[number];
 export type MediaEditOperation = 'video.extract_frame' | 'video.trim';
-export type MediaOperation = 'video.generate' | 'audio.generate' | MediaEditOperation;
+export type MediaOperation = (typeof mediaOperations)[number];
 export type CanvasOperation =
   RemoteImageOperation | 'image.transform' | 'text.generate' | MediaOperation;
 export const mediaOperations = [
@@ -24,6 +24,7 @@ export const mediaOperations = [
   'audio.generate',
   'video.extract_frame',
   'video.trim',
+  'clip.render',
 ] as const;
 
 export type CanvasExecutionStatus =
@@ -72,6 +73,10 @@ export type MediaExecutionInput = ExecutionRequestIdentity &
         readonly parameters: MediaEditTargetInput & { readonly timestampSeconds: number };
       }
     | {
+        readonly operation: 'clip.render';
+        readonly parameters: { readonly targetNodeId: string };
+      }
+    | {
         readonly operation: 'video.trim';
         readonly parameters: MediaEditTargetInput & {
           readonly startSeconds: number;
@@ -113,6 +118,12 @@ export interface MediaEditTarget {
   readonly expectedOutputVersion: number | null;
 }
 
+export interface ClipTarget {
+  readonly nodeId: string;
+  readonly nodeType: 'video';
+  readonly position: { readonly x: number; readonly y: number };
+}
+
 export interface PreparedBusinessVideo {
   readonly operation: 'video.generate';
   readonly request: VideoBusinessCreateRequest;
@@ -138,6 +149,13 @@ export type PreparedMediaExecution =
         readonly modelRef: string;
         readonly mode: 'standard';
       };
+    }
+  | {
+      readonly operation: 'clip.render';
+      readonly business: MediaBusinessContext;
+      readonly request: Extract<MediaRequest, { operation: 'composition.render' }>;
+      readonly destination: ClipTarget;
+      readonly inputAssetIds: readonly string[];
     }
   | {
       readonly operation: MediaEditOperation;

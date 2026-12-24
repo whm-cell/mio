@@ -486,7 +486,7 @@ it('freezes only selected execution display fields and resolves missing names fr
       params: { generationMode: 'full', ratio: '4:3', resolution: '720p', duration: -1 },
     },
     audio: { prompt: '原始台词', params: { voiceName: '历史音色', speed: 1.25, pitch: 0 } },
-    other: { modelName: '文字模型', params: { voiceName: '目录音色' } },
+    other: { prompt: '成品旁白', modelName: '文字模型', params: { voiceName: '目录音色' } },
     manual: { prompt: '待续' },
     anonymous: { prompt: '旁白' },
   };
@@ -538,6 +538,43 @@ it('freezes only selected execution display fields and resolves missing names fr
       .rows,
   ).toEqual([{ canvas_display_meta: {} }]);
   expect((await api.read('canvas')).data.canvases[0].document).toEqual(document());
+});
+
+it('publishes the selected audio segments in order without exposing draft emotion tags', async () => {
+  const { f, projectId, firstCanvasId, drawing } = await previewSource();
+  const api = await serve(f);
+  const prompt = '{happy}天晴了。{/happy}{sad}船走了。{/sad}';
+  const saved = await f.request('canvases/' + firstCanvasId, 'PATCH', {
+    requestId: randomUUID(),
+    baseRevision: 1,
+    document: {
+      ...drawing,
+      records: drawing.records.map((record) =>
+        record.id === 'other' ? { ...record, props: { ...record.props, prompt } } : record,
+      ),
+    },
+  });
+  expect(saved.status).toBe(200);
+  const segments = [
+    { text: '天晴了。', emotion: 'happy' },
+    { text: '船走了。', emotion: 'sad' },
+    { text: '远处传来钟声。' },
+  ];
+  await f.pool.query(
+    `UPDATE mio_canvas_executions SET prepared=jsonb_set(prepared,'{request,segments}',$2::jsonb)
+     WHERE canvas_id=$1 AND node_id='other'`,
+    [firstCanvasId, JSON.stringify(segments)],
+  );
+  await api.publish('canvas', projectId);
+  const body = await api.read('canvas');
+  expect(body.data.canvases[0].document.records).toContainEqual(
+    node('item-5', 'audio', {
+      prompt: '天晴了。船走了。远处传来钟声。',
+      modelName: '文字模型',
+      params: { voiceName: '目录音色' },
+    }),
+  );
+  expect(JSON.stringify(body)).not.toMatch(/\{\/?(?:happy|sad)\}/);
 });
 
 it('projects saved plain text and video mode for legacy slots but keeps ordinary shares and claims unchanged', async () => {

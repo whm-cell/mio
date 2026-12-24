@@ -56,7 +56,11 @@ async function readContents(client: AssetTransaction, ownerId: string, canvasIds
   const { rows: nodes } = await client.query<Node>(
     `SELECT n.canvas_id,n.node_id,n.node_type,
         jsonb_strip_nulls(jsonb_build_object(
-          'prompt', CASE n.node_type WHEN 'audio' THEN e.prepared#>'{request,text}'
+          'prompt', CASE n.node_type WHEN 'audio' THEN COALESCE(
+            e.prepared#>'{request,text}',
+            (SELECT to_jsonb(string_agg(seg.val->>'text', '' ORDER BY seg.idx))
+             FROM jsonb_array_elements(e.prepared#>'{request,segments}') WITH ORDINALITY AS seg(val,idx))
+          )
             WHEN 'text' THEN e.prepared->'prompt' ELSE e.prepared->'displayPrompt' END,
           'modelRef',COALESCE(e.prepared#>'{routeTarget,modelRef}', e.prepared#>'{request,modelRef}',
             e.prepared#>'{binding,modelRef}',e.prepared->'modelRef'),

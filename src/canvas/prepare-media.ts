@@ -458,8 +458,6 @@ export async function prepareClip(
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_NODE_EXISTS');
   const source = records.get(input.nodeId)!;
   const clip = source.props.clip as ClipProject;
-  const { assets, usedInputs } = await clipBindings(client, owner, canvas.id, clip, records);
-  const request = clipRenderRequest(clip, assets, executionId);
   // Store a root-relative position so later deletion of the source or its group is immaterial.
   let { x, y } = source;
   let parent = source.props.parentId;
@@ -469,6 +467,10 @@ export async function prepareClip(
     y += group.y;
     parent = group.props.parentId;
   }
+  // A sum of finite offsets can overflow. JSON would silently turn it into a null coordinate.
+  if (!Number.isFinite(x) || !Number.isFinite(y)) invalidBody();
+  const { assets, usedInputs } = await clipBindings(client, owner, canvas.id, clip, records);
+  const request = clipRenderRequest(clip, assets, executionId);
   const prepared: PreparedMediaExecution = {
     operation: input.operation,
     business: mediaHistory(canvas, input, usedInputs, { baseRevision: canvas.revision }),

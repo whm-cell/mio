@@ -386,6 +386,24 @@ it('rejects malformed requests, obsolete edits and unavailable sources before ad
   const direct = node('cert', 'image', { materialId });
   await patch(8, draft([[direct, materialId]], [{ ...photo, sourceId: 'cert' }]));
   await rejected(submit(render(9, 'target')), 409, 'CANVAS_VIDEO_MATERIAL_UNSUPPORTED');
+  // Valid local coordinates can overflow when a grouped clip is flattened to a root-level video.
+  const childAsset = await f.uploadOriginal(jpeg.filename, jpeg.contentType, jpeg.bytes);
+  const grouped = draft(
+    [[node('child', 'image', { assetId: childAsset }), childAsset]],
+    [{ ...photo, sourceId: 'child' }],
+  );
+  await patch(9, {
+    ...grouped,
+    records: [
+      { id: 'group', type: 'canvasGroup', x: 1e308, y: 0, props: {} },
+      ...grouped.records.map((record) =>
+        record.id === 'cut' && record.type === 'free-canvas-node'
+          ? { ...record, x: 1e308, props: { ...record.props, parentId: 'group' } }
+          : record,
+      ),
+    ],
+  });
+  await rejected(submit(render(10, 'target')), 400, 'BODY_INVALID');
   expect(renders()).toHaveLength(0);
   expect((await f.pool.query('SELECT id FROM mio_canvas_executions')).rows).toEqual([]);
   expect(

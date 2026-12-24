@@ -100,7 +100,7 @@ export type ExecutionInput =
       ));
 
 export interface FrozenSource extends UsedInput {
-  readonly nodeType: NodeKind;
+  readonly nodeType: Exclude<NodeKind, 'clip'>;
   readonly text: string | null;
   readonly assetId: string | null;
   readonly materialId: string | null;

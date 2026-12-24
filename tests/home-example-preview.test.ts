@@ -206,6 +206,7 @@ async function seedCanvas(f: Canvas) {
         height: 120,
         parentId: 'private-group',
       }),
+      node('private-clip', 'clip', { clip: { sources: [], segments: [] } }),
       node('output', 'image', {
         assetId: shadowed,
         prompt: '海边的灯塔',

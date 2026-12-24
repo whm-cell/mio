@@ -7,11 +7,15 @@ import type { CanvasDisplayMeta } from './contracts.ts';
 import { previewMedia } from './preview-media.ts';
 
 type SharedCanvas = Parameters<typeof publicSnapshot>[0];
-type Result = SharedCanvas['selected'][number] & { transcript: string | null; node_type: NodeKind };
+type OutputKind = Exclude<NodeKind, 'clip'>;
+type Result = SharedCanvas['selected'][number] & {
+  transcript: string | null;
+  node_type: OutputKind;
+};
 type Canvas = Omit<SharedCanvas, 'selected' | 'direct'> & {
   active: string[];
   selected: Result[];
-  direct: { node_id: string; asset_id: string; node_type: NodeKind }[];
+  direct: { node_id: string; asset_id: string; node_type: OutputKind }[];
 };
 
 export async function previewCanvas(
@@ -72,16 +76,15 @@ export async function previewCanvas(
       const asset = node_type !== 'text' && reference(asset_id, node_type);
       return asset ? [{ node_id, asset_id: asset }] : [];
     });
-    const { snapshot } = publicSnapshot(
+    const { snapshot, originals } = publicSnapshot(
       { ...row, document: { ...row.document, records, businessBindings }, direct },
       false,
     );
-    // Derive public keys from the same filtered source as publicSnapshot. Metadata uses original IDs.
+    // Metadata is keyed by original IDs, in the projection's filtered record order.
     const frozen = displayMeta[row.id];
-    const byPublicId = new Map(records.map((record, ordinal) => ['item-' + (ordinal + 1), record]));
-    const publicRecords: CanvasRecord[] = snapshot.document.records.map((record) => {
+    const publicRecords: CanvasRecord[] = snapshot.document.records.map((record, ordinal) => {
       if (record.type === 'canvasGroup') return record;
-      const original = byPublicId.get(record.id)!;
+      const original = originals[ordinal]!;
       const display = frozen?.[original.id] ?? savedDisplay(original.props, previewText);
       return { ...record, props: { ...record.props, ...display } };
     });

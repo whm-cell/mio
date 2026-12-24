@@ -45,7 +45,8 @@ async function syncNodes(
     await client.query(
       `INSERT INTO mio_canvas_nodes(owner_id,canvas_id,node_id,node_type)
         SELECT $1,$2,id,kind FROM unnest($3::text[],$4::text[]) n(id,kind)
-        ON CONFLICT(owner_id,canvas_id,node_id) DO UPDATE SET removed=false,node_type=EXCLUDED.node_type`,
+        ON CONFLICT(owner_id,canvas_id,node_id) DO UPDATE SET removed=false,node_type=EXCLUDED.node_type,
+          output_version=CASE WHEN EXCLUDED.node_type='clip' THEN 0 ELSE mio_canvas_nodes.output_version END`,
       [owner, canvasId, added.map(([id]) => id), added.map(([, kind]) => kind)],
     );
   }

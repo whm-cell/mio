@@ -16,7 +16,7 @@ import { withCanvasAssetResolution } from '../../src/canvas/resolve.ts';
 import { migrateCanvasSchema } from '../../src/canvas/schema.ts';
 import { createCanvasService } from '../../src/canvas/service.ts';
 import { openCanvasStore } from '../../src/canvas/store.ts';
-import type { CanvasRecord } from '../../src/canvas/contracts.ts';
+import type { CanvasRecord, NodeKind } from '../../src/canvas/contracts.ts';
 import { libraryFixture } from '../asset-library/fixture.ts';
 import { listenLoopback } from '../support/http-server.ts';
 
@@ -29,11 +29,7 @@ export const document = (records: readonly CanvasRecord[] = []) => ({
   viewport: { x: 0, y: 0, zoom: 1 },
 });
 
-export const node = (
-  id: string,
-  nodeType: 'text' | 'image' | 'video' | 'audio',
-  props = {},
-): CanvasRecord => ({
+export const node = (id: string, nodeType: NodeKind, props = {}): CanvasRecord => ({
   id,
   type: 'free-canvas-node',
   x: 0,

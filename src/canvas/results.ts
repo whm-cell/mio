@@ -48,7 +48,11 @@ export async function readNodeResults(pool: Pool, owner: string, canvasId: strin
   };
 }
 
-function requireVersion(node: NodeRow, expected: number) {
+function requireResultTarget(
+  node: NodeRow,
+  expected: number,
+): asserts node is NodeRow & { node_type: Exclude<NodeRow['node_type'], 'clip'> } {
+  if (node.node_type === 'clip') invalidBody();
   if (node.output_version !== expected)
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'OUTPUT_VERSION_CONFLICT');
 }
@@ -95,7 +99,7 @@ export async function appendManualResult(
 ) {
   requireActive(await ownedCanvas(client, owner, canvasId));
   const node = await ownedNode(client, owner, canvasId, nodeId);
-  requireVersion(node, input.expectedOutputVersion);
+  requireResultTarget(node, input.expectedOutputVersion);
   const value = input.value;
   const resultId = createId();
   let grantedAssetId: string | null = null;
@@ -182,7 +186,7 @@ export async function selectCurrentResult(
 ) {
   requireActive(await ownedCanvas(client, owner, canvasId));
   const node = await ownedNode(client, owner, canvasId, nodeId);
-  requireVersion(node, input.expectedOutputVersion);
+  requireResultTarget(node, input.expectedOutputVersion);
   const result = (
     await client.query<ResultRow>(
       `SELECT r.id,r.output_index,r.text_body,COALESCE(r.asset_id,r.granted_asset_id) AS asset_id,r.material_id,r.transcript,b.used_inputs

@@ -357,22 +357,16 @@ async function lockCatalogModel(client: PoolClient, rawModelId: string) {
   return model;
 }
 
-async function platformDefaultsView(
-  queryable: Pick<Pool, 'query'>,
-): Promise<AdminPlatformDefault[]> {
-  const { rows } = await queryable.query<{
-    usage: Category;
-    raw_model_id: string;
-    model_key: string;
-    display_label: string | null;
-    updated_by: string | null;
-    updated_at: Date;
-  }>(
-    `SELECT d.usage,d.raw_model_id,c.model_key,c.display_label,d.updated_by,d.updated_at
-     FROM mio_provider_platform_defaults d JOIN mio_provider_catalog_models c
-       ON c.provider_type=d.provider_type AND c.raw_model_id=d.raw_model_id
-     WHERE d.provider_type='onelink'`,
-  );
+interface PlatformDefaultRow {
+  usage: Category;
+  raw_model_id: string;
+  model_key: string;
+  display_label: string | null;
+  updated_by: string | null;
+  updated_at: Date | string;
+}
+
+function formatPlatformDefaults(rows: readonly PlatformDefaultRow[]): AdminPlatformDefault[] {
   return categories.map((usage) => {
     const row = rows.find((item) => item.usage === usage);
     return {
@@ -381,9 +375,21 @@ async function platformDefaultsView(
       modelRef: row ? modelReference(row.model_key) : null,
       displayLabel: row?.display_label ?? null,
       updatedBy: row?.updated_by ?? null,
-      updatedAt: row?.updated_at.toISOString() ?? null,
+      updatedAt: row ? new Date(row.updated_at).toISOString() : null,
     };
   });
+}
+
+async function platformDefaultsView(
+  queryable: Pick<Pool, 'query'>,
+): Promise<AdminPlatformDefault[]> {
+  const { rows } = await queryable.query<PlatformDefaultRow>(
+    `SELECT d.usage,d.raw_model_id,c.model_key,c.display_label,d.updated_by,d.updated_at
+     FROM mio_provider_platform_defaults d JOIN mio_provider_catalog_models c
+       ON c.provider_type=d.provider_type AND c.raw_model_id=d.raw_model_id
+     WHERE d.provider_type='onelink'`,
+  );
+  return formatPlatformDefaults(rows);
 }
 
 export class AdminStore {
@@ -905,29 +911,46 @@ export class AdminStore {
     existingIds: Set<string>;
     ignoredIds: Set<string>;
   }> {
-    const [probeRes, existingRes, ignoredRes] = await Promise.all([
-      this.pool.query<{
+    const { rows } = await this.pool.query<{
+      probe_rows: {
         raw_model_id: string;
         supplier_metadata: Record<string, unknown>;
         in_latest_probe: boolean;
-        last_seen_at: Date;
-      }>(
-        `SELECT raw_model_id, supplier_metadata, in_latest_probe, last_seen_at
-         FROM mio_admin_catalog_models
-         WHERE provider_type='onelink' AND in_latest_probe=true
-         ORDER BY raw_model_id COLLATE "C" ASC`,
-      ),
-      this.pool.query<{ raw_model_id: string }>(
-        "SELECT raw_model_id FROM mio_provider_catalog_models WHERE provider_type='onelink'",
-      ),
-      this.pool.query<{ raw_model_id: string }>(
-        "SELECT raw_model_id FROM mio_admin_ignored_models WHERE provider_type='onelink'",
-      ),
-    ]);
+        last_seen_at: string;
+      }[];
+      existing_ids: string[];
+      ignored_ids: string[];
+    }>(
+      `SELECT
+        COALESCE((
+          SELECT jsonb_agg(jsonb_build_object(
+            'raw_model_id', raw_model_id,
+            'supplier_metadata', supplier_metadata,
+            'in_latest_probe', in_latest_probe,
+            'last_seen_at', last_seen_at
+          ) ORDER BY raw_model_id COLLATE "C" ASC)
+          FROM mio_admin_catalog_models
+          WHERE provider_type='onelink' AND in_latest_probe=true
+        ), '[]') AS probe_rows,
+        COALESCE((
+          SELECT array_agg(raw_model_id)
+          FROM mio_provider_catalog_models
+          WHERE provider_type='onelink'
+        ), '{}') AS existing_ids,
+        COALESCE((
+          SELECT array_agg(raw_model_id)
+          FROM mio_admin_ignored_models
+          WHERE provider_type='onelink'
+        ), '{}') AS ignored_ids`,
+    );
+    const row = rows[0]!;
     return {
-      probeRows: probeRes.rows,
-      existingIds: new Set(existingRes.rows.map((r) => r.raw_model_id)),
-      ignoredIds: new Set(ignoredRes.rows.map((r) => r.raw_model_id)),
+      probeRows: row.probe_rows.map((item) => ({
+        ...item,
+        last_seen_at: new Date(item.last_seen_at),
+      })),
+      existingIds: new Set(row.existing_ids),
+      ignoredIds: new Set(row.ignored_ids),
     };
   }
 
@@ -957,116 +980,159 @@ export class AdminStore {
   }
 
   async readUnifiedModelSources(): Promise<UnifiedModelRawSources> {
-    const [catalog, benchmark, userStats, routes, platformDefaults, sceneBindings] =
-      await Promise.all([
-        this.pool.query<CatalogModelDbRow>(
-          "SELECT * FROM mio_provider_catalog_models WHERE provider_type='onelink'",
-        ),
-        this.pool.query<{
+    const [platformRes, userStats] = await Promise.all([
+      this.pool.query<{
+        catalog_rows: (Omit<CatalogModelDbRow, 'created_at' | 'updated_at'> & {
+          created_at: string;
+          updated_at: string;
+        })[];
+        benchmark_rows: {
           raw_model_id: string;
           supplier_metadata: Record<string, unknown>;
           in_latest_probe: boolean;
-          last_seen_at: Date;
-        }>(
-          `SELECT raw_model_id, supplier_metadata, in_latest_probe, last_seen_at
-         FROM mio_admin_catalog_models WHERE provider_type='onelink'`,
-        ),
-        this.pool.query<{
-          raw_model_id: string;
-          discovered_users: number;
-          verified_chat_users: number;
-          verified_image_users: number;
-          verified_video_users: number;
-          verified_voice_users: number;
-          verified_tts_users: number;
-          verified_clone_users: number;
-          sample_metadata: Record<string, unknown> | null;
-        }>(
-          `WITH discovered AS (
-           SELECT m.raw_model_id,
-             COUNT(*) FILTER (WHERE m.membership_state='current'
-               AND m.metadata_source='onelink-v1-models'
-               AND c.catalog_credential_version=c.credential_version
-               AND m.credential_version=c.credential_version
-               AND m.catalog_version=c.catalog_version)::int AS discovered_users
-           FROM mio_provider_models m
-           JOIN mio_provider_configs c ON c.id=m.provider_id
-           JOIN mio_provider_catalog_models cat ON cat.provider_type=c.provider_type
-             AND cat.raw_model_id=m.raw_model_id COLLATE "C"
-           GROUP BY m.raw_model_id
-         ), verified AS (
-           SELECT v.raw_model_id,
-             COUNT(*) FILTER (WHERE v.operation='chat')::int AS verified_chat_users,
-             COUNT(*) FILTER (WHERE v.operation='image.generate')::int AS verified_image_users,
-             COUNT(*) FILTER (WHERE v.operation='video.generate')::int AS verified_video_users,
-             COUNT(*) FILTER (WHERE v.operation='audio.voices.list')::int AS verified_voice_users,
-             COUNT(*) FILTER (WHERE v.operation='audio.tts')::int AS verified_tts_users,
-             COUNT(*) FILTER (WHERE v.operation='audio.clone')::int AS verified_clone_users
-           FROM mio_provider_model_verifications v
-           JOIN mio_provider_configs c ON c.id=v.provider_id
-           JOIN mio_provider_catalog_models cat ON cat.provider_type=c.provider_type
-             AND cat.raw_model_id=v.raw_model_id
-           JOIN mio_provider_model_routes r ON r.provider_type=c.provider_type
-             AND r.raw_model_id=v.raw_model_id AND r.operation=v.operation
-           WHERE r.enabled AND v.verification_status='verified'
-             AND r.declaration_version=v.declaration_version AND r.driver=v.driver
-             AND jsonb_typeof(v.tested_tuple)='object'
-             AND v.tested_tuple @> jsonb_build_object(
-               'credentialVersion',c.credential_version,'adaptationVersion',r.declaration_version,
-               'operation',v.operation,'profile',r.driver)
-             AND (v.operation NOT LIKE 'audio.%' OR (
-               c.catalog_version IS NOT NULL AND c.catalog_credential_version=c.credential_version
-               AND v.tested_tuple @> jsonb_build_object('catalogVersion',c.catalog_version)
-               AND EXISTS (
-                 SELECT 1 FROM mio_provider_models m WHERE m.provider_id=c.id
-                  AND m.raw_model_id=v.raw_model_id
-               )
-             ))
-           GROUP BY v.raw_model_id
-         )
-         SELECT cat.raw_model_id,COALESCE(d.discovered_users,0) AS discovered_users,
-           COALESCE(v.verified_chat_users,0) AS verified_chat_users,
-           COALESCE(v.verified_image_users,0) AS verified_image_users,
-           COALESCE(v.verified_video_users,0) AS verified_video_users,
-           COALESCE(v.verified_voice_users,0) AS verified_voice_users,
-           COALESCE(v.verified_tts_users,0) AS verified_tts_users,
-           COALESCE(v.verified_clone_users,0) AS verified_clone_users,
-           sample.supplier_metadata AS sample_metadata
-         FROM mio_provider_catalog_models cat
-         LEFT JOIN discovered d ON d.raw_model_id=cat.raw_model_id COLLATE "C"
-         LEFT JOIN verified v ON v.raw_model_id=cat.raw_model_id COLLATE "C"
-         LEFT JOIN LATERAL (
-           SELECT m.supplier_metadata FROM mio_provider_models m
-           WHERE m.raw_model_id=cat.raw_model_id COLLATE "C" AND m.metadata_source='onelink-v1-models'
-             AND cat.supplier_metadata='{}'::jsonb
-             AND NOT EXISTS (SELECT 1 FROM mio_admin_catalog_models b
-               WHERE b.provider_type=cat.provider_type AND b.raw_model_id=cat.raw_model_id COLLATE "C")
-           ORDER BY m.last_seen_at DESC NULLS LAST LIMIT 1
-         ) sample ON true WHERE cat.provider_type='onelink'`,
-        ),
-        this.modelRoutes(),
-        platformDefaultsView(this.pool),
-        this.pool.query<{
+          last_seen_at: string;
+        }[];
+        route_rows: (PlatformRouteRecord & { updated_at: string })[];
+        platform_defaults: PlatformDefaultRow[];
+        scene_binding_rows: {
           scene_key: string;
           enabled: boolean;
           priority: number;
           raw_model_id: string;
-        }>(
-          `SELECT b.scene_key, b.enabled, m.priority, m.raw_model_id
-           FROM mio_provider_scene_bindings b
-           JOIN mio_provider_scene_binding_models m
-             ON m.scene_key = b.scene_key AND m.provider_type = b.provider_type
-           WHERE b.provider_type = 'onelink'
-           ORDER BY b.scene_key COLLATE "C", m.priority ASC`,
-        ),
-      ]);
+        }[];
+      }>(
+        `SELECT
+          COALESCE((
+            SELECT jsonb_agg(cat) FROM mio_provider_catalog_models cat
+            WHERE cat.provider_type='onelink'
+          ), '[]') AS catalog_rows,
+          COALESCE((
+            SELECT jsonb_agg(jsonb_build_object(
+              'raw_model_id', raw_model_id,
+              'supplier_metadata', supplier_metadata,
+              'in_latest_probe', in_latest_probe,
+              'last_seen_at', last_seen_at
+            )) FROM mio_admin_catalog_models WHERE provider_type='onelink'
+          ), '[]') AS benchmark_rows,
+          COALESCE((
+            SELECT jsonb_agg(r ORDER BY r.raw_model_id COLLATE "C", r.operation)
+            FROM mio_provider_model_routes r WHERE r.provider_type='onelink'
+          ), '[]') AS route_rows,
+          COALESCE((
+            SELECT jsonb_agg(jsonb_build_object(
+              'usage', d.usage,
+              'raw_model_id', d.raw_model_id,
+              'model_key', c.model_key,
+              'display_label', c.display_label,
+              'updated_by', d.updated_by,
+              'updated_at', d.updated_at
+            )) FROM mio_provider_platform_defaults d JOIN mio_provider_catalog_models c
+              ON c.provider_type=d.provider_type AND c.raw_model_id=d.raw_model_id
+            WHERE d.provider_type='onelink'
+          ), '[]') AS platform_defaults,
+          COALESCE((
+            SELECT jsonb_agg(s ORDER BY s.scene_key COLLATE "C", s.priority ASC)
+            FROM (
+              SELECT b.scene_key, b.enabled, m.priority, m.raw_model_id
+              FROM mio_provider_scene_bindings b
+              JOIN mio_provider_scene_binding_models m
+                ON m.scene_key = b.scene_key AND m.provider_type = b.provider_type
+              WHERE b.provider_type = 'onelink'
+            ) s
+          ), '[]') AS scene_binding_rows`,
+      ),
+      this.pool.query<{
+        raw_model_id: string;
+        discovered_users: number;
+        verified_chat_users: number;
+        verified_image_users: number;
+        verified_video_users: number;
+        verified_voice_users: number;
+        verified_tts_users: number;
+        verified_clone_users: number;
+        sample_metadata: Record<string, unknown> | null;
+      }>(
+        `WITH discovered AS (
+         SELECT m.raw_model_id,
+           COUNT(*) FILTER (WHERE m.membership_state='current'
+             AND m.metadata_source='onelink-v1-models'
+             AND c.catalog_credential_version=c.credential_version
+             AND m.credential_version=c.credential_version
+             AND m.catalog_version=c.catalog_version)::int AS discovered_users
+         FROM mio_provider_models m
+         JOIN mio_provider_configs c ON c.id=m.provider_id
+         JOIN mio_provider_catalog_models cat ON cat.provider_type=c.provider_type
+           AND cat.raw_model_id=m.raw_model_id COLLATE "C"
+         GROUP BY m.raw_model_id
+       ), verified AS (
+         SELECT v.raw_model_id,
+           COUNT(*) FILTER (WHERE v.operation='chat')::int AS verified_chat_users,
+           COUNT(*) FILTER (WHERE v.operation='image.generate')::int AS verified_image_users,
+           COUNT(*) FILTER (WHERE v.operation='video.generate')::int AS verified_video_users,
+           COUNT(*) FILTER (WHERE v.operation='audio.voices.list')::int AS verified_voice_users,
+           COUNT(*) FILTER (WHERE v.operation='audio.tts')::int AS verified_tts_users,
+           COUNT(*) FILTER (WHERE v.operation='audio.clone')::int AS verified_clone_users
+         FROM mio_provider_model_verifications v
+         JOIN mio_provider_configs c ON c.id=v.provider_id
+         JOIN mio_provider_catalog_models cat ON cat.provider_type=c.provider_type
+           AND cat.raw_model_id=v.raw_model_id
+         JOIN mio_provider_model_routes r ON r.provider_type=c.provider_type
+           AND r.raw_model_id=v.raw_model_id AND r.operation=v.operation
+         WHERE r.enabled AND v.verification_status='verified'
+           AND r.declaration_version=v.declaration_version AND r.driver=v.driver
+           AND jsonb_typeof(v.tested_tuple)='object'
+           AND v.tested_tuple @> jsonb_build_object(
+             'credentialVersion',c.credential_version,'adaptationVersion',r.declaration_version,
+             'operation',v.operation,'profile',r.driver)
+           AND (v.operation NOT LIKE 'audio.%' OR (
+             c.catalog_version IS NOT NULL AND c.catalog_credential_version=c.credential_version
+             AND v.tested_tuple @> jsonb_build_object('catalogVersion',c.catalog_version)
+             AND EXISTS (
+               SELECT 1 FROM mio_provider_models m WHERE m.provider_id=c.id
+                AND m.raw_model_id=v.raw_model_id
+             )
+           ))
+         GROUP BY v.raw_model_id
+       )
+       SELECT cat.raw_model_id,COALESCE(d.discovered_users,0) AS discovered_users,
+         COALESCE(v.verified_chat_users,0) AS verified_chat_users,
+         COALESCE(v.verified_image_users,0) AS verified_image_users,
+         COALESCE(v.verified_video_users,0) AS verified_video_users,
+         COALESCE(v.verified_voice_users,0) AS verified_voice_users,
+         COALESCE(v.verified_tts_users,0) AS verified_tts_users,
+         COALESCE(v.verified_clone_users,0) AS verified_clone_users,
+         sample.supplier_metadata AS sample_metadata
+       FROM mio_provider_catalog_models cat
+       LEFT JOIN discovered d ON d.raw_model_id=cat.raw_model_id COLLATE "C"
+       LEFT JOIN verified v ON v.raw_model_id=cat.raw_model_id COLLATE "C"
+       LEFT JOIN LATERAL (
+         SELECT m.supplier_metadata FROM mio_provider_models m
+         WHERE m.raw_model_id=cat.raw_model_id COLLATE "C" AND m.metadata_source='onelink-v1-models'
+           AND cat.supplier_metadata='{}'::jsonb
+           AND NOT EXISTS (SELECT 1 FROM mio_admin_catalog_models b
+             WHERE b.provider_type=cat.provider_type AND b.raw_model_id=cat.raw_model_id COLLATE "C")
+         ORDER BY m.last_seen_at DESC NULLS LAST LIMIT 1
+       ) sample ON true WHERE cat.provider_type='onelink'`,
+      ),
+    ]);
+    const platform = platformRes.rows[0]!;
     return {
-      catalogRows: catalog.rows,
-      benchmarkRows: benchmark.rows,
+      catalogRows: platform.catalog_rows.map((row) => ({
+        ...row,
+        created_at: new Date(row.created_at),
+        updated_at: new Date(row.updated_at),
+      })),
+      benchmarkRows: platform.benchmark_rows.map((row) => ({
+        ...row,
+        last_seen_at: new Date(row.last_seen_at),
+      })),
       userStatsRows: userStats.rows,
-      routeRows: routes,
-      platformDefaults,
-      sceneBindingRows: sceneBindings.rows,
+      routeRows: platform.route_rows.map((row) => ({
+        ...row,
+        updated_at: new Date(row.updated_at),
+      })),
+      platformDefaults: formatPlatformDefaults(platform.platform_defaults),
+      sceneBindingRows: platform.scene_binding_rows,
     };
   }
 
@@ -2646,7 +2712,7 @@ export async function createAdminStore(
   config: AdminConfig,
   oneLinkSsoEnvOverride?: string,
 ): Promise<AdminStore> {
-  const pool = createManagedPool(config.databaseURL, 'mio-admin', 4);
+  const pool = createManagedPool(config.databaseURL, 'mio-admin', 8);
   const oneLinkSsoEnv = oneLinkSsoEnvOverride ?? config.oneLinkSsoEnv ?? 'dev';
   let conversationsPool: Pool | null = null;
   let ownsConversationsPool = false;

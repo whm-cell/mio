@@ -96,12 +96,14 @@ export interface RouteImportSummary {
   unchanged: number;
   revisions: RouteRevisionResult[];
 }
+export type ProviderMutationKind = 'platform' | 'userStats';
 /** Owner changes and verification lock configuration; platform routes lock catalog keys. */
 export class ProviderStore {
   readonly voices: ReturnType<typeof createVoiceStore>;
   readonly audio: ReturnType<typeof createAudioStore>;
   private readonly pool: Pool;
   private readonly config: ProviderConfig;
+  private readonly mutationListeners = new Set<(kind: ProviderMutationKind) => void>();
   private closing: Promise<void> | undefined;
   constructor(
     pool: Pool,
@@ -456,6 +458,17 @@ export class ProviderStore {
     );
     return providerView(updated.rows[0]!);
   }
+  onDataMutated(listener: (kind: ProviderMutationKind) => void): () => void {
+    this.mutationListeners.add(listener);
+    return () => {
+      this.mutationListeners.delete(listener);
+    };
+  }
+
+  private emitMutation(kind: ProviderMutationKind): void {
+    for (const listener of this.mutationListeners) listener(kind);
+  }
+
   /** Controlled deployment or admin route import. Never creates user catalog members or sets verified. */
   async importRouteEntries(
     entries: readonly ValidatedModelRoute[],
@@ -469,31 +482,32 @@ export class ProviderStore {
       summary: null,
       actionOverride: 'cli-import',
     };
-    return this.transaction(async (client) => {
-      const firstByModel = new Map<string, (typeof entries)[number]>();
-      for (const entry of entries) {
-        const first = firstByModel.get(entry.rawModelId);
-        if (!first || (entry.enabled && !first.enabled))
-          firstByModel.set(entry.rawModelId, { ...(first ?? entry), enabled: entry.enabled });
-      }
-      const catalogEntries = [...firstByModel.values()];
-      await client.query(
-        `INSERT INTO mio_provider_catalog_models (
+    try {
+      return await this.transaction(async (client) => {
+        const firstByModel = new Map<string, (typeof entries)[number]>();
+        for (const entry of entries) {
+          const first = firstByModel.get(entry.rawModelId);
+          if (!first || (entry.enabled && !first.enabled))
+            firstByModel.set(entry.rawModelId, { ...(first ?? entry), enabled: entry.enabled });
+        }
+        const catalogEntries = [...firstByModel.values()];
+        await client.query(
+          `INSERT INTO mio_provider_catalog_models (
         provider_type,raw_model_id,vendor_label,category,user_visible,origin_source,updated_by
       ) SELECT 'onelink',i."rawModelId",i.vendor,i.classification,i.enabled,'route-import',$2
         FROM jsonb_to_recordset($1::jsonb) AS i("rawModelId" text,vendor text,classification text,enabled boolean)
         ORDER BY i."rawModelId" COLLATE "C"
         ON CONFLICT(provider_type,raw_model_id) DO UPDATE SET raw_model_id=EXCLUDED.raw_model_id WHERE false`,
-        [JSON.stringify(catalogEntries), resolvedActor.actorName],
-      );
-      const current = (
-        await client.query<{
-          raw_model_id: string;
-          operation: string;
-          route: PlatformRouteRecord | null;
-          last_version: number;
-        }>(
-          `WITH incoming AS MATERIALIZED (
+          [JSON.stringify(catalogEntries), resolvedActor.actorName],
+        );
+        const current = (
+          await client.query<{
+            raw_model_id: string;
+            operation: string;
+            route: PlatformRouteRecord | null;
+            last_version: number;
+          }>(
+            `WITH incoming AS MATERIALIZED (
             SELECT * FROM jsonb_to_recordset($1::jsonb) AS i("rawModelId" text,operation text)
           ), existing AS MATERIALIZED (
             SELECT r.* FROM mio_provider_model_routes r JOIN incoming i ON r.provider_type='onelink'
@@ -509,75 +523,75 @@ export class ProviderStore {
             ),0) AS last_version
           FROM incoming i LEFT JOIN existing r ON r.raw_model_id=i."rawModelId" COLLATE "C"
             AND r.operation=i.operation`,
-          [JSON.stringify(entries)],
-        )
-      ).rows;
-      const currentByKey = new Map(
-        current.map((row) => [`${row.raw_model_id}\0${row.operation}`, row]),
-      );
-      let inserted = 0,
-        updated = 0,
-        unchanged = 0;
-      const revisions: RouteRevisionResult[] = [];
-      const writes: Record<string, unknown>[] = [];
-      const history: Record<string, unknown>[] = [];
-      const disabledModels = new Set<string>();
-      for (const [index, entry] of entries.entries()) {
-        const { route: existing, last_version } = currentByKey.get(
-          `${entry.rawModelId}\0${entry.operation}`,
-        )!;
-        if (
-          expectedDeclarationVersions &&
-          (!existing || existing.declaration_version !== expectedDeclarationVersions[index])
-        ) {
-          throw new ProviderError(HTTP_STATUS.CONFLICT, 'ROUTE_REVISION_CONFLICT');
+            [JSON.stringify(entries)],
+          )
+        ).rows;
+        const currentByKey = new Map(
+          current.map((row) => [`${row.raw_model_id}\0${row.operation}`, row]),
+        );
+        let inserted = 0,
+          updated = 0,
+          unchanged = 0;
+        const revisions: RouteRevisionResult[] = [];
+        const writes: Record<string, unknown>[] = [];
+        const history: Record<string, unknown>[] = [];
+        const disabledModels = new Set<string>();
+        for (const [index, entry] of entries.entries()) {
+          const { route: existing, last_version } = currentByKey.get(
+            `${entry.rawModelId}\0${entry.operation}`,
+          )!;
+          if (
+            expectedDeclarationVersions &&
+            (!existing || existing.declaration_version !== expectedDeclarationVersions[index])
+          ) {
+            throw new ProviderError(HTTP_STATUS.CONFLICT, 'ROUTE_REVISION_CONFLICT');
+          }
+          if (existing && canonicalRouteComparable(existing) === canonicalRouteComparable(entry)) {
+            unchanged += 1;
+            continue;
+          }
+          const declarationVersion = last_version + 1;
+          if (existing?.enabled && !entry.enabled) disabledModels.add(entry.rawModelId);
+          const onlyEnabledToggled =
+            existing &&
+            existing.enabled !== entry.enabled &&
+            canonicalRouteComparable({ ...existing, enabled: entry.enabled }) ===
+              canonicalRouteComparable(entry);
+          const action: RouteRevisionAction =
+            resolvedActor.actionOverride ??
+            (!existing
+              ? 'create'
+              : onlyEnabledToggled
+                ? entry.enabled
+                  ? 'enable'
+                  : 'disable'
+                : 'update');
+          const revision = {
+            id: createId(),
+            rawModelId: entry.rawModelId,
+            operation: entry.operation,
+            declarationVersion,
+            action,
+          };
+          revisions.push(revision);
+          writes.push({
+            ...entry,
+            declarationVersion,
+            isNew: !existing,
+          });
+          history.push({
+            ...revision,
+            before_route: existing ? serializeRouteInputSnapshot(existing) : null,
+            after_route: serializeRouteInputSnapshot(entry),
+          });
+          if (existing) updated += 1;
+          else inserted += 1;
         }
-        if (existing && canonicalRouteComparable(existing) === canonicalRouteComparable(entry)) {
-          unchanged += 1;
-          continue;
-        }
-        const declarationVersion = last_version + 1;
-        if (existing?.enabled && !entry.enabled) disabledModels.add(entry.rawModelId);
-        const onlyEnabledToggled =
-          existing &&
-          existing.enabled !== entry.enabled &&
-          canonicalRouteComparable({ ...existing, enabled: entry.enabled }) ===
-            canonicalRouteComparable(entry);
-        const action: RouteRevisionAction =
-          resolvedActor.actionOverride ??
-          (!existing
-            ? 'create'
-            : onlyEnabledToggled
-              ? entry.enabled
-                ? 'enable'
-                : 'disable'
-              : 'update');
-        const revision = {
-          id: createId(),
-          rawModelId: entry.rawModelId,
-          operation: entry.operation,
-          declarationVersion,
-          action,
-        };
-        revisions.push(revision);
-        writes.push({
-          ...entry,
-          declarationVersion,
-          isNew: !existing,
-        });
-        history.push({
-          ...revision,
-          before_route: existing ? serializeRouteInputSnapshot(existing) : null,
-          after_route: serializeRouteInputSnapshot(entry),
-        });
-        if (existing) updated += 1;
-        else inserted += 1;
-      }
-      if (writes.length) {
-        const changedRefs = await client.query<
-          PlatformRouteRecord & { ref_kind: 'default' | 'scene'; ref_key: string }
-        >(
-          `WITH incoming AS MATERIALIZED (
+        if (writes.length) {
+          const changedRefs = await client.query<
+            PlatformRouteRecord & { ref_kind: 'default' | 'scene'; ref_key: string }
+          >(
+            `WITH incoming AS MATERIALIZED (
           SELECT * FROM jsonb_to_recordset($1::jsonb) AS i(
             "providerType" text,"rawModelId" text,operation text,vendor text,driver text,classification text,
             "submitPath" text,"editPath" text,"queryPathTemplate" text,"paramSpec" jsonb,
@@ -618,42 +632,47 @@ export class ProviderStore {
         JOIN changed
           ON changed.provider_type = m.provider_type AND changed.raw_model_id = m.raw_model_id COLLATE "C"
         WHERE b.provider_type = 'onelink' AND b.enabled = true`,
-          [JSON.stringify(writes), JSON.stringify(platformDefaultOperations)],
-        );
-        // This statement starts after acquiring the catalog locks and sees prior committed defaults/scenes.
-        for (const route of changedRefs.rows) {
-          if (route.ref_kind === 'default') {
-            if (platformDefaultDeclarationError(route, route.ref_key as RoutedPlatformDefaultUsage))
-              throw new ProviderError(HTTP_STATUS.CONFLICT, 'PLATFORM_DEFAULT_IN_USE');
-          } else {
-            const scene = findDynamicSceneDefinition(route.ref_key);
-            if (
-              scene &&
-              scene.requiredOperation === route.operation &&
-              sceneOperationDeclarationError(route, scene) !== null
-            ) {
-              throw new ProviderError(HTTP_STATUS.CONFLICT, 'SCENE_BINDING_IN_USE');
+            [JSON.stringify(writes), JSON.stringify(platformDefaultOperations)],
+          );
+          // This statement starts after acquiring the catalog locks and sees prior committed defaults/scenes.
+          for (const route of changedRefs.rows) {
+            if (route.ref_kind === 'default') {
+              if (
+                platformDefaultDeclarationError(route, route.ref_key as RoutedPlatformDefaultUsage)
+              )
+                throw new ProviderError(HTTP_STATUS.CONFLICT, 'PLATFORM_DEFAULT_IN_USE');
+            } else {
+              const scene = findDynamicSceneDefinition(route.ref_key);
+              if (
+                scene &&
+                scene.requiredOperation === route.operation &&
+                sceneOperationDeclarationError(route, scene) !== null
+              ) {
+                throw new ProviderError(HTTP_STATUS.CONFLICT, 'SCENE_BINDING_IN_USE');
+              }
             }
           }
-        }
-        await client.query(
-          `INSERT INTO mio_provider_model_route_revisions (
+          await client.query(
+            `INSERT INTO mio_provider_model_route_revisions (
           id,provider_type,raw_model_id,operation,declaration_version,action,actor_type,actor_id,actor_name,summary,before_route,after_route
         ) SELECT i.id,'onelink',i."rawModelId",i.operation,i."declarationVersion",i.action,$2,$3,$4,$5,i.before_route,i.after_route
           FROM jsonb_to_recordset($1::jsonb) AS i(id uuid,"rawModelId" text,operation text,"declarationVersion" integer,
             action text,before_route jsonb,after_route jsonb)`,
-          [
-            JSON.stringify(history),
-            resolvedActor.actorType,
-            resolvedActor.actorId ?? null,
-            resolvedActor.actorName,
-            resolvedActor.summary ?? null,
-          ],
-        );
-      }
-      if (disabledModels.size) await hideCatalogWithoutRoutes(client, [...disabledModels]);
-      return { total: entries.length, inserted, updated, unchanged, revisions };
-    });
+            [
+              JSON.stringify(history),
+              resolvedActor.actorType,
+              resolvedActor.actorId ?? null,
+              resolvedActor.actorName,
+              resolvedActor.summary ?? null,
+            ],
+          );
+        }
+        if (disabledModels.size) await hideCatalogWithoutRoutes(client, [...disabledModels]);
+        return { total: entries.length, inserted, updated, unchanged, revisions };
+      });
+    } finally {
+      this.emitMutation('platform');
+    }
   }
 
   async deleteRoutes(
@@ -661,15 +680,19 @@ export class ProviderStore {
     actor: RouteRevisionActor,
     operation?: ProviderOperation,
   ): Promise<RouteRevisionResult[]> {
-    return this.transaction(async (client) => {
-      const catalog = await client.query(
-        "SELECT model_key FROM mio_provider_catalog_models WHERE provider_type='onelink' AND raw_model_id=$1 FOR UPDATE",
-        [rawModelId],
-      );
-      // A miss does not lock the key. A later statement could see a concurrently created model.
-      if (!catalog.rows.length) return [];
-      return deleteProviderRoutes(client, rawModelId, actor, operation);
-    });
+    try {
+      return await this.transaction(async (client) => {
+        const catalog = await client.query(
+          "SELECT model_key FROM mio_provider_catalog_models WHERE provider_type='onelink' AND raw_model_id=$1 FOR UPDATE",
+          [rawModelId],
+        );
+        // A miss does not lock the key. A later statement could see a concurrently created model.
+        if (!catalog.rows.length) return [];
+        return deleteProviderRoutes(client, rawModelId, actor, operation);
+      });
+    } finally {
+      this.emitMutation('platform');
+    }
   }
   async beginRefresh(owner: string): Promise<ProviderRow> {
     return this.transaction(async (client) => {
@@ -691,31 +714,32 @@ export class ProviderStore {
     discovery: Discovery,
     models: DiscoveredModel[],
   ): Promise<void> {
-    await this.transaction(async (client) => {
-      const row = await this.locked(client, owner);
-      if (row.id !== start.id || row.credential_version !== start.credential_version)
-        throw new ProviderError(HTTP_STATUS.CONFLICT, 'PROVIDER_CREDENTIAL_CHANGED');
-      if (row.latest_refresh_seq !== start.latest_refresh_seq)
-        throw new ProviderError(HTTP_STATUS.CONFLICT, 'PROVIDER_REFRESH_SUPERSEDED');
-      if (discovery.status === 'connected') {
-        await client.query(
-          `UPDATE mio_provider_model_preferences SET hidden_credential_version=NULL,
+    try {
+      await this.transaction(async (client) => {
+        const row = await this.locked(client, owner);
+        if (row.id !== start.id || row.credential_version !== start.credential_version)
+          throw new ProviderError(HTTP_STATUS.CONFLICT, 'PROVIDER_CREDENTIAL_CHANGED');
+        if (row.latest_refresh_seq !== start.latest_refresh_seq)
+          throw new ProviderError(HTTP_STATUS.CONFLICT, 'PROVIDER_REFRESH_SUPERSEDED');
+        if (discovery.status === 'connected') {
+          await client.query(
+            `UPDATE mio_provider_model_preferences SET hidden_credential_version=NULL,
             enabled=true,updated_at=now() WHERE provider_id=$1
             AND hidden_credential_version IS NOT NULL AND hidden_credential_version < $2`,
-          [row.id, row.credential_version],
-        );
-        const version = (row.catalog_version ?? 0) + 1;
-        await client.query(
-          `UPDATE mio_provider_models SET membership_state='removed'
+            [row.id, row.credential_version],
+          );
+          const version = (row.catalog_version ?? 0) + 1;
+          await client.query(
+            `UPDATE mio_provider_models SET membership_state='removed'
             WHERE provider_id=$1 AND membership_state='current'
               AND NOT EXISTS (
                 SELECT 1 FROM unnest($2::text[]) AS incoming(id)
                 WHERE incoming.id COLLATE "C" = mio_provider_models.raw_model_id
               )`,
-          [row.id, models.map((model) => model.id)],
-        );
-        await client.query(
-          `INSERT INTO mio_provider_models(provider_id,raw_model_id,supplier_metadata,metadata_source,
+            [row.id, models.map((model) => model.id)],
+          );
+          await client.query(
+            `INSERT INTO mio_provider_models(provider_id,raw_model_id,supplier_metadata,metadata_source,
             credential_version,catalog_version,first_seen_at,last_seen_at,membership_state)
             SELECT $1,m.id,m.metadata,'onelink-v1-models',$2,$3,now(),now(),'current'
             FROM jsonb_to_recordset($4::jsonb) AS m(id text,metadata jsonb)
@@ -723,30 +747,33 @@ export class ProviderStore {
               metadata_source=EXCLUDED.metadata_source,credential_version=$2,catalog_version=$3,
               first_seen_at=COALESCE(mio_provider_models.first_seen_at,EXCLUDED.first_seen_at),
               last_seen_at=EXCLUDED.last_seen_at,membership_state='current'`,
-          [row.id, row.credential_version, version, JSON.stringify(models)],
-        );
-        await client.query(
-          `UPDATE mio_provider_configs SET catalog_version=$2,catalog_credential_version=credential_version,
+            [row.id, row.credential_version, version, JSON.stringify(models)],
+          );
+          await client.query(
+            `UPDATE mio_provider_configs SET catalog_version=$2,catalog_credential_version=credential_version,
           catalog_succeeded_at=now(),credential_auth_state='valid' WHERE id=$1`,
-          [row.id, version],
-        );
+            [row.id, version],
+          );
+          await client.query(
+            "UPDATE mio_provider_model_verifications SET verification_status='unverified' WHERE provider_id=$1 AND operation LIKE 'audio.%'",
+            [row.id],
+          );
+          await linkOfficialVoices(client, { providerId: row.id });
+        } else if (discovery.error === 'UPSTREAM_AUTH_REJECTED') {
+          await client.query(
+            "UPDATE mio_provider_configs SET credential_auth_state='rejected' WHERE id=$1",
+            [row.id],
+          );
+        }
         await client.query(
-          "UPDATE mio_provider_model_verifications SET verification_status='unverified' WHERE provider_id=$1 AND operation LIKE 'audio.%'",
-          [row.id],
-        );
-        await linkOfficialVoices(client, { providerId: row.id });
-      } else if (discovery.error === 'UPSTREAM_AUTH_REJECTED') {
-        await client.query(
-          "UPDATE mio_provider_configs SET credential_auth_state='rejected' WHERE id=$1",
-          [row.id],
-        );
-      }
-      await client.query(
-        `UPDATE mio_provider_configs SET discovery=$2::jsonb,last_attempt_finished_at=now(),last_attempt_status=$3,
+          `UPDATE mio_provider_configs SET discovery=$2::jsonb,last_attempt_finished_at=now(),last_attempt_status=$3,
           last_attempt_error_code=$4,revision=revision+1,updated_at=now() WHERE id=$1`,
-        [row.id, JSON.stringify(discovery), discovery.status, discovery.error],
-      );
-    });
+          [row.id, JSON.stringify(discovery), discovery.status, discovery.error],
+        );
+      });
+    } finally {
+      this.emitMutation('userStats');
+    }
   }
   /** Registers a legacy owner-scoped system voice outside the official catalog. */
   async registerSystemVoice(
@@ -861,69 +888,71 @@ export class ProviderStore {
     snapshot: VerificationSnapshot,
     evidence: string,
   ): Promise<void> {
-    await this.transaction(async (client) => {
-      const row = (
-        await client.query<Pick<ProviderRow, 'id' | 'credential_version' | 'catalog_version'>>(
-          'SELECT id,credential_version,catalog_version FROM mio_provider_configs WHERE owner_id=$1 FOR UPDATE',
-          [owner],
+    try {
+      await this.transaction(async (client) => {
+        const row = (
+          await client.query<Pick<ProviderRow, 'id' | 'credential_version' | 'catalog_version'>>(
+            'SELECT id,credential_version,catalog_version FROM mio_provider_configs WHERE owner_id=$1 FOR UPDATE',
+            [owner],
+          )
+        ).rows[0];
+        if (!row) throw new ProviderError(HTTP_STATUS.NOT_FOUND, 'PROVIDER_NOT_CONFIGURED');
+        if (row.id !== snapshot.providerConfigId)
+          throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_NOT_FOUND');
+        const audio = snapshot.operation.startsWith('audio.');
+        // A late audio completion must match the current successful discovery. Platform observations
+        // are tied to the credential and declaration even when discovery has never run.
+        if (
+          row.credential_version !== snapshot.credentialVersion ||
+          (audio &&
+            (row.catalog_version === null || row.catalog_version !== snapshot.catalogVersion))
         )
-      ).rows[0];
-      if (!row) throw new ProviderError(HTTP_STATUS.NOT_FOUND, 'PROVIDER_NOT_CONFIGURED');
-      if (row.id !== snapshot.providerConfigId)
-        throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_NOT_FOUND');
-      const audio = snapshot.operation.startsWith('audio.');
-      // A late audio completion must match the current successful discovery. Platform observations
-      // are tied to the credential and declaration even when discovery has never run.
-      if (
-        row.credential_version !== snapshot.credentialVersion ||
-        (audio && (row.catalog_version === null || row.catalog_version !== snapshot.catalogVersion))
-      )
-        return;
-      const ref = modelReference(snapshot.modelKey);
-      const state = (
-        await client.query<ProviderState>(providerModelStateSQL, modelStateParameters(owner, ref))
-      ).rows[0]!;
-      const personal = audio ? findModel(state.models, ref) : undefined;
-      const model = audio ? personal : state.catalog_models[0];
-      if (!model?.raw_model_id) return;
-      const id = model.raw_model_id;
-      const operation = snapshot.operation;
-      let effective;
-      if (
-        operation === 'chat' ||
-        operation === 'image.generate' ||
-        operation === 'video.generate'
-      ) {
-        effective =
-          operation === 'chat'
-            ? resolveEffectiveChat(state.routes, id)
-            : operation === 'image.generate'
-              ? resolveEffectiveImage(state.routes, id)
-              : resolveEffectiveVideo(state.routes, id);
-        if (platformRouteError(effective, undefined, true)) return;
-      } else {
-        effective = resolveProviderAudioRoute(
-          state,
-          personal!,
-          operation,
-          Boolean(this.config.catalogWhitelist),
-        );
-      }
-      if (
-        !effective ||
-        effective.declarationVersion !== snapshot.adaptationVersion ||
-        effective.profile !== snapshot.profile
-      )
-        return;
-      const tuple = {
-        credentialVersion: snapshot.credentialVersion,
-        catalogVersion: snapshot.catalogVersion,
-        adaptationVersion: snapshot.adaptationVersion,
-        operation: snapshot.operation,
-        profile: snapshot.profile,
-      };
-      await client.query(
-        `INSERT INTO mio_provider_model_verifications (
+          return;
+        const ref = modelReference(snapshot.modelKey);
+        const state = (
+          await client.query<ProviderState>(providerModelStateSQL, modelStateParameters(owner, ref))
+        ).rows[0]!;
+        const personal = audio ? findModel(state.models, ref) : undefined;
+        const model = audio ? personal : state.catalog_models[0];
+        if (!model?.raw_model_id) return;
+        const id = model.raw_model_id;
+        const operation = snapshot.operation;
+        let effective;
+        if (
+          operation === 'chat' ||
+          operation === 'image.generate' ||
+          operation === 'video.generate'
+        ) {
+          effective =
+            operation === 'chat'
+              ? resolveEffectiveChat(state.routes, id)
+              : operation === 'image.generate'
+                ? resolveEffectiveImage(state.routes, id)
+                : resolveEffectiveVideo(state.routes, id);
+          if (platformRouteError(effective, undefined, true)) return;
+        } else {
+          effective = resolveProviderAudioRoute(
+            state,
+            personal!,
+            operation,
+            Boolean(this.config.catalogWhitelist),
+          );
+        }
+        if (
+          !effective ||
+          effective.declarationVersion !== snapshot.adaptationVersion ||
+          effective.profile !== snapshot.profile
+        )
+          return;
+        const tuple = {
+          credentialVersion: snapshot.credentialVersion,
+          catalogVersion: snapshot.catalogVersion,
+          adaptationVersion: snapshot.adaptationVersion,
+          operation: snapshot.operation,
+          profile: snapshot.profile,
+        };
+        await client.query(
+          `INSERT INTO mio_provider_model_verifications (
           provider_id, raw_model_id, operation, declaration_version, driver,
           verification_status, verified_at, verification_evidence, tested_tuple
         ) VALUES ($1, $2, $3, $4, $5, 'verified', now(), $6, $7::jsonb)
@@ -931,17 +960,20 @@ export class ProviderStore {
           declaration_version=$4, driver=$5,
           verification_status='verified', verified_at=now(),
           verification_evidence=$6, tested_tuple=$7::jsonb`,
-        [
-          row.id,
-          id,
-          snapshot.operation,
-          snapshot.adaptationVersion,
-          snapshot.profile,
-          evidence,
-          JSON.stringify(tuple),
-        ],
-      );
-    });
+          [
+            row.id,
+            id,
+            snapshot.operation,
+            snapshot.adaptationVersion,
+            snapshot.profile,
+            evidence,
+            JSON.stringify(tuple),
+          ],
+        );
+      });
+    } finally {
+      this.emitMutation('userStats');
+    }
   }
   async readSceneBindingState(
     ownerId: string,
@@ -957,6 +989,7 @@ export class ProviderStore {
     ).rows[0]!;
   }
   close(): Promise<void> {
+    this.mutationListeners.clear();
     return (this.closing ??= this.pool.end());
   }
 }

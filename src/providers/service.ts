@@ -21,7 +21,7 @@ import type {
   VideoAdmissionSnapshot,
 } from './contracts.ts';
 import type { ProviderConfig } from './config.ts';
-import type { ProviderStore, SettingsPatch, ModelPatch } from './store.ts';
+import type { ProviderMutationKind, ProviderStore, SettingsPatch, ModelPatch } from './store.ts';
 import {
   decryptCredential,
   decryptCredentialSnapshot,
@@ -725,6 +725,9 @@ export function createProviderService(
       } finally {
         active.delete(action);
       }
+    },
+    onDataMutated(listener: (kind: ProviderMutationKind) => void) {
+      return store.onDataMutated?.(listener) ?? (() => {});
     },
     close() {
       if (!closing) {

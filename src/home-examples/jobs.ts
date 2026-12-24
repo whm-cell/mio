@@ -1,4 +1,4 @@
-import type { MediaPool, VoiceBindings } from './contracts.ts';
+import type { DisplayNames, MediaPool, VoiceBindings } from './contracts.ts';
 import { saveClaim, type DramaClaim } from './claims.ts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { HttpError } from '@mio/foundation/errors';
@@ -15,7 +15,7 @@ import { publish, requireSource, type Publication } from './slots.ts';
 import { cleanupRetired } from './cleanup.ts';
 
 const log = createLogger('app', 'home-examples');
-export interface ExampleRuntime {
+export interface ExampleRuntime extends DisplayNames {
   pool: MediaPool;
   objects: AssetObjectStore;
   voices?: ExampleVoices | undefined;
@@ -23,7 +23,8 @@ export interface ExampleRuntime {
 }
 
 type Job = (Publication & { kind: 'publish' }) | (DramaClaim & { bindings: VoiceBindings | null });
-async function copyProject({ pool, objects, voices, media }: ExampleRuntime, job: Job) {
+async function copyProject(runtime: ExampleRuntime, job: Job) {
+  const { pool, objects, voices, media } = runtime;
   const { source_owner_id: owner, source_project_id: id, slot } = job;
   const { snapshot, candidates } = await transaction(pool, async (client) => {
     await lockAssetOwner(client, owner);
@@ -34,7 +35,7 @@ async function copyProject({ pool, objects, voices, media }: ExampleRuntime, job
         throw new HttpError(HTTP_STATUS.CONFLICT, 'HOME_EXAMPLE_REVISION_CONFLICT');
       return { snapshot: await snapshotDrama(client, owner, id, voices, bindings), candidates: [] };
     }
-    const snapshot = await snapshotCanvas(client, owner, id);
+    const snapshot = await snapshotCanvas(client, owner, id, runtime);
     const candidates = await canvasCoverCandidates(client, owner, id);
     return {
       snapshot,
@@ -67,7 +68,7 @@ async function copyProject({ pool, objects, voices, media }: ExampleRuntime, job
           ));
         } else {
           await lockAssetOwner(client, target);
-          projectId = await restore();
+          ({ projectId } = await restore());
           revision = job.example_revision;
           await saveClaim(client, target, 'drama', revision, projectId);
         }

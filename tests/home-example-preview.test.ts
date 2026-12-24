@@ -4,11 +4,16 @@ import { HttpError } from '@mio/foundation/errors';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { HOME_EXAMPLE_OWNER_ID as system, type Slot } from '../src/home-examples/contracts.ts';
+import {
+  HOME_EXAMPLE_OWNER_ID as system,
+  type DisplayNames,
+  type Slot,
+} from '../src/home-examples/contracts.ts';
 import { createHomeExamplesHandler } from '../src/home-examples/http.ts';
 import { createHomeExamples } from '../src/home-examples/service.ts';
 import { libraryFixture } from './asset-library/fixture.ts';
 import { canvasFixture, document, node } from './canvas/fixture.ts';
+import { previewSource } from './home-example-preview-source.ts';
 import { listenLoopback } from './support/http-server.ts';
 
 type Fixture = Awaited<ReturnType<typeof libraryFixture>>;
@@ -16,14 +21,17 @@ type Canvas = Awaited<ReturnType<typeof canvasFixture>>;
 const origin = 'https://app.invalid';
 const request = () => ({ requestId: randomUUID() });
 
-async function serve(f: Pick<Fixture, 'objects' | 'ownerId' | 'otherId' | 'pool'>) {
+async function serve(f: Pick<Fixture, 'objects' | 'ownerId' | 'otherId' | 'pool'> & DisplayNames) {
   const copies = new Map<string, string>();
   f.objects.head = async () => ({ size: 42, etag: 'source' });
   f.objects.copy = async (source, target) => {
     copies.set(target, source);
     return { etag: 'frozen' };
   };
-  const identity = vi.fn(async () => ({ userId: f.otherId }));
+  let claims = 0;
+  const identity = vi.fn(async (headers: Headers) =>
+    headers.get('cookie') === 'reader' ? { userId: f.otherId } : null,
+  );
   const home = createHomeExamples(f);
   const server = createServer(createHomeExamplesHandler(home, identity, [origin]));
   const { port } = await listenLoopback(server);
@@ -32,7 +40,7 @@ async function serve(f: Pick<Fixture, 'objects' | 'ownerId' | 'otherId' | 'pool'
       server.close((error) => (error ? reject(error) : resolve())),
     );
     await home.close();
-    expect(identity).not.toHaveBeenCalled();
+    expect(identity).toHaveBeenCalledTimes(claims);
   });
   const base = 'http://127.0.0.1:' + port + '/api/v1/home-examples/';
   const get = (slot: Slot, headers?: Record<string, string>) =>
@@ -63,7 +71,17 @@ async function serve(f: Pick<Fixture, 'objects' | 'ownerId' | 'otherId' | 'pool'
     );
     return rows[0]!.example_project_id;
   }
-  return { get, read, publish, clear: home.management.clear, base, copies };
+  async function claim() {
+    const response = await fetch(base + 'canvas/claim', {
+      method: 'POST',
+      headers: { origin, cookie: 'reader' },
+    });
+    expect(response.status).toBe(200);
+    claims++;
+    expect(identity).toHaveBeenCalledTimes(claims);
+    return response.json();
+  }
+  return { get, read, publish, claim, clear: home.management.clear, base, copies };
 }
 
 async function expectError(response: Response, status: number, code: string) {
@@ -179,8 +197,14 @@ async function seedCanvas(f: Canvas) {
         height: 120,
         parentId: 'private-group',
       }),
-      node('output', 'image', { assetId: shadowed, prompt: 'private-prompt' }),
-      node('caption', 'text', { prompt: 'private-instruction' }),
+      node('output', 'image', {
+        assetId: shadowed,
+        prompt: '海边的灯塔',
+        promptSnapshot: { html: '<b>private-prompt</b>' },
+      }),
+      node('caption', 'text', {
+        promptSnapshot: { text: '编写字幕', html: '<p>private-instruction</p>' },
+      }),
     ]),
     businessBindings: [
       {
@@ -236,6 +260,7 @@ function mediaEntry(
 
 function checkIds(
   body: {
+    slot: Slot;
     media: { id: string; url: string; thumbnailUrl: string | null; posterUrl: string | null }[];
   },
   privateIds: string[],
@@ -253,8 +278,9 @@ function checkIds(
   });
   const exposed = withoutPaths.match(/[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}/gi);
   expect(new Set(exposed)).toEqual(new Set(body.media.map((item) => item.id)));
+  if (body.slot === 'drama') expect(withoutPaths).not.toMatch(/"(?:prompt|params)":/i);
   expect(withoutPaths).not.toMatch(
-    /"(?:prompt|params|nodeResults|resultAssetViews|materialId|liveMaterialAssetId|voiceRef|frozenAudioAssetId|creationForm|extraction|imagePrompt|videoPrompt|displayPrompt)":/i,
+    /"(?:html|promptSnapshot|modelRef|upstream_id|canvas_display_meta|nodeResults|resultAssetViews|materialId|liveMaterialAssetId|voiceRef|frozenAudioAssetId|creationForm|extraction|imagePrompt|videoPrompt|displayPrompt)":/i,
   );
 }
 
@@ -341,8 +367,8 @@ it('projects only active canvases, direct inputs and the current batch with stab
                 height: 120,
                 parentId: 'item-1',
               }),
-              node('item-3', 'image'),
-              node('item-4', 'text'),
+              node('item-3', 'image', { prompt: '海边的灯塔' }),
+              node('item-4', 'text', { prompt: '编写字幕' }),
             ]),
             businessBindings: [
               {
@@ -402,6 +428,10 @@ it('projects only active canvases, direct inputs and the current batch with stab
   const removed = (await api.read('canvas')).data.canvases[1];
   expect(removed.nodeStates).toHaveLength(2);
   expect(removed.document.businessBindings).toEqual([]);
+  expect(removed.document.records.slice(1)).toEqual([
+    node('item-2', 'image', { prompt: '海边的灯塔' }),
+    node('item-3', 'text', { prompt: '编写字幕' }),
+  ]);
   // An unavailable selection also hides its otherwise eligible sibling, as in a shared canvas.
   await f.pool.query(
     "INSERT INTO mio_asset_gc_objects(owner_id,object_key,state) VALUES($1,$2,'pending')",
@@ -430,6 +460,144 @@ it('projects only active canvases, direct inputs and the current batch with stab
   expect(await api.read('canvas')).toEqual(replacement);
   expect((await f.request(path + '/purge', 'POST', request())).status).toBe(200);
   expect(await api.read('canvas')).toEqual(replacement);
+});
+
+it('freezes only selected execution display fields and resolves missing names from the author catalog', async () => {
+  const { f, projectId, firstCanvasId, drawing, savedVoice, fallbackVoice } = await previewSource();
+  const api = await serve(f);
+  const frozen = await api.publish('canvas', projectId);
+  const {
+    rows: [stored],
+  } = await f.pool.query(
+    `SELECT c.id,c.document,e.canvas_display_meta FROM mio_home_examples e
+     JOIN mio_canvases c ON c.project_id=e.example_project_id WHERE c.owner_id=$1 AND e.slot='canvas'`,
+    [system],
+  );
+  const entries = {
+    caption: { prompt: '台词 … … …', modelName: '文字模型' },
+    image: {
+      prompt: '画面',
+      modelName: '作者绘图名',
+      params: { ratio: '16:9', resolution: '2K', quality: 'high' },
+    },
+    video: {
+      prompt: '运镜',
+      modelName: 'film',
+      params: { generationMode: 'full', ratio: '4:3', resolution: '720p', duration: -1 },
+    },
+    audio: { prompt: '原始台词', params: { voiceName: '历史音色', speed: 1.25, pitch: 0 } },
+    other: { modelName: '文字模型', params: { voiceName: '目录音色' } },
+    manual: { prompt: '待续' },
+    anonymous: { prompt: '旁白' },
+  };
+  expect(stored.id).not.toBe(firstCanvasId);
+  expect(stored.document).toEqual(drawing);
+  expect(stored.canvas_display_meta).toEqual({ [stored.id]: entries });
+  // No reads of live catalog or source execution data after publication.
+  await f.pool.query("UPDATE mio_canvas_executions SET prepared='{}' WHERE canvas_id=$1", [
+    firstCanvasId,
+  ]);
+  const body = await api.read('canvas');
+  const [canvas] = body.data.canvases;
+  expect(canvas.document.records).toEqual([
+    node('item-1', 'text', entries.caption),
+    node('item-2', 'image', entries.image),
+    node('item-3', 'video', entries.video),
+    node('item-4', 'audio', entries.audio),
+    node('item-5', 'audio', entries.other),
+    node('item-6', 'text', entries.manual),
+    node('item-7', 'audio', entries.anonymous),
+    node('item-8', 'image'),
+  ]);
+  expect(canvas.document.businessBindings).toEqual([
+    { id: 'edge-1', fromId: 'item-2', toId: 'item-3', role: 'reference', enabled: true, order: 0 },
+  ]);
+  expect(canvas.nodeStates[0]).toMatchObject({ nodeId: 'item-1', outputs: [{ text: '正文' }] });
+  expect(canvas.nodeStates[4]).toMatchObject({
+    nodeId: 'item-5',
+    outputs: [{ transcript: '成品旁白' }],
+  });
+  checkIds(body, [
+    f.ownerId,
+    frozen,
+    firstCanvasId,
+    projectId,
+    stored.id,
+    savedVoice,
+    fallbackVoice,
+  ]);
+  expect(JSON.stringify(body)).not.toMatch(
+    /custom:|onelink:model:|<div>|未选草稿|未选结果|private-|更新后的名字/,
+  );
+  expect(f.resolveModelNames).toHaveBeenCalledOnce();
+  expect(f.resolveVoiceNames).toHaveBeenCalledExactlyOnceWith(f.ownerId, [fallbackVoice]);
+  const replacement = await f.project('空白示例');
+  await api.publish('canvas', replacement.projectId, 1);
+  expect(
+    (await f.pool.query("SELECT canvas_display_meta FROM mio_home_examples WHERE slot='canvas'"))
+      .rows,
+  ).toEqual([{ canvas_display_meta: {} }]);
+  expect((await api.read('canvas')).data.canvases[0].document).toEqual(document());
+});
+
+it('projects saved plain text and video mode for legacy slots but keeps ordinary shares and claims unchanged', async () => {
+  const f = await canvasFixture();
+  const { projectId, firstCanvasId } = await f.project();
+  const drawing = document([
+    node('clip', 'video', {
+      prompt: '旧提示',
+      generationMode: 'full',
+      model: 'custom:model:' + randomUUID(),
+      params: { duration: 20 },
+    }),
+    node('note', 'text', {
+      promptSnapshot: { requestText: '原文 ' + f.ownerId, html: '<u>private-html</u>' },
+    }),
+    node('blank', 'audio'),
+    node('invalid', 'video', { generationMode: 'bogus' }),
+  ]);
+  await save(f, firstCanvasId, drawing);
+  const api = await serve(f);
+  const frozen = await api.publish('canvas', projectId);
+  const sharing = await f.request('canvases/' + firstCanvasId + '/share', 'PUT', {
+    ...request(),
+    enabled: true,
+  });
+  expect(sharing.status).toBe(200);
+  const { token } = await sharing.json();
+  const share = await f.request('canvas-shares/' + token, 'GET', undefined, '', '');
+  expect(share.status).toBe(200);
+  const shared = await share.json();
+  expect(shared.document).toEqual(
+    document([
+      node('item-1', 'video'),
+      node('item-2', 'text'),
+      node('item-3', 'audio'),
+      node('item-4', 'video'),
+    ]),
+  );
+  expect(JSON.stringify(shared)).not.toMatch(
+    /prompt|model|params|generationMode|旧提示|private-|canvas_display_meta/i,
+  );
+  const claim = await api.claim();
+  expect(claim).toMatchObject({ status: 'ready', reused: false });
+  expect([projectId, frozen]).not.toContain(claim.projectId);
+  const personal = await f.request('canvases/' + claim.defaultCanvasId, 'GET', undefined, 'bob');
+  expect(personal.status).toBe(200);
+  expect((await personal.json()).document).toEqual(drawing);
+  await f.pool.query(
+    "UPDATE mio_home_examples SET canvas_display_meta=DEFAULT WHERE slot='canvas'",
+  );
+  const legacy = await api.read('canvas');
+  expect(legacy.data.canvases[0].document).toEqual(
+    document([
+      node('item-1', 'video', { prompt: '旧提示', params: { generationMode: 'full' } }),
+      node('item-2', 'text', { prompt: '原文 …' }),
+      node('item-3', 'audio'),
+      node('item-4', 'video'),
+    ]),
+  );
+  checkIds(legacy, [f.ownerId, projectId, firstCanvasId, frozen]);
 });
 
 it('does not sign missing, expired or GC media and fails closed on signer errors', async () => {

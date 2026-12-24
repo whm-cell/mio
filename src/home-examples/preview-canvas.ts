@@ -2,6 +2,8 @@ import type { AssetObjectStore } from '../assets/contracts.ts';
 import type { NodeKind } from '../canvas/contracts.ts';
 import { publicSnapshot } from '../canvas/share-view.ts';
 import { HOME_EXAMPLE_OWNER_ID as system, type AssetTransaction } from './contracts.ts';
+import { savedDisplay } from './canvas-display.ts';
+import type { CanvasDisplayMeta } from './contracts.ts';
 import { previewMedia } from './preview-media.ts';
 
 type SharedCanvas = Parameters<typeof publicSnapshot>[0];
@@ -18,6 +20,7 @@ export async function previewCanvas(
   objects: AssetObjectStore,
   revision: number,
   previewText: (value: string) => string,
+  displayMeta: CanvasDisplayMeta,
 ) {
   const { rows } = await client.query<Canvas>(
     `SELECT c.id,c.owner_id,c.title,c.document,
@@ -73,6 +76,15 @@ export async function previewCanvas(
       { ...row, document: { ...row.document, records, businessBindings }, direct },
       false,
     );
+    // Derive public keys from the same filtered source as publicSnapshot. Metadata uses original IDs.
+    const frozen = displayMeta[row.id];
+    const byPublicId = new Map(records.map((record, ordinal) => ['item-' + (ordinal + 1), record]));
+    const publicRecords = snapshot.document.records.map((record) => {
+      if (record.type === 'canvasGroup') return record;
+      const original = byPublicId.get(record.id)!;
+      const display = frozen?.[original.id] ?? savedDisplay(original.props, previewText);
+      return { ...record, props: { ...record.props, ...display } };
+    });
     const results = new Map(row.selected.map((r) => [r.result_id, r]));
     let ordinal = 0;
     const nodeStates = snapshot.nodeStates.map((state) => {
@@ -106,7 +118,7 @@ export async function previewCanvas(
     return {
       id: 'canvas-' + (index + 1),
       title: previewText(row.title),
-      document: snapshot.document,
+      document: { ...snapshot.document, records: publicRecords },
       nodeStates,
     };
   });

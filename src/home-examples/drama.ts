@@ -206,7 +206,7 @@ export async function snapshotDrama(
         undefined,
         { ownerLocked: true, work: { type: 'drama_project', id } },
       );
-      return id;
+      return { projectId: id };
     },
   };
 }

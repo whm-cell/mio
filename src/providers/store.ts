@@ -128,6 +128,51 @@ export class ProviderStore {
     );
   }
 
+  async resolveModelNames(ownerId: string, refs: readonly string[]) {
+    const { rows } = await this.pool.query<{ ref: string; name: string }>(
+      `WITH wanted AS (SELECT ref,split_part(ref,':',3)::uuid AS key FROM unnest($2::text[]) ref)
+       SELECT w.ref,COALESCE(NULLIF(m.display_name,''),NULLIF(c.display_label,''),c.raw_model_id) AS name
+       FROM wanted w JOIN mio_provider_catalog_models c ON c.model_key=w.key
+       LEFT JOIN mio_provider_configs p ON p.owner_id=$1
+       LEFT JOIN mio_provider_models m ON m.provider_id=p.id AND m.raw_model_id=c.raw_model_id
+       WHERE w.ref LIKE 'onelink:model:%'
+       UNION ALL
+       SELECT w.ref,COALESCE(NULLIF(m.display_name,''),NULLIF(c.display_label,''),m.raw_model_id)
+       FROM wanted w JOIN mio_provider_models m ON m.model_key=w.key
+       JOIN mio_provider_configs p ON p.id=m.provider_id AND p.owner_id=$1
+       LEFT JOIN mio_provider_catalog_models c ON c.raw_model_id=m.raw_model_id
+       WHERE w.ref LIKE 'onelink:model:%' AND m.raw_model_id IS NOT NULL
+       UNION ALL
+       SELECT w.ref,COALESCE(NULLIF(m.display_name,''),m.raw_model_id)
+       FROM wanted w JOIN mio_custom_provider_models m ON m.owner_id=$1 AND m.model_key=w.key
+       WHERE w.ref LIKE 'custom:model:%'`,
+      [ownerId, refs],
+    );
+    return new Map(rows.map(({ ref, name }) => [ref, name]));
+  }
+
+  // A provider without a display label can echo its upstream identifier as the catalog name.
+  async privateVoiceLabels(ownerId: string, jobIds: readonly string[]) {
+    const { rows } = await this.pool.query<{ id: string }>(
+      `SELECT id FROM mio_audio_jobs WHERE owner_id=$1 AND id=ANY($2::uuid[])
+        AND input->>'voiceName'=left(btrim(input->>'upstreamVoiceId'),100)`,
+      [ownerId, jobIds],
+    );
+    return new Set(rows.map((row) => row.id));
+  }
+
+  async resolveVoiceNames(ownerId: string, refs: readonly string[]) {
+    const { rows } = await this.pool.query<{ id: string; name: string }>(
+      `SELECT v.id,v.name FROM mio_provider_voices v JOIN mio_provider_configs p ON p.id=v.provider_id
+        WHERE p.owner_id=$1 AND v.id=ANY($2::uuid[]) AND v.name IS DISTINCT FROM left(btrim(v.upstream_id),100)
+       UNION ALL
+       SELECT id,name FROM mio_custom_provider_voices
+        WHERE owner_id=$1 AND id=ANY($2::uuid[]) AND name<>left(btrim(upstream_id),100)`,
+      [ownerId, refs],
+    );
+    return new Map(rows.map(({ id, name }) => [id, name]));
+  }
+
   /** Identity only. Freezing or claiming an example never registers or refreshes a voice. */
   async exampleVoices(ownerId: string, by: 'voiceRef' | 'officialVoiceId', ids: readonly string[]) {
     const predicate =

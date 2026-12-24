@@ -1244,7 +1244,9 @@ A 启动时读取一次配置。本实例保存事务提交后立即更新调度
 成功：200 `{slot,revision,title,data,media}`。一次请求在同一可重复读的只读事务中读取当前发布版本及其系统冻结副本。源项目归档、删除或改稿不影响预览。
 
 - `canvas` 的 `data` 为 `{defaultCanvasId,canvases:[{id,title,document,nodeStates}]}`。仅显示未归档画布，按 `COALESCE(sort_order,list_order)` 排序。默认取第一张的 ID，空列表取 null。
-- `document` 为 `{schemaVersion:1,engine:"xyflow",engineVersion,viewport,records,businessBindings}`。记录仅保留公开 ID、类型、坐标、分组和尺寸、节点类型及没有选中结果时可见的直接输入 `assetId`。连线重映射端点，保留角色、顺序和启用状态。`nodeStates` 每项为 `{nodeId,currentResultId,outputs}`，只含未删除节点的当前选中批次。输出为 `{resultId,index,text}` 或 `{resultId,index,assetId,transcript?}`，保留原输出序号。沿用画布分享规则，选中结果不可见时 `currentResultId` 为 null，`outputs` 为空数组，不为该批次的其他输出签名。隐藏提示词、参数、原始结果记录、认证素材和历史批次。
+- `document` 为 `{schemaVersion:1,engine:"xyflow",engineVersion,viewport,records,businessBindings}`。布局记录保留公开 ID、类型、坐标、分组和尺寸、节点类型及没有选中结果时可见的直接输入 `assetId`。连线重映射端点，保留角色、顺序和启用状态。`nodeStates` 每项为 `{nodeId,currentResultId,outputs}`，只含未删除节点的当前选中批次。输出为 `{resultId,index,text}` 或 `{resultId,index,assetId,transcript?}`，保留原输出序号。沿用画布分享规则，选中结果不可见时 `currentResultId` 为 null，`outputs` 为空数组，不为该批次的其他输出签名。隐藏原始结果记录、认证素材和历史批次。
+- 官方画布示例可在节点 `props` 中展示纯文本 `prompt`、友好名称 `modelName` 与 `params`。图片允许 `ratio,resolution,quality`，视频允许 `generationMode,ratio,resolution,duration`（数字 -1 表示自适应），音频允许 `voiceName,speed,pitch`。台词仍可取当前输出 `transcript`。缺值省略，不返回私有模型引用、音色引用或 HTML。
+- 发布时从选中批次对应的执行读取展示词和参数，缺少展示词时按节点提示词和纯文本快照回退，名称按作者可用的模型与音色解析，优先录制时的音色名。元数据按冻结画布和原节点 ID 写入槽位 `canvas_display_meta`，不写入画布文档，不参与领用或普通分享。旧槽位可展示冻结文档已有提示词和视频模式，重新发布后取得完整参数。部署前执行 `pnpm assets:migrate --apply`。
 - `drama` 的 `data` 为 `{script:{text},episodes,subjects,shots}`。没有剧本工作区时 `text` 为空串。分集按集号、ID 排序，返回 `{id,episodeNumber,title,summary,text}`。主体返回 `{id,kind,name,description,attributes,episodeIds,imageId}`，仅引用主图，展示属性剔除内部引用、提示词与凭据字段。
 - 仅显示当前故事板，按分集和镜头顺序返回 `{id,episodeId,order,shotNumber,description,framing,cameraMotion,angle,composition,lighting,ambientSound,durationSeconds,subjectIds,dialogues,imageId,videoId}`。`order` 取 `sort_order`。每句台词为 `{speaker,text,subjectId,audioId}`，无关联主体时 `subjectId` 为 null。仅引用最终图、最终视频和台词已冻结的配音。隐藏其他候选、主体参考素材、音色绑定、生成表单、提示词、提取数据、上传源文件、剪辑和内部任务。
 

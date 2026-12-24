@@ -2,7 +2,8 @@ import { transaction } from '../generations/transaction.ts';
 import { startExampleWorker, type ExampleRuntime } from './jobs.ts';
 import { admitClaim, claimJob } from './claims.ts';
 import { createExampleManagement, readCards } from './management.ts';
-import { HOME_EXAMPLE_OWNER_ID as system, type Slot } from './contracts.ts';
+import { previewTextFor } from './canvas-display.ts';
+import type { CanvasDisplayMeta, Slot } from './contracts.ts';
 import { previewCanvas } from './preview-canvas.ts';
 import { previewDrama } from './preview-drama.ts';
 
@@ -29,24 +30,27 @@ export function createHomeExamples(runtime: ExampleRuntime) {
         title: string;
         example_project_id: string;
         source_owner_id: string;
+        canvas_display_meta: CanvasDisplayMeta;
       }>(
-        'SELECT revision,title,example_project_id,source_owner_id FROM mio_home_examples WHERE slot=$1',
+        'SELECT revision,title,example_project_id,source_owner_id,canvas_display_meta FROM mio_home_examples WHERE slot=$1',
         [slot],
       );
       if (!rows[0]) return null;
       const { revision, title, example_project_id: projectId, source_owner_id: owner } = rows[0];
-      // Publication preserves literal IDs in author text, including non-UUID account IDs.
-      const previewText = (value: string) =>
-        value
-          .replaceAll(system, '…')
-          .replace(/[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}/gi, '…')
-          .replaceAll(owner, '…');
+      const previewText = previewTextFor(owner, slot);
       const read = slot === 'canvas' ? previewCanvas : previewDrama;
       return {
         slot,
         revision,
         title: previewText(title),
-        ...(await read(client, projectId, runtime.objects, revision, previewText)),
+        ...(await read(
+          client,
+          projectId,
+          runtime.objects,
+          revision,
+          previewText,
+          rows[0].canvas_display_meta,
+        )),
       };
     });
 

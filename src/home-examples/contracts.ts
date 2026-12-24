@@ -10,6 +10,35 @@ export type VoiceBindings = Record<
   string,
   { kind: 'private' } | { kind: 'official'; officialVoiceId: string }
 >;
+export interface NodeDisplay {
+  prompt?: string;
+  modelName?: string;
+  params?: {
+    ratio?: string;
+    resolution?: string;
+    quality?: string;
+    generationMode?: string;
+    duration?: number;
+    voiceName?: string;
+    speed?: number;
+    pitch?: number;
+  };
+}
+export type CanvasDisplayMeta = Record<string, Record<string, NodeDisplay>>;
+type ResolveNames = (
+  ownerId: string,
+  refs: readonly string[],
+) => Promise<ReadonlyMap<string, string>>;
+export interface DisplayNames {
+  resolveModelNames?: ResolveNames | undefined;
+  privateVoiceLabels?:
+    ((ownerId: string, jobIds: readonly string[]) => Promise<ReadonlySet<string>>) | undefined;
+  resolveVoiceNames?: ResolveNames | undefined;
+}
+export interface RestoredProject {
+  projectId: string;
+  canvasDisplayMeta?: CanvasDisplayMeta;
+}
 export interface ProjectSnapshot {
   name: string;
   assets: ReadonlyMap<string, string>;
@@ -19,5 +48,5 @@ export interface ProjectSnapshot {
     client: AssetTransaction,
     ownerId: string,
     ids: ReadonlyMap<string, string>,
-  ): Promise<string>;
+  ): Promise<RestoredProject>;
 }

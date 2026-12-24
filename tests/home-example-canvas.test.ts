@@ -132,7 +132,7 @@ it('freezes ordered active canvases with private and granted media, then restore
   );
   const copies = await planCopies(f.pool, f.objects, frozen, null, true);
   const written = new Map<string, string>();
-  const restored = await withCopies(
+  const { projectId: restored } = await withCopies(
     {
       ...f.objects,
       head: async () => ({ size: 42, etag: 'example' }),

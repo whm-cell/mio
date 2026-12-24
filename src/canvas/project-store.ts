@@ -52,11 +52,17 @@ export async function insertCanvas(
   return { canvasId, projectId, title, revision: 0 };
 }
 
-export async function advanceCanvasOrder(client: PoolClient, owner: string, projectId: string) {
+export async function advanceCanvasOrder(
+  client: PoolClient,
+  owner: string,
+  projectId: string,
+  orderChanged = false,
+) {
   const { rows } = await client.query<{ canvas_order_version: number }>(
-    `UPDATE mio_canvas_projects SET canvas_order_version=canvas_order_version+1
+    `UPDATE mio_canvas_projects SET canvas_order_version=canvas_order_version+1,
+      updated_at=CASE WHEN $3 THEN clock_timestamp() ELSE updated_at END
       WHERE owner_id=$1 AND id=$2 RETURNING canvas_order_version`,
-    [owner, projectId],
+    [owner, projectId, orderChanged],
   );
   return rows[0]!.canvas_order_version;
 }
@@ -73,14 +79,16 @@ export async function writeCanvasOrder(
   if (project.canvas_order_version !== expectedOrderVersion)
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_ORDER_VERSION_CONFLICT');
   const active = await client.query<{ id: string }>(
-    `SELECT id FROM mio_canvases WHERE owner_id=$1 AND project_id=$2 AND archived_at IS NULL`,
+    `SELECT id FROM mio_canvases WHERE owner_id=$1 AND project_id=$2 AND archived_at IS NULL
+      ORDER BY COALESCE(sort_order,list_order)`,
     [owner, projectId],
   );
   const members = new Set(active.rows.map(({ id }) => id));
   if (members.size !== canvasIds.length || canvasIds.some((id) => !members.has(id)))
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_ORDER_MEMBERSHIP_CONFLICT');
   // Lock the project before its children, in the same order as edit leases.
-  const canvasOrderVersion = await advanceCanvasOrder(client, owner, projectId);
+  const orderChanged = active.rows.some((row, index) => row.id !== canvasIds[index]);
+  const canvasOrderVersion = await advanceCanvasOrder(client, owner, projectId, orderChanged);
   // Assign the existing order slots so later canvas creation still appends after the sorted set.
   await client.query(
     `WITH slots AS (

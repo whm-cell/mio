@@ -1601,3 +1601,21 @@ it('recovers a lost ZIP acknowledgement after reload from exactly one stored obj
     f.objects.head.mockImplementation(originalHead);
   }
 });
+
+it('records manual composition saves independently of the project revision', async () => {
+  const { project, episode } = await scene();
+  await shot(episode.id);
+  await start(project.id, episode.id);
+  const draft = await composition(episode.id);
+  await f.pool.query('UPDATE mio_drama_projects SET content_edited_at=NULL WHERE id=$1', [
+    project.id,
+  ]);
+  await save(draft, { name: '调整剪辑' });
+  expect(
+    (
+      await f.pool.query('SELECT revision,content_edited_at FROM mio_drama_projects WHERE id=$1', [
+        project.id,
+      ])
+    ).rows,
+  ).toEqual([{ revision: project.revision, content_edited_at: expect.any(Date) }]);
+});

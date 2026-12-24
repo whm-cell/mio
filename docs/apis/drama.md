@@ -45,7 +45,7 @@
 
 成功：200 `{items:(Project & {lastActivityAt:string})[],nextCursor:string|null}`，本人项目按 UUID 降序。q 对名称和描述做大小写不敏感的字面子串搜索（`%` 和 `_` 不作为通配符）。游标绑定 owner、q 和 status。
 
-仅列表返回 `lastActivityAt`（ISO 8601 UTC 字符串）。读取时取本人该项目的 `updatedAt`、活跃资产历史（`state=active`，含成片渲染）的最近完成时间和成功任务（`state=succeeded`）的最近创建时间三者中的最大值。`updatedAt` 仍表示项目自身的更新时间。活动时间不参与排序或游标计算。
+仅列表返回 `lastActivityAt`（ISO 8601 UTC 字符串）。读取时取本人该项目的 `updatedAt`、最近手动内容保存时间（剧本、分集、主体、分镜及合成编辑）、活跃资产历史（`state=active`，含成片渲染）的最近完成时间和成功任务（`state=succeeded`）的最近创建时间中的最大值。手动内容保存与业务写入在同一事务记时，不改变项目版本或项目自身的更新时间。重复请求回放、未实际写入的操作及失败事务不记时。历史项目无需回填。`updatedAt` 仍表示项目自身的更新时间。活动时间不参与排序或游标计算。
 
 错误：无效或不匹配游标 400 QUERY_INVALID；其余见共同约定。
 

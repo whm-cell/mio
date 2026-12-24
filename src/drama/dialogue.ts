@@ -404,6 +404,7 @@ export class DramaDialogue {
           structure: updated,
           dialogueSettings,
         });
+        await db.recordContentEdit(client, actor.userId, projectId);
         return { ...saved, applied: true };
       }),
     );

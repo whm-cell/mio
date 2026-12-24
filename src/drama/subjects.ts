@@ -139,6 +139,7 @@ export class SubjectStore {
       this.db.replay(client, ownerId, `subjects:${projectId}`, input.requestId, input, async () => {
         await this.db.project(client, ownerId, projectId, true);
         await this.bindings(ownerId, input.kind, input);
+        await this.db.recordContentEdit(client, ownerId, projectId);
         return subjectView(
           await insertSubject(client, ownerId, projectId, createId(), {
             ...input,
@@ -174,6 +175,7 @@ export class SubjectStore {
           ],
         )
       ).rows[0]!;
+      await this.db.recordContentEdit(client, ownerId, row.projectId);
       return subjectView({ ...updated, primaryAssetId: row.primaryAssetId });
     });
   }
@@ -192,6 +194,7 @@ export class SubjectStore {
         contextId: id,
       });
       await client.query('DELETE FROM mio_drama_subjects WHERE id=$1', [id]);
+      await this.db.recordContentEdit(client, ownerId, row.projectId);
       return { id, deleted: true };
     });
   }
@@ -237,6 +240,7 @@ export class SubjectStore {
           primaryCandidateId,
         ]);
         await syncSubjectReferences(client, ownerId, row.projectId, target);
+        await this.db.recordContentEdit(client, ownerId, row.projectId);
         return subjectView({ ...copied, primaryCandidateId, primaryAssetId: row.primaryAssetId });
       }),
     );
@@ -269,6 +273,7 @@ export class SubjectStore {
       await client.query('UPDATE mio_drama_episodes SET revision=revision+1 WHERE id=$1', [
         episodeId,
       ]);
+      await this.db.recordContentEdit(client, ownerId, episode.projectId);
       return { episodeId, subjectIds, revision: episode.revision + 1 };
     });
   }

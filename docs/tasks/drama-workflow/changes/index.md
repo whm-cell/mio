@@ -8,5 +8,6 @@
 | drama-script-structure-parity    | adjustment | 漫剧剧本结构与三阶段编排           | D2 · 剧本工作区       | [详情](./drama-script-structure-parity/change.md)    |
 | drama-storyboard-director-parity | adjustment | 漫剧分镜导演卡与镜头媒体提示       | D4 · 分镜与分镜图     | [详情](./drama-storyboard-director-parity/change.md) |
 | drama-subject-prompt-parity      | adjustment | 漫剧主体提取与中文生图提示         | D3 · 主体             | [详情](./drama-subject-prompt-parity/change.md)      |
+| project-edit-activity            | fix        | 画布和故事板项目最近编辑时间       | D1 · 项目、分集与总览 | [详情](./project-edit-activity/change.md)            |
 | subject-extract-scale            | adjustment | 多集主体提取容量与任务回执         | D3 · 主体             | [详情](./subject-extract-scale/change.md)            |
 | v25-overview-media               | adjustment | 项目概况媒体分页与分镜视频生成快照 | D1 · 项目、分集与总览 | [详情](./v25-overview-media/change.md)               |

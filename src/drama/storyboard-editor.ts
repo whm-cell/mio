@@ -83,6 +83,7 @@ export class StoryboardEditor {
         checkSetRevision(current, input.baseRevision);
         const fields = await resolveShotSubjects(client, ownerId, episode.projectId, input.fields);
         await this.checkDialogueVoices(ownerId, fields.dialogues);
+        await db.recordContentEdit(client, ownerId, episode.projectId);
         if (current === null) {
           const set = await this.store.createVersion(client, ownerId, episode, current, [fields]);
           return { ...(await this.store.listShots(client, set.id))[0]!, setRevision: set.revision };
@@ -143,6 +144,7 @@ export class StoryboardEditor {
         if (input.fields.creationForm !== undefined)
           await syncCreationForm(client, ownerId, shot, fields.creationForm);
         const updatedSet = await touchStoryboardSet(client, shot.setId);
+        await db.recordContentEdit(client, ownerId, shot.projectId);
         return { ...updated, dialogues, revision, setRevision: updatedSet.revision };
       }),
     );
@@ -160,6 +162,7 @@ export class StoryboardEditor {
       const ids = await orderedShotIds(client, shot.setId);
       await rewriteShotOrder(client, shot.setId, ids);
       const set = await touchStoryboardSet(client, shot.setId);
+      await this.store.db.recordContentEdit(client, ownerId, shot.projectId);
       return { id: shot.id, deleted: true, setRevision: set.revision };
     });
   }
@@ -203,6 +206,7 @@ export class StoryboardEditor {
         ids.splice(shot.sortOrder + 1, 0, id);
         await rewriteShotOrder(client, shot.setId, ids);
         const set = await touchStoryboardSet(client, shot.setId);
+        await db.recordContentEdit(client, ownerId, shot.projectId);
         return {
           ...result,
           dialogues: publicDialogues(result.dialogues),
@@ -230,6 +234,7 @@ export class StoryboardEditor {
           if (input.shotIds.length !== ids.size || input.shotIds.some((id) => !ids.has(id)))
             throw new DramaError(HTTP_STATUS.CONFLICT, 'STORYBOARD_ORDER_CONFLICT');
           await rewriteShotOrder(client, current!.id, input.shotIds);
+          await db.recordContentEdit(client, ownerId, current!.projectId);
           return {
             set: await touchStoryboardSet(client, current!.id),
             shots: await this.store.shotViews(
@@ -257,6 +262,7 @@ export class StoryboardEditor {
           checkSetRevision(current, input.baseSetRevision);
           const target = await this.store.findVersion(client, ownerId, episodeId, setId);
           if (target.isCurrent) return target;
+          await db.recordContentEdit(client, ownerId, target.projectId);
           await client.query('UPDATE mio_drama_storyboard_sets SET is_current=false WHERE id=$1', [
             current!.id,
           ]);
@@ -328,6 +334,7 @@ export class StoryboardEditor {
           shots,
           source.id,
         );
+        await db.recordContentEdit(client, ownerId, episode.projectId);
         return { set, source };
       }),
     );
@@ -389,6 +396,7 @@ export class StoryboardEditor {
         if (input.source === 'project_upload')
           await handoffAssetBootstrap(client, ownerId, [candidate.assetId]);
         const revision = await this.store.touchShot(client, shot);
+        await db.recordContentEdit(client, ownerId, shot.projectId);
         return { ...candidate, revision };
       }),
     );
@@ -404,6 +412,7 @@ export class StoryboardEditor {
       );
       if (!removed.rowCount) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'CANDIDATE_NOT_FOUND');
       await this.store.syncCandidates(client, ownerId, shot);
+      await this.store.db.recordContentEdit(client, ownerId, shot.projectId);
       return { id: candidateId, deleted: true, revision: await this.store.touchShot(client, shot) };
     });
   }
@@ -431,6 +440,7 @@ export class StoryboardEditor {
           );
         }
         const revision = await this.store.touchShot(client, shot);
+        await db.recordContentEdit(client, ownerId, shot.projectId);
         return { shotId, mediaType: input.mediaType, candidateId: input.candidateId, revision };
       }),
     );

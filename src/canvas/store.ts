@@ -352,7 +352,7 @@ export class CanvasStore {
       )
     ).rows[0];
     if (!row) throw new CanvasError(HTTP_STATUS.CONFLICT, 'LAST_ACTIVE_CANVAS');
-    await advanceCanvasOrder(client, owner, canvas.project_id);
+    await advanceCanvasOrder(client, owner, canvas.project_id, true);
     return { id: canvasId, archivedAt: row.archived_at.toISOString() };
   }
 

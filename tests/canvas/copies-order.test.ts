@@ -167,3 +167,26 @@ it('copies saved own projects and canvases once per request with independent cur
   expect((await f.pool.query('SELECT 1 FROM mio_assets')).rowCount).toBe(2);
   expect((await f.pool.query('SELECT 1 FROM mio_canvas_operations')).rowCount).toBe(2);
 });
+
+it('updates project activity only for a changed manual order', async () => {
+  const f = await canvasFixture();
+  const { projectId, firstCanvasId } = await f.project();
+  const { canvasId } = await (
+    await f.request('canvases', 'POST', { requestId: randomUUID(), projectId, title: '补充' })
+  ).json();
+  const old = '2000-01-01T00:00:00.000Z';
+  await f.pool.query('UPDATE mio_canvas_projects SET updated_at=$2 WHERE id=$1', [projectId, old]);
+  await f.pool.query('UPDATE mio_canvases SET updated_at=$2 WHERE project_id=$1', [projectId, old]);
+  const activity = async () =>
+    (await (await f.request('canvas-projects')).json()).items[0].lastActivityAt;
+  const order = (expectedOrderVersion: number, canvasIds: string[]) =>
+    f.request('canvas-projects/' + projectId + '/canvas-order', 'PUT', {
+      requestId: randomUUID(),
+      expectedOrderVersion,
+      canvasIds,
+    });
+  expect((await order(1, [firstCanvasId, canvasId])).status).toBe(200);
+  expect(await activity()).toBe(old);
+  expect((await order(2, [canvasId, firstCanvasId])).status).toBe(200);
+  expect(await activity()).not.toBe(old);
+});

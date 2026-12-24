@@ -80,6 +80,7 @@ export class ScriptStore {
             input.baseRevision,
           );
           editable(workspace);
+          await db.recordContentEdit(client, ownerId, projectId);
           return this.workspace.save(client, ownerId, projectId, {
             text: input.text,
             stage: workspace.stage === 'dialogue' ? 'dialogue' : 'draft',
@@ -161,6 +162,7 @@ export class ScriptStore {
           source: 'manual',
           structure,
         });
+        await db.recordContentEdit(client, ownerId, projectId);
         return { ...saved, structure };
       }),
     );
@@ -176,6 +178,7 @@ export class ScriptStore {
       db.replay(client, ownerId, `reopen:${projectId}`, input.requestId, input, async () => {
         const workspace = await this.workspace.lock(client, ownerId, projectId, input.baseRevision);
         const current = await this.workspace.structure(client, projectId);
+        await db.recordContentEdit(client, ownerId, projectId);
         return this.workspace.save(client, ownerId, projectId, {
           text: workspace.text,
           stage: 'dialogue',
@@ -201,6 +204,7 @@ export class ScriptStore {
       db.replay(client, ownerId, `restore:${projectId}`, input.requestId, input, async () => {
         await this.workspace.lock(client, ownerId, projectId, input.baseRevision);
         const prior = await this.workspace.revision(client, ownerId, projectId, input.revisionId);
+        await db.recordContentEdit(client, ownerId, projectId);
         return this.workspace.save(client, ownerId, projectId, {
           text: prior.text,
           stage: prior.structure === null ? 'dialogue' : 'structured',

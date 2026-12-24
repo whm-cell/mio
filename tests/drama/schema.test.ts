@@ -559,3 +559,21 @@ it('keeps each closed project until its orphaned exports are removed in batches 
     expect(await count(other)).toEqual({ exports: 2, projects: 1 });
   }
 });
+
+it('migrates the manual content timestamp without fabricating edits or replacing them on restart', async () => {
+  const { pool } = await schemaFixture();
+  await pool.query(dramaSchemaSQL);
+  await pool.query(`ALTER TABLE mio_drama_projects DROP COLUMN content_edited_at;
+    INSERT INTO mio_drama_projects(owner_id,name,aspect_ratio,creation_mode,visual_style,language)
+    VALUES('fixture','旧项目','16:9','dialogue','水彩','zh-CN')`);
+  await expect(checkDramaSchema(pool)).rejects.toMatchObject({ code: '42703' });
+  await pool.query(dramaSchemaSQL);
+  await checkDramaSchema(pool);
+  const read = async () =>
+    (await pool.query('SELECT content_edited_at FROM mio_drama_projects')).rows;
+  expect(await read()).toEqual([{ content_edited_at: null }]);
+  await pool.query('UPDATE mio_drama_projects SET content_edited_at=now()');
+  const saved = await read();
+  await pool.query(dramaSchemaSQL);
+  expect(await read()).toEqual(saved);
+});

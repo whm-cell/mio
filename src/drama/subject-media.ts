@@ -58,6 +58,7 @@ export class SubjectMediaStore {
         if (input.source === 'project_upload')
           await handoffAssetBootstrap(client, ownerId, [input.assetId]);
         await client.query('UPDATE mio_drama_subjects SET revision=revision+1 WHERE id=$1', [id]);
+        await db.recordContentEdit(client, ownerId, subject.projectId);
         return { ...candidate, revision: subject.revision + 1 };
       }),
     );
@@ -76,6 +77,7 @@ export class SubjectMediaStore {
       // The FK clears only the deleted primary. Other candidates are never promoted.
       await client.query('UPDATE mio_drama_subjects SET revision=revision+1 WHERE id=$1', [id]);
       await syncSubjectReferences(client, ownerId, subject.projectId, id);
+      await db.recordContentEdit(client, ownerId, subject.projectId);
       return { id: candidateId, deleted: true, revision: subject.revision + 1 };
     });
   }
@@ -99,6 +101,7 @@ export class SubjectMediaStore {
         'UPDATE mio_drama_subjects SET primary_candidate_id=$2,revision=revision+1 WHERE id=$1',
         [id, candidateId],
       );
+      await db.recordContentEdit(client, ownerId, subject.projectId);
       return { id, primaryCandidateId: candidateId, revision: subject.revision + 1 };
     });
   }
@@ -117,6 +120,7 @@ export class SubjectMediaStore {
       await syncSubjectReferences(client, ownerId, subject.projectId, id);
       await handoffAssetBootstrap(client, ownerId, input.assetIds);
       await client.query('UPDATE mio_drama_subjects SET revision=revision+1 WHERE id=$1', [id]);
+      await db.recordContentEdit(client, ownerId, subject.projectId);
       return {
         id,
         assetIds: input.assetIds,
@@ -179,6 +183,7 @@ export class SubjectMediaStore {
         });
         await handoffAssetBootstrap(client, ownerId, [input.assetId]);
         await client.query('UPDATE mio_drama_subjects SET revision=revision+1 WHERE id=$1', [id]);
+        await db.recordContentEdit(client, ownerId, subject.projectId);
         return { ...candidate, revision: subject.revision + 1 };
       }),
     );

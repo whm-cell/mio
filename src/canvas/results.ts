@@ -59,6 +59,7 @@ async function setCurrent(
   canvasId: string,
   node: NodeRow,
   result: ResultRow,
+  source: 'manual' | 'generation',
 ) {
   const outputVersion =
     result.id === node.current_result_id
@@ -70,6 +71,11 @@ async function setCurrent(
             [owner, canvasId, node.node_id, result.id],
           )
         ).rows[0]!.output_version;
+  if (source === 'manual' && result.id !== node.current_result_id)
+    await client.query(
+      'UPDATE mio_canvases SET updated_at=clock_timestamp() WHERE owner_id=$1 AND id=$2',
+      [owner, canvasId],
+    );
   return {
     nodeId: node.node_id,
     currentResultId: result.id,
@@ -145,10 +151,17 @@ export async function appendManualResult(
       ],
     )
   ).rows[0]!;
-  const state = await setCurrent(client, owner, canvasId, node, {
-    ...result,
-    used_inputs: usedInputs,
-  });
+  const state = await setCurrent(
+    client,
+    owner,
+    canvasId,
+    node,
+    {
+      ...result,
+      used_inputs: usedInputs,
+    },
+    'manual',
+  );
   return {
     ...state,
     batch: {
@@ -179,7 +192,7 @@ export async function selectCurrentResult(
     )
   ).rows[0];
   if (!result) throw new CanvasError(HTTP_STATUS.NOT_FOUND, 'RESULT_NOT_FOUND');
-  return setCurrent(client, owner, canvasId, node, result);
+  return setCurrent(client, owner, canvasId, node, result, 'manual');
 }
 
 /** A recovered image task can add missing original indexes without changing existing result IDs. */
@@ -249,6 +262,6 @@ export async function appendExecutionBatch(
     node.output_version ===
     (destination?.expectedOutputVersion ?? execution.expected_output_version)
   )
-    await setCurrent(client, owner, canvasId, node, results[0]!);
+    await setCurrent(client, owner, canvasId, node, results[0]!, 'generation');
   return results.map(resultView);
 }

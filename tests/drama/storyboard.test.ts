@@ -1096,3 +1096,45 @@ it('converges a legacy double final, restores the workbook after history purge a
     ).rows,
   ).toEqual([{ state: 'purged', source_deleted: true }]);
 });
+
+it('counts a shot text save once, ignoring reads, unchanged patches, conflicts and replays', async () => {
+  const { project, episodePath, projectPath } = await projectEpisode();
+  const shot = await json<ShotRow>(
+    await call(episodePath + '/shots', { ...requestId(), ...defaults }),
+    201,
+  );
+  const patch = (input: object) => call(shotPath(shot.id), input, 'PATCH');
+  const reset = () =>
+    f.pool.query(
+      "UPDATE mio_drama_projects SET content_edited_at=NULL, updated_at='2000-01-01' WHERE id=$1",
+      [project.id],
+    );
+  const edit = async () =>
+    (
+      await f.pool.query('SELECT content_edited_at FROM mio_drama_projects WHERE id=$1', [
+        project.id,
+      ])
+    ).rows[0]!.content_edited_at;
+  expect(await edit()).toBeInstanceOf(Date);
+  await reset();
+  await json(await call(projectPath));
+  await json(
+    await patch({ ...requestId(), baseRevision: shot.revision, description: defaults.description }),
+  );
+  expect(await edit()).toBeNull();
+  const input = { ...requestId(), baseRevision: shot.revision, description: '只修改一行分镜文字' };
+  const saved = await json(await patch(input));
+  const at = await edit();
+  expect(at).toBeInstanceOf(Date);
+  const { items } = await json<{ items: { id: string }[] }>(
+    await call('/api/v1/drama-projects?limit=100'),
+  );
+  expect(items.find((row) => row.id === project.id)).toMatchObject({
+    revision: project.revision,
+    lastActivityAt: at.toISOString(),
+  });
+  await reset();
+  expect(await json(await patch(input))).toEqual(saved);
+  await json(await patch({ ...input, ...requestId() }), 409);
+  expect(await edit()).toBeNull();
+});

@@ -45,6 +45,11 @@
       "identity": "docs/tasks/drama-workflow/changes/v25-overview-media/change.md",
       "kind": "change",
       "path": "docs/tasks/drama-workflow/changes/v25-overview-media/change.md"
+    },
+    {
+      "identity": "docs/tasks/drama-workflow/changes/project-edit-activity/change.md",
+      "kind": "change",
+      "path": "docs/tasks/drama-workflow/changes/project-edit-activity/change.md"
     }
   ]
 }

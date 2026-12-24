@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS mio_drama_projects (
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE(owner_id,id)
 );
+ALTER TABLE mio_drama_projects ADD COLUMN IF NOT EXISTS content_edited_at timestamptz;
 CREATE INDEX IF NOT EXISTS mio_drama_projects_list ON mio_drama_projects(owner_id,status,id DESC);
 CREATE TABLE IF NOT EXISTS mio_drama_script_workspaces (
   project_id uuid PRIMARY KEY, owner_id text NOT NULL,
@@ -150,7 +151,7 @@ WHERE kind = 'character'
 export async function checkDramaSchema(database: Pick<Pool, 'query'>): Promise<void> {
   await checkCompositionSchema(database);
   await database.query(`SELECT id,owner_id,name,description,cover_asset_id,narrator_voice_ref,
-    aspect_ratio,creation_mode,visual_style,language,notes,status,revision,created_at,updated_at
+    aspect_ratio,creation_mode,visual_style,language,notes,status,revision,created_at,updated_at,content_edited_at
     FROM mio_drama_projects LIMIT 0`);
   await database.query(`SELECT project_id,owner_id,stage,text,conversation_id,revision,dialogue_settings
     FROM mio_drama_script_workspaces LIMIT 0`);

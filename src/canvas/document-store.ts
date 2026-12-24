@@ -245,7 +245,7 @@ export async function purgeCanvasScope(
   ]);
   if (wholeProject)
     await client.query('DELETE FROM mio_canvas_projects WHERE owner_id=$1 AND id=$2', [owner, id]);
-  else await advanceCanvasOrder(client, owner, projectId);
+  else await advanceCanvasOrder(client, owner, projectId, true);
   return { id, purged: true };
 }
 

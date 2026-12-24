@@ -32,6 +32,7 @@ export class EpisodeStore {
     return this.db.write(ownerId, (client) =>
       this.db.replay(client, ownerId, `episodes:${projectId}`, input.requestId, input, async () => {
         await this.db.project(client, ownerId, projectId, true);
+        await this.db.recordContentEdit(client, ownerId, projectId);
         return (
           await client.query<EpisodeRow>(
             `INSERT INTO mio_drama_episodes(owner_id,project_id,episode_number,title,summary)
@@ -57,6 +58,7 @@ export class EpisodeStore {
           throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_REQUIRED');
       }
       const fields = { ...episode, ...input };
+      await this.db.recordContentEdit(client, ownerId, episode.projectId);
       return (
         await client.query<EpisodeRow>(
           `UPDATE mio_drama_episodes SET episode_number=$3,title=$4,summary=$5,
@@ -78,6 +80,7 @@ export class EpisodeStore {
         ownerId,
         id,
       ]);
+      await this.db.recordContentEdit(client, ownerId, episode.projectId);
       return { id, deleted: true };
     });
   }
@@ -87,6 +90,7 @@ export class EpisodeStore {
       this.db.replay(client, ownerId, `script:${id}`, input.requestId, input, async () => {
         const episode = await this.db.episode(client, ownerId, id);
         checkRevision(episode.revision, input.baseRevision);
+        await this.db.recordContentEdit(client, ownerId, episode.projectId);
         return writeEpisodeScript(client, ownerId, id, input.text);
       }),
     );

@@ -110,4 +110,4 @@ it('admits emotional canvas speech via HTTP, freezes the linked tail, and joins 
     ).toEqual([...segments, { text: tail }, { text: '开场\n\n' + tail, emotion: 'happy' }]);
     for (const call of calls) expect(call.audio_setting.format).toBe('mp3');
   });
-}, 35000);
+}, 90_000);

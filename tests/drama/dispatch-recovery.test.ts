@@ -13,6 +13,8 @@ import { ShotVideoRunner } from '../../src/drama/shot-video-runner.ts';
 import type { DramaVideos, ShotVideoResult } from '../../src/drama/shot-video-contracts.ts';
 import type { DramaMedia } from '../../src/drama/shot-media-contracts.ts';
 import { emptyCreationForm, shotDirectorMeta } from '../../src/drama/storyboard-contracts.ts';
+import type { ShotRow } from '../../src/drama/storyboard-contracts.ts';
+import { shotHistoryContext } from '../../src/drama/storyboard-references.ts';
 import { SubjectImageRunner } from '../../src/drama/subject-image-runner.ts';
 import type { DramaImages } from '../../src/drama/subject-images.ts';
 import type { SubjectImageResult, SubjectImageTaskRow } from '../../src/drama/subject-contracts.ts';
@@ -20,6 +22,7 @@ import { DramaTaskRunner } from '../../src/drama/task-runner.ts';
 import type { DramaProviders } from '../../src/drama/tasks.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
 import { IMAGE_GLOBAL_QUOTA, IMAGE_USER_QUOTA } from '../../src/generations/image/contracts.ts';
+import type { VideoBusinessHistory } from '../../src/generations/video/business.ts';
 import { VIDEO_GLOBAL_QUOTA } from '../../src/generations/video/contracts.ts';
 import type { PromptExecution, PromptRuntime } from '../../src/prompts/runner.ts';
 import { dramaFixture } from './fixture.ts';
@@ -866,6 +869,14 @@ function createShot(s: Scene, shotNumber = 1, baseRevision?: number) {
   });
 }
 
+function videoHistory(shot: ShotRow): VideoBusinessHistory {
+  return {
+    context: shotHistoryContext(shot.projectId, shot.id),
+    sourceLabel: '镜头生视频',
+    sourceSnapshot: { episodeId: shot.episodeId, shotNumber: shot.shotNumber },
+  };
+}
+
 function mediaJob(assetId: string) {
   return {
     jobId: randomUUID(),
@@ -978,6 +989,7 @@ it('clears unavailable video recovery, releases its input, and does not inspect 
     request: {
       ...request(),
       parameters: { prompt: '阿青登山', firstFrame: { assetId: input } },
+      history: videoHistory(shot),
     },
   };
   const id = await insertTask(
@@ -1008,37 +1020,45 @@ it('clears unavailable video recovery, releases its input, and does not inspect 
     shot.id,
     shot.revision,
   );
-  await f.dramaStore.compositions.db.write(s.ownerId, (client) =>
-    syncDramaReferences(client, s.ownerId, s.project.id, [
-      {
-        position: { kind: 'shot-candidate', episodeId: s.episode.id, id: shot.id + '/task/' + id },
-        assetIds: [input],
-      },
-    ]),
-  );
-  const get = vi.fn(async () => ({
-    id: jobId,
-    state: 'completed',
-    outputs: [{ assetId: randomUUID(), status: 'registered', index: 1 }],
-    error: null,
-    recovery: { available: false },
-  }));
-  const source = { get } as unknown as DramaVideos;
-  const runner = new ShotVideoRunner(f.dramaStore.shotVideos, () => source);
-  expect(await holdCount(id)).toBe(1);
-  await runner.round();
-  expect(await task(s, id)).toMatchObject({
-    state: 'failed',
-    output: [{ jobId, status: 'failed', errorCode: 'ASSET_NOT_FOUND', candidateIds: [] }],
-  });
-  const { rows } = await f.pool.query<{ output: ShotVideoResult[] }>(
-    'SELECT output FROM mio_drama_tasks WHERE id=$1',
-    [id],
-  );
-  expect(rows[0]!.output[0]).not.toHaveProperty('recovery');
-  expect(await holdCount(id)).toBe(0);
-  await runner.round();
-  expect(get).toHaveBeenCalledOnce();
+  try {
+    await f.dramaStore.compositions.db.write(s.ownerId, (client) =>
+      syncDramaReferences(client, s.ownerId, s.project.id, [
+        {
+          position: {
+            kind: 'shot-candidate',
+            episodeId: s.episode.id,
+            id: shot.id + '/task/' + id,
+          },
+          assetIds: [input],
+        },
+      ]),
+    );
+    const get = vi.fn(async () => ({
+      id: jobId,
+      state: 'completed',
+      outputs: [{ assetId: randomUUID(), status: 'registered', index: 1 }],
+      error: null,
+      recovery: { available: false },
+    }));
+    const source = { get } as unknown as DramaVideos;
+    const runner = new ShotVideoRunner(f.dramaStore.shotVideos, () => source);
+    expect(await holdCount(id)).toBe(1);
+    await runner.round();
+    expect(await task(s, id)).toMatchObject({
+      state: 'failed',
+      output: [{ jobId, status: 'failed', errorCode: 'ASSET_NOT_FOUND', candidateIds: [] }],
+    });
+    const { rows } = await f.pool.query<{ output: ShotVideoResult[] }>(
+      'SELECT output FROM mio_drama_tasks WHERE id=$1',
+      [id],
+    );
+    expect(rows[0]!.output[0]).not.toHaveProperty('recovery');
+    expect(await holdCount(id)).toBe(0);
+    await runner.round();
+    expect(get).toHaveBeenCalledOnce();
+  } finally {
+    await f.pool.query('DELETE FROM mio_drama_tasks WHERE id=$1', [id]);
+  }
 });
 
 it('defers only an unprepared export with a confirmed empty probe receipt', async () => {
@@ -1135,7 +1155,7 @@ it.each(['shot_image', 'shot_video'] as const)(
         : {
             shotId: shot.id,
             revision: shot.revision,
-            request: { requestId, parameters: { prompt: '阿青' } },
+            request: { requestId, parameters: { prompt: '阿青' }, history: videoHistory(shot) },
           };
     const id = await insertTask(
       s,
@@ -1447,10 +1467,10 @@ it('observes at global video capacity and defers new admissions for a refused ow
   const firstShot = await createShot(first);
   const secondShot = await createShot(first, 2, firstShot.setRevision);
   const otherShot = await createShot(other);
-  const targets = [firstShot, secondShot, otherShot].map(({ id, revision }) => ({
-    shotId: id,
-    revision,
-    request: { ...request(), parameters: { prompt: '阿青登山' } },
+  const targets = [firstShot, secondShot, otherShot].map((shot) => ({
+    shotId: shot.id,
+    revision: shot.revision,
+    request: { ...request(), parameters: { prompt: '阿青登山' }, history: videoHistory(shot) },
   }));
   const add = (s: Scene, shot: typeof firstShot, items: typeof targets) =>
     insertTask(
@@ -1535,7 +1555,7 @@ it('reaches a completed video behind a full observation page of stable tasks', a
       {
         shotId: shot.id,
         revision: shot.revision,
-        request: { ...request(), parameters: { prompt: '阿青登山' } },
+        request: { ...request(), parameters: { prompt: '阿青登山' }, history: videoHistory(shot) },
       },
     ],
     preflight: null,

@@ -185,7 +185,7 @@ async function blockedBy(pool: Pool, name: string, pid: number) {
     async () => {
       const waiting = await pool.query<{ pid: number; wait_event: string }>(
         `SELECT pid,wait_event FROM pg_stat_activity WHERE application_name=$1
-       AND $2=ANY(pg_blocking_pids(pid))`,
+       AND $2=ANY(pg_blocking_pids(pid)) AND wait_event_type='Lock' AND wait_event IS NOT NULL`,
         [name, pid],
       );
       expect(waiting.rows).toHaveLength(1);

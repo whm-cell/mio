@@ -575,7 +575,7 @@ GET Task 的 scriptProgress 可能包含 completedEpisodeNumbers、failedEpisode
 
 ### D3 主体、提示词与图片任务
 
-`Subject={id,projectId,kind,name,description,attributes,displayPrompt,generationMode,voiceRef,materialId,revision,primaryCandidateId}`。kind 为 `character | scene | prop`；name 非空、最多 100 字，同项目同 kind/name 唯一；description/displayPrompt 默认空、各最多 3000 字。attributes 为最多 32 项的字符串字典，键非空且最多 50 字、值最多 1000 字。generationMode 默认为 single，可选 three_view。voiceRef/materialId 默认 null，仅 character 可绑定；绑定分别通过本人可用音色和本人 active 素材查询，绝不触发配音或认证请求。服务端 artStyle/constraint 不在公共 Subject、Task.output、Candidate 或 U1 历史中出现。
+`Subject={id,projectId,kind,name,description,attributes,displayPrompt,generationMode,voiceRef,materialId,revision,primaryCandidateId,primaryAssetId}`。列表、详情、创建、修改和复制均返回 `primaryAssetId: string | null`，取定稿候选的资产 ID，未定稿（含新建）为 null。复制时定稿候选 ID 更新，资产 ID 沿用原值。此字段与参考图接口的主参考独立。kind 为 `character | scene | prop`；name 非空、最多 100 字，同项目同 kind/name 唯一；description/displayPrompt 默认空、各最多 3000 字。attributes 为最多 32 项的字符串字典，键非空且最多 50 字、值最多 1000 字。generationMode 默认为 single，可选 three_view。voiceRef/materialId 默认 null，仅 character 可绑定；绑定分别通过本人可用音色和本人 active 素材查询，绝不触发配音或认证请求。服务端 artStyle/constraint 不在公共 Subject、Task.output、Candidate 或 U1 历史中出现。
 
 `Candidate={id,subjectId,assetId,source,displayPrompt,taskId,outputIndex,createdAt,generation}`；source 为 generated/edited/project_upload/library_selected。参考图独立成表，不自动变成候选或定稿。所有媒体仅存 assetId、不存 URL。主体写入修改 revision，媒体与引用写入同事务；候选移除不删除历史，删除主图候选仅清空主图。删除主体释放主体媒体位置并把已有上下文历史标为 sourceDeleted，迟到成功结果不重新创建主体或候选。
 

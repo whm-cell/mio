@@ -2923,6 +2923,7 @@ it('recomputes model-owned global facts when a selected episode removes the last
 it('keeps references out of candidates, enforces owners/revisions, and never promotes another candidate after primary removal', async () => {
   const p = await project(),
     s = await subject(p.id);
+  expect(s).toMatchObject({ primaryCandidateId: null, primaryAssetId: null });
   const a = await f.asset(),
     b = await f.asset(),
     ref = await f.asset();
@@ -2937,6 +2938,8 @@ it('keeps references out of candidates, enforces owners/revisions, and never pro
     ),
   );
   current = await get(s.id);
+  const cover = { primaryCandidateId: first.id, primaryAssetId: a };
+  expect(current).toMatchObject(cover);
   await json(
     await call(
       `${path(s.id)}/references`,
@@ -2944,6 +2947,17 @@ it('keeps references out of candidates, enforces owners/revisions, and never pro
       'PUT',
     ),
   );
+  const list = async () => json(await call(`/api/v1/drama-projects/${p.id}/subjects`));
+  expect(await list()).toMatchObject({ items: [{ id: s.id, ...cover }] });
+  expect(
+    await json(
+      await call(
+        path(s.id),
+        { baseRevision: (await get(s.id)).revision, name: '阿青改名' },
+        'PATCH',
+      ),
+    ),
+  ).toMatchObject(cover);
   expect(
     (await json<{ items: CandidateRow[] }>(await call(`${path(s.id)}/candidates`))).items.map(
       (c) => c.id,
@@ -2977,7 +2991,9 @@ it('keeps references out of candidates, enforces owners/revisions, and never pro
       'DELETE',
     ),
   );
-  expect((await get(s.id)).primaryCandidateId).toBeNull();
+  const cleared = { primaryCandidateId: null, primaryAssetId: null };
+  expect(await get(s.id)).toMatchObject(cleared);
+  expect(await list()).toMatchObject({ items: [{ id: s.id, ...cleared }] });
   expect(
     (await json<{ items: CandidateRow[] }>(await call(`${path(s.id)}/candidates`))).items.map(
       (c) => c.id,
@@ -3556,6 +3572,11 @@ it('isolates four deletion kinds and preserves adopted media through history pur
     201,
   );
   expect(clone.primaryCandidateId).not.toBe(selected.id);
+  expect(clone).toMatchObject({ primaryCandidateId: expect.any(String), primaryAssetId: original });
+  expect(await get(clone.id)).toMatchObject({
+    primaryCandidateId: clone.primaryCandidateId,
+    primaryAssetId: original,
+  });
   const copied = await json<{ id: string; projectId: string }>(
     await call(`/api/v1/drama-projects/${p.id}/copies`, {
       requestId: randomUUID(),

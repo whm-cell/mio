@@ -211,8 +211,12 @@ export type SubjectImageTaskRow = Omit<TaskRow, 'action' | 'input' | 'output' | 
 export type AnyDramaTask = TaskRow | SubjectTaskRow | SubjectImageTaskRow;
 export type MaterialCheck = (ownerId: string, materialId: string) => Promise<void>;
 
+export interface SubjectWithPrimaryAsset extends SubjectRow {
+  readonly primaryAssetId: string | null;
+}
+
 /** Explicit projection is the only public subject shape; private compiler fields stay server-side. */
-export function subjectView(row: SubjectRow) {
+export function subjectView(row: SubjectWithPrimaryAsset) {
   return {
     id: row.id,
     projectId: row.projectId,
@@ -226,5 +230,6 @@ export function subjectView(row: SubjectRow) {
     materialId: row.materialId,
     revision: row.revision,
     primaryCandidateId: row.primaryCandidateId,
+    primaryAssetId: row.primaryAssetId,
   };
 }

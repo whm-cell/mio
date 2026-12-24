@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS mio_canvases (
   FOREIGN KEY(owner_id,project_id) REFERENCES mio_canvas_projects(owner_id,id)
 );
 ALTER TABLE mio_canvases ADD COLUMN IF NOT EXISTS sort_order bigint;
+ALTER TABLE mio_canvases ADD COLUMN IF NOT EXISTS edit_token text, ADD COLUMN IF NOT EXISTS edit_until timestamptz;
 CREATE INDEX IF NOT EXISTS mio_canvases_project ON mio_canvases(owner_id,project_id,list_order);
 CREATE INDEX IF NOT EXISTS mio_canvases_sorted_page
   ON mio_canvases(owner_id,project_id,(COALESCE(sort_order,list_order))) WHERE archived_at IS NULL;
@@ -159,7 +160,7 @@ const expectedColumns = {
   mio_canvas_projects:
     'id,owner_id,name,list_order,created_at,updated_at,archived_at,canvas_order_version',
   mio_canvases:
-    'id,owner_id,project_id,title,list_order,sort_order,revision,document,created_at,updated_at,archived_at',
+    'id,owner_id,project_id,title,list_order,sort_order,revision,document,created_at,updated_at,archived_at,edit_token,edit_until',
   mio_canvas_shares: 'owner_id,canvas_id,token',
   mio_canvas_granted_assets: 'owner_id,canvas_id,asset_id,source_owner_id',
   mio_canvas_nodes:
@@ -188,6 +189,12 @@ export async function checkCanvasSchema(database: Pick<Pool, 'query'>): Promise<
   if (installed !== canvasTables.length) throw new Error('CANVAS_SCHEMA: incomplete installation');
   for (const [table, columns] of Object.entries(expectedColumns))
     await database.query(`SELECT ${columns} FROM ${table} LIMIT 0`);
+  const leaseColumns = await database.query(
+    `SELECT 1 FROM pg_attribute WHERE attrelid='mio_canvases'::regclass AND NOT attisdropped AND NOT attnotnull
+      AND ((attname='edit_token' AND atttypid='text'::regtype)
+        OR (attname='edit_until' AND atttypid='timestamptz'::regtype))`,
+  );
+  if (leaseColumns.rowCount !== 2) throw new Error('CANVAS_SCHEMA: invalid edit lease columns');
   const fences = (
     await database.query<{ count: number }>(
       `SELECT count(*)::int AS count FROM pg_trigger WHERE NOT tgisinternal AND tgenabled='O'

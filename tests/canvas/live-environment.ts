@@ -643,13 +643,14 @@ export async function serveStableCanvas(
                 : canvas;
       void handler(request, response).catch(() => response.destroy());
     };
-    const request = async <T>(
+    const sendRequest = async <T>(
       label: string,
       path: string,
       expectedStatus: number,
       method = 'GET',
       body?: unknown,
       retryInterrupted = false,
+      editor?: string,
     ) => {
       const send = async () => {
         const response = await fetch(origin + path, {
@@ -657,6 +658,7 @@ export async function serveStableCanvas(
           headers: {
             origin,
             cookie: headers.get('cookie')!,
+            ...(editor === undefined ? {} : { 'X-Canvas-Editor': editor }),
             ...(body === undefined ? {} : { 'content-type': 'application/json' }),
           },
           ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -686,6 +688,40 @@ export async function serveStableCanvas(
       });
       assert(response.status === expectedStatus, 'CANVAS_LIVE_HTTP_STATUS');
       return data;
+    };
+    // Probes can spend minutes polling an accepted execution. Hold a lease only during a write.
+    const editor = randomUUID();
+    const request = async <T>(...args: Parameters<typeof sendRequest<T>>) => {
+      const [label, path, expectedStatus, method, body, retryInterrupted] = args;
+      const target = /^(\/api\/v1\/canvases\/[^/?]+)(?:\/(nodes|executions)(?:\/.*)?)?$/.exec(path);
+      const savesDocument =
+        method === 'PATCH' && typeof body === 'object' && body !== null && 'document' in body;
+      if (!target || !(target[2] ? method === 'POST' || method === 'PUT' : savesDocument))
+        return sendRequest<T>(...args);
+      const lease = async (action: 'acquire' | 'release') => {
+        const result = await sendRequest<{ granted: boolean }>(
+          'canvas-' + action,
+          target[1] + '/edit-lease',
+          200,
+          'POST',
+          { action, token: editor },
+        );
+        assert.equal(result.granted, action === 'acquire', 'CANVAS_LIVE_LEASE');
+      };
+      await lease('acquire');
+      try {
+        return await sendRequest<T>(
+          label,
+          path,
+          expectedStatus,
+          method,
+          body,
+          retryInterrupted,
+          editor,
+        );
+      } finally {
+        await lease('release');
+      }
     };
     const playlist = async (path: string) => {
       const url = new URL(path, origin);

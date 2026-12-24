@@ -98,6 +98,8 @@ export interface SelectResult {
 
 export class CanvasError extends HttpError<
   | 'CANVAS_NOT_FOUND'
+  | 'CANVAS_EDIT_LOST'
+  | 'CANVAS_EDIT_OCCUPIED'
   | 'PROJECT_NOT_FOUND'
   | 'NODE_NOT_FOUND'
   | 'RESULT_NOT_FOUND'

@@ -79,6 +79,8 @@ export async function writeCanvasOrder(
   const members = new Set(active.rows.map(({ id }) => id));
   if (members.size !== canvasIds.length || canvasIds.some((id) => !members.has(id)))
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_ORDER_MEMBERSHIP_CONFLICT');
+  // Lock the project before its children, in the same order as edit leases.
+  const canvasOrderVersion = await advanceCanvasOrder(client, owner, projectId);
   // Assign the existing order slots so later canvas creation still appends after the sorted set.
   await client.query(
     `WITH slots AS (
@@ -90,6 +92,5 @@ export async function writeCanvasOrder(
      JOIN slots USING(ordinal) WHERE c.owner_id=$1 AND c.project_id=$2 AND c.id=chosen.id`,
     [owner, projectId, canvasIds],
   );
-  const canvasOrderVersion = await advanceCanvasOrder(client, owner, projectId);
   return { projectId, canvasOrderVersion, canvasIds };
 }

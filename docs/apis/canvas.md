@@ -4,13 +4,22 @@
 
 私有画布接口使用本人 Mio 登录 Cookie，分享链接提供匿名只读入口。所有写入要求认证已允许的精确 Origin 和 JSON，并在读取请求体前完成单次会话鉴权。响应设置 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff` 和 `X-Request-Id`。错误为 `{error:{code,message,requestId}}`，其中请求标识由服务端生成。本人鉴权通过后，`message` 优先使用明确允许公开的错误说明，缺少说明时等于 `code`。匿名分享快照和分享资产签名两个入口即使收到登录 Cookie，也始终返回 `message = code`，不提供执行错误详情。
 
-写入正文必须含小写 UUIDv4 `requestId`。同一账号在同一路径和方法下用相同输入重试时，返回原成功响应。相同标识对应不同输入返回 409 `REQUEST_CONFLICT`。重放检查先于修订号或输出版本检查。项目、画布、结果、媒体和认证素材用各自 UUIDv4 标识。节点用区分大小写的客户端标识，1 至 128 字符，首字符为字母或数字，其余可用字母、数字、下划线、点、连字符或冒号。
+除编辑租约外，写入正文必须含小写 UUIDv4 `requestId`。同一账号在同一路径和方法下用相同输入重试时，返回原成功响应。相同标识对应不同输入返回 409 `REQUEST_CONFLICT`。重放检查先于修订号或输出版本检查。项目、画布、结果、媒体和认证素材用各自 UUIDv4 标识。节点用区分大小写的客户端标识，1 至 128 字符，首字符为字母或数字，其余可用字母、数字、下划线、点、连字符或冒号。
 
 写入拒绝额外正文键。查询拒绝未知和重复参数。所有列表 `limit` 范围 1–100，默认 20，`cursor` 绑定账号、接口与筛选条件。详情和写入接受空查询。名称和标题去除首尾空白，长度 1–128。时间为 UTC ISO8601。
 
 按完整 JSON 请求体的 UTF-8 字节数计，保存画布和调整项目内画布顺序的上限为 2 MiB，导入新项目为 32 KiB，追加节点结果（`POST .../results`）为 256 KiB，其余写入为 8 KiB。
 
 共同错误包括 400 `BODY_INVALID` 或 `QUERY_INVALID`、401 `UNAUTHORIZED`、403 `ORIGIN_REQUIRED` 或 `ORIGIN_DENIED`、404 `NOT_FOUND`、405 `METHOD_NOT_ALLOWED`、408 `BODY_TIMEOUT`、413 `BODY_TOO_LARGE`、415 `JSON_REQUIRED` 和 503 `CANVAS_UNAVAILABLE`。资源不存在或属于其他用户时统一返回 404 本域资源错误。
+
+### POST /api/v1/canvases/{canvasId}/edit-lease
+
+仅本人未归档项目中的活动画布可以申请编辑。正文仅接受 `{action,token,expectedHolderId?}`，`token` 是页面在内存中新建的小写 UUIDv4。租期 60 秒，按数据库时钟判定。租约不改变修订号、画布更新时间或项目活动时间。预检允许 `X-Canvas-Editor`。
+
+- `acquire` 在空闲或过期时授予，返回 200 `{granted:true}`。已占用时返回 200 `{granted:false,holderId}`。只读页面不续约。`holderId` 是有效令牌的 SHA-256 摘要，只用于辨认当前持有人，不能写入。
+- `takeover` 可指定非空字符串 `expectedHolderId`。若当前仍为该持有人、已空闲或未传此字段，切换给新令牌。持有人已改变时返回新的 `{granted:false,holderId}`。其他动作不接受该字段。
+- `renew` 从当前时间续期，`release` 立即释放。仅有效令牌可执行。续期成功返回 200 `{granted:true}`，释放成功或两种操作令牌失效时均返回 200 `{granted:false}`，不返回持有人信息。客户端每 20 秒续期，失权后停止保存和排队写入。
+- 含 `document` 的画布 PATCH、追加节点结果、切换当前结果、发起执行、取消和恢复均需在 `X-Canvas-Editor` 传入有效令牌。验权先于幂等重放，缺失或失效返回 409 `CANVAS_EDIT_LOST`，非本人仍为 404。已受理执行的后台结算不依赖租约。
 
 ### xyflow 文档
 

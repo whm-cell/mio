@@ -114,22 +114,73 @@ export async function serveCanvas(
     await store.close();
   });
 
-  const request = (
+  const rawRequest = (
     path: string,
     method = 'GET',
     body?: unknown,
-    cookie = session?.cookie ?? 'alice',
-    requestOrigin = origin,
+    {
+      editor,
+      cookie = session?.cookie ?? 'alice',
+      requestOrigin = origin,
+    }: { editor?: string; cookie?: string; requestOrigin?: string } = {},
   ) =>
     localFetch('http://127.0.0.1:' + port + '/api/v1/' + path, {
       method,
       headers: {
         cookie,
+        ...(editor === undefined ? {} : { 'X-Canvas-Editor': editor }),
         ...(requestOrigin ? { origin: requestOrigin } : {}),
         ...(body === undefined ? {} : { 'content-type': 'application/json' }),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
+  // Existing flows model one editor. Concurrent first writes share one HTTP acquisition.
+  const editor = randomUUID();
+  const acquired = new Map<string, Promise<void>>();
+  async function request(
+    path: string,
+    method = 'GET',
+    body?: unknown,
+    cookie = session?.cookie ?? 'alice',
+    requestOrigin = origin,
+  ) {
+    const [resource, id, area] = path.split('/');
+    if (
+      method === 'GET' ||
+      method === 'OPTIONS' ||
+      (resource !== 'canvases' && resource !== 'canvas-projects')
+    )
+      return rawRequest(path, method, body, { cookie, requestOrigin });
+    if (
+      resource === 'canvases' &&
+      id &&
+      (area === 'nodes' ||
+        area === 'executions' ||
+        (method === 'PATCH' && typeof body === 'object' && body !== null && 'document' in body))
+    ) {
+      if (!acquired.has(id)) {
+        const lease = rawRequest(
+          'canvases/' + id + '/edit-lease',
+          'POST',
+          { action: 'acquire', token: editor },
+          { cookie, requestOrigin },
+        );
+        acquired.set(
+          id,
+          lease.then(async (response) => {
+            // Preserve the target route's own errors for foreign or archived canvases.
+            if (!response.ok) {
+              acquired.delete(id);
+              return;
+            }
+            if (!(await response.json()).granted) throw new Error('fixture editor denied');
+          }),
+        );
+      }
+      await acquired.get(id);
+    }
+    return rawRequest(path, method, body, { editor, cookie, requestOrigin });
+  }
   async function project(name = '作品', cookie = session?.cookie ?? 'alice') {
     const response = await request(
       'canvas-projects',
@@ -142,6 +193,8 @@ export async function serveCanvas(
   }
   return {
     store,
+    editor,
+    rawRequest,
     request,
     project,
     stopExecutions: () => executions?.close(),

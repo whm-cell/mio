@@ -4,6 +4,7 @@ import { createLogger } from '@mio/foundation/logging';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { lockAssetOwner } from '../asset-library/references.ts';
 import { transaction } from '../generations/transaction.ts';
+import { requireEditor, type Editor } from './edit-lease.ts';
 import { CanvasError } from './contracts.ts';
 import {
   advanceCanvasOrder,
@@ -128,8 +129,11 @@ export class CanvasStore {
     requestId: string,
     fingerprint: string,
     action: (client: PoolClient) => Promise<T>,
-    grantCanvasId?: string,
-    grantProjectId?: string,
+    {
+      grantCanvasId,
+      grantProjectId,
+      editor,
+    }: { grantCanvasId?: string; grantProjectId?: string; editor?: Editor } = {},
   ): Promise<T> {
     return transaction(this.pool, async (client) => {
       if (grantCanvasId === undefined && grantProjectId === undefined)
@@ -145,6 +149,7 @@ export class CanvasStore {
             throw new CanvasError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
         }
       }
+      if (editor) await requireEditor(client, owner, editor, true);
       const previous = await this.replay<T>(client, owner, scope, requestId, fingerprint);
       if (previous !== undefined) return previous;
       const result = await action(client);

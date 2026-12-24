@@ -45,6 +45,7 @@ import type {
   ExecutionInput,
   RemoteImageOperation,
 } from './execution-contracts.ts';
+import type { LeaseInput } from './edit-lease.ts';
 import { parseMediaExecution } from './media-input.ts';
 import { canvasHistoryQuery } from './history-query.ts';
 import type { ImportItem, ProjectImport } from './import-project.ts';
@@ -64,6 +65,7 @@ type Route =
       id: string;
       methods: readonly ['POST'];
     }
+  | { kind: 'lease'; id: string; methods: readonly ['POST'] }
   | { kind: 'canvasOrder'; id: string; methods: readonly ['PUT'] }
   | { kind: 'share'; id: string; methods: readonly ['GET', 'PUT'] }
   | { kind: 'sharedCanvas'; token: string; methods: readonly ['GET'] }
@@ -118,6 +120,8 @@ function route(path: string): Route | undefined {
       return { kind: 'projectCopy', id, methods: ['POST'] };
     if (resource === 'canvas-projects' && area === 'canvas-order')
       return { kind: 'canvasOrder', id, methods: ['PUT'] };
+    if (resource === 'canvases' && area === 'edit-lease')
+      return { kind: 'lease', id, methods: ['POST'] };
     if (resource === 'canvases' && area === 'copies')
       return { kind: 'canvasCopy', id, methods: ['POST'] };
     if (resource === 'canvases' && area === 'share')
@@ -245,6 +249,21 @@ function parseProjectImport(body: Body): ProjectImport {
       : { type: item.type, libraryItemId: id };
   });
   return { requestId, projectName, items };
+}
+function leaseInput(body: Body): LeaseInput {
+  const { action, expectedHolderId } = body;
+  if (
+    Object.keys(body).some((key) => !['action', 'token', 'expectedHolderId'].includes(key)) ||
+    (action !== 'acquire' && action !== 'takeover' && action !== 'renew' && action !== 'release') ||
+    (expectedHolderId !== undefined &&
+      (action !== 'takeover' || !isStorableText(expectedHolderId) || !expectedHolderId.trim()))
+  )
+    return invalidBody();
+  return {
+    action,
+    token: uuid(body.token),
+    ...(expectedHolderId === undefined ? {} : { expectedHolderId }),
+  };
 }
 function parsePatch(body: Body): CanvasPatch {
   const requestId = requestBody(body, ['baseRevision', 'title', 'document']);
@@ -529,8 +548,17 @@ function read(
   throw new Error('CANVAS_READ_ROUTE_UNREACHABLE');
 }
 
-function write(service: CanvasService, owner: string, method: string, target: Route, body: Body) {
+function write(
+  service: CanvasService,
+  owner: string,
+  method: string,
+  target: Route,
+  body: Body,
+  token: string | undefined,
+) {
   switch (target.kind) {
+    case 'lease':
+      return service.updateLease(owner, target.id, leaseInput(body));
     case 'projectImport':
       return service.importProject(owner, parseProjectImport(body));
     case 'projectCopy':
@@ -576,17 +604,29 @@ function write(service: CanvasService, owner: string, method: string, target: Ro
     case 'canvas':
       return method === 'DELETE'
         ? service.archiveCanvas(owner, target.id, requestBody(body, []))
-        : service.patchCanvas(owner, target.id, parsePatch(body));
+        : service.patchCanvas(owner, target.id, parsePatch(body), token);
     case 'results':
-      return service.appendResult(owner, target.id, target.nodeId, resultInput(body));
+      return service.appendResult(owner, target.id, target.nodeId, resultInput(body), token);
     case 'selection':
-      return service.selectResult(owner, target.id, target.nodeId, selectInput(body));
+      return service.selectResult(owner, target.id, target.nodeId, selectInput(body), token);
     case 'executions':
-      return service.startExecution(owner, target.id, executionInput(body));
+      return service.startExecution(owner, target.id, executionInput(body), token);
     case 'recovery':
-      return service.recoverExecution(owner, target.id, target.executionId, requestBody(body, []));
+      return service.recoverExecution(
+        owner,
+        target.id,
+        target.executionId,
+        requestBody(body, []),
+        token,
+      );
     case 'cancel':
-      return service.cancelExecution(owner, target.id, target.executionId, requestBody(body, []));
+      return service.cancelExecution(
+        owner,
+        target.id,
+        target.executionId,
+        requestBody(body, []),
+        token,
+      );
     default:
       throw new Error('CANVAS_WRITE_ROUTE_UNREACHABLE');
   }
@@ -610,7 +650,7 @@ export function createCanvasHandler(
       const target = route(url.pathname);
       if (!target) return fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
       if (request.method === 'OPTIONS')
-        return replyToPreflight(request, response, target.methods, fail);
+        return replyToPreflight(request, response, target.methods, fail, ['X-Canvas-Editor']);
       if (!allowRouteMethod(request, response, target.methods, fail)) return;
       const method = request.method!;
       if (target.kind === 'sharedCanvas' || target.kind === 'sharedAsset') {
@@ -643,10 +683,21 @@ export function createCanvasHandler(
                 ? MAX_RESULT_REQUEST_BYTES
                 : 8192;
         const body = await readJsonBody(request, limit, true);
-        result = await write(service, actor.userId, method, target, body);
+        const editor = request.headers['x-canvas-editor'];
+        result = await write(
+          service,
+          actor.userId,
+          method,
+          target,
+          body,
+          typeof editor === 'string' && isUuidV4(editor) ? editor : undefined,
+        );
       }
       const status =
-        method !== 'POST' || target.kind === 'projectPurge' || target.kind === 'canvasPurge'
+        method !== 'POST' ||
+        target.kind === 'lease' ||
+        target.kind === 'projectPurge' ||
+        target.kind === 'canvasPurge'
           ? HTTP_STATUS.OK
           : target.kind === 'executions' ||
               target.kind === 'recovery' ||

@@ -1945,8 +1945,15 @@ it('submits one custom OpenAI model with references from workbench, canvas, subj
   await f.reload();
   const actor = f.owner;
   const owner = actor.userId;
+  const editor = randomUUID();
   const call = async (path: string, body: object, status = 202, method = 'POST') => {
-    const response = await f.api('/api/v1/' + path, body, actor.cookie, method);
+    const response = await f.api(
+      '/api/v1/' + path,
+      body,
+      actor.cookie,
+      method,
+      path.startsWith('canvases/') ? { 'X-Canvas-Editor': editor } : {},
+    );
     expect(response.status, await response.clone().text()).toBe(status);
     return response.json();
   };
@@ -1992,6 +1999,9 @@ it('submits one custom OpenAI model with references from workbench, canvas, subj
     201,
   );
   const canvas = 'canvases/' + firstCanvasId;
+  expect(await call(canvas + '/edit-lease', { action: 'acquire', token: editor }, 200)).toEqual({
+    granted: true,
+  });
   await call(
     canvas,
     {

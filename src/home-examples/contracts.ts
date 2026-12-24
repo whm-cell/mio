@@ -35,9 +35,15 @@ export interface DisplayNames {
     ((ownerId: string, jobIds: readonly string[]) => Promise<ReadonlySet<string>>) | undefined;
   resolveVoiceNames?: ResolveNames | undefined;
 }
+export interface DramaFilm {
+  episodeId: string;
+  assetId: string;
+  completedAt: string;
+}
 export interface RestoredProject {
   projectId: string;
   canvasDisplayMeta?: CanvasDisplayMeta;
+  dramaFilms?: DramaFilm[];
 }
 export interface ProjectSnapshot {
   name: string;

@@ -3,7 +3,11 @@ import type { EpisodeRow } from '../drama/contracts.ts';
 import type { ShotRow } from '../drama/storyboard-contracts.ts';
 import { replaceSubjectMentions } from '../drama/storyboard-references.ts';
 import type { SubjectRow } from '../drama/subject-contracts.ts';
-import { HOME_EXAMPLE_OWNER_ID as system, type AssetTransaction } from './contracts.ts';
+import {
+  HOME_EXAMPLE_OWNER_ID as system,
+  type AssetTransaction,
+  type DramaFilm,
+} from './contracts.ts';
 import { previewMedia } from './preview-media.ts';
 
 type Episode = Pick<EpisodeRow, 'id' | 'episodeNumber' | 'title' | 'summary' | 'text'>;
@@ -98,11 +102,14 @@ export async function previewDrama(
   objects: AssetObjectStore,
   revision: number,
   previewText: (value: string) => string,
+  films: readonly DramaFilm[],
 ) {
   const { text, episodes, subjects, shots } = await readStoryboard(client, projectId);
   const episodeIds = new Map(episodes.map(({ id }, i) => [id, 'ep-' + (i + 1)]));
   const subjectIds = new Map(subjects.map(({ id }, i) => [id, 'sub-' + (i + 1)]));
+  const filmsByEpisode = new Map(films.map((film) => [film.episodeId, film]));
   const { media, reference } = await previewMedia(client, objects, 'drama', revision, [
+    ...films.map((film) => film.assetId),
     ...subjects.map((s) => s.imageId),
     ...shots.flatMap((s) => [
       s.imageId,
@@ -126,6 +133,14 @@ export async function previewDrama(
       summary: previewText(summary),
       text: previewText(text),
     })),
+    films: episodes.flatMap(({ id }) => {
+      const film = filmsByEpisode.get(id);
+      if (!film) return [];
+      const mediaId = reference(film.assetId, 'video');
+      return mediaId === null
+        ? []
+        : [{ episodeId: episodeIds.get(id)!, mediaId, completedAt: film.completedAt }];
+    }),
     subjects: subjects.map((s) => ({
       id: subjectIds.get(s.id)!,
       kind: s.kind,

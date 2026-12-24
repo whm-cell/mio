@@ -71,17 +71,26 @@ async function serve(f: Pick<Fixture, 'objects' | 'ownerId' | 'otherId' | 'pool'
     );
     return rows[0]!.example_project_id;
   }
-  async function claim() {
-    const response = await fetch(base + 'canvas/claim', {
+  async function claim(slot: Slot = 'canvas') {
+    const response = await fetch(base + slot + '/claim', {
       method: 'POST',
       headers: { origin, cookie: 'reader' },
     });
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(slot === 'drama' ? 202 : 200);
     claims++;
     expect(identity).toHaveBeenCalledTimes(claims);
     return response.json();
   }
-  return { get, read, publish, claim, clear: home.management.clear, base, copies };
+  return {
+    get,
+    read,
+    publish,
+    claim,
+    claimJob: home.claimJob,
+    clear: home.management.clear,
+    base,
+    copies,
+  };
 }
 
 async function expectError(response: Response, status: number, code: string) {
@@ -126,7 +135,7 @@ it('never authenticates previews, including rejected requests and a cleared slot
     slot: 'drama',
     revision: 1,
     title: '官方示例',
-    data: { script: { text: '' }, episodes: [], subjects: [], shots: [] },
+    data: { script: { text: '' }, episodes: [], subjects: [], shots: [], films: [] },
     media: [],
   });
   await api.clear('drama', 1);
@@ -901,6 +910,7 @@ it('serves only frozen script, ordered episodes, primary subjects and current fi
     title: '官方示例',
     data: {
       script: { text: '海边的灯塔' },
+      films: [],
       episodes: [
         { id: 'ep-1', episodeNumber: 1, title: '起雾', summary: '守望', text: '灯亮了。' },
         { id: 'ep-2', episodeNumber: 2, title: '归港', summary: '重逢', text: '船靠岸了。' },
@@ -984,3 +994,165 @@ it('serves only frozen script, ordered episodes, primary subjects and current fi
     audioId: null,
   });
 });
+
+it('freezes the latest eligible film per episode, isolates guest playback and retires film holds without copying them to readers', async () => {
+  const f = await libraryFixture();
+  const { pool, ownerId } = f;
+  const { id: project } = await f.drama();
+  const first = randomUUID(),
+    second = randomUUID();
+  await pool.query(
+    "INSERT INTO mio_drama_script_workspaces(owner_id,project_id,text) VALUES($1,$2,'海上日出')",
+    [ownerId, project],
+  );
+  await pool.query(
+    `INSERT INTO mio_drama_episodes(owner_id,project_id,id,episode_number,title)
+     VALUES($1,$2,$3,2,'归港'),($1,$2,$4,1,'起雾'),($1,$2,gen_random_uuid(),3,'未导出')`,
+    [ownerId, project, second, first],
+  );
+  const video = () => f.asset(ownerId, 'video/mp4');
+  const chosen = await f.asset(ownerId, 'Video/MP4');
+  const next = await video();
+  const rejected = await video();
+  const expired = await video();
+  const noKey = await video();
+  await pool.query("UPDATE mio_assets SET state='expired' WHERE id=$1", [expired]);
+  await pool.query('UPDATE mio_assets SET raw_key=NULL WHERE id=$1', [noKey]);
+  const earlier = '2026-10-01T01:02:03.123Z';
+  const later = '2026-10-02T04:05:06.456Z';
+  const render = (
+    episode: string,
+    asset: string,
+    completed: string | null = later,
+    state = 'succeeded',
+  ) => ({ id: randomUUID(), episode, asset, completed, state });
+  const renders = [
+    { ...render(first, rejected, earlier), id: '00000000-0000-4000-8000-000000000001' },
+    { ...render(first, chosen, earlier), id: 'ffffffff-ffff-4fff-bfff-ffffffffffff' },
+    render(first, rejected, null),
+    render(first, rejected, later, 'failed'),
+    render(first, await f.asset()),
+    render(first, expired),
+    render(first, noKey),
+    render(randomUUID(), rejected),
+    // The first episode is outside any global page of the latest 100 successes.
+    ...Array.from({ length: 101 }, () => render(second, rejected, '2026-10-02T01:00:00.000Z')),
+    render(second, next),
+  ];
+  for (const state of ['pending', 'deleting', 'deleted']) {
+    const asset = await video();
+    await pool.query(
+      'INSERT INTO mio_asset_gc_objects(owner_id,object_key,state) SELECT owner_id,raw_key,$2 FROM mio_assets WHERE id=$1',
+      [asset, state],
+    );
+    renders.push(render(first, asset));
+  }
+  await pool.query(
+    `INSERT INTO mio_drama_composition_renders(id,owner_id,project_id,episode_id,composition_id,base_revision,version,
+       request_id,native_request_id,snapshot,asset_id,state,completed_at)
+     SELECT id,$1,$2,episode,gen_random_uuid(),1,1,gen_random_uuid(),gen_random_uuid(),'{}',asset,state,completed
+     FROM jsonb_to_recordset($3) AS r(id uuid,episode uuid,asset uuid,state text,completed timestamptz)`,
+    [ownerId, project, JSON.stringify(renders)],
+  );
+  const api = await serve(f);
+  const frozen = await api.publish('drama', project);
+  expect(api.copies.size).toBe(2);
+  const keys = [copiedKey(api.copies, chosen), copiedKey(api.copies, next)];
+  const episodes = await pool.query<{ id: string }>(
+    'SELECT id FROM mio_drama_episodes WHERE owner_id=$1 AND project_id=$2 ORDER BY episode_number',
+    [system, frozen],
+  );
+  const films = keys.map((key, i) => ({
+    episodeId: episodes.rows[i]!.id,
+    assetId: key.split('/')[2]!,
+    completedAt: i === 0 ? earlier : later,
+  }));
+  const stored = (await pool.query("SELECT drama_films FROM mio_home_examples WHERE slot='drama'"))
+    .rows[0].drama_films;
+  expect(stored).toHaveLength(2);
+  expect(stored).toEqual(expect.arrayContaining(films));
+  const holds = async () =>
+    (
+      await pool.query(
+        `SELECT h.holder_id,a.raw_key FROM mio_asset_holders h JOIN mio_assets a ON a.owner_id=h.owner_id AND a.id=h.asset_id
+       WHERE h.owner_id=$1 AND h.holder_type=$2`,
+        [system, 'drama_project:' + frozen],
+      )
+    ).rows;
+  expect(new Set(await holds())).toEqual(
+    new Set(
+      films.map(({ episodeId }, i) => ({
+        holder_id: 'film/' + episodeId,
+        raw_key: keys[i],
+      })),
+    ),
+  );
+
+  // Public order comes from frozen episodes, independent of storage order and the author's live renders.
+  await pool.query('DELETE FROM mio_drama_composition_renders WHERE project_id=$1', [project]);
+  const setFilms = (items: object[]) =>
+    pool.query("UPDATE mio_home_examples SET drama_films=$1 WHERE slot='drama'", [
+      JSON.stringify(items),
+    ]);
+  await setFilms(films.toReversed());
+  const body = await api.read('drama');
+  checkIds(body, [ownerId, project, frozen, first, second, chosen, next]);
+  expect(body.data.episodes.map((e: { title: string }) => e.title)).toEqual([
+    '起雾',
+    '归港',
+    '未导出',
+  ]);
+  const urls = keys.map((key, i) =>
+    f.objects.originalUrl!(key, i === 0 ? 'Video/MP4' : 'video/mp4'),
+  );
+  const media = urls.map((url) => body.media.find((item: { url: string }) => item.url === url));
+  expect(body.media).toHaveLength(2);
+  expect(body.data.films).toEqual([
+    { episodeId: 'ep-1', mediaId: media[0].id, completedAt: earlier },
+    { episodeId: 'ep-2', mediaId: media[1].id, completedAt: later },
+  ]);
+  for (const entry of media) expect(entry.type).toBe('video');
+
+  const claim = await api.claim('drama');
+  await expect
+    .poll(() => api.claimJob(f.otherId, claim.jobId), { timeout: 8000 })
+    .toMatchObject({ status: 'succeeded', projectId: expect.any(String) });
+  expect(api.copies.size).toBe(2);
+  expect(
+    (await pool.query('SELECT id FROM mio_assets WHERE owner_id=$1', [f.otherId])).rows,
+  ).toEqual([]);
+  expect(
+    (
+      await pool.query('SELECT id FROM mio_drama_composition_renders WHERE owner_id=$1', [
+        f.otherId,
+      ])
+    ).rows,
+  ).toEqual([]);
+
+  const reduced = {
+    ...body,
+    data: { ...body.data, films: [body.data.films[1]] },
+    media: [media[1]],
+  };
+  for (const invalid of [
+    { ...films[0], assetId: randomUUID() },
+    { ...films[0], assetId: chosen },
+    { ...films[0], assetId: 'malformed-asset-id' },
+    { ...films[0], assetId: [films[0]!.assetId] },
+    { episodeId: films[0]!.episodeId, assetId: films[0]!.assetId },
+    { ...films[0], completedAt: 'not-a-date' },
+    { ...films[0], completedAt: 0 },
+  ]) {
+    await setFilms([invalid, films[1]!]);
+    expect(await api.read('drama')).toEqual(reduced);
+  }
+  await setFilms(films);
+  await pool.query(
+    "INSERT INTO mio_asset_gc_objects(owner_id,object_key,state) VALUES($1,$2,'pending')",
+    [system, keys[0]],
+  );
+  expect(await api.read('drama')).toEqual(reduced);
+  await api.publish('drama', project, 1);
+  expect((await api.read('drama')).data.films).toEqual([]);
+  await expect.poll(holds, { timeout: 8000 }).toEqual([]);
+}, 30_000);

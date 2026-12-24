@@ -121,7 +121,7 @@ export async function publish(
           [job.slot],
         )
       ).rows[0]!.next;
-  const { projectId, canvasDisplayMeta } = await restore();
+  const { projectId, canvasDisplayMeta, dramaFilms = [] } = await restore();
   if (old) await retire(client, old);
   if (coverId)
     await client.query(
@@ -129,11 +129,12 @@ export async function publish(
       [system, coverId, job.slot],
     );
   await client.query(
-    `INSERT INTO mio_home_examples(slot,revision,example_project_id,source_owner_id,source_project_id,title,cover_asset_id,drama_voice_bindings,updated_by,canvas_display_meta)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+    `INSERT INTO mio_home_examples(slot,revision,example_project_id,source_owner_id,source_project_id,title,cover_asset_id,drama_voice_bindings,updated_by,canvas_display_meta,drama_films)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
  ON CONFLICT(slot) DO UPDATE SET revision=excluded.revision,example_project_id=excluded.example_project_id,
  source_owner_id=excluded.source_owner_id,source_project_id=excluded.source_project_id,title=excluded.title,cover_asset_id=excluded.cover_asset_id,
- drama_voice_bindings=excluded.drama_voice_bindings,canvas_display_meta=excluded.canvas_display_meta,updated_by=excluded.updated_by,updated_at=now()`,
+ drama_voice_bindings=excluded.drama_voice_bindings,canvas_display_meta=excluded.canvas_display_meta,
+ drama_films=excluded.drama_films,updated_by=excluded.updated_by,updated_at=now()`,
     [
       job.slot,
       revision,
@@ -145,6 +146,7 @@ export async function publish(
       bindings,
       job.actor_id,
       canvasDisplayMeta ?? {},
+      JSON.stringify(dramaFilms),
     ],
   );
   return { projectId, revision };

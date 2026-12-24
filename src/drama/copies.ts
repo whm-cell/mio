@@ -206,6 +206,7 @@ LEFT JOIN (SELECT ${structureColumns} FROM mio_drama_structures WHERE project_id
   const type = businessHolderType({ type: 'drama_project', id: targetId });
   return {
     snapshot,
+    episodeIds,
     holders: Array.from(holds, ([id, assets]) => ({ type, id, assetIds: [...assets] })),
   };
 }

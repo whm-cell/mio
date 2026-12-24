@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS mio_home_examples (
  updated_by text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE mio_home_examples ADD COLUMN IF NOT EXISTS canvas_display_meta jsonb NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE mio_home_examples ADD COLUMN IF NOT EXISTS drama_films jsonb NOT NULL DEFAULT '[]'::jsonb;
 CREATE TABLE IF NOT EXISTS mio_home_example_jobs (
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
  kind text NOT NULL CHECK(kind IN ('publish','claim_drama')),
@@ -40,7 +41,7 @@ ${accountClosureSchemaSQL([['mio_home_example_claims', 'owner_id']])}`;
 
 export async function checkHomeExamplesSchema(pool: Pick<MediaPool, 'query'>) {
   await pool.query(
-    `SELECT slot,revision,example_project_id,source_owner_id,source_project_id,title,cover_asset_id,drama_voice_bindings,canvas_display_meta,updated_by,updated_at FROM mio_home_examples LIMIT 0`,
+    `SELECT slot,revision,example_project_id,source_owner_id,source_project_id,title,cover_asset_id,drama_voice_bindings,canvas_display_meta,drama_films,updated_by,updated_at FROM mio_home_examples LIMIT 0`,
   );
   await pool.query(
     `SELECT id,kind,slot,actor_id,source_owner_id,source_project_id,expected_revision,example_revision,title_override,status,result_project_id,error_code,error_message,created_at,updated_at FROM mio_home_example_jobs LIMIT 0`,
@@ -53,8 +54,8 @@ export async function checkHomeExamplesSchema(pool: Pick<MediaPool, 'query'>) {
   );
   const result =
     await pool.query(`SELECT 1 FROM pg_index WHERE indrelid='mio_home_example_jobs'::regclass AND indisunique AND indisvalid
- AND EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='mio_home_examples'::regclass
-      AND attname='canvas_display_meta' AND atttypid='jsonb'::regtype AND attnotnull AND NOT attisdropped)
+ AND (SELECT count(*) FROM pg_attribute WHERE attrelid='mio_home_examples'::regclass
+      AND attname IN ('canvas_display_meta','drama_films') AND atttypid='jsonb'::regtype AND attnotnull AND NOT attisdropped)=2
  AND indexrelid IN ('mio_home_publish_active'::regclass,'mio_home_claim_active'::regclass)
  AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='mio_home_example_claims'::regclass AND tgname='mio_closed_account_write' AND tgenabled='O')`);
   if (result.rowCount !== 2) throw new Error('HOME_EXAMPLES_SCHEMA: run assets:migrate --apply');

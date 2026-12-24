@@ -8,7 +8,7 @@ import { lockAssetOwner } from '../asset-library/references.ts';
 import { transaction } from '../generations/transaction.ts';
 import { HOME_EXAMPLE_OWNER_ID as system } from './contracts.ts';
 import { snapshotCanvas } from './canvas.ts';
-import { snapshotDrama, type ExampleVoices } from './drama.ts';
+import { latestDramaFilms, snapshotDrama, type ExampleVoices } from './drama.ts';
 import { canvasCoverCandidates, prepareCover, type CoverMedia } from './cover.ts';
 import { planCopies, withCopies } from './assets.ts';
 import { publish, requireSource, type Publication } from './slots.ts';
@@ -33,7 +33,11 @@ async function copyProject(runtime: ExampleRuntime, job: Job) {
       const bindings = job.kind === 'claim_drama' ? job.bindings : undefined;
       if (bindings === null)
         throw new HttpError(HTTP_STATUS.CONFLICT, 'HOME_EXAMPLE_REVISION_CONFLICT');
-      return { snapshot: await snapshotDrama(client, owner, id, voices, bindings), candidates: [] };
+      const films = job.kind === 'publish' ? await latestDramaFilms(client, owner, id) : [];
+      return {
+        snapshot: await snapshotDrama(client, owner, id, voices, films, bindings),
+        candidates: [],
+      };
     }
     const snapshot = await snapshotCanvas(client, owner, id, runtime);
     const candidates = await canvasCoverCandidates(client, owner, id);

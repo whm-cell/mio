@@ -662,7 +662,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 错误：404 SUBJECT_NOT_FOUND；409 REVISION_CONFLICT/PROJECT_ARCHIVED；其余见共同约定。
 
-副作用：删除主体、候选、参考及分集出现关系，释放对应当前业务引用；关联 U1 历史标 sourceDeleted，不回收历史、不影响别的主体/项目；在途已发生成只观察原请求。
+副作用：在同一事务内，先将本项目所有分集当前及可恢复版本的分镜文本（含导演信息、创作表单提示和对白）中该主体的 `@[UUID]` 替换为删除时的名称，不加 `@`，UUID 匹配忽略大小写。同步移除对应的 `subjectIds` 项和对白 `subjectId`，其余主体、手工参考、来源行、镜头候选、音频绑定与历史生成快照保留。仅变更的镜头和受影响的分镜集各递增一次 revision。随后删除主体、主体候选、参考及分集出现关系，释放对应当前业务引用。关联 U1 历史标 sourceDeleted，不回收历史，不影响其他项目。在途已发生成只观察原请求。
 
 ## POST /api/v1/drama-subjects/{subjectId}/copies
 

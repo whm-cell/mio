@@ -5,6 +5,8 @@ import type { HistoryContext } from '../asset-library/contracts.ts';
 import { markHistorySourceDeleted, markHistorySourcesDeleted } from '../asset-library/history.ts';
 import { DramaError } from './contracts.ts';
 import { syncDramaReferences } from './references.ts';
+import { shotSelect, touchStoryboardSet, writeShotFields } from './storyboard-persistence.ts';
+import type { SubjectRow } from './subject-contracts.ts';
 import type {
   CreationForm,
   DraftAssetReference,
@@ -93,11 +95,13 @@ export function replaceSubjectMentions(
 export function mapShotReferences(
   fields: ShotFields,
   map: (id: string) => string | undefined,
+  unmappedText?: string,
 ): ShotFields {
   const text = (value: string) =>
     replaceSubjectMentions(value, (id, match) => {
       const mapped = map(id);
-      return mapped === undefined ? match : '@[' + mapped + ']';
+      if (mapped === undefined) return unmappedText === undefined ? match : unmappedText;
+      return '@[' + mapped + ']';
     });
   const { videoFramePrompt, imagePromptOverride, videoPromptOverride } = fields.creationForm;
   return {
@@ -138,6 +142,40 @@ export function mapShotReferences(
       },
     ),
   };
+}
+
+export async function flattenSubjectReferences(client: PoolClient, subject: SubjectRow) {
+  const { ownerId, projectId } = subject;
+  // Lock all versions first. Dialogue and text references can exist without a join row.
+  await client.query(
+    'SELECT id FROM mio_drama_shots WHERE owner_id=$1 AND project_id=$2 ORDER BY id FOR UPDATE',
+    [ownerId, projectId],
+  );
+  const { rows } = await client.query<ShotRow>(
+    `${shotSelect} WHERE s.owner_id=$1 AND s.project_id=$2 ORDER BY s.set_id,s.id`,
+    [ownerId, projectId],
+  );
+  const changed = [];
+  const sets = new Set<string>();
+  for (const shot of rows) {
+    let matched = false;
+    const fields = mapShotReferences(
+      shot,
+      (id) => {
+        if (id.toLowerCase() !== subject.id) return id;
+        matched = true;
+        return undefined;
+      },
+      subject.name,
+    );
+    if (matched) {
+      changed.push({ ...shot, ...fields });
+      sets.add(shot.setId);
+    }
+  }
+  if (!changed.length) return;
+  await writeShotFields(client, ownerId, projectId, changed);
+  for (const setId of sets) await touchStoryboardSet(client, setId);
 }
 
 export async function resolveShotSubjects(

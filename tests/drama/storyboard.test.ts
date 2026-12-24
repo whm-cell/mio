@@ -389,6 +389,225 @@ it('retains an owned delisted official voice only for its saved bindings, includ
   });
 });
 
+it('flattens deleted subject references across episodes and restorable versions, touching only changed shots and sets', async () => {
+  const { projectPath, episodePath, board } = await projectEpisode();
+  const subject = async (name: string) =>
+    json<{ id: string; name: string; revision: number }>(
+      await call(projectPath + '/subjects', { ...requestId(), kind: 'character', name }),
+      201,
+    );
+  const target = await subject('小雨');
+  const other = await subject('阿青');
+  const mention = `@[${target.id}]`;
+  const kept = `@[${other.id}]`;
+  const frame = await f.asset();
+  const reference = await f.asset();
+  const fields = (name: string, subjectId?: string) => ({
+    description: `${name}牵着${kept}，${name}回头。`,
+    lighting: name + '的背光',
+    ambientSound: name + '的脚步',
+    imagePrompt: name + '的近景',
+    videoPrompt: name + '走近',
+    shotGoal: name + '登场',
+    emotionalTone: name + '放松',
+    soundEffects: ['开门', name + '笑声'],
+    bgmMood: name + '主题',
+    creationForm: {
+      firstFrameAssetId: frame,
+      lastFrameAssetId: null,
+      references: [{ assetId: reference, mediaType: 'image', role: '色调' }],
+      videoFramePrompt: name + '首帧',
+      imagePromptOverride: name + '静止',
+      videoPromptOverride: name + '转身',
+    },
+    subjectIds: subjectId ? [subjectId, other.id] : [other.id],
+    dialogues: [
+      {
+        speaker: name,
+        text: name + '来了',
+        emotion: name + '惊喜',
+        ...(subjectId && { subjectId }),
+      },
+      { speaker: kept, text: '好久不见', subjectId: other.id },
+    ],
+  });
+  const bound = fields(mention, target.id);
+  const read = async (path: string) => json<CurrentBoard>(await call(path));
+  const add = async (path: string, input: object) =>
+    json<ShotRow>(await call(path + '/shots', { ...requestId(), ...defaults, ...input }), 201);
+  const first = await add(episodePath, bound);
+  const historical = board + '/versions/' + first.setId;
+  const assetId = await f.uploadOriginal(
+    '新版.xlsx',
+    xlsx,
+    storyboardWorkbook([{ name: '第一集', rows: [storyboardHeaders, storyboardShotRow] }]),
+  );
+  await json(await call(board + '/imports', { ...requestId(), assetId, baseSetRevision: 1 }), 201);
+  const imported = (await read(board)).shots[0]!;
+  expect(imported.sourceRow).toMatchObject({ rowNumber: 2 });
+  await json(
+    await call(shotPath(imported.id), { ...requestId(), baseRevision: 1, ...bound }, 'PATCH'),
+  );
+  await add(episodePath, { baseRevision: 3, shotNumber: 2, subjectIds: [target.id] });
+  await add(episodePath, { baseRevision: 4, shotNumber: 3, description: kept });
+  const episode = async (episodeNumber: number) => {
+    const { id } = await json<EpisodeRow>(
+      await call(projectPath + '/episodes', { ...requestId(), episodeNumber, title: '续集' }),
+      201,
+    );
+    return '/api/v1/drama-episodes/' + id;
+  };
+  const second = await episode(2);
+  const unbound = await add(second, { dialogues: [{ speaker: '小雨', text: '保留对白' }] });
+  const textOnly = await add(second, { baseRevision: 1, shotNumber: 2 });
+  const third = await episode(3);
+  await add(third, { description: kept });
+
+  // Legacy rows can have uppercase mentions or dialogue bindings without a join row.
+  await f.pool.query(
+    `UPDATE mio_drama_shots SET description=replace(description,$2,$3),
+       lighting=replace(lighting,$2,$3),ambient_sound=replace(ambient_sound,$2,$3),
+       image_prompt=replace(image_prompt,$2,$3),video_prompt=replace(video_prompt,$2,$3),
+       creation_form=replace(creation_form::text,$2,$3)::jsonb,
+       director_meta=replace(director_meta::text,$2,$3)::jsonb,
+       dialogues=replace(dialogues::text,$2,$3)::jsonb WHERE id=$1`,
+    [first.id, target.id, target.id.toUpperCase()],
+  );
+  await f.pool.query('UPDATE mio_drama_shots SET image_prompt=$2 WHERE id=$1', [
+    textOnly.id,
+    mention.toUpperCase(),
+  ]);
+  const audio = await f.uploadOriginal('对白.mp3', 'audio/mpeg', Buffer.from('audio fixture'));
+  await f.pool.query(
+    `UPDATE mio_drama_shots SET dialogues=jsonb_set(dialogues,'{0}',dialogues->0 || $2::jsonb) WHERE id=$1`,
+    [unbound.id, { subjectId: target.id.toUpperCase(), frozenAudioAssetId: audio }],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_drama_shot_audio_clips(owner_id,project_id,shot_id,asset_id,dialogue_index,voice_ref,transcript)
+     VALUES($1,$2,$3,$4,0,$5,'保留对白')`,
+    [f.owner.userId, unbound.projectId, unbound.id, audio, randomUUID()],
+  );
+  const current = await read(board);
+  const history = await read(historical);
+  const untouched = await read(third + '/storyboard');
+  const path = '/api/v1/drama-subjects/' + target.id;
+  expect(
+    await json(await call(path, { baseRevision: target.revision + 1 }, 'DELETE'), 409),
+  ).toMatchObject({ error: { code: 'REVISION_CONFLICT' } });
+  expect(await read(board)).toEqual(current);
+  await json(await call(path, { baseRevision: target.revision }, 'DELETE'));
+
+  const flattened = fields(target.name);
+  const updated = await read(board);
+  expect(updated).toEqual({
+    set: { ...current.set, revision: current.set.revision + 1 },
+    shots: [
+      { ...current.shots[0], ...flattened, revision: current.shots[0]!.revision + 1 },
+      { ...current.shots[1], subjectIds: [], revision: 2 },
+      current.shots[2],
+    ],
+  });
+  expect(await read(historical)).toEqual({
+    set: { ...history.set, revision: history.set.revision + 1 },
+    shots: [{ ...history.shots[0], ...flattened, revision: first.revision + 1 }],
+  });
+  expect(await read(third + '/storyboard')).toEqual(untouched);
+  const lines = await read(second + '/storyboard');
+  expect(lines).toMatchObject({
+    set: { revision: 3 },
+    shots: [
+      { id: unbound.id, revision: 2, subjectIds: [], audioClips: [{ assetId: audio }] },
+      { id: textOnly.id, revision: 2, subjectIds: [], imagePrompt: target.name },
+    ],
+  });
+  expect(lines.shots[0]!.dialogues).toEqual(unbound.dialogues);
+  expect(
+    (await f.pool.query('SELECT dialogues FROM mio_drama_shots WHERE id=$1', [unbound.id])).rows,
+  ).toEqual([{ dialogues: [{ ...unbound.dialogues[0], frozenAudioAssetId: audio }] }]);
+  await json(
+    await call(historical + '/restore', { ...requestId(), baseSetRevision: updated.set.revision }),
+    201,
+  );
+  expect((await read(board)).shots[0]).toMatchObject({ id: first.id, ...flattened });
+});
+
+it('keeps candidates and generation snapshots and allows editing and regenerating after deletion without accepting bad references', async () => {
+  const { projectPath, episodePath, board } = await projectEpisode();
+  const role = await json<{ id: string; revision: number }>(
+    await call(projectPath + '/subjects', { ...requestId(), kind: 'character', name: '小雨' }),
+    201,
+  );
+  const prompt = `@[${role.id}]走过石桥`;
+  const shot = await json<ShotRow>(
+    await call(episodePath + '/shots', { ...requestId(), ...defaults, imagePrompt: prompt }),
+    201,
+  );
+  const path = shotPath(shot.id);
+  const modelRef = await f.imageModel();
+  const generate = async (baseRevision: number) => {
+    const task = await json<{ id: string }>(
+      await call(path + '/image-generations', {
+        ...requestId(),
+        baseRevision,
+        modelRef,
+        parameters: { n: 1 },
+      }),
+      202,
+    );
+    await expect
+      .poll(async () => json(await call(projectPath + '/tasks/' + task.id)), { timeout: 8000 })
+      .toMatchObject({ state: 'succeeded', output: [{ shotId: shot.id, status: 'succeeded' }] });
+  };
+  const video = await f.uploadOriginal('视频.mp4', 'video/mp4', Buffer.from('video fixture'));
+  await json(
+    await call(path + '/candidates', {
+      ...requestId(),
+      baseRevision: shot.revision,
+      mediaType: 'video',
+      source: 'project_upload',
+      assetId: video,
+    }),
+    201,
+  );
+  await generate(shot.revision + 1);
+  const candidates = await json<{ revision: number; items: unknown[] }>(
+    await call(path + '/candidates'),
+  );
+  expect(candidates.items).toMatchObject([
+    { mediaType: 'video', assetId: video },
+    { mediaType: 'image', generation: expect.any(Object), displayPrompt: '@小雨走过石桥' },
+  ]);
+  await json(
+    await call('/api/v1/drama-subjects/' + role.id, { baseRevision: role.revision }, 'DELETE'),
+  );
+  const baseRevision = candidates.revision + 1;
+  expect(await json(await call(path + '/candidates'))).toEqual({
+    ...candidates,
+    revision: baseRevision,
+  });
+  const patch = (fields: object) =>
+    call(path, { ...requestId(), baseRevision, ...fields }, 'PATCH');
+  expect(await json(await patch({ imagePrompt: '@[R01]' }), 400)).toMatchObject({
+    error: { code: 'SHOT_REFERENCE_INVALID' },
+  });
+  expect(await json(await patch({ imagePrompt: prompt }), 404)).toMatchObject({
+    error: { code: 'SUBJECT_NOT_FOUND' },
+  });
+  const saved = await json<ShotRow>(await patch({ lighting: '夕阳' }));
+  expect(saved).toMatchObject({
+    imagePrompt: '小雨走过石桥',
+    subjectIds: [],
+    revision: baseRevision + 1,
+  });
+  await generate(saved.revision);
+  expect((await json<CurrentBoard>(await call(board))).shots[0]).toMatchObject({
+    id: shot.id,
+    lighting: '夕阳',
+    imagePrompt: saved.imagePrompt,
+    revision: saved.revision + 1,
+  });
+}, 30_000);
+
 it('replays a normalized no-op PATCH without advancing either revision and still checks voices', async () => {
   const { projectPath, episodePath, board } = await projectEpisode();
   const subject = await json<{ id: string }>(

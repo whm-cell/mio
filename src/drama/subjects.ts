@@ -18,6 +18,7 @@ import { subjectView } from './subject-contracts.ts';
 import { syncDramaReferences } from './references.ts';
 import { markHistorySourceDeleted } from '../asset-library/history.ts';
 import { editedSubjectMetadata } from './subject-facts.ts';
+import { flattenSubjectReferences } from './storyboard-references.ts';
 
 export const subjectColumns = `id,owner_id AS "ownerId",project_id AS "projectId",kind,name,description,attributes,
   display_prompt AS "displayPrompt",art_style AS "artStyle",constraint_text AS "constraint",
@@ -177,6 +178,7 @@ export class SubjectStore {
     return this.db.write(ownerId, async (client) => {
       const row = await this.load(client, ownerId, id, true);
       checkRevision(row.revision, baseRevision);
+      await flattenSubjectReferences(client, row);
       await syncDramaReferences(client, ownerId, row.projectId, [
         { position: { kind: 'subject', id }, assetIds: [] },
       ]);

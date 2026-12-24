@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -67,6 +68,12 @@ export async function withAudioWorkbench(
     const stop = new AbortController();
     const worker = new AudioWorker(
       {
+        async readAudioManifest(input, signal) {
+          const bytes = await f.objects.readAudio!(input.key, input.etag, input.sizeBytes, signal);
+          if (createHash('sha256').update(bytes).digest('hex') !== input.sha256)
+            throw new Error('INPUT_CHANGED');
+          return bytes;
+        },
         async downloadAudio(input, root, id, signal) {
           signal.throwIfAborted();
           const data = await f.objects.readAudio!(input.key, input.etag, input.sizeBytes, signal);

@@ -156,6 +156,7 @@ export async function creationFixture(
     materialUrl: (key) => 'https://material.invalid/' + key,
     putImage: (key, bytes, format, hash) => put(key, bytes, 'image/' + format, hash),
     putAudio: (key, bytes, format, hash) => put(key, bytes, 'audio/' + format, hash),
+    putAudioManifest: (key, bytes, hash) => put(key, bytes, 'application/json', hash),
   };
   const reference = async (bytes = png, contentType = 'image/png', frameKey?: string) => {
     const assetId = randomUUID();

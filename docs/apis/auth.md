@@ -542,7 +542,19 @@ QR 创建按直接连接 IP 共享额度，不额外消费内部复用的普通 
 
 副作用：只读取当前用户资料与微信、万联绑定状态，不刷新会话或写入数据。
 
-指定 `?view=display` 时，成功回执仅为 `{userId,displayId,name,avatarAssetId,avatarUrl,maskedPhoneNumber,phoneNumberVerified,wechatBound,wechatNickname,onelinkBound}`。`displayId` 为旧账号缺失时回落到 `userId`；未绑手机时 `maskedPhoneNumber=null`，大陆号形如 `+86138****8000`，不含原始手机号；微信未绑时 `wechatNickname=null`，已绑但缺已核实展示名时为“已绑定”。微信展示名只取服务端已核验的微信授权资料，旧数据不自动回填。`avatarUrl` 为本人 ready 静态头像的 HTTPS inline 地址（600 秒时间桶、1200 秒签名窗）；头像缺失、资产库或签名暂不可用时仍返回 200，保留 `avatarAssetId` 并返回 `avatarUrl=null`。URL 不写入认证数据库，过期后重新 GET。
+指定 `?view=display` 时，成功回执仅为 `{userId,displayId,name,avatarAssetId,avatarUrl,maskedPhoneNumber,phoneNumberVerified,wechatBound,wechatNickname,onelinkBound}`。`displayId` 为旧账号缺失时回落到 `userId`；未绑手机时 `maskedPhoneNumber=null`，大陆号形如 `+86138****8000`，不含原始手机号；微信未绑时 `wechatNickname=null`，已绑但缺已核实展示名时为“已绑定”。微信展示名只取服务端已核验的微信授权资料，旧数据不自动回填。已绑定头像且已装配头像读取服务时，`avatarUrl` 为同源相对路径 `/api/v1/me/avatar/{assetId}`，否则为 `null`。展示资料直接使用已读出的 `avatarAssetId` 拼接路径，不额外查询资产或请求 COS。前端可将该路径直接用作图片地址。
+
+## GET /api/v1/me/avatar/{assetId}
+
+身份：GET 使用有效 Cookie 会话，只允许读取本人当前已绑定的头像。
+
+输入：仅接受 GET 和 OPTIONS。路径中的 `assetId` 必须是小写 UUID v4。GET 可省略 Origin，提供时须在允许列表内。OPTIONS 沿用本域预检规则。
+
+成功：返回无正文的 `302 Found`。`Location` 为当次签发的私有 COS 内联地址，[优先使用 WebP 缩略图](assets.md#本域共同约定)。重定向响应携带 `Cache-Control: private, no-store` 和 `Vary: Cookie`，有允许的 Origin 时为 `Vary: Origin, Cookie`。客户端保留同源路径，重新加载时由服务重新鉴权和签名。
+
+错误：未登录或会话无效返回 401 `UNAUTHORIZED`。来源不允许返回 403 `ORIGIN_DENIED`。路径或 UUID 非法返回 404 `NOT_FOUND`，非当前头像、资产缺失或元数据不符合要求返回 404 `ASSET_NOT_FOUND`。其他方法返回 405 `METHOD_NOT_ALLOWED`。资产服务未装配、不可用或签名失败返回 503 `ASSET_UNAVAILABLE`。认证库故障沿共同约定。
+
+副作用：只读本人已提交的头像绑定和资产元数据，不加行锁，不调用 COS HEAD，不代理图片字节。
 
 ## PATCH /api/v1/me/profile
 
@@ -556,7 +568,7 @@ QR 创建按直接连接 IP 共享额度，不额外消费内部复用的普通 
 
 副作用：设置非空 `avatarAssetId` 前经装配注入的资产服务核验归属、就绪状态与图片 MIME；在单事务内更新当前未禁用用户的对应字段与 `updatedAt`，不修改 `displayId` 或登录凭据。
 
-`?view=display` 同 GET 的精确展示字段。仅改昵称、清空头像，以及资料已成功写入后的 URL 签发阶段遇到媒体故障仍返回 200；保存原有资产 ID，仅把 `avatarUrl` 降级为 null。绑定非空资产 ID 必须核验本人归属、ready、实际 HEAD 大小（1 字节至资产域上限 1 GiB；20 MiB 仅限制 GIF 转换输入）、登记与 HEAD 的 JPEG/PNG/WebP 类型一致；404 表示他人或不存在，409 表示未就绪或大小冲突，400 表示类型或大小不合法，核验不可用返回 503 `ASSET_UNAVAILABLE`。默认响应和服务端昵称 1–50 个 Unicode 字符的规则不变；只改头像时不截断历史长昵称。
+`?view=display` 同 GET 的精确展示字段。成功写入后按最新绑定生成同源路径，清空头像后返回 `avatarUrl=null`。仅改昵称、清空头像和生成展示回执均不依赖签名服务。绑定非空资产 ID 必须核验本人归属、ready、实际 HEAD 大小（1 字节至资产域上限 1 GiB；20 MiB 仅限制 GIF 转换输入）、登记与 HEAD 的 JPEG/PNG/WebP 类型一致；404 表示他人或不存在，409 表示未就绪或大小冲突，400 表示类型或大小不合法，核验不可用返回 503 `ASSET_UNAVAILABLE`。默认响应和服务端昵称 1–50 个 Unicode 字符的规则不变；只改头像时不截断历史长昵称。
 
 ## POST /api/v1/me/profile/avatar/normalize
 

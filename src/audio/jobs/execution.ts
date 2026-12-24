@@ -1,15 +1,18 @@
-import { epochMs } from '@mio/foundation/time';
+import { epochMs, monotonicMs } from '@mio/foundation/time';
 import { sha256Bytes } from '@mio/foundation/hash';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createLogger } from '@mio/foundation/logging';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import {
   AUDIO_INSPECTION_LIMITS,
+  AUDIO_MAX_MANIFEST_BYTES,
+  AUDIO_COMPOSE_WRITE_WINDOW_MS,
   AUDIO_VIDEO_REFERENCE,
   audioVideoReferenceKey,
 } from '@mio/compute-contracts';
 import type {
   AudioComposeInput,
+  AudioComposeManifestV1,
   AudioPrivateObject,
   AudioInspection,
   AudioInspectionInput,
@@ -20,7 +23,7 @@ import {
   createCustomProviderFetch,
   singleUseSubmissionFetch,
 } from '../../integrations/outbound/http.ts';
-import type { AssetObjectStore } from '../../assets/contracts.ts';
+import { waitForObjectHead, type AssetObjectStore } from '../../assets/contracts.ts';
 import type { AssetStore } from '../../assets/store.ts';
 import { downloadAudio, submitAudio } from '../../integrations/onelink/audio.ts';
 import {
@@ -55,6 +58,7 @@ export type AudioAssets = Pick<
   | 'publishAudio'
   | 'checkAudioPublicationIdentity'
   | 'rememberObject'
+  | 'extendTemporaryObjects'
   | 'applyAudioAssetEvent'
 >;
 
@@ -249,17 +253,43 @@ async function synthesizeSegments(
   download: typeof downloadAudio,
 ): Promise<{ bytes: Uint8Array }> {
   const runs = audioRuns(job.input.segments!);
-  const { parts, outputKey } = job.segment_progress!;
+  const { parts, outputKey, manifestKey } = job.segment_progress!;
   const inputs: AudioPrivateObject[] = [];
   if (
     !objects.putAudio ||
     parts.length !== runs.length ||
-    (runs.length > 1 && (!objects.readAudio || !media.compose || !outputKey))
+    (runs.length > 1 &&
+      (!objects.readAudio ||
+        !objects.putAudioManifest ||
+        !media.compose ||
+        !outputKey ||
+        !manifestKey))
   )
     throw new AudioError(503, 'AUDIO_COMPOSITION_UNAVAILABLE');
   const reserve = (key: string) =>
     assets.rememberObject(job.owner_id, key, { temporaryForMs: AUDIO_LEASE_MS });
+  // The SDK's socket timeout can slide with traffic. Bound only the caller's
+  // wait for these registered temporary writes. COS tracks late PUTs for GC.
+  const writeTemporary = async <T>(key: string, put: (deadline: AbortSignal) => Promise<T>) => {
+    await reserve(key);
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(SEGMENT_PUT_MS)]);
+    return waitForObjectHead(() => put(deadline), deadline);
+  };
+  // Compare whole milliseconds so fractional clock origins cannot postpone
+  // renewal at the exact half-lease boundary.
+  const now = () => Math.floor(monotonicMs());
+  let protectedUntil = 0;
+  const renew = async () => {
+    const started = now();
+    await assets.extendTemporaryObjects(
+      job.owner_id,
+      inputs.map((part) => part.key),
+      AUDIO_LEASE_MS,
+    );
+    protectedUntil = started + AUDIO_LEASE_MS;
+  };
   for (const [index, run] of runs.entries()) {
+    if (index > 0 && protectedUntil - now() <= AUDIO_LEASE_MS / 2) await renew();
     signal.throwIfAborted();
     await store.beginSegment(job, index);
     const result = await submit(
@@ -288,13 +318,9 @@ async function synthesizeSegments(
       throw new AudioError(400, 'AUDIO_OUTPUT_INVALID');
     const { key, assetId } = parts[index]!;
     const sha256 = sha256Bytes(bytes);
-    await reserve(key);
-    const receipt = await objects.putAudio(
-      key,
-      bytes,
-      'mp3',
-      sha256,
-      AbortSignal.any([signal, AbortSignal.timeout(SEGMENT_PUT_MS)]),
+    if (index === 0) protectedUntil = now() + AUDIO_LEASE_MS;
+    const receipt = await writeTemporary(key, (deadline) =>
+      objects.putAudio!(key, bytes, 'mp3', sha256, deadline),
     );
     if (receipt.key !== key || receipt.sizeBytes !== bytes.length || receipt.sha256 !== sha256)
       throw new AudioError(409, 'AUDIO_OUTPUT_MISMATCH');
@@ -311,10 +337,28 @@ async function synthesizeSegments(
     }
     inputs.push(ref);
   }
+  const document: AudioComposeManifestV1 = {
+    version: 1,
+    jobId: job.id,
+    outputKey: outputKey!,
+    inputs,
+  };
+  const body = Buffer.from(JSON.stringify(document));
+  if (body.length > AUDIO_MAX_MANIFEST_BYTES) throw new AudioError(400, 'AUDIO_OUTPUT_INVALID');
+  const sha256 = sha256Bytes(body);
+  const { etag } = await writeTemporary(manifestKey!, (deadline) =>
+    objects.putAudioManifest!(manifestKey!, body, sha256, deadline),
+  );
   await reserve(outputKey!);
-  const output = await media.compose!({ jobId: job.id, inputs, outputKey: outputKey! }, signal);
-  if (output.key !== outputKey || output.sizeBytes > AUDIO_OUTPUT_BYTES)
-    throw new AudioError(409, 'AUDIO_OUTPUT_MISMATCH');
+  if (protectedUntil - now() < AUDIO_COMPOSE_WRITE_WINDOW_MS + 300_000) await renew();
+  const output = await media.compose!(
+    {
+      jobId: job.id,
+      outputKey: outputKey!,
+      manifest: { key: manifestKey!, etag, sizeBytes: body.length, sha256 },
+    },
+    signal,
+  );
   const bytes = await objects.readAudio!(
     output.key,
     output.etag,
@@ -339,7 +383,10 @@ export function createAudioExecution(
   return async (original: AudioJobRow) => {
     let job = original;
     const freshSubmission = original.status === 'queued';
-    const signal = AbortSignal.any([stop, AbortSignal.timeout(AUDIO_LEASE_MS)]);
+    const segmentedSubmission = freshSubmission && job.segment_progress !== null;
+    const signal = segmentedSubmission
+      ? stop
+      : AbortSignal.any([stop, AbortSignal.timeout(AUDIO_LEASE_MS)]);
     try {
       signal.throwIfAborted();
       if (freshSubmission) {
@@ -412,7 +459,19 @@ export function createAudioExecution(
               log.warn('AUDIO_VERIFICATION_WRITE_FAILED', { jobId: job.id });
             });
       }
-      await materialize(job, store, objects, media, assets, download, signal, freshSubmission);
+      const publicationSignal = segmentedSubmission
+        ? AbortSignal.any([stop, AbortSignal.timeout(AUDIO_LEASE_MS)])
+        : signal;
+      await materialize(
+        job,
+        store,
+        objects,
+        media,
+        assets,
+        download,
+        publicationSignal,
+        freshSubmission,
+      );
     } catch (error) {
       const policyError = isProviderDispatchPolicyError(error);
       const code = policyError

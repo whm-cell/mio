@@ -234,7 +234,7 @@ it('migrates a queued d0e344b0 workbench job twice without rewriting it or autho
   ).toEqual([{ data_type: 'jsonb', is_nullable: 'YES', column_default: null }]);
   const receipt = await store.request(actor.userId, requestId);
   expect(receipt).toMatchObject({ id, digest, status: 'queued', input: { text, parameters } });
-  expect(receipt!.capabilities).not.toHaveProperty('maxSegmentRequests');
+  expect(receipt!.capabilities).not.toHaveProperty('supportsSegmentedSynthesis');
   const job = (await store.claim())!;
   expect(job.id).toBe(id);
   expect(job.input).toEqual(input);
@@ -327,14 +327,15 @@ it('rejects segments from the legacy tool and an unsupported workbench model bef
   });
 }, 90_000);
 
-async function claimSegmentedJob(confirmed = 0) {
+async function claimSegmentedJob(confirmed = 0, count = 2) {
   const { actor, providers, modelRef, voiceRef } = await providerFixture('speech-2.8-turbo');
   cleanup.push(() => providers.close());
   const store = providers.audioStore;
   const admission = await providers.snapshotAudio(actor, modelRef, 'tts');
-  expect(admission.capabilities.maxSegmentRequests).toBe(3);
+  expect(admission.capabilities.supportsSegmentedSynthesis).toBe(true);
   const voice = await providers.resolveAudioVoice(actor.userId, voiceRef, admission);
   const body = segmentedInput(modelRef, voiceRef);
+  body.segments = Array.from({ length: count }, (_, i) => body.segments[i % 2]!);
   const { requestId, ...input } = body;
   const { hash, text } = decodeAudioCreate(body, 'workbench');
   const receipt = await store.create(
@@ -356,21 +357,23 @@ async function claimSegmentedJob(confirmed = 0) {
   expect(receipt.job).not.toHaveProperty('segment_progress');
   const job = (await store.claim())!;
   expect(job.id).toBe(receipt.job.id);
-  expect(job.input).toMatchObject({ ...input, text: '你好再见' });
+  expect(job.input).toMatchObject({
+    ...input,
+    text: body.segments.map((entry) => entry.text).join(''),
+  });
   expect(job.segment_progress).toEqual({
     intent: null,
     confirmed: 0,
-    parts: [
-      { assetId: expect.any(String), key: expect.any(String) },
-      { assetId: expect.any(String), key: expect.any(String) },
-    ],
+    parts: body.segments.map(() => ({ assetId: expect.any(String), key: expect.any(String) })),
     outputKey: expect.any(String),
+    manifestKey: expect.any(String),
   });
   const keys = [
     ...job.segment_progress!.parts.map((part) => part.key),
     job.segment_progress!.outputKey!,
+    job.segment_progress!.manifestKey!,
   ];
-  expect(new Set([...keys, job.output_key]).size).toBe(4);
+  expect(new Set([...keys, job.output_key]).size).toBe(count + 3);
   for (let index = 0; index < confirmed; index++) {
     await store.beginSegment(job, index);
     expect(await store.confirmSegment(job, index)).toBe(false);
@@ -387,6 +390,22 @@ async function segmentState(job: AudioJobRow) {
     )
   ).rows[0];
 }
+
+it('assigns a private manifest once when claiming a queued legacy segment plan', async () => {
+  const { store, job } = await claimSegmentedJob();
+  await pool.query(
+    "UPDATE mio_audio_jobs SET segment_progress=segment_progress-'manifestKey',lease_until=NULL,lease_id=NULL WHERE id=$1",
+    [job.id],
+  );
+  const claimed = (await store.claim())!;
+  const key = claimed.segment_progress!.manifestKey;
+  expect(key).toMatch(/^mio\/raw\/[0-9a-f-]{36}\/[0-9a-f-]{36}$/);
+  expect(claimed.segment_progress).toEqual({ ...job.segment_progress, manifestKey: key });
+  await expireAudioLease(claimed);
+  const next = (await store.claim())!;
+  expect(next.segment_progress).toEqual(claimed.segment_progress);
+  await store.cancel(job.owner_id, job.id);
+});
 
 const leaseLost = { status: 409, code: 'AUDIO_LEASE_LOST' };
 it.each([0, 1])('blocks intent %i when cancellation commits first', async (index) => {
@@ -547,25 +566,98 @@ it('fences a replaced lease, then expires a confirmed segment without retrying o
   expect(await store.claim()).toBeUndefined();
 });
 
-it.each([0, 1])(
-  'does not authorize segment %i with too little time left on a live lease',
-  async (index) => {
-    const { store, job } = await claimSegmentedJob(index);
-    await pool.query(
-      "UPDATE mio_audio_jobs SET lease_until=clock_timestamp()+interval '1 minute' WHERE id=$1",
-      [job.id],
+it('renews each live intent and confirmation across more than one lease without shortening it', async () => {
+  const { store, job } = await claimSegmentedJob();
+  const age = async () => {
+    // Advance two controlled 20 minute windows while the lease is still valid.
+    const elapsed = await pool.query(
+      "UPDATE mio_audio_jobs SET lease_until=lease_until-interval '20 minutes' WHERE id=$1 AND lease_id=$2",
+      [job.id, job.lease_id],
     );
-    await expect(store.beginSegment(job, index)).rejects.toMatchObject(leaseLost);
-    await store.defer({ ...job, status: 'submitted' }, 'failed', 'AUDIO_LEASE_LOST', null);
-    expect(await segmentState(job)).toMatchObject({
-      status: 'failed',
-      error_code: 'AUDIO_PROCESSING_UNAVAILABLE',
-      no_output: true,
-      segment_progress: { confirmed: index, intent: null },
-    });
-    expect(await store.claim()).toBeUndefined();
-  },
-);
+    expect(elapsed.rowCount).toBe(1);
+  };
+  const lease = async () =>
+    (
+      await pool.query(
+        "SELECT lease_until, lease_until >= clock_timestamp()+interval '29 minutes 55 seconds' AS renewed FROM mio_audio_jobs WHERE id=$1",
+        [job.id],
+      )
+    ).rows[0];
+  await age();
+  await store.beginSegment(job, 0);
+  expect((await lease()).renewed).toBe(true);
+  await age();
+  expect(await store.confirmSegment(job, 0)).toBe(false);
+  expect((await lease()).renewed).toBe(true);
+  await pool.query(
+    "UPDATE mio_audio_jobs SET lease_until=clock_timestamp()+interval '45 minutes' WHERE id=$1",
+    [job.id],
+  );
+  const extended = (await lease()).lease_until;
+  await store.beginSegment(job, 1);
+  expect((await lease()).lease_until).toEqual(extended);
+  expect(await store.confirmSegment(job, 1)).toBe(false);
+  expect((await lease()).lease_until).toEqual(extended);
+  expect(await segmentState(job)).toMatchObject({
+    status: 'submitted',
+    segment_progress: { confirmed: 2, intent: null },
+  });
+  await store.defer(
+    { ...job, status: 'submitted' },
+    'failed',
+    'AUDIO_PROCESSING_UNAVAILABLE',
+    null,
+  );
+  expect(await store.claim()).toBeUndefined();
+});
+
+it('keeps 4101 segment keys until every account GC chunk is durable and replays a partial enqueue', async () => {
+  const { job, keys } = await claimSegmentedJob(0, 4101);
+  const owner = job.owner_id;
+  const provider = new AccountDomainStore(pool);
+  const media = new AccountDomainStore(assetPool);
+  const gc = createAssetGc(
+    media,
+    {
+      uploadUrl: () => '',
+      downloadUrl: () => '',
+      copy: async () => {},
+      delete: async () => {},
+      head: async () => {
+        throw new Error('no physical reads during enqueue');
+      },
+    },
+    true,
+  );
+  const finalizedAt = new Date();
+  await revokeDeletedAccount(provider, owner, finalizedAt);
+  await media.closeAccount(owner, finalizedAt);
+  const enqueue = gc.enqueue;
+  const batches = vi
+    .spyOn(gc, 'enqueue')
+    .mockImplementationOnce(enqueue)
+    .mockRejectedValueOnce(new Error('second chunk unavailable'));
+  const remove = () => deleteProviderAccount(provider, owner, gc, async () => {});
+  const receipts = async () =>
+    (
+      await assetPool.query<{ object_key: string }>(
+        'SELECT object_key FROM mio_asset_gc_requests WHERE owner_id=$1 ORDER BY object_key',
+        [owner],
+      )
+    ).rows.map((row) => row.object_key);
+  await expect(remove()).rejects.toThrow('second chunk unavailable');
+  expect((await segmentState(job)).segment_progress).toEqual(job.segment_progress);
+  expect(await receipts()).toHaveLength(4000);
+  await remove();
+  expect(batches.mock.calls.map(([user, chunk]) => [user, chunk.length])).toEqual([
+    [owner, 4000],
+    [owner, 104],
+    [owner, 4000],
+    [owner, 104],
+  ]);
+  expect(await receipts()).toEqual([...keys, job.output_key].sort());
+  expect(await segmentState(job)).toBeUndefined();
+}, 30_000);
 
 it('stops a closed account between segments and reclaims an in-flight private write by exact key', async () => {
   const { store, job, keys } = await claimSegmentedJob(1);
@@ -737,7 +829,8 @@ async function fixture(modelId = 'audio-job-' + randomUUID(), allowedSampleTypes
       storage,
       { inspect, close: async () => {} },
       {
-        rememberObject: (owner, key) => assets.rememberObject(owner, key),
+        rememberObject: (owner, key, options) => assets.rememberObject(owner, key, options),
+        extendTemporaryObjects: (owner, keys, ms) => assets.extendTemporaryObjects(owner, keys, ms),
         owned: (id, owner) => assets.owned(id, owner),
         checkAudioPublicationIdentity: (input) => assets.checkAudioPublicationIdentity(input),
         publishAudio,
@@ -930,14 +1023,85 @@ it('distinguishes a different OneLink registration model from absent or unavaila
   ).toEqual([]);
 });
 
+it('checks canvas markers and resolves a canvas voice strictly even with business history', async () => {
+  const f = await fixture();
+  const origin = {
+    source: 'canvas' as const,
+    history: {
+      context: { projectId: randomUUID(), contextType: 'canvas', contextId: randomUUID() },
+      sourceLabel: '画布配音',
+      sourceSnapshot: { nodeId: 'voice' },
+    },
+  };
+  const resolve = vi.spyOn(f.providers, 'resolveAudioVoice');
+  await expect(
+    f.jobs.create(f.actor, { ...f.body, text: '甲<#0#>乙' }, origin),
+  ).rejects.toMatchObject({
+    code: 'AUDIO_TEXT_MARKER_INVALID',
+  });
+  expect(resolve).not.toHaveBeenCalled();
+  expect(f.submit).not.toHaveBeenCalled();
+  const { job } = await f.jobs.create(f.actor, f.body, origin);
+  expect(resolve).toHaveBeenCalledExactlyOnceWith(
+    f.actor.userId,
+    f.voiceRef,
+    expect.objectContaining({ modelRef: f.modelRef }),
+  );
+  await f.settled(job.jobId, 'ready');
+  await expect(f.jobs.create(f.actor, f.body, origin)).resolves.toMatchObject({ created: false });
+  await expect(f.jobs.create(f.actor, f.body, { source: 'canvas' })).rejects.toMatchObject({
+    code: 'REQUEST_CONFLICT',
+  });
+  expect(f.submit).toHaveBeenCalledOnce();
+});
+
+it('rejects a canvas voice unpublished between resolution and the admission transaction', async () => {
+  const f = await fixture();
+  const official = randomUUID();
+  await pool.query(
+    `WITH catalog AS (
+       INSERT INTO mio_official_voices(id,upstream_id,name,published)
+       SELECT $1,upstream_id,name,true FROM mio_provider_voices WHERE id=$2 RETURNING id
+     ) UPDATE mio_provider_voices SET official_voice_id=(SELECT id FROM catalog) WHERE id=$2`,
+    [official, f.voiceRef],
+  );
+  const resolve = f.providers.resolveAudioVoice;
+  vi.spyOn(f.providers, 'resolveAudioVoice').mockImplementationOnce(async (...args) => {
+    const voice = await resolve(...args);
+    await pool.query('UPDATE mio_official_voices SET published=false WHERE id=$1', [official]);
+    return voice;
+  });
+  await expect(
+    f.jobs.create(f.actor, f.body, {
+      source: 'canvas',
+      history: {
+        context: { projectId: randomUUID(), contextType: 'canvas', contextId: randomUUID() },
+        sourceLabel: '画布配音',
+        sourceSnapshot: { nodeId: 'voice' },
+      },
+    }),
+  ).rejects.toMatchObject({ status: 409, code: 'VOICE_UNAVAILABLE' });
+  expect(
+    (await pool.query('SELECT id FROM mio_audio_jobs WHERE owner_id=$1', [f.actor.userId])).rows,
+  ).toEqual([]);
+  expect(f.submit).not.toHaveBeenCalled();
+});
+
 it('publishes one native TTS history with the frozen shot context and waits for its delivery', async () => {
   const f = await fixture();
+  const resolve = vi.spyOn(f.providers, 'resolveAudioVoice');
   const history = {
     context: { projectId: randomUUID(), contextType: 'drama_shot', contextId: randomUUID() },
     sourceLabel: '镜头对白配音',
     sourceSnapshot: { dialogueIndex: 0, speaker: '阿平' },
   };
   const receipt = await f.jobs.createBusinessAudio(f.actor, f.body, history);
+  expect(resolve).toHaveBeenCalledExactlyOnceWith(
+    f.actor.userId,
+    f.voiceRef,
+    expect.objectContaining({ modelRef: f.modelRef }),
+    'admitted-shot',
+  );
   const ready = await f.settled(receipt.jobId, 'ready');
   expect(await f.jobs.findBusinessAudio(f.actor, f.body.requestId)).toMatchObject({
     jobId: receipt.jobId,
@@ -987,9 +1151,11 @@ it('publishes one native TTS history with the frozen shot context and waits for 
       context_id: history.context.contextId,
       source_snapshot: {
         ...history.sourceSnapshot,
+        parameters,
         kind: 'tts',
         modelRef: f.modelRef,
         voiceRef: f.voiceRef,
+        voiceSnapshot: { name: '测试音色', source: 'system' },
       },
     },
   ]);
@@ -1890,7 +2056,16 @@ it('clones an authorized ready sample then reuses its stable voice reference for
     expect.any(AbortSignal),
   );
   const tts = await f.jobs.create(f.actor, { ...f.body, voiceRef: ready.voiceRef });
-  await f.settled(tts.job.jobId, 'ready');
+  const synthesized = await f.settled(tts.job.jobId, 'ready');
+  const ids = [job.jobId, tts.job.jobId];
+  const voiceSnapshot = { name: '我的音色', source: 'voice_cloning' };
+  expect(await f.baseStore.voiceSnapshotsByJobIds(f.actor.userId, ids)).toEqual(
+    new Map([
+      [job.jobId, { assetId: ready.assetIds[0], voiceSnapshot }],
+      [tts.job.jobId, { assetId: synthesized.assetIds[0], voiceSnapshot }],
+    ]),
+  );
+  expect(await f.baseStore.voiceSnapshotsByJobIds(randomUUID(), ids)).toEqual(new Map());
   expect(
     (
       await pool.query(
@@ -2949,13 +3124,15 @@ it.each(['before-settlement', 'after-tts'] as const)(
       }
       const histories = (
         await assetPool.query(
-          'SELECT business_task_id,context_type FROM mio_asset_history WHERE owner_id=$1 ORDER BY context_type NULLS FIRST',
+          `SELECT business_task_id,context_type,source_snapshot->'voiceSnapshot' AS voice
+           FROM mio_asset_history WHERE owner_id=$1 ORDER BY context_type NULLS FIRST`,
           [f.actor.userId],
         )
       ).rows;
+      const voice = { name: '工作台音色', source: 'voice_cloning' };
       expect(histories).toEqual([
-        { business_task_id: jobId, context_type: null },
-        ...(ttsId ? [{ business_task_id: ttsId, context_type: 'workbench' }] : []),
+        { business_task_id: jobId, context_type: null, voice },
+        ...(ttsId ? [{ business_task_id: ttsId, context_type: 'workbench', voice }] : []),
       ]);
     } finally {
       finish.resolve();

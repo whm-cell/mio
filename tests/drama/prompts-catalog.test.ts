@@ -4,6 +4,8 @@ import { buildConversationSystemPrompt } from '../../src/conversations/prompt.ts
 import type { EpisodeRow, ProjectRow, WorkspaceRow } from '../../src/drama/contracts.ts';
 import type { ScriptBlueprint, ScriptTaskPlan, TaskRow } from '../../src/drama/script-contracts.ts';
 import { DramaTaskRunner } from '../../src/drama/task-runner.ts';
+import { executeScriptTask } from '../../src/drama/script-task-runner.ts';
+import { createDramaPromptRunner } from '../../src/drama/prompt-execution.ts';
 import { prepareScriptTaskBudget } from '../../src/drama/task-plan.ts';
 import { estimateTokens, remainingPromptTokens } from '../../src/prompts/budget.ts';
 import {
@@ -15,7 +17,12 @@ import {
   structureSharedContext,
 } from '../../src/drama/structure-spec.ts';
 import { episodeSubjectNames } from '../../src/drama/structure-spec-episode.ts';
-import { MAX_STRUCTURE_BYTES, MAX_STRUCTURE_SUBJECTS } from '../../src/drama/structure-limits.ts';
+import {
+  MAX_EPISODE_TEXT_BYTES,
+  MAX_STRUCTURE_BYTES,
+  MAX_STRUCTURE_SUBJECTS,
+  structureFitsBudget,
+} from '../../src/drama/structure-limits.ts';
 import {
   emptyCharacterAudit,
   episodeDraft,
@@ -160,7 +167,10 @@ it('builds four stage-specific systems with escaped inputs and a stable single-e
   expect(outlines.prompt).toContain('重新分集');
   expect(outlines.prompt).toContain('episodeCount: null; episodeDurationSeconds: 60');
   expect(outlines.prompt).toContain(formatDataBlock('instruction', injection));
-  const long = scriptLongOutlinesSpec.buildInput({ ...outlineInput, partCount: 5 });
+  const long = scriptLongOutlinesSpec.buildInput({
+    ...outlineInput,
+    partBytes: [10, 20, 30, 40, 50],
+  });
   expect(long.system).toContain('endPart');
   for (const { system } of [outlines, long, episode, regenerate]) {
     expect(system).toContain('优先写两条，允许 1～3 条，每条 2～30 字');
@@ -217,6 +227,260 @@ it('reserves one repair and switches to a bounded source plan when the full sour
   });
   if (lesser.action !== 'script_confirm') throw new Error('expected script confirmation');
   expect(lesser.input.sourcePartEnds?.at(-1)).toBe(plan.input.text.length);
+});
+
+it('repairs the verified cast and oversized boundaries of a long manuscript without losing source text', async () => {
+  const people = Array.from({ length: 56 }, (_, index) => ({
+    kind: 'character' as const,
+    name: index === 0 ? '阿青' : '旅客' + index,
+    displayRole: '乘客',
+    description: '在第' + (index + 1) + '座车站等待。',
+  }));
+  const parts = Array.from({ length: 4 }, (_, index) => {
+    const heading = index === 0 ? '## 第1集：夜车\n' : '';
+    return (
+      (
+        heading +
+        people
+          .slice(14 * index, 14 * (index + 1))
+          .map(({ name }) => name + '上车。')
+          .join('')
+      ).padEnd(74_998, '雨') + '\n\n'
+    );
+  });
+  const text = parts.join('');
+  const selected = [...people.slice(0, 53), people.at(-1)!];
+  const { scriptDesign } = scriptBlueprint;
+  const episodes = episodeOutlines(4).episodes.map((episode, index) => ({
+    ...episode,
+    endPart: index + 1,
+  }));
+  const replies = [
+    ...parts.map((_, index) => ({
+      facts: '列车驶过第' + (index + 1) + '站。',
+      subjects: people.slice(index * 14, (index + 1) * 14).map((subject) => ({
+        ...subject,
+        evidence: subject.name + '上车。',
+      })),
+    })),
+    { scriptDesign, subjects: [{ kind: 'character', name: '未出场的人' }] },
+    { scriptDesign, subjects: selected.map(({ kind, name }) => ({ kind, name })) },
+    {
+      episodes: [
+        { ...episodes[0], endPart: 2 },
+        { ...episodes[1], endPart: 3 },
+        { ...episodes[2], endPart: 4 },
+      ],
+    },
+    { episodes },
+  ];
+  const f = promptFixture('openai-chat', (request, index) =>
+    protocolResponse(request, JSON.stringify(replies[index - 1])),
+  );
+  try {
+    const snapshot = { ...f.request.snapshot, contextWindow: 200_000, maxOutputTokens: 8192 };
+    const plan = prepareScriptTaskBudget(
+      {
+        action: 'script_confirm',
+        input: {
+          project: '夜车',
+          text,
+          episodeCount: null,
+          episodeDurationSeconds: null,
+          instruction: '',
+          previousItems: [],
+        },
+      },
+      snapshot,
+    );
+    if (plan.action !== 'script_confirm') throw new Error('expected confirmation');
+    expect(plan.input.sourcePartEnds).toEqual([75_000, 150_000, 225_000, 300_000]);
+    const task: TaskRow = {
+      ...plan,
+      id: randomUUID(),
+      ownerId: f.request.ownerId,
+      projectId: randomUUID(),
+      requestId: randomUUID(),
+      baseRevision: 2,
+      itemId: null,
+      state: 'running',
+      modelRef: snapshot.modelRef,
+      templateVersion: structureBlueprintSpec.templateVersion,
+      snapshot,
+      output: null,
+      observations: [],
+      errorCode: null,
+      errorMessage: null,
+      settledRevision: null,
+    };
+    const observations: (string | undefined)[] = [];
+    const runner = createDramaPromptRunner(f.runtime, task, snapshot, {
+      beforeAttempt: async () => {},
+      observe: async ({ purpose }) => observations.push(purpose) - 1,
+      recordValidationIssues: async () => {},
+    });
+    const result = await executeScriptTask(task, snapshot, runner);
+    if (result.state !== 'succeeded') throw new Error(JSON.stringify(result));
+    expect(observations).toEqual([
+      ...Array<string>(4).fill('structured'),
+      'structured',
+      'structured-repair',
+      'structured',
+      'structured-repair',
+    ]);
+    const messages = f.requests.map(({ body }) => promptMessages(body));
+    expect(messages[4]![0]).toContain('精选');
+    expect(messages[4]![1]).toContain('旅客55');
+    expect(messages[5]!.at(-1)).toContain('逐字匹配');
+    expect(messages[6]!.at(-1)).toContain(
+      'partBytes: ' + JSON.stringify(parts.map((part) => Buffer.byteLength(part))),
+    );
+    expect(messages[7]!.at(-1)).toContain('STRUCTURE_END_PART_INVALID');
+    expect(result.output.subjects).toEqual(selected);
+    expect(result.output.items.map((item) => item.text)).toEqual(parts);
+    expect(structureFitsBudget(result.output)).toBe(true);
+
+    // Refresh retains 阿青 because the episodes reference her, even if the model omits her.
+    const otherNames = people.slice(1, 55).map(({ kind, name }) => ({ kind, name }));
+    replies.push(
+      ...replies.slice(0, 4),
+      { scriptDesign, subjects: otherNames },
+      { scriptDesign, subjects: otherNames.slice(0, 53) },
+    );
+    const refresh = prepareScriptTaskBudget(
+      {
+        action: 'script_blueprint_refresh',
+        input: { project: '夜车', text, instruction: '更新蓝图', structure: result.output },
+      },
+      snapshot,
+    );
+    const refreshed = await executeScriptTask({ ...task, ...refresh }, snapshot, runner);
+    if (refreshed.state !== 'succeeded') throw new Error(JSON.stringify(refreshed));
+    expect(refreshed.output.subjects).toEqual([...people.slice(1, 54), people[0]]);
+    expect(observations.slice(-2)).toEqual(['structured', 'structured-repair']);
+    expect(promptMessages(f.requests.at(-1)!.body).at(-1)).toContain('已引用');
+    expect(structureFitsBudget(refreshed.output)).toBe(true);
+  } finally {
+    await f.runtime.close();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('leaves a feasible three-episode outline when four equal prompt chunks cannot be paired', () => {
+  const text = '雨'.repeat(240_000);
+  const plan = prepareScriptTaskBudget(
+    {
+      action: 'script_confirm',
+      input: {
+        project: '夜车',
+        text,
+        episodeCount: 3,
+        episodeDurationSeconds: null,
+        instruction: '',
+        previousItems: [],
+      },
+    },
+    { contextWindow: 200_000, maxOutputTokens: 8192 },
+  );
+  if (plan.action !== 'script_confirm' || !plan.input.sourcePartEnds)
+    throw new Error('expected long confirmation');
+  const ends = plan.input.sourcePartEnds;
+  const partBytes = ends.map((end, i) =>
+    Buffer.byteLength(text.slice(i === 0 ? 0 : ends[i - 1]!, end)),
+  );
+  expect(ends.at(-1)).toBe(text.length);
+  const boundaries: number[] = [];
+  let bytes = 0;
+  for (const [i, size] of partBytes.entries()) {
+    if (bytes + size > MAX_EPISODE_TEXT_BYTES) {
+      boundaries.push(i);
+      bytes = 0;
+    }
+    bytes += size;
+  }
+  boundaries.push(ends.length);
+  expect(boundaries).toHaveLength(3);
+  const episodes = episodeOutlines(3).episodes.map((episode, index) => ({
+    ...episode,
+    endPart: boundaries[index],
+  }));
+  expect(
+    scriptLongOutlinesSpec.parseAndValidate(JSON.stringify({ episodes }), {
+      ...outlineInput,
+      episodeCount: 3,
+      partBytes,
+    }).ok,
+  ).toBe(true);
+});
+
+it('keeps the design-only path through 54 subjects and requires unique exact pairs above it', () => {
+  const people = Array.from({ length: MAX_STRUCTURE_SUBJECTS + 1 }, (_, i) => ({
+    ...scriptBlueprint.subjects[0]!,
+    name: '旅客' + i,
+  }));
+  const { scriptDesign } = scriptBlueprint;
+  const verifiedSubjects = people.slice(0, MAX_STRUCTURE_SUBJECTS);
+  expect(
+    structureBlueprintSpec.parseAndValidate(JSON.stringify({ scriptDesign }), {
+      sharedContext,
+      verifiedSubjects,
+    }),
+  ).toEqual({ ok: true, value: { scriptDesign, subjects: verifiedSubjects } });
+  const overlap = {
+    sharedContext,
+    verifiedSubjects,
+    referencedSubjects: verifiedSubjects.slice(0, 1),
+  };
+  expect(structureBlueprintSpec.buildInput(overlap).system).not.toContain('精选');
+  expect(
+    structureBlueprintSpec.parseAndValidate(JSON.stringify({ scriptDesign }), overlap).ok,
+  ).toBe(true);
+  const distinct = {
+    ...overlap,
+    referencedSubjects: [{ ...verifiedSubjects[0]!, kind: 'prop' as const, displayRole: '' }],
+  };
+  expect(structureBlueprintSpec.buildInput(distinct).system).toContain('精选');
+  expect(
+    structureBlueprintSpec.parseAndValidate(JSON.stringify({ scriptDesign }), distinct).ok,
+  ).toBe(false);
+  const first = { kind: 'character', name: '旅客0' };
+  for (const subjects of [
+    [{ ...first, kind: 'prop' }],
+    [{ ...first, name: '旅客0 ' }],
+    [first, first],
+    [{ ...first, description: '改写描述' }],
+    people.map(({ kind, name }) => ({ kind, name })),
+  ]) {
+    expect(
+      structureBlueprintSpec.parseAndValidate(JSON.stringify({ scriptDesign, subjects }), {
+        sharedContext,
+        verifiedSubjects: people,
+      }).ok,
+    ).toBe(false);
+  }
+});
+
+it('accepts exactly 256 KiB per long episode and diagnoses a one-byte overflow in the final range', () => {
+  const raw = JSON.stringify({
+    episodes: episodeOutlines(2).episodes.map((episode, i) => ({
+      ...episode,
+      endPart: i === 0 ? 1 : 3,
+    })),
+  });
+  const input = {
+    ...outlineInput,
+    partBytes: [MAX_EPISODE_TEXT_BYTES, MAX_EPISODE_TEXT_BYTES - 1, 1],
+  };
+  expect(scriptLongOutlinesSpec.parseAndValidate(raw, input).ok).toBe(true);
+  expect(
+    scriptLongOutlinesSpec.parseAndValidate(raw, {
+      ...input,
+      partBytes: [1, MAX_EPISODE_TEXT_BYTES, 1],
+    }),
+  ).toMatchObject({
+    ok: false,
+    issues: [{ code: 'STRUCTURE_END_PART_INVALID', path: ['episodes', 1, 'endPart'] }],
+  });
 });
 
 it('rejects placeholders, presentation boilerplate, redundant design and camera-only scene names', () => {
@@ -312,7 +576,7 @@ it.each([
           { ...actual, endPart: 5 },
         ],
       }),
-      { ...input, partCount: 5 },
+      { ...input, partBytes: [10, 20, 30, 40, 50] },
     ),
   ).toEqual({
     ok: true,
@@ -558,7 +822,7 @@ it('requires all single-episode fields and independent valid details and text', 
 });
 
 it('validates long source coverage alongside episode details and keeps the strict JSON boundary', () => {
-  const input = { ...outlineInput, episodeCount: 2, partCount: 5 };
+  const input = { ...outlineInput, episodeCount: 2, partBytes: [10, 20, 30, 40, 50] };
   const [first, second] = episodeOutlines(2).episodes;
   const parse = (value: unknown) =>
     scriptLongOutlinesSpec.parseAndValidate(JSON.stringify(value), input);
@@ -676,7 +940,7 @@ it.each([1, 10])(
       episodeCount,
       episodeDurationSeconds: null,
       instruction: '',
-      partCount,
+      partBytes: Array.from({ length: partCount }, () => 10),
     };
     const correctedEpisodes = Array.from({ length: episodeCount }, (_, index) => ({
       episodeNumber: index + 1,
@@ -762,7 +1026,7 @@ it.each([1, 10])(
 );
 
 it('directs repair to the earlier endPart when it leaves no part for the final episode', () => {
-  const input = { ...outlineInput, episodeCount: 2, partCount: 5 };
+  const input = { ...outlineInput, episodeCount: 2, partBytes: [10, 20, 30, 40, 50] };
   const [first, second] = episodeOutlines(2).episodes;
   const raw = JSON.stringify({
     episodes: [
@@ -798,7 +1062,7 @@ it('directs repair to the earlier endPart when it leaves no part for the final e
 
 it('preserves the minimum part required by each missing or invalid earlier boundary', () => {
   const [first, second, third, fourth] = episodeOutlines(4).episodes;
-  const input = { ...outlineInput, episodeCount: 3, partCount: 5 };
+  const input = { ...outlineInput, episodeCount: 3, partBytes: [10, 20, 30, 40, 50] };
   const raw = JSON.stringify({
     episodes: [
       { ...first, endPart: 5 },
@@ -852,14 +1116,14 @@ it('preserves the minimum part required by each missing or invalid earlier bound
     scriptLongOutlinesSpec.parseAndValidate(missingEnd, {
       ...input,
       episodeCount: 4,
-      partCount: 6,
+      partBytes: [10, 20, 30, 40, 50, 60],
     }),
   ).toMatchObject({ ok: false, issues: boundaryIssues });
   expect(
     scriptLongOutlinesSpec.parseAndValidate(missingEnd, {
       ...input,
       episodeCount: 5,
-      partCount: 6,
+      partBytes: [10, 20, 30, 40, 50, 60],
     }),
   ).toMatchObject({
     ok: false,
@@ -874,7 +1138,7 @@ it.each([
 ])(
   'diagnoses existing boundary conflicts when episodes are still missing ($ends)',
   ({ ends, issueIndex, range, corrected }) => {
-    const input = { ...outlineInput, episodeCount: 3, partCount: 5 };
+    const input = { ...outlineInput, episodeCount: 3, partBytes: [10, 20, 30, 40, 50] };
     const raw = JSON.stringify({
       episodes: episodeOutlines(2).episodes.map((episode, index) => ({
         ...episode,
@@ -915,7 +1179,7 @@ it.each([
 ])(
   'allows an episode to be inserted without changing ordered existing boundaries ($ends)',
   ({ ends, corrected }) => {
-    const input = { ...outlineInput, episodeCount: 3, partCount: 5 };
+    const input = { ...outlineInput, episodeCount: 3, partBytes: [10, 20, 30, 40, 50] };
     const raw = JSON.stringify({
       episodes: episodeOutlines(2).episodes.map((episode, index) => ({
         ...episode,
@@ -961,7 +1225,11 @@ it.each([
 ])(
   'suggests removing a conflicting boundary when reducing episodes to target $episodeCount ($ends)',
   ({ episodeCount, partCount, ends, conflict, advice }) => {
-    const input = { ...outlineInput, episodeCount, partCount };
+    const input = {
+      ...outlineInput,
+      episodeCount,
+      partBytes: Array.from({ length: partCount }, () => 10),
+    };
     const episodes = episodeOutlines(3).episodes.map((episode, index) => ({
       ...episode,
       endPart: ends[index],

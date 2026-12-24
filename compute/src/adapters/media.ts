@@ -2,7 +2,9 @@ import { ApplicationError } from '@mio/foundation/errors';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
 import { spawn, spawnSync } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import {
   closeSync,
   constants,
@@ -1223,25 +1225,35 @@ async function probeAudio(
   };
 }
 
+async function verifyAudioInput(
+  path: string,
+  input: AudioInspectCommandV1['input'] | AudioPrivateObject,
+  objectSha256: string | null,
+  signal: AbortSignal,
+) {
+  const digest = await fileDigest(path, signal);
+  if (
+    digest.size !== input.sizeBytes ||
+    (objectSha256 !== null && digest.sha256 !== objectSha256) ||
+    (input.sha256 !== undefined && digest.sha256 !== input.sha256)
+  )
+    throw new MediaError('INPUT_CHANGED');
+  return digest;
+}
+
 /** Count decoded samples through EOF. Stop early only when the duration is already invalid. */
 export async function inspectAudio(
   directory: string,
   source: {
     inspectionId: string;
     purpose: AudioInspectCommandV1['purpose'];
-    input: AudioInspectCommandV1['input'] | AudioPrivateObject;
+    input: AudioInspectCommandV1['input'];
   },
   objectSha256: string | null,
   signal: AbortSignal,
 ): Promise<AudioInspection> {
   const input = paths(directory, source.inspectionId).input;
-  const digest = await fileDigest(input, signal);
-  if (
-    digest.size !== source.input.sizeBytes ||
-    (objectSha256 !== null && digest.sha256 !== objectSha256) ||
-    (source.input.sha256 !== undefined && digest.sha256 !== source.input.sha256)
-  )
-    throw new MediaError('INPUT_CHANGED');
+  const digest = await verifyAudioInput(input, source.input, objectSha256, signal);
   return {
     ...(await inspectAudioFile(input, source.purpose, signal)),
     sizeBytes: digest.size,
@@ -1258,7 +1270,7 @@ export async function inspectAudioFile(
   const { minDurationMs, maxDurationMs } = AUDIO_INSPECTION_LIMITS[purpose];
   return {
     ...media,
-    durationMs: await decodedAudioDuration(input, minDurationMs, maxDurationMs, signal),
+    durationMs: Math.round(await decodedAudioDuration(input, minDurationMs, maxDurationMs, signal)),
   };
 }
 
@@ -1285,9 +1297,9 @@ async function decodedAudioDuration(
       input,
       '-map',
       '0:a:0',
-      // Produce a duration from PCM samples, including files with unusual input timestamps.
+      // Count samples on an integer time base. N/SR/TB can truncate a frame before rounding.
       '-af',
-      'asetpts=N/SR/TB',
+      'asettb=1/sr,asetpts=N',
       '-filter_threads',
       '2',
       '-t',
@@ -1309,7 +1321,7 @@ async function decodedAudioDuration(
   const durationMs = Number(clocks.at(-1)?.[1]) / 1000;
   if (!Number.isFinite(durationMs) || durationMs < minDurationMs || durationMs > maxDurationMs)
     throw new MediaError('INPUT_TOO_LONG');
-  return Math.round(durationMs);
+  return durationMs;
 }
 
 /** Encode from the verified source already on the worker's private disk. */
@@ -1317,34 +1329,6 @@ export async function makeVoiceReference(
   input: string,
   output: string,
   durationMs: number,
-  signal: AbortSignal,
-) {
-  return encodePrivateMp3(
-    [input],
-    [
-      '-map',
-      '0:a:0',
-      '-t',
-      String(Math.min(durationMs, AUDIO_VIDEO_REFERENCE.targetDurationMs) / 1000),
-      '-ar',
-      '32000',
-      '-ac',
-      '1',
-      '-b:a',
-      '128k',
-    ],
-    output,
-    AUDIO_VIDEO_REFERENCE,
-    signal,
-  );
-}
-
-/** Only fixed worker plans supply filters. All sources must already be private local files. */
-export async function encodePrivateMp3(
-  inputs: readonly string[],
-  plan: readonly string[],
-  output: string,
-  limits: { minDurationMs: number; maxDurationMs: number },
   signal: AbortSignal,
 ) {
   const result = await runProcess(
@@ -1355,8 +1339,21 @@ export async function encodePrivateMp3(
       '-v',
       'error',
       '-xerror',
-      ...inputs.flatMap((input) => ['-err_detect', 'explode', ...audioDemuxers, '-i', input]),
-      ...plan,
+      '-err_detect',
+      'explode',
+      ...audioDemuxers,
+      '-i',
+      input,
+      '-map',
+      '0:a:0',
+      '-t',
+      String(Math.min(durationMs, AUDIO_VIDEO_REFERENCE.targetDurationMs) / 1000),
+      '-ar',
+      '32000',
+      '-ac',
+      '1',
+      '-b:a',
+      '128k',
       '-map_metadata',
       '-1',
       '-c:a',
@@ -1372,6 +1369,15 @@ export async function encodePrivateMp3(
   );
   if (result.aborted) throw new MediaError('EXECUTION_TIMEOUT');
   if (result.exitCode !== 0) throw new MediaError('OUTPUT_INVALID');
+  const verified = await verifyPrivateMp3(output, AUDIO_VIDEO_REFERENCE, signal);
+  return { ...verified, durationMs: Math.round(verified.durationMs) };
+}
+
+async function verifyPrivateMp3(
+  output: string,
+  limits: { minDurationMs: number; maxDurationMs: number },
+  signal: AbortSignal,
+) {
   const verifiedDurationMs = await decodedAudioDuration(
     output,
     limits.minDurationMs,
@@ -1381,4 +1387,120 @@ export async function encodePrivateMp3(
   const digest = await fileDigest(output, signal);
   if (digest.size > AUDIO_MAX_OUTPUT_BYTES) throw new MediaError('OUTPUT_INVALID');
   return { durationMs: verifiedDurationMs, ...digest };
+}
+
+const pcmRate = 48_000;
+const pcmChannels = 2;
+const pcmFormat = ['-f', 'f32le', '-ar', String(pcmRate), '-ac', String(pcmChannels)];
+export const PCM_BYTES_PER_MS = (pcmRate / 1000) * pcmChannels * Float32Array.BYTES_PER_ELEMENT;
+
+export interface PrivateAudioSegment {
+  path: string;
+  input: AudioPrivateObject;
+  objectSha256: string | null;
+}
+
+// Observe spawn and abort errors immediately. Reap the child before removing any of its files.
+function audioProcessClosed(child: ChildProcess) {
+  return new Promise<boolean>((resolve) => {
+    let failed = false;
+    child.on('error', () => {
+      failed = true;
+    });
+    child.once('close', (code) => resolve(!failed && code === 0));
+  });
+}
+
+export async function* decodePrivateMp3(
+  { path, input, objectSha256 }: PrivateAudioSegment,
+  signal: AbortSignal,
+) {
+  await verifyAudioInput(path, input, objectSha256, signal);
+  const facts = await probeAudio(path, 'output', signal);
+  if (facts.format !== 'mp3' || facts.codec !== 'mp3') throw new MediaError('INPUT_INVALID');
+  const decoder = spawn(
+    'ffmpeg',
+    [
+      '-nostdin',
+      '-v',
+      'error',
+      '-xerror',
+      '-err_detect',
+      'explode',
+      ...audioDemuxers,
+      '-i',
+      path,
+      '-map',
+      '0:a:0',
+      ...pcmFormat,
+      'pipe:1',
+    ],
+    { stdio: ['ignore', 'pipe', 'ignore'], signal, killSignal: 'SIGKILL' },
+  );
+  const closed = audioProcessClosed(decoder);
+  try {
+    yield* decoder.stdout as AsyncIterable<Buffer>;
+    if (!(await closed)) throw new MediaError('INPUT_INVALID');
+  } finally {
+    decoder.kill('SIGKILL');
+    await closed;
+  }
+}
+
+/** A failed encoder must also stop a pending COS read, probe, decoder or drain wait. */
+export async function encodePrivateMp3(
+  pcm: (signal: AbortSignal) => AsyncIterable<Buffer>,
+  output: string,
+  stop: AbortSignal,
+) {
+  stop.throwIfAborted();
+  const failure = new AbortController();
+  const signal = AbortSignal.any([stop, failure.signal]);
+  const encoder = spawn(
+    'ffmpeg',
+    [
+      '-nostdin',
+      '-v',
+      'error',
+      '-xerror',
+      ...pcmFormat,
+      '-i',
+      'pipe:0',
+      '-map_metadata',
+      '-1',
+      '-c:a',
+      'libmp3lame',
+      '-b:a',
+      '192k',
+      '-fflags',
+      '+bitexact',
+      '-f',
+      'mp3',
+      '-n',
+      output,
+    ],
+    { stdio: ['pipe', 'ignore', 'ignore'], signal, killSignal: 'SIGKILL' },
+  );
+  const fail = () => failure.abort(new MediaError('OUTPUT_INVALID'));
+  encoder.stdin.on('error', fail);
+  const closed = audioProcessClosed(encoder).then((success) => {
+    if (!success || !encoder.stdin.writableFinished) fail();
+  });
+  try {
+    for await (const chunk of pcm(signal)) {
+      signal.throwIfAborted();
+      if (!encoder.stdin.write(chunk)) await once(encoder.stdin, 'drain', { signal });
+    }
+    encoder.stdin.end();
+    await closed;
+    signal.throwIfAborted();
+  } catch (error) {
+    signal.throwIfAborted();
+    throw error;
+  } finally {
+    encoder.stdin.destroy();
+    encoder.kill('SIGKILL');
+    await closed;
+  }
+  return verifyPrivateMp3(output, AUDIO_INSPECTION_LIMITS.output, stop);
 }

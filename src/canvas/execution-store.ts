@@ -234,10 +234,9 @@ export async function createExecution(
   }
 
   const id = video?.prepared.request.requestId ?? createId();
-  let sources =
-    operation === 'image.transform' ||
-    operation === 'video.extract_frame' ||
-    operation === 'video.trim'
+  const mediaEdit = operation === 'video.extract_frame' || operation === 'video.trim';
+  const sources =
+    operation === 'image.transform' || mediaEdit
       ? []
       : await readExecutionSources(
           client,
@@ -248,6 +247,16 @@ export async function createExecution(
           operation !== 'video.generate',
           operation === 'image.smart_upscale' || operation === 'image.outpaint',
         );
+  const usedInputs = sources.map(usedInput);
+  if (mediaEdit) {
+    if (node.current_result_id === null)
+      throw new CanvasError(HTTP_STATUS.CONFLICT, 'UPSTREAM_RESULT_REQUIRED');
+    usedInputs.push({
+      nodeId: node.node_id,
+      resultId: node.current_result_id,
+      outputVersion: node.output_version,
+    });
+  }
   let prepared: PreparedExecution;
   if (input.operation === 'image.transform') {
     prepared = { operation: input.operation, ...input.parameters };
@@ -280,12 +289,8 @@ export async function createExecution(
       );
     await video.reserve?.(client);
     prepared = video.prepared;
-  } else if (
-    input.operation === 'audio.generate' ||
-    input.operation === 'video.extract_frame' ||
-    input.operation === 'video.trim'
-  ) {
-    ({ prepared, sources } = await prepareMedia(client, owner, canvasId, id, input, sources, node));
+  } else if (input.operation === 'audio.generate' || mediaEdit) {
+    prepared = await prepareMedia(client, owner, canvas, id, input, sources, usedInputs);
   } else {
     const image = await prepareImage(
       client,
@@ -304,14 +309,13 @@ export async function createExecution(
         ...canvasGenerationHistory(
           canvas,
           input,
-          sources.map(usedInput),
+          usedInputs,
           generate ? '画布生图' : '画布图片编辑',
         ),
         displayPrompt: generate ? displayPrompt : null,
       },
     };
   }
-  const usedInputs = sources.map(usedInput);
   if ('inputAssetIds' in prepared && prepared.inputAssetIds.length > 0)
     await replaceAssetHolders(
       client,

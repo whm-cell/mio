@@ -1,3 +1,4 @@
+import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { AssetObjectStore, AssetPrincipal } from '../assets/contracts.ts';
 import { mediaHlsPath } from '../compute/media/hls.ts';
 import type {
@@ -17,6 +18,21 @@ import { createPersonalUploads } from '../personal-library/uploads.ts';
 import { dramaExportMimeType, dramaSourceMimeTypes, readDramaImportFile } from './project-files.ts';
 import type { DramaImportKind } from './project-files.ts';
 
+interface AudioVoiceRecord {
+  assetId: string;
+  voiceSnapshot: { name: string | null; source: string | null };
+}
+
+function hasVoiceName(snapshot: unknown) {
+  return (
+    snapshot !== null &&
+    typeof snapshot === 'object' &&
+    'name' in snapshot &&
+    typeof snapshot.name === 'string' &&
+    snapshot.name.trim().length > 0
+  );
+}
+
 /** Resolve signs from metadata only. Import reads are an internal, separately scoped entry point. */
 export function createAssetLibraryService(
   store: AssetLibraryStore,
@@ -25,6 +41,10 @@ export function createAssetLibraryService(
   expireRecycleBatches = false,
   onVideoReady?: () => void,
   readInputTypes?: () => Promise<readonly string[]>,
+  readAudioVoiceSnapshots?: (
+    ownerId: string,
+    jobIds: readonly string[],
+  ) => Promise<ReadonlyMap<string, AudioVoiceRecord>>,
 ) {
   const uploads = createPersonalUploads(store.uploads, objects, onVideoReady, readInputTypes);
   const expiry = expireRecycleBatches ? startRecycleExpiry(store.recycle) : undefined;
@@ -79,13 +99,29 @@ export function createAssetLibraryService(
     const rows = await store.history.list(actor.userId, query, context);
     const page = rows.slice(0, query.limit);
     const ids = page.map((row) => row.asset_id);
-    const [assets, derivatives] = await Promise.all([
+    const missingVoices = new Set(
+      page.filter(
+        (row) =>
+          row.media_type === 'audio' &&
+          row.producer_kind === 'audio' &&
+          isUuidV4(row.business_task_id) &&
+          !hasVoiceName(row.source_snapshot.voiceSnapshot),
+      ),
+    );
+    const [assets, derivatives, voices] = await Promise.all([
       store.resolve(actor.userId, { assetIds: ids, materialIds: [], context: null }),
       store.derivativePreviews(actor.userId, ids),
+      readAudioVoiceSnapshots && missingVoices.size > 0
+        ? readAudioVoiceSnapshots(
+            actor.userId,
+            Array.from(missingVoices, (row) => row.business_task_id),
+          )
+        : undefined,
     ]);
     const byId = new Map(assets.map((asset) => [asset.id, asset]));
     const items = page.map((row: HistoryRow) => {
       const asset = byId.get(row.asset_id);
+      const record = missingVoices.has(row) ? voices?.get(row.business_task_id) : undefined;
       return {
         historyId: row.id,
         taskId: row.business_task_id,
@@ -98,7 +134,10 @@ export function createAssetLibraryService(
         displayPrompt: row.display_prompt,
         transcript: row.transcript,
         completedAt: row.completed_at,
-        sourceSnapshot: row.source_snapshot,
+        sourceSnapshot:
+          record?.assetId === row.asset_id && hasVoiceName(record.voiceSnapshot)
+            ? { ...row.source_snapshot, voiceSnapshot: record.voiceSnapshot }
+            : row.source_snapshot,
         sourceDeleted: row.source_deleted,
         available: asset !== undefined,
         preview: asset ? preview(asset, derivatives.get(asset.id) ?? [], row.display_name) : null,

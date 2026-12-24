@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
+import { AUDIO_LEASE_MS, SEGMENT_PUT_MS } from '../../src/audio/jobs/store.ts';
 import { decodeAudioCreate } from '../../src/audio/jobs/service.ts';
 import { creationFixture } from './fixture.ts';
 import { withAudioWorkbench } from './audio-workbench.ts';
 import { execFileSync } from 'node:child_process';
+import { AssetStore } from '../../src/assets/store.ts';
 import { createMediaAssetGc } from '../../src/assets/gc.ts';
 import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
 
@@ -567,7 +569,7 @@ async function collectScratch(f: Workbench, jobId: string, expected: number) {
   );
   const scratch = progress.parts
     .map(({ key }: { key: string }) => key)
-    .concat(progress.outputKey ? [progress.outputKey] : []);
+    .concat(progress.outputKey ? [progress.outputKey, progress.manifestKey] : []);
   expect(scratch).not.toContain(published);
   const gc = createMediaAssetGc(new AccountDomainStore(f.pool), f.objects, [], true);
   const registered = await f.pool.query(
@@ -584,7 +586,10 @@ async function collectScratch(f: Workbench, jobId: string, expected: number) {
     'UPDATE mio_asset_gc_objects SET next_attempt_at=now() WHERE object_key=ANY($1::text[])',
     [scratch],
   );
-  await gc.collect(f.ownerId, new AbortController().signal);
+  for (let i = 0; i < expected; i++) {
+    const result = await gc.collect(f.ownerId, new AbortController().signal);
+    if (result.done) break;
+  }
   expect(scratch.some((k: string) => f.content.has(k))).toBe(false);
   expect(
     (
@@ -603,7 +608,7 @@ it('T06 T08 T11 T12 sends two ordered requests from a turn, reads back one compl
     expect(
       models.items.find((model: { modelRef: string }) => model.modelRef === f.audioInput.modelRef),
     ).toMatchObject({
-      parameters: { maxSegmentRequests: 3, textMarkers: { segmentedEmotion: false } },
+      parameters: { supportsSegmentedSynthesis: true, textMarkers: { segmentedEmotion: false } },
     });
     const input = segmented(f),
       body = { requestId: randomUUID(), kind: 'audio.generate', input };
@@ -654,7 +659,11 @@ it('T06 T08 T11 T12 sends two ordered requests from a turn, reads back one compl
         display_prompt: '你好再见',
         transcript: '你好再见',
         output_index: 0,
-        source_snapshot: { ...input, text: '你好再见' },
+        source_snapshot: {
+          ...input,
+          text: '你好再见',
+          voiceSnapshot: { name: '测试音色', source: 'system' },
+        },
       },
     ]);
     expect((await f.providerPool.query('SELECT asset_id FROM mio_audio_records')).rows).toEqual([
@@ -688,7 +697,7 @@ it('T06 T08 T11 T12 sends two ordered requests from a turn, reads back one compl
       assetId: job.assetIds[0],
       jobId: id,
     });
-    const published = await collectScratch(f, id, 3);
+    const published = await collectScratch(f, id, 4);
     const mp3 = f.content.get(published)!;
     const decoded = execFileSync(
       'ffmpeg',
@@ -841,6 +850,7 @@ it('T06 T07 T08 keeps segment identity for concurrent direct jobs, merges only a
       { text: '甲\n', emotion: 'happy' },
       { text: '甲\n' },
       { text: '😺 再见', emotion: 'sad' },
+      { text: '明天见', emotion: 'happy' },
     ];
     const res = await f.call(jobsPath, { requestId: randomUUID(), ...segmented(f, mixed) });
     expect(res.status).toBe(202);
@@ -851,7 +861,7 @@ it('T06 T07 T08 keeps segment identity for concurrent direct jobs, merges only a
       requests()
         .slice(2)
         .map((r) => r.text),
-    ).toEqual(['甲<#0.25#>乙(laughs)  甲\n', '甲\n', '😺 再见']);
+    ).toEqual(['甲<#0.25#>乙(laughs)  甲\n', '甲\n', '😺 再见', '明天见']);
     expect(requests()[3].voice_setting).not.toHaveProperty('emotion');
     const one = await f.call(jobsPath, {
       requestId: randomUUID(),
@@ -863,8 +873,8 @@ it('T06 T07 T08 keeps segment identity for concurrent direct jobs, merges only a
     const oneId = (await one.json()).jobId;
     await waitAudio(f, oneId, 'ready');
     await collectScratch(f, oneId, 1);
-    expect(gateway).toHaveBeenCalledTimes(6);
-    expect(requests()[5]).toMatchObject({ text: '你好你好', voice_setting: { emotion: 'happy' } });
+    expect(gateway).toHaveBeenCalledTimes(7);
+    expect(requests()[6]).toMatchObject({ text: '你好你好', voice_setting: { emotion: 'happy' } });
   });
 }, 90_000);
 
@@ -922,7 +932,7 @@ it('T08 T12 reconciles a lost cross-pool link and recovers a complete checkpoint
       expect(await conflict.json()).toMatchObject({ error: { code: 'IDEMPOTENCY_CONFLICT' } });
     }
     f.objects.putAudio = put;
-    await collectScratch(f, id, 3);
+    await collectScratch(f, id, 4);
     expect((await f.call(jobsPath + '/' + id + '/recover', {})).status).toBe(200);
     await waitAudio(f, id, 'ready');
     await f.deliver();
@@ -932,6 +942,210 @@ it('T08 T12 reconciles a lost cross-pool link and recovers a complete checkpoint
     ]);
     expect((await f.pool.query('SELECT asset_id FROM mio_asset_history')).rows).toHaveLength(1);
     expect(gateway).toHaveBeenCalledTimes(2);
+  });
+}, 90_000);
+
+it('keeps 34 ordered segments readable past the original GC deadline and renews once before composition', async () => {
+  await withAudioWorkbench(async (f, gateway) => {
+    const segments = Array.from({ length: 34 }, (_, i) => ({
+      text: '句' + i,
+      emotion: i % 2 ? 'sad' : 'happy',
+    }));
+    const gc = createMediaAssetGc(new AccountDomainStore(f.pool), f.objects, [], true);
+    const renew = vi.spyOn(AssetStore.prototype, 'extendTemporaryObjects');
+    const send = gateway.getMockImplementation()!;
+    // A fractional origin exposes rounding across the second 15-minute boundary.
+    const start = 1_000.2;
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(start);
+    let elapsed = 0;
+    gateway.mockImplementation(async (...args) => {
+      const n = gateway.mock.calls.length;
+      if (n > 1) {
+        // 15 min at #11, 30 at #21, 44 at #33 and 45.5 at #34.
+        const step = n <= 21 || n === 34 ? 90_000 : 70_000;
+        elapsed += step;
+        clock.mockReturnValue(start + elapsed);
+        await f.pool.query(
+          "UPDATE mio_asset_gc_objects SET next_attempt_at=next_attempt_at-$2::int*interval '1 millisecond' WHERE owner_id=$1 AND state='pending'",
+          [f.ownerId, step],
+        );
+        await f.providerPool.query(
+          "UPDATE mio_audio_jobs SET lease_until=lease_until-$2::int*interval '1 millisecond' WHERE owner_id=$1 AND status='submitted'",
+          [f.ownerId, step],
+        );
+        if (n === 34) await gc.collect(f.ownerId, AbortSignal.timeout(5000));
+      }
+      return send(...args);
+    });
+    try {
+      const body = {
+        requestId: randomUUID(),
+        kind: 'audio.generate',
+        input: segmented(f, segments),
+      };
+      const response = await f.call('/turns', body);
+      expect(response.status).toBe(202);
+      const { turn } = await response.json();
+      const job = await waitAudio(f, turn.taskId, 'ready');
+      expect(job.segments).toEqual(segments);
+      expect(job.outputs).toHaveLength(1);
+      expect(
+        gateway.mock.calls.map(([, request]) => JSON.parse(String(request?.body)).text),
+      ).toEqual(segments.map((segment) => segment.text));
+      expect(renew.mock.calls.map(([owner, keys, ms]) => [owner, keys.length, ms])).toEqual([
+        [f.ownerId, 11, AUDIO_LEASE_MS],
+        [f.ownerId, 21, AUDIO_LEASE_MS],
+        [f.ownerId, 34, AUDIO_LEASE_MS],
+      ]);
+      expect(
+        (await (await f.call('/turns/by-request/' + body.requestId)).json()).turn.input.segments,
+      ).toEqual(segments);
+      await collectScratch(f, turn.taskId, 36);
+    } finally {
+      clock.mockRestore();
+      renew.mockRestore();
+    }
+  });
+}, 90_000);
+
+it.each(['deleting', 'pending after lost HEAD'])(
+  'stops before the next paid intent after GC claims a source (%s)',
+  async (state) => {
+    await withAudioWorkbench(async (f, gateway) => {
+      const gc = createMediaAssetGc(new AccountDomainStore(f.pool), f.objects, [], true);
+      // At this origin the floating-point difference would be just over 900000.
+      const start = 1_000.1;
+      const clock = vi.spyOn(performance, 'now').mockReturnValue(start);
+      const put = f.objects.putAudio!;
+      const remove = f.objects.delete;
+      const deleting = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      let collecting: ReturnType<typeof gc.collect> | undefined;
+      if (state === 'deleting') {
+        f.objects.delete = async (...args) => {
+          deleting.resolve();
+          await resume.promise;
+          return remove(...args);
+        };
+      } else {
+        vi.spyOn(f.objects, 'head').mockRejectedValueOnce(new Error('lost HEAD after delete'));
+      }
+      vi.spyOn(f.objects, 'putAudio').mockImplementationOnce(async (...args) => {
+        const receipt = await put(...args);
+        await f.pool.query(
+          'UPDATE mio_asset_gc_objects SET next_attempt_at=now() WHERE object_key=$1',
+          [receipt.key],
+        );
+        const collection = gc.collect(f.ownerId, AbortSignal.timeout(15_000));
+        if (state === 'deleting') {
+          collecting = collection;
+          await Promise.race([deleting.promise, collecting]);
+        } else {
+          await expect(collection).rejects.toThrow('lost HEAD after delete');
+        }
+        clock.mockReturnValue(start + AUDIO_LEASE_MS / 2);
+        return receipt;
+      });
+      try {
+        const response = await f.call(jobsPath, { requestId: randomUUID(), ...segmented(f) });
+        expect(response.status).toBe(202);
+        const { jobId } = await response.json();
+        const failed = await waitAudio(f, jobId, 'failed');
+        expect(failed).toMatchObject({ recoverable: false, assetIds: [], recordId: null });
+        expect(gateway).toHaveBeenCalledOnce();
+        expect(
+          (
+            await f.providerPool.query('SELECT segment_progress FROM mio_audio_jobs WHERE id=$1', [
+              jobId,
+            ])
+          ).rows[0].segment_progress,
+        ).toMatchObject({ confirmed: 1, intent: null });
+        expect(
+          (
+            await f.pool.query(
+              'SELECT state,attempts FROM mio_asset_gc_objects WHERE owner_id=$1',
+              [f.ownerId],
+            )
+          ).rows,
+        ).toEqual([
+          state === 'deleting'
+            ? { state: 'deleting', attempts: 0 }
+            : { state: 'pending', attempts: 1 },
+        ]);
+      } finally {
+        clock.mockRestore();
+        resume.resolve();
+        await collecting;
+      }
+    });
+  },
+  90_000,
+);
+
+it('stops waiting for a stalled part or manifest at its private PUT deadline', async () => {
+  await withAudioWorkbench(async (f, gateway) => {
+    for (const method of ['putAudio', 'putAudioManifest'] as const) {
+      const before = gateway.mock.calls.length;
+      const late = Promise.withResolvers<void>();
+      const deadline = new AbortController();
+      const timeout = AbortSignal.timeout;
+      const timers = vi
+        .spyOn(AbortSignal, 'timeout')
+        .mockImplementation((ms) => (ms === SEGMENT_PUT_MS ? deadline.signal : timeout(ms)));
+      const write = vi.spyOn(f.objects, method).mockImplementationOnce(async () => {
+        deadline.abort(new DOMException('deadline', 'TimeoutError'));
+        await late.promise;
+        throw new Error('late SDK failure');
+      });
+      try {
+        const response = await f.call(jobsPath, { requestId: randomUUID(), ...segmented(f) });
+        expect(response.status).toBe(202);
+        const { jobId } = await response.json();
+        const failed = await waitAudio(f, jobId, 'failed');
+        expect(failed).toMatchObject({ recoverable: false, assetIds: [], recordId: null });
+        expect(write).toHaveBeenCalledOnce();
+        expect(gateway).toHaveBeenCalledTimes(before + (method === 'putAudio' ? 1 : 2));
+      } finally {
+        timers.mockRestore();
+        write.mockRestore();
+        late.resolve();
+      }
+    }
+  });
+}, 90_000);
+
+it('starts the 30-minute materialization timeout only after synthesis, and stops on lease loss', async () => {
+  await withAudioWorkbench(async (f, gateway) => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    const leaseTimers = () => timeout.mock.calls.filter(([ms]) => ms === AUDIO_LEASE_MS).length;
+    const put = f.objects.putAudio!;
+    const timersAtPut: number[] = [];
+    f.objects.putAudio = async (...args) => {
+      timersAtPut.push(leaseTimers());
+      return put(...args);
+    };
+    try {
+      const ready = await f.call(jobsPath, { requestId: randomUUID(), ...segmented(f) });
+      await waitAudio(f, (await ready.json()).jobId, 'ready');
+      // Two sources and the worker output precede publication of the final asset.
+      expect(timersAtPut).toEqual([0, 0, 0, 1]);
+    } finally {
+      timeout.mockRestore();
+    }
+    f.objects.putAudio = async (...args) => {
+      const receipt = await put(...args);
+      await f.providerPool.query(
+        "UPDATE mio_audio_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE owner_id=$1 AND status='submitted'",
+        [f.ownerId],
+      );
+      return receipt;
+    };
+    const lost = await f.call(jobsPath, { requestId: randomUUID(), ...segmented(f) });
+    const jobId = (await lost.json()).jobId;
+    const failed = await waitAudio(f, jobId, 'failed');
+    expect(failed).toMatchObject({ recoverable: false, assetIds: [], recordId: null });
+    expect(gateway).toHaveBeenCalledTimes(3);
+    await collectScratch(f, jobId, 1);
   });
 }, 90_000);
 
@@ -1003,7 +1217,7 @@ it('T09 T10 T13 cancels between writes, distinguishes lost replies from local fa
         );
       }
       expect(gateway.mock.calls).toHaveLength(before + 2);
-      await collectScratch(f, id, fault === 'invalid part' ? 3 : 1);
+      await collectScratch(f, id, fault === 'invalid part' ? 4 : 1);
     }
     expect(gateway).toHaveBeenCalledTimes(9);
     const mp2 = execFileSync(

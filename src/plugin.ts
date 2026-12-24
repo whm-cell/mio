@@ -436,8 +436,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             id: owner,
             assetIds: [assetId],
           }),
-        avatarUrl: (identity, assetId) =>
-          assets?.avatarUrl(identity, assetId) ?? Promise.resolve(null),
+        ...(assetConfig && {
+          avatarUrl: (identity, assetId) => assets!.avatarUrl(identity, assetId),
+        }),
         normalizeAvatar: (identity, sourceAssetId) => {
           if (!assets) throw new Error('ASSET_UNAVAILABLE');
           return assets.normalizeAvatar(identity, sourceAssetId);
@@ -468,6 +469,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
           true,
           wakeDerivatives,
           providerConfig ? () => onelinkProviders!.enabledInputTypes() : undefined,
+          async (owner, jobIds) =>
+            onelinkProviders?.audioStore.voiceSnapshotsByJobIds(owner, jobIds) ?? new Map(),
         ));
         canvasStore = await openCanvasStore(assetConfig.databaseURL, Boolean(computeConfig));
         const canvas = canvasStore;
@@ -1565,6 +1568,13 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       ctx.webServer.register({
         kind: 'exact',
         path: '/api/v1/me/profile',
+        handler: authHandler,
+      }),
+    );
+    ctx.effect(() =>
+      ctx.webServer.register({
+        kind: 'prefix',
+        path: '/api/v1/me/avatar',
         handler: authHandler,
       }),
     );

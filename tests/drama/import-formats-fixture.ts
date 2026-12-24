@@ -7,7 +7,7 @@ const SHEET = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
 const WORD = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 const XML = '<?xml version="1.0" encoding="UTF-8"?>';
 
-function officeZip(parts: Readonly<Record<string, string>>): Buffer {
+function officeZip(parts: Readonly<Record<string, string>>, compressWord = false): Buffer {
   const local: Buffer[] = [];
   const central: Buffer[] = [];
   let offset = 0;
@@ -15,7 +15,7 @@ function officeZip(parts: Readonly<Record<string, string>>): Buffer {
   for (const [name, xml] of Object.entries(parts)) {
     const filename = Buffer.from(name);
     const contents = Buffer.from(xml);
-    const method = name === 'word/document.xml' ? 0 : 8;
+    const method = name === 'word/document.xml' && !compressWord ? 0 : 8;
     const payload = method === 0 ? contents : deflateRawSync(contents);
     const checksum = crc32(contents);
     const localHeader = Buffer.alloc(30);
@@ -179,10 +179,15 @@ export function storyboardWorkbook(
   return officeZip(parts);
 }
 
-export function wordDocument(body: string): Buffer {
-  return officeZip({
-    '[Content_Types].xml': contentTypes({ 'word/document.xml': 'wordprocessingml.document.main' }),
-    '_rels/.rels': originalPart('word/document.xml'),
-    'word/document.xml': `${XML}<w:document xmlns:w="${WORD}"><w:body>${body}</w:body></w:document>`,
-  });
+export function wordDocument(body: string, compress = false): Buffer {
+  return officeZip(
+    {
+      '[Content_Types].xml': contentTypes({
+        'word/document.xml': 'wordprocessingml.document.main',
+      }),
+      '_rels/.rels': originalPart('word/document.xml'),
+      'word/document.xml': `${XML}<w:document xmlns:w="${WORD}"><w:body>${body}</w:body></w:document>`,
+    },
+    compress,
+  );
 }

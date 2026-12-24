@@ -48,6 +48,21 @@ const EXECUTOR_LOCK = 672049927;
 const CLAIM_SETTLEMENT_TIMEOUT_MS = 2000;
 const CLEANUP_RETRY_INTERVAL_MS = 30_000;
 const queryRetryCodes = new Set<string>(VIDEO_QUERY_RETRY_CODES);
+const videoHistoryScalars = new Set([
+  'mode',
+  'ratio',
+  'aspectRatio',
+  'resolution',
+  'durationSeconds',
+  'generateAudio',
+  'audioType',
+  'audioSetting',
+  'watermark',
+  'offPeak',
+  'multiShot',
+  'cameraFixed',
+  'seed',
+]);
 const executionSelection = `SELECT j.id,j.owner_id,j.error_code,j.command,j.admitted,j.route_snapshot,
   e.phase,e.claim_id,e.snapshot,e.upstream_task_id,e.query_attempt,e.async_max_queries,
   e.async_deadline,e.checkpoint FROM mio_video_jobs j`;
@@ -807,6 +822,15 @@ export class VideoExecutionStore {
                         ...history?.sourceSnapshot,
                         name: edit ? '视频编辑' : '视频生成',
                         modelId: row.route_snapshot.modelId,
+                        parameters: Object.fromEntries(
+                          Object.entries(request.parameters).filter(
+                            ([key, value]) =>
+                              videoHistoryScalars.has(key) &&
+                              (typeof value === 'string' ||
+                                typeof value === 'number' ||
+                                typeof value === 'boolean'),
+                          ),
+                        ),
                       },
                   ...(workbench
                     ? { context: { contextType: 'workbench' } }

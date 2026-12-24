@@ -8,6 +8,7 @@ import type {
 } from '../generations/video/business.ts';
 import type { VideoRequestParameters } from '../generations/video/contracts.ts';
 import { CanvasError, invalidBody, requireProcessableCanvasMedia } from './contracts.ts';
+import type { UsedInput } from './contracts.ts';
 import { topLevelInputPositionId } from './document.ts';
 import type {
   FrozenSource,
@@ -18,8 +19,8 @@ import type {
 } from './execution-contracts.ts';
 import { readGrantedAssets } from './granted-assets.ts';
 import { parseMediaEditRequest } from './media-input.ts';
-import { canvasMediaPrompts } from './prepare-execution.ts';
-import type { NodeRow } from './rows.ts';
+import { canvasGenerationHistory, canvasMediaPrompts } from './prepare-execution.ts';
+import type { CanvasRow } from './rows.ts';
 
 function joinedText(authored: unknown, sources: readonly FrozenSource[]): string {
   return [
@@ -213,12 +214,12 @@ export async function prepareVideo(
 export async function prepareMedia(
   client: PoolClient,
   owner: string,
-  canvasId: string,
+  canvas: CanvasRow,
   executionId: string,
   input: Exclude<MediaExecutionInput, { operation: 'video.generate' }>,
   sources: readonly FrozenSource[],
-  sourceNode: NodeRow,
-): Promise<{ prepared: PreparedMediaExecution; sources: readonly FrozenSource[] }> {
+  usedInputs: readonly UsedInput[],
+): Promise<PreparedMediaExecution> {
   if (input.operation === 'audio.generate') {
     const { voiceRef, text, parameters } = input.parameters;
     const transcript = joinedText(text, sources);
@@ -228,41 +229,31 @@ export async function prepareMedia(
         publicMessage: '请输入配音文案或连接包含文本的上游节点',
       });
     return {
-      prepared: {
-        operation: 'audio.generate',
-        origin: { source: 'canvas' },
-        request: {
-          requestId: executionId,
-          modelRef: input.modelRef,
-          voiceRef,
-          mode: 'standard',
-          text: transcript,
-          ...(parameters === undefined ? {} : { parameters }),
-        },
+      operation: 'audio.generate',
+      origin: { source: 'canvas' },
+      history: canvasGenerationHistory(canvas, input, usedInputs, '画布配音'),
+      request: {
+        requestId: executionId,
+        modelRef: input.modelRef,
+        voiceRef,
+        mode: 'standard',
+        text: transcript,
+        ...(parameters === undefined ? {} : { parameters }),
       },
-      sources,
     };
   }
-  const { prepared, source } = await prepareMediaEdit(
-    client,
-    owner,
-    canvasId,
-    executionId,
-    input,
-    sourceNode,
-  );
-  return { prepared, sources: [source] };
+  return prepareMediaEdit(client, owner, canvas, executionId, input, usedInputs);
 }
 
 async function prepareMediaEdit(
   client: PoolClient,
   owner: string,
-  canvasId: string,
+  canvas: CanvasRow,
   executionId: string,
   input: Extract<MediaExecutionInput, { operation: MediaEditOperation }>,
-  sourceNode: NodeRow,
-) {
-  const { targetNodeId, expectedTargetOutputVersion } = input.parameters;
+  usedInputs: readonly UsedInput[],
+): Promise<PreparedMediaExecution> {
+  const { targetNodeId, expectedTargetOutputVersion, ...parameters } = input.parameters;
   const rows = await client.query<{
     asset_id: string | null;
     granted_asset_id: string | null;
@@ -282,13 +273,14 @@ async function prepareMediaEdit(
       SELECT value FROM jsonb_array_elements(c.document->'records') WHERE value->>'id'=$4
     ) record ON true
     WHERE c.owner_id=$1 AND c.id=$2`,
-    [owner, canvasId, sourceNode.current_result_id, targetNodeId],
+    [owner, canvas.id, usedInputs[0]!.resultId, targetNodeId],
   );
   const target = rows.rows[0]!;
   requireProcessableCanvasMedia(target.granted_asset_id !== null);
-  if (sourceNode.current_result_id === null || target.asset_id === null)
+  if (target.asset_id === null)
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'UPSTREAM_RESULT_REQUIRED');
-  const nodeType = input.operation === 'video.extract_frame' ? 'image' : 'video';
+  const frame = input.operation === 'video.extract_frame';
+  const nodeType = frame ? 'image' : 'video';
   const existing = target.target_removed === false;
   if (target.record_type === 'canvasGroup' || (existing && target.target_kind !== nodeType))
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'NODE_TYPE_CONFLICT');
@@ -300,9 +292,24 @@ async function prepareMediaEdit(
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'OUTPUT_VERSION_CONFLICT');
 
   const assetId = target.asset_id;
-  const prepared: PreparedMediaExecution = {
+  return {
     operation: input.operation,
     inputAssetIds: [assetId],
+    business: {
+      context: { projectId: canvas.project_id, contextType: 'canvas', contextId: canvas.id },
+      output: frame ? { role: 'frame', name: 'frame-0.jpg' } : { role: 'primary' },
+      sourceLabel: frame ? '画布视频抽帧' : '画布视频裁剪',
+      sourceSnapshot: {
+        canvasTitle: canvas.title,
+        context: { type: 'canvas', id: canvas.id },
+        projectId: canvas.project_id,
+        nodeId: input.nodeId,
+        targetNodeId,
+        operation: input.operation,
+        usedInputs,
+        parameters,
+      },
+    },
     destination: {
       nodeId: targetNodeId,
       nodeType,
@@ -310,7 +317,7 @@ async function prepareMediaEdit(
       expectedOutputVersion: existing ? target.target_version : null,
     },
     request: parseMediaEditRequest(
-      input.operation === 'video.extract_frame'
+      frame
         ? {
             requestId: executionId,
             operation: 'frames.extract',
@@ -328,14 +335,4 @@ async function prepareMediaEdit(
           },
     ),
   };
-  const source: FrozenSource = {
-    nodeId: sourceNode.node_id,
-    nodeType: 'video',
-    resultId: sourceNode.current_result_id,
-    outputVersion: sourceNode.output_version,
-    assetId,
-    materialId: null,
-    text: null,
-  };
-  return { prepared, source };
 }

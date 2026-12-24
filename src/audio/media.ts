@@ -3,7 +3,7 @@ import { epochMs } from '@mio/foundation/time';
 import {
   AUDIO_INSPECT_PROFILE,
   AUDIO_INSPECTION_LIMITS,
-  AUDIO_PRIVATE_WRITE_WINDOW_MS,
+  AUDIO_COMPOSE_WRITE_WINDOW_MS,
   parseAudioComposeCommandV1,
   parseAudioInspectCommandV1,
 } from '@mio/compute-contracts';
@@ -94,7 +94,10 @@ export function createAudioMediaClient(config: ComputeConfig) {
       ? 'AUDIO_INSPECTION_UNAVAILABLE'
       : 'AUDIO_COMPOSITION_UNAVAILABLE';
     const timeout = inspecting ? 'AUDIO_INSPECTION_TIMEOUT' : 'AUDIO_COMPOSITION_TIMEOUT';
-    const signals = [lifetime.signal, AbortSignal.timeout(180_000)];
+    const signals = [
+      lifetime.signal,
+      AbortSignal.timeout(inspecting ? 180_000 : AUDIO_COMPOSE_WRITE_WINDOW_MS + 60_000),
+    ];
     if (cancellation) signals.push(cancellation);
     const signal = AbortSignal.any(signals);
     const cancellationError = () =>
@@ -140,23 +143,17 @@ export function createAudioMediaClient(config: ComputeConfig) {
         version: 1,
         type: 'audio.compose.request',
         messageId: createId(),
-        expiresAt: epochMs() + AUDIO_PRIVATE_WRITE_WINDOW_MS,
+        expiresAt: epochMs() + AUDIO_COMPOSE_WRITE_WINDOW_MS,
       });
       const result = await request(
         command,
         (result): result is AudioComposeResultV1 =>
           result.type === 'audio.compose.result' &&
           result.outputKey === command.outputKey &&
-          result.inputs.length === command.inputs.length &&
-          result.inputs.every((source, i) => {
-            const expected = command.inputs[i]!;
-            return (
-              source.key === expected.key &&
-              source.etag === expected.etag &&
-              source.sizeBytes === expected.sizeBytes &&
-              source.sha256 === expected.sha256
-            );
-          }),
+          result.manifest.key === command.manifest.key &&
+          result.manifest.etag === command.manifest.etag &&
+          result.manifest.sizeBytes === command.manifest.sizeBytes &&
+          result.manifest.sha256 === command.manifest.sha256,
         cancellation,
       );
       if (result.state === 'failed') throw new AudioMediaError(result.errorCode);

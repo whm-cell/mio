@@ -412,13 +412,14 @@ it('groups four public edit outputs, excludes a tool task and retains ordered di
         statement.includes('FROM mio_storage_usage WHERE owner_id=$1 FOR UPDATE'),
       ),
     ).toHaveLength(1);
-    expect(
-      materialization.filter(
-        (statement) =>
-          statement.includes('FROM mio_assets WHERE owner_id=$1') &&
-          statement.includes('FOR UPDATE'),
-      ),
-    ).toHaveLength(2);
+    const locks = materialization.filter(
+      (statement) => statement.includes('FROM mio_assets ') && statement.includes('FOR UPDATE'),
+    );
+    expect(locks).toHaveLength(2);
+    expect(locks).toEqual([
+      expect.stringContaining('FROM mio_assets WHERE owner_id=$1 AND id=ANY($2::uuid[])'),
+      expect.stringContaining('FROM mio_assets a WHERE owner_id=$1 AND id=ANY($2::uuid[])'),
+    ]);
     expect(
       materialization.filter((statement) => statement.includes('FROM mio_asset_gc_objects')),
     ).toHaveLength(2);
@@ -454,6 +455,8 @@ it('groups four public edit outputs, excludes a tool task and retains ordered di
   expect([...slots.keys()].sort()).toEqual([0, 1, 2, 3]);
   const toolHistory = all.items.find((item: { taskId: string }) => item.taskId === tool.jobId);
   expect(toolHistory).toBeDefined();
+  expect(toolHistory.sourceSnapshot.modelRef).toBe(f.modelRef);
+  expect(toolHistory.sourceSnapshot.parameters).toEqual({ n: 1 });
   const historyId = slots.get(0)!;
   const assetIds = parameters.imageAssetIds;
   const resolve = (id: string, cookie = 'owner') =>
@@ -1378,5 +1381,32 @@ it('resolves OpenAI resolutionSizeMap across edit/defaultSize while preserving s
     size: '2K',
     aspect_ratio: '16:9',
     n: 1,
+  });
+
+  const shot = await f.generation.createBusinessImage(
+    f.actor,
+    randomUUID(),
+    f.modelRef,
+    {
+      prompt: 'PRIVATE_SHOT_PROMPT',
+      operation: 'generate',
+      aspect_ratio: '16:9',
+      imageAssetIds: [ref.assetId],
+    },
+    {
+      displayPrompt: '远景',
+      sourceLabel: '分镜生图',
+      context: { projectId: randomUUID(), contextType: 'drama_shot', contextId: randomUUID() },
+      sourceSnapshot: { shotNumber: 3 },
+    },
+  );
+  await f.completed(shot.jobId);
+  const all = await f.call(historyPath).then((r) => r.json());
+  const history = all.items.find((item: { taskId: string }) => item.taskId === shot.jobId);
+  expect(history.displayPrompt).toBe('远景');
+  expect(history.sourceSnapshot).toEqual({
+    shotNumber: 3,
+    modelRef: f.modelRef,
+    parameters: { n: 1, size: '2K', aspect_ratio: '16:9' },
   });
 }, 20000);

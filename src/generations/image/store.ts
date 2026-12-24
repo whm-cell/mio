@@ -752,7 +752,7 @@ export class GenerationStore {
        SELECT $1,id,'image_output',$3 FROM unnest($2::uuid[]) id`,
       [row.owner_id, ids, row.id],
     );
-    const { model, prompt, image, images, mask } = row.command.input;
+    const { model, prompt, image, images, mask, size } = row.command.input;
     const operation = row.command.businessOperation ?? row.command.input.operation;
     const scene = row.command.sceneRouting;
     const edit = operation === 'edit' || operation === 'outpaint' || scene !== undefined;
@@ -762,6 +762,8 @@ export class GenerationStore {
       ? (images ?? (image ? [image] : [])).map(({ assetId }) => assetId)
       : [];
     const inputAssetIds = workbench && mask ? [...imageAssetIds, mask.assetId] : imageAssetIds;
+    const aspectRatio =
+      scene === undefined ? row.command.input.aspect_ratio : scene.requestedAspectRatio;
     const sourceSnapshot = workbench
       ? scene !== undefined
         ? {
@@ -779,7 +781,17 @@ export class GenerationStore {
             modelRef: row.admitted.modelRef,
             parameters: projectWorkbenchImageParameters(row.command.input, imageAssetIds),
           }
-      : (history?.sourceSnapshot ?? { name: edit ? '图片编辑' : '图片生成', modelId: model });
+      : {
+          ...(scene === undefined
+            ? { modelRef: row.admitted.modelRef }
+            : { sceneKey: scene.sceneKey }),
+          ...(history?.sourceSnapshot ?? { name: edit ? '图片编辑' : '图片生成', modelId: model }),
+          parameters: {
+            ...(scene === undefined ? { n: row.command.input.n ?? 1 } : {}),
+            ...(aspectRatio === undefined ? {} : { aspect_ratio: aspectRatio }),
+            ...(size === undefined ? {} : { size }),
+          },
+        };
     const ownerLock = { ownerLocked: true };
     const histories = await registerAssetHistories(
       client,

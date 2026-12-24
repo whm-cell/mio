@@ -2,8 +2,60 @@ import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { expect, it, vi } from 'vitest';
 import { createDramaHandler } from '../../src/drama/http.ts';
+import type { ScriptInput } from '../../src/drama/contracts.ts';
 import type { DramaService } from '../../src/drama/service.ts';
 import { listenLoopback } from '../support/http-server.ts';
+
+it('admits 4 MiB JSON only for the manuscript, retaining episode and structure byte limits', async () => {
+  const origin = 'https://client.example';
+  const actor = { userId: randomUUID(), sessionId: randomUUID() };
+  const save = (_owner: string, _id: string, input: ScriptInput) => ({ text: input.text });
+  const store = { scripts: { text: save }, episodes: { script: save } };
+  const run = (read: (value: typeof store) => unknown) => read(store);
+  const handler = createDramaHandler({ run } as unknown as DramaService, async () => actor, [
+    origin,
+  ]);
+  const server = createServer(handler);
+  const address = await listenLoopback(server);
+  const url = 'http://127.0.0.1:' + address.port + '/api/v1/';
+  const workspace = 'drama-projects/' + randomUUID() + '/script';
+  const episode = 'drama-episodes/' + randomUUID() + '/script';
+  const headers = { origin, cookie: 'session=owner', 'content-type': 'application/json' };
+  const request = (path: string, body: string, method = 'PUT') =>
+    fetch(url + path, { method, headers, body });
+  const revision = { requestId: randomUUID(), baseRevision: 1 };
+  const encoded = (text: string) => JSON.stringify({ ...revision, text });
+  try {
+    const escaped = encoded('🌙').replace('🌙', '\\ud83c\\udf19'.repeat(300_000));
+    const full = escaped.padEnd(4 * 1024 * 1024);
+    const response = await request(workspace + '/text', full);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ text: '🌙'.repeat(300_000) });
+    const short = encoded('body').padEnd(2 * 1024 * 1024);
+    expect((await request(episode, short)).status).toBe(200);
+    const exact = '剧'.repeat(87_381) + '!';
+    expect((await request(episode, encoded(exact))).status).toBe(200);
+    const over = exact + '!';
+    const patch = JSON.stringify({
+      ...revision,
+      operations: [{ op: 'update', itemId: randomUUID(), changes: { text: over } }],
+    });
+    for (const [path, body, method] of [
+      [workspace + '/text', full + ' ', 'PUT'],
+      [episode, short + ' ', 'PUT'],
+      [episode, encoded(over), 'PUT'],
+      [workspace + '/structure', patch, 'PATCH'],
+    ] as const) {
+      const rejected = await request(path, body, method);
+      expect(rejected.status).toBe(413);
+      expect(await rejected.json()).toMatchObject({ error: { code: 'BODY_TOO_LARGE' } });
+    }
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
+  }
+});
 
 it('validates a candidates batch before dispatch and caps distinct shot IDs at 100', async () => {
   const origin = 'https://client.example';

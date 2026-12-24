@@ -1,4 +1,4 @@
-import { IMPORT_MAX_BYTES, importTooLarge } from './limits.ts';
+import { importTooLarge } from './limits.ts';
 import { PdfPageText, PdfScriptText } from './pdf-content.ts';
 import { PdfDocument } from './pdf-document.ts';
 import type { PdfTextDecoder } from './pdf-fonts.ts';
@@ -14,7 +14,6 @@ type PageEntry = {
 };
 
 export function readPdfScript(bytes: Buffer): string {
-  if (bytes.length > IMPORT_MAX_BYTES) importTooLarge('导入文件超过 16 MiB');
   const document = new PdfDocument(bytes);
   const output = new PdfScriptText();
   const fontCache = new Map<PdfDictionary, PdfTextDecoder>();

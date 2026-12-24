@@ -30,9 +30,14 @@ export interface CanvasMediaPorts {
         | 'reserveForBusiness'
       >
     | undefined;
-  readonly audio?: Pick<AudioJobService, 'create' | 'get' | 'recover'> | undefined;
+  readonly audio?:
+    Pick<AudioJobService, 'create' | 'get' | 'recover' | 'getBusinessAudio'> | undefined;
   readonly media?:
-    Pick<ReturnType<typeof createMediaService>, 'create' | 'get' | 'recover'> | undefined;
+    | Pick<
+        ReturnType<typeof createMediaService>,
+        'create' | 'get' | 'recover' | 'createForBusiness' | 'getForBusiness' | 'recoverForBusiness'
+      >
+    | undefined;
 }
 
 export function mediaAvailable(ports: CanvasMediaPorts, operation: MediaOperation): boolean {
@@ -112,10 +117,10 @@ function mediaOutcome(
   const frame = operation === 'video.extract_frame';
   const outputs =
     job.status === 'succeeded'
-      ? job.outputs.flatMap(({ assetId, role, contentType }, index) =>
+      ? job.outputs.flatMap(({ assetId, role, contentType, ordinal }, index) =>
           role === (frame ? 'frame' : 'primary') &&
           contentType.startsWith(frame ? 'image/' : 'video/')
-            ? [{ assetId, index }]
+            ? [{ assetId, index: ordinal ?? index }]
             : [],
         )
       : [];
@@ -216,20 +221,53 @@ async function runMedia(
     const get = (jobId: string) => audio.get(actor, jobId);
     const job =
       id === null
-        ? (await audio.create(actor, prepared.request, prepared.origin)).job
+        ? (
+            await audio.create(
+              actor,
+              prepared.request,
+              prepared.history === undefined
+                ? prepared.origin
+                : { source: 'canvas', history: prepared.history },
+            )
+          ).job
         : await get(id);
-    return reconcile(store, row, job, audioOutcome, (jobId) => audio.recover(actor, jobId), get);
+    const outcome = await reconcile(
+      store,
+      row,
+      job,
+      audioOutcome,
+      (jobId) => audio.recover(actor, jobId),
+      get,
+    );
+    // Native readiness precedes the history outbox receipt. Purge must still see a busy canvas.
+    if (
+      prepared.history !== undefined &&
+      outcome.status === 'succeeded' &&
+      !(await audio.getBusinessAudio(actor, job.jobId)).historyPublished
+    )
+      return { ...outcome, status: 'running' as const, outputs: [] };
+    return outcome;
   }
   if (prepared.operation === 'video.extract_frame' || prepared.operation === 'video.trim') {
     const media = ports.media!;
-    const get = (jobId: string) => media.get(actor, jobId);
-    const job = id === null ? (await media.create(actor, prepared.request)).job : await get(id);
+    const { request, business } = prepared;
+    const get = (jobId: string) =>
+      business === undefined ? media.get(actor, jobId) : media.getForBusiness(actor, jobId);
+    const job =
+      id !== null
+        ? await get(id)
+        : business === undefined
+          ? (await media.create(actor, request)).job
+          : (await media.createForBusiness(actor, request, business)).job;
     return reconcile(
       store,
       row,
       job,
       (current) => mediaOutcome(current, prepared.operation),
-      (jobId) => media.recover(actor, jobId),
+      (jobId) =>
+        business === undefined
+          ? media.recover(actor, jobId)
+          : media.recoverForBusiness(actor, jobId),
       get,
     );
   }

@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { registerAssetHistory } from '../../src/asset-library/history.ts';
+import type { HistoryRegistration } from '../../src/asset-library/contracts.ts';
+import { createAssetLibraryService } from '../../src/asset-library/service.ts';
 import { defaultAssetName, assetNameDay } from '../../src/asset-library/naming.ts';
 import {
   handoffAssetBootstrap,
@@ -121,6 +123,97 @@ it('projects metadata from the same three history queries and hides it when an o
   ]);
   expect(query).toHaveBeenCalledTimes(3);
   query.mockRestore();
+});
+
+it('batches only missing audio voices on the requested page and projects them without writes', async () => {
+  const f = await libraryFixture();
+  const context = { projectId: randomUUID(), contextType: 'canvas', contextId: randomUUID() };
+  const audio = async (overrides: Partial<HistoryRegistration>) => {
+    const { input } = await f.history({
+      producerKind: 'audio',
+      mediaType: 'audio',
+      assetId: overrides.assetId ?? (await f.asset(f.ownerId, 'audio/mpeg')),
+      context,
+      sourceSnapshot: {},
+      ...overrides,
+    });
+    return input;
+  };
+  const tts = await audio({ sourceSnapshot: { text: '工作台配音' } });
+  const clone = await audio({ sourceSnapshot: { kind: 'clone', voiceSnapshot: { name: ' ' } } });
+  const mismatch = await audio({ sourceSnapshot: { kind: 'tts' } });
+  const blank = await audio({});
+  const malformed = await audio({ businessTaskId: 'legacy' });
+  const fresh = await audio({ sourceSnapshot: { voiceSnapshot: { name: '已有音色' } } });
+  const edit = await audio({
+    producerKind: 'compute.media',
+    businessTaskId: tts.businessTaskId,
+    assetId: tts.assetId,
+    sourceSnapshot: { operation: 'audio.trim' },
+  });
+  const ttsVoice = { name: '原声音色', source: 'system' };
+  const cloneVoice = { name: '复刻音色', source: 'voice_cloning' };
+  const read = vi.fn(
+    async () =>
+      new Map([
+        [tts.businessTaskId, { assetId: tts.assetId, voiceSnapshot: ttsVoice }],
+        [clone.businessTaskId, { assetId: clone.assetId, voiceSnapshot: cloneVoice }],
+        [mismatch.businessTaskId, { assetId: randomUUID(), voiceSnapshot: ttsVoice }],
+        [
+          blank.businessTaskId,
+          { assetId: blank.assetId, voiceSnapshot: { name: ' ', source: null } },
+        ],
+      ]),
+  );
+  const service = createAssetLibraryService(
+    f.store,
+    f.objects,
+    false,
+    false,
+    undefined,
+    undefined,
+    read,
+  );
+  f.service.history = service.history;
+  await f.history();
+  const images = await f.call('/api/v1/asset-history?mediaType=image');
+  expect(images.status).toBe(200);
+  expect(read).not.toHaveBeenCalled();
+  const path = '/api/v1/asset-history?mediaType=audio';
+  const first = await f.call(path + '&limit=3');
+  expect(first.status).toBe(200);
+  expect((await first.json()).items).toHaveLength(3);
+  expect(read).not.toHaveBeenCalled();
+  const response = await f.call(path);
+  expect(response.status).toBe(200);
+  const { items } = await response.json();
+  const ids = [blank, mismatch, clone, tts].map((input) => input.businessTaskId);
+  expect(read).toHaveBeenCalledExactlyOnceWith(f.ownerId, ids);
+  expect(items.map((item: { sourceSnapshot: unknown }) => item.sourceSnapshot)).toEqual([
+    edit.sourceSnapshot,
+    fresh.sourceSnapshot,
+    malformed.sourceSnapshot,
+    blank.sourceSnapshot,
+    mismatch.sourceSnapshot,
+    { ...clone.sourceSnapshot, voiceSnapshot: cloneVoice },
+    { ...tts.sourceSnapshot, voiceSnapshot: ttsVoice },
+  ]);
+  read.mockClear();
+  const scoped = await service.contextHistory(
+    f.actor,
+    { mediaType: 'audio', limit: 20, cursor: null },
+    context,
+  );
+  expect(scoped.items).toEqual(items);
+  expect(read).toHaveBeenCalledExactlyOnceWith(f.ownerId, ids);
+  const stored = await f.pool.query(
+    'SELECT source_snapshot FROM mio_asset_history WHERE owner_id=$1 AND producer_kind=$2 AND business_task_id=ANY($3) ORDER BY history_seq',
+    [f.ownerId, 'audio', [tts.businessTaskId, clone.businessTaskId]],
+  );
+  expect(stored.rows.map((row) => row.source_snapshot)).toEqual([
+    tts.sourceSnapshot,
+    clone.sourceSnapshot,
+  ]);
 });
 
 it('H07/H11: upload and source removal do not create extra histories or hide snapshots', async () => {

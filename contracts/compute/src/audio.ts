@@ -7,8 +7,8 @@ export const AUDIO_RESULT_ROUTING_KEY = 'audio.inspect.result.v1';
 export const AUDIO_MAX_MESSAGE_BYTES = 8192;
 export const AUDIO_MAX_SAMPLE_BYTES = 20 * 1024 * 1024;
 export const AUDIO_MAX_OUTPUT_BYTES = 100 * 1024 * 1024;
-// Count requests after adjacent equal emotions have been merged.
-export const AUDIO_MAX_SEGMENT_REQUESTS = 3;
+export const AUDIO_MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
+export const AUDIO_COMPOSE_WRITE_WINDOW_MS = 600_000;
 export const AUDIO_PRIVATE_WRITE_WINDOW_MS = 120_000;
 export const AUDIO_VIDEO_REFERENCE = {
   filename: 'voice-reference.mp3',
@@ -120,9 +120,16 @@ export interface AudioPrivateObject {
   sha256: string;
 }
 
-export interface AudioComposeInput {
+export interface AudioComposeManifestV1 {
+  version: 1;
   jobId: string;
   inputs: readonly AudioPrivateObject[];
+  outputKey: string;
+}
+
+export interface AudioComposeInput {
+  jobId: string;
+  manifest: AudioPrivateObject;
   outputKey: string;
 }
 
@@ -133,7 +140,7 @@ export interface AudioComposeCommandV1 extends AudioComposeInput {
   expiresAt: number;
 }
 
-/** Both success and failure echo the ordered sources and exact destination. */
+/** Both success and failure bind the immutable source manifest and exact destination. */
 export type AudioComposeResultV1 = AudioComposeInput & {
   version: 1;
   type: 'audio.compose.result';
@@ -194,10 +201,13 @@ function privateKey(value: unknown): value is string {
   return parts.length === 2 && id(parts[0]) && id(parts[1]);
 }
 
-function integrity(value: Record<string, unknown>): Omit<AudioPrivateObject, 'key'> {
+function integrity(
+  value: Record<string, unknown>,
+  maxBytes = AUDIO_MAX_OUTPUT_BYTES,
+): Omit<AudioPrivateObject, 'key'> {
   const { sizeBytes, sha256, etag } = value;
   if (
-    !boundedInteger(sizeBytes, 1, AUDIO_MAX_OUTPUT_BYTES) ||
+    !boundedInteger(sizeBytes, 1, maxBytes) ||
     !isDigest(sha256) ||
     !validEtag(etag) ||
     /[^\x21-\x7e]/.test(etag)
@@ -206,31 +216,57 @@ function integrity(value: Record<string, unknown>): Omit<AudioPrivateObject, 'ke
   return { sizeBytes, sha256, etag };
 }
 
-function composition(message: Record<string, unknown>) {
-  const { jobId, messageId, outputKey, inputs } = message;
-  if (
-    message.version !== 1 ||
-    !id(jobId) ||
-    !id(messageId) ||
-    !privateKey(outputKey) ||
-    !Array.isArray(inputs) ||
-    inputs.length < 2 ||
-    inputs.length > AUDIO_MAX_SEGMENT_REQUESTS
-  )
-    return invalid();
-  const keys = new Set([outputKey]);
-  const sources: AudioPrivateObject[] = [];
-  for (const entry of inputs) {
-    const source = object(entry);
-    fields(source, ['key', 'sizeBytes', 'sha256', 'etag']);
-    if (!privateKey(source.key) || keys.has(source.key)) return invalid();
-    keys.add(source.key);
-    sources.push({ key: source.key, ...integrity(source) });
-  }
-  return { version: 1 as const, messageId, jobId, outputKey, inputs: sources };
+function privateObject(value: unknown, maxBytes: number): AudioPrivateObject {
+  const source = object(value);
+  fields(source, ['key', 'sizeBytes', 'sha256', 'etag']);
+  if (!privateKey(source.key)) return invalid();
+  return { key: source.key, ...integrity(source, maxBytes) };
 }
 
-const composeFields = ['version', 'type', 'messageId', 'jobId', 'outputKey', 'inputs'];
+export function parseAudioComposeManifestV1(
+  bytes: Uint8Array,
+  command: AudioComposeInput,
+): AudioComposeManifestV1 {
+  let value: unknown;
+  try {
+    value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof TypeError) return invalid();
+    throw error;
+  }
+  const manifest = object(value);
+  fields(manifest, ['version', 'jobId', 'outputKey', 'inputs']);
+  const { jobId, outputKey } = command;
+  const { inputs } = manifest;
+  if (
+    manifest.version !== 1 ||
+    manifest.jobId !== jobId ||
+    manifest.outputKey !== outputKey ||
+    !Array.isArray(inputs) ||
+    inputs.length < 2
+  )
+    return invalid();
+  const keys = new Set([outputKey, command.manifest.key]);
+  const sources: AudioPrivateObject[] = [];
+  for (const entry of inputs) {
+    const source = privateObject(entry, AUDIO_MAX_OUTPUT_BYTES);
+    if (keys.has(source.key)) return invalid();
+    keys.add(source.key);
+    sources.push(source);
+  }
+  return { version: 1, jobId, outputKey, inputs: sources };
+}
+
+function composition(message: Record<string, unknown>) {
+  const { jobId, messageId, outputKey } = message;
+  if (message.version !== 1 || !id(jobId) || !id(messageId) || !privateKey(outputKey))
+    return invalid();
+  const manifest = privateObject(message.manifest, AUDIO_MAX_MANIFEST_BYTES);
+  if (manifest.key === outputKey) return invalid();
+  return { version: 1 as const, messageId, jobId, outputKey, manifest };
+}
+
+const composeFields = ['version', 'type', 'messageId', 'jobId', 'outputKey', 'manifest'];
 
 export function parseAudioCommandV1(value: unknown): AudioCommandV1 {
   return (value as { type?: unknown } | null)?.type === 'audio.compose.request'
@@ -250,9 +286,14 @@ export function parseAudioComposeCommandV1(value: unknown): AudioComposeCommandV
 }
 
 export function parseAudioResultV1(value: unknown): AudioResultV1 {
+  return (value as { type?: unknown } | null)?.type === 'audio.compose.result'
+    ? parseAudioComposeResultV1(value)
+    : parseAudioInspectResultV1(value);
+}
+
+export function parseAudioComposeResultV1(value: unknown): AudioComposeResultV1 {
   const message = object(value);
-  if (message.type !== 'audio.compose.result') return parseAudioInspectResultV1(message);
-  if (!id(message.commandId)) return invalid();
+  if (message.type !== 'audio.compose.result' || !id(message.commandId)) return invalid();
   const base = {
     ...composition(message),
     type: 'audio.compose.result' as const,

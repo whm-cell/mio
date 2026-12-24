@@ -401,6 +401,9 @@ export function createCosStorage(config: AssetConfig): AssetObjectStore {
       const contentType = format === 'mp3' ? 'audio/mpeg' : 'audio/' + format;
       return putObject(Key, bytes, contentType, sha256, signal, 'AUDIO');
     },
+    putAudioManifest(Key, bytes, sha256, signal) {
+      return putObject(Key, bytes, 'application/json', sha256, signal, 'AUDIO', 'private');
+    },
     putArchive(Key, bytes, sha256, signal) {
       return putObject(Key, bytes, 'application/zip', sha256, signal, 'ARCHIVE');
     },

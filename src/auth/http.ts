@@ -32,29 +32,19 @@ interface AvatarCallbacks {
   ) => Promise<{ avatarAssetId: string }>;
 }
 
-async function profileResponse(
-  profile: ProfileRecord,
-  identity: { userId: string; sessionId: string },
-  display: boolean,
-  callbacks: AvatarCallbacks,
-) {
+function profileResponse(profile: ProfileRecord, display: boolean, callbacks: AvatarCallbacks) {
   const { wechatNickname, ...legacy } = profile;
   if (!display) return legacy;
-  let avatarUrl: string | null = null;
-  if (profile.avatarAssetId) {
-    try {
-      avatarUrl = (await callbacks.avatarUrl?.(identity, profile.avatarAssetId)) ?? null;
-    } catch {
-      /* Media failures cannot block profile reads or a successful profile write. */
-    }
-  }
   const phone = profile.phoneNumber;
   return {
     userId: profile.userId,
     displayId: profile.displayId ?? profile.userId,
     name: profile.name,
     avatarAssetId: profile.avatarAssetId,
-    avatarUrl,
+    avatarUrl:
+      profile.avatarAssetId !== null && callbacks.avatarUrl !== undefined
+        ? `/api/v1/me/avatar/${profile.avatarAssetId}`
+        : null,
     maskedPhoneNumber: phone
       ? /^\+86\d{11}$/.test(phone)
         ? `${phone.slice(0, -8)}****${phone.slice(-4)}`
@@ -170,7 +160,7 @@ async function handleProfileRequest(
     const profile = await auth.profile(identity.userId);
     if (!profile) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
     response.writeHead(HTTP_STATUS.OK, { 'content-type': 'application/json' });
-    response.end(JSON.stringify(await profileResponse(profile, identity, display, callbacks)));
+    response.end(JSON.stringify(profileResponse(profile, display, callbacks)));
     return;
   }
   const body = await readJsonBody(request, AUTH_BODY_LIMIT_BYTES);
@@ -202,7 +192,7 @@ async function handleProfileRequest(
     await callbacks.avatarChanged?.(identity.userId).catch(() => {});
   }
   response.writeHead(HTTP_STATUS.OK, { 'content-type': 'application/json' });
-  response.end(JSON.stringify(await profileResponse(updated, identity, display, callbacks)));
+  response.end(JSON.stringify(profileResponse(updated, display, callbacks)));
 }
 
 function allowedMethodsFor(pathname: string, qrPoll: boolean): readonly string[] | undefined {
@@ -265,7 +255,12 @@ export function createAuthHandler(
       pathname.startsWith(`${AUTH_BASE_PATH}/wechat/pending`) ||
       qrCreate ||
       qrPoll;
-    const allowedMethods = allowedMethodsFor(pathname, qrPoll);
+    const avatarId = /^\/api\/v1\/me\/avatar\/([0-9a-f-]{36})$/.exec(pathname)?.[1];
+    if (avatarId !== undefined) {
+      if (!isUuidV4(avatarId)) return fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
+      response.appendHeader('vary', 'Cookie');
+    }
+    const allowedMethods = avatarId ? ['GET'] : allowedMethodsFor(pathname, qrPoll);
     if (!allowedMethods) return fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
     const allowHeader = `${allowedMethods.join(', ')}, OPTIONS`;
     if (request.method === 'OPTIONS') {
@@ -335,6 +330,24 @@ export function createAuthHandler(
         if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(', ') : value);
       }
       headers.set('x-mio-client-ip', request.socket.remoteAddress ?? '127.0.0.1');
+      if (avatarId) {
+        const identity = await auth.identity(headers);
+        if (!identity) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
+        if ((await auth.readAvatarAssetId(identity.userId)) !== avatarId)
+          return fail(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+        if (!avatarCallbacks.avatarUrl)
+          return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
+        let location: string | null;
+        try {
+          location = await avatarCallbacks.avatarUrl(identity, avatarId);
+        } catch {
+          return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
+        }
+        if (location === null) return fail(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
+        response.writeHead(302, { location, 'cache-control': 'private, no-store' });
+        response.end();
+        return;
+      }
       if (pathname === '/api/v1/me/trial' || pathname === '/api/v1/me/trial/dismiss-reminder') {
         const identity = await auth.identity(headers);
         if (!identity) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');

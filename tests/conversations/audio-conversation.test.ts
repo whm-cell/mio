@@ -1033,6 +1033,7 @@ it('runs real audio tools and public TTS through the full plugin, then isolates 
               sourceSnapshot: {
                 modelRef: audioModelRef,
                 voiceRef: clone.voiceRef,
+                voiceSnapshot: { name: '工具音色', source: 'voice_cloning' },
                 text,
                 mode: 'standard',
                 parameters: { format: 'wav', pitch: 0, speed: 1, volume: 1 },

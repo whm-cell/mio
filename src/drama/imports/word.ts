@@ -1,4 +1,4 @@
-import { invalidImport, MAX_SCRIPT_BYTES, scriptTooLarge } from './limits.ts';
+import { invalidImport, MAX_EXTRACTED_SCRIPT_UNITS, scriptTooLarge } from './limits.ts';
 import { readXml, xmlChildren, xmlText } from './xml.ts';
 import type { XmlElement } from './xml.ts';
 import { openZip } from './zip.ts';
@@ -21,11 +21,10 @@ export function readWordScript(bytes: Buffer): string {
     return invalidImport('Word 文件正文结构无效');
   }
   const parts: string[] = [];
-  let textBytes = 0;
+  let textUnits = 0;
   const append = (text: string) => {
-    textBytes += Buffer.byteLength(text);
-    // The final paragraph terminator is removed below.
-    if (textBytes > MAX_SCRIPT_BYTES + 1) scriptTooLarge();
+    textUnits += text.length;
+    if (textUnits > MAX_EXTRACTED_SCRIPT_UNITS) scriptTooLarge();
     parts.push(text);
   };
   const visit = (node: XmlElement, parent?: XmlElement) => {

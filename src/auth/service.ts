@@ -96,6 +96,13 @@ export async function createAuthentication(
       profile: (userId: string) => readUserProfile(pool, userId),
       trialStatus: (userId: string) => readTrialStatus(pool, userId),
       dismissTrialReminder: (userId: string) => dismissTrialReminder(pool, userId),
+      async readAvatarAssetId(userId: string): Promise<string | null> {
+        const { rows } = await pool.query<{ avatarAssetId: string | null }>(
+          'SELECT "avatarAssetId" FROM "user" WHERE id=$1',
+          [userId],
+        );
+        return rows[0]?.avatarAssetId ?? null;
+      },
       /** Skip reconciliation while a profile transaction may still commit its protected avatar. */
       async avatarAssetId(userId: string): Promise<string | null> {
         const result = await pool.query<{ avatarAssetId: string | null }>(

@@ -51,6 +51,97 @@ async function fixture() {
   };
 }
 
+it('extends only live private scratch keys in transactions of at most 500 without shortening protection', async () => {
+  const f = await fixture();
+  try {
+    const owner = randomUUID();
+    const assets = new AssetStore(f.pool);
+    const key = () => 'mio/raw/' + randomUUID() + '/' + randomUUID();
+    const keys = Array.from({ length: 501 }, key);
+    const bound = key();
+    await f.pool.query(
+      `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,expires_at)
+       VALUES($1,$2,'bound.mp3','audio/mpeg',1,$3,$3,'ready',now())`,
+      [randomUUID(), owner, bound],
+    );
+    await f.pool.query(
+      `INSERT INTO mio_asset_gc_objects(object_key,owner_id,state,next_attempt_at)
+         SELECT k,$1,'pending',clock_timestamp() FROM unnest($2::text[]) k`,
+      [owner, [...keys, bound]],
+    );
+    const {
+      rows: [long],
+    } = await f.pool.query(
+      "UPDATE mio_asset_gc_objects SET next_attempt_at=clock_timestamp()+interval '2 hours' WHERE object_key=$1 RETURNING next_attempt_at",
+      [keys[0]],
+    );
+    const extend = (batch: string[]) => assets.extendTemporaryObjects(owner, batch, 1_800_000);
+    await extend(keys);
+    expect(
+      (
+        await f.pool.query(
+          `SELECT count(*)::integer AS batch, bool_and(next_attempt_at > clock_timestamp()+interval '34 minutes 55 seconds') AS protected
+       FROM mio_asset_gc_objects WHERE object_key=ANY($1::text[]) GROUP BY xmin ORDER BY batch`,
+          [keys],
+        )
+      ).rows,
+    ).toEqual([
+      { batch: 1, protected: true },
+      { batch: 500, protected: true },
+    ]);
+    expect(
+      (
+        await f.pool.query('SELECT next_attempt_at FROM mio_asset_gc_objects WHERE object_key=$1', [
+          keys[0],
+        ])
+      ).rows[0],
+    ).toEqual(long);
+
+    const [live, deleting, deleted, attached, foreign, requested] = keys.slice(1, 7) as [
+      string,
+      string,
+      string,
+      string,
+      string,
+      string,
+    ];
+    await f.pool.query("UPDATE mio_asset_gc_objects SET state='deleting' WHERE object_key=$1", [
+      deleting,
+    ]);
+    await f.pool.query("UPDATE mio_asset_gc_objects SET state='deleted' WHERE object_key=$1", [
+      deleted,
+    ]);
+    await f.pool.query('UPDATE mio_asset_gc_objects SET media_asset_id=$2 WHERE object_key=$1', [
+      attached,
+      randomUUID(),
+    ]);
+    await f.pool.query('UPDATE mio_asset_gc_objects SET owner_id=$2 WHERE object_key=$1', [
+      foreign,
+      randomUUID(),
+    ]);
+    await createAssetGc(f.store, f.objects, true).enqueue(owner, [requested]);
+    await f.pool.query(
+      'UPDATE mio_asset_gc_objects SET next_attempt_at=now() WHERE object_key=$1',
+      [live],
+    );
+    for (const unavailable of [key(), deleting, deleted, attached, foreign, requested, bound])
+      await expect(extend([live, unavailable])).rejects.toThrow('ASSET_GC_CLOSED');
+    // A one-row shortfall rolls back the otherwise eligible object in the same batch.
+    expect(
+      (
+        await f.pool.query(
+          'SELECT next_attempt_at<=clock_timestamp() AS due FROM mio_asset_gc_objects WHERE object_key=$1',
+          [live],
+        )
+      ).rows,
+    ).toEqual([{ due: true }]);
+    await f.store.closeAccount(owner, new Date());
+    await expect(extend([live])).rejects.toThrow('ACCOUNT_DELETED');
+  } finally {
+    await f.close();
+  }
+});
+
 it('retains a live independent owner, deletes only closed zero-ref exact keys, and reclaims a late re-upload without publishing', async () => {
   const f = await fixture();
   try {

@@ -141,7 +141,12 @@ it('freezes exact narration and ordered typed video inputs, resumes only known a
         throw new Error('unverified reservation');
       }),
     },
-    audio: { create: createAudio, get: getAudio, recover: recoverAudio },
+    audio: {
+      create: createAudio,
+      get: getAudio,
+      recover: recoverAudio,
+      getBusinessAudio: async () => ({ ...audio, historyPublished: true }),
+    },
   };
   const api = await serveCanvas(
     f.database.url,
@@ -248,6 +253,22 @@ it('freezes exact narration and ordered typed video inputs, resumes only known a
     voiceRef: voice,
     text: spoken,
     mode: 'standard',
+  });
+  expect(createAudio.mock.calls[0]?.[2]).toEqual({
+    source: 'canvas',
+    history: {
+      sourceLabel: '画布配音',
+      context: { projectId, contextType: 'canvas', contextId: firstCanvasId },
+      sourceSnapshot: {
+        canvasTitle: '画布1',
+        context: { type: 'canvas', id: firstCanvasId },
+        projectId,
+        nodeId: 'voice',
+        operation: 'audio.generate',
+        modelRef,
+        usedInputs: [{ nodeId: 'text', resultId: original.currentResultId, outputVersion: 1 }],
+      },
+    },
   });
   const narrationResult = (await get(narration.executionId)).outputs[0];
   expect(narrationResult).toMatchObject({ assetId: audioId, transcript: spoken, index: 0 });
@@ -387,13 +408,16 @@ it('freezes exact narration and ordered typed video inputs, resumes only known a
   ).toEqual([{ producer_kind: 'video', display_prompt: spoken, transcript: null }]);
 });
 
-it('settles confirmed native media into fresh topology, preserves a late manual selection, and serves canvas HLS privately', async () => {
+async function verifyMediaExecutions(legacy: boolean) {
   const f = await libraryFixture(true);
   const blobs = new Map<string, { bytes: Buffer; etag: string; sha256: string }>();
+  let rejectTrim = true;
   const objects: AssetObjectStore = {
     ...f.objects,
     async head(key) {
       const blob = blobs.get(key);
+      if (blob && rejectTrim && key.endsWith('/trimmed.mp4'))
+        return { size: blob.bytes.length, etag: 'stale', sha256: blob.sha256 };
       if (blob) return { size: blob.bytes.length, etag: blob.etag, sha256: blob.sha256 };
       const asset = (
         await f.pool.query<{ size_bytes: string }>(
@@ -438,15 +462,18 @@ it('settles confirmed native media into fresh topology, preserves a late manual 
   });
   onTestFinished(() => broker.mockRestore());
   let lostReply = false;
-  const create = vi.fn<typeof media.create>(async (actor, body) => {
-    const value = await media.create(actor, body);
+  function reply(value: Awaited<ReturnType<typeof media.create>>) {
     if (value.job.operation === 'frames.extract' && !lostReply) {
       lostReply = true;
       throw new Error('lost native admission reply');
     }
     return value;
-  });
-  const ports = { media: { create, get: media.get, recover: media.recover } };
+  }
+  const create = vi.fn<typeof media.create>(async (...args) => reply(await media.create(...args)));
+  const createForBusiness = vi.fn<typeof media.createForBusiness>(async (...args) =>
+    reply(await media.createForBusiness(...args)),
+  );
+  const ports = { media: { ...media, create, createForBusiness } };
   const api = await serveCanvas(
     f.database.url,
     f.actor,
@@ -458,12 +485,12 @@ it('settles confirmed native media into fresh topology, preserves a late manual 
     undefined,
     { ports, start: false },
   );
-  let worker = startCanvasMediaExecutions(api.store, ports);
+  let worker = legacy ? undefined : startCanvasMediaExecutions(api.store, ports);
   onTestFinished(async () => {
-    await worker.close();
+    await worker?.close();
     await media.close();
   });
-  const { firstCanvasId } = await api.project();
+  const { projectId, firstCanvasId } = await api.project();
   const canvas = 'canvases/' + firstCanvasId;
   const root = canvas + '/executions';
   const initial = document([
@@ -517,6 +544,7 @@ it('settles confirmed native media into fresh topology, preserves a late manual 
     media_jobs: 0,
   });
   expect(create).not.toHaveBeenCalled();
+  expect(createForBusiness).not.toHaveBeenCalled();
   expect(published).toHaveLength(0);
 
   const start = async (operation: string, parameters: object) => {
@@ -534,6 +562,15 @@ it('settles confirmed native media into fresh topology, preserves a late manual 
     targetNodeId: 'keep-current',
     expectedTargetOutputVersion: 0,
   });
+  if (legacy) {
+    // Before the canvas context was frozen, these rows admitted public compute jobs.
+    const restored = await f.pool.query(
+      "UPDATE mio_canvas_executions SET prepared=prepared-'business' WHERE id=ANY($1::uuid[]) AND status='queued'",
+      [[frame.executionId, trim.executionId]],
+    );
+    expect(restored.rowCount).toBe(2);
+  }
+  worker ??= startCanvasMediaExecutions(api.store, ports);
   const get = async (id: string) => (await api.request(root + '/' + id)).json();
   await expect.poll(() => published.length, { timeout: 7000 }).toBe(2);
   const frameCommand = published.find(({ operation }) => operation === 'frames.extract')!;
@@ -601,7 +638,7 @@ it('settles confirmed native media into fresh topology, preserves a late manual 
   }
   await produce(frameCommand, [
     ['preview.jpg', 'preview', 'image/jpeg', 'internal derivative'],
-    ['frame.jpg', 'frame', 'image/jpeg', 'verified frame from fixture'],
+    ['frame-0.jpg', 'frame', 'image/jpeg', 'verified frame from fixture'],
   ]);
   await produce(trimCommand, [
     ['trimmed.mp4', 'primary', 'video/mp4', 'verified trim from fixture'],
@@ -609,10 +646,44 @@ it('settles confirmed native media into fresh topology, preserves a late manual 
   await expect
     .poll(async () => (await get(frame.executionId)).status, { timeout: 7000 })
     .toBe('succeeded');
-  await expect.poll(async () => (await get(trim.executionId)).status).toBe('succeeded');
-  expect(published).toHaveLength(2);
+  await expect
+    .poll(() => get(trim.executionId), { timeout: 7000 })
+    .toMatchObject({ canRecover: true, errorCode: 'MEDIA_FILE_MISMATCH' });
+  if (legacy) {
+    await expect(media.recoverForBusiness(f.actor, trimCommand.jobId)).rejects.toMatchObject({
+      status: 404,
+      code: 'JOB_NOT_FOUND',
+    });
+  } else {
+    for (const action of [media.get, media.cancel, media.recover])
+      await expect(action(f.actor, trimCommand.jobId)).rejects.toMatchObject({
+        status: 404,
+        code: 'JOB_NOT_FOUND',
+      });
+  }
+  await expect(
+    media.recoverForBusiness({ userId: f.otherId }, trimCommand.jobId),
+  ).rejects.toMatchObject({ status: 404, code: 'JOB_NOT_FOUND' });
+  rejectTrim = false;
+  const recoveryId = randomUUID();
+  const recover = () =>
+    api.request(root + '/' + trim.executionId + '/recover', 'POST', { requestId: recoveryId });
+  expect((await recover()).status).toBe(202);
+  await expect
+    .poll(async () => (await get(trim.executionId)).status, { timeout: 7000 })
+    .toBe('succeeded');
+  expect((await recover()).status).toBe(202);
   expect(
-    create.mock.calls.filter(
+    (
+      await f.pool.query('SELECT action FROM mio_media_controls WHERE job_id=$1', [
+        trimCommand.jobId,
+      ])
+    ).rows,
+  ).toEqual([{ action: 'recover' }]);
+  expect(published).toHaveLength(2);
+  expect(legacy ? createForBusiness : create).not.toHaveBeenCalled();
+  expect(
+    (legacy ? create : createForBusiness).mock.calls.filter(
       ([, input]) => (input as { operation: string }).operation === 'frames.extract',
     ),
   ).toHaveLength(2);
@@ -624,6 +695,48 @@ it('settles confirmed native media into fresh topology, preserves a late manual 
     outputs: [{ index: 1, assetId: expect.any(String) }],
   });
   const trimmed = trimView.outputs[0].assetId as string;
+  const commonSnapshot = {
+    canvasTitle: '画布1',
+    projectId,
+    context: { type: 'canvas', id: firstCanvasId },
+    nodeId: 'source',
+    usedInputs: frameView.usedInputs,
+  };
+  for (const [mediaType, taskId, assetId, outputIndex, operation, targetNodeId, parameters] of [
+    [
+      'image',
+      frameCommand.jobId,
+      frameView.outputs[0].assetId,
+      1,
+      'video.extract_frame',
+      'new-frame',
+      { timestampSeconds: 0 },
+    ],
+    [
+      'video',
+      trimCommand.jobId,
+      trimmed,
+      0,
+      'video.trim',
+      'keep-current',
+      { startSeconds: 0, endSeconds: 1 },
+    ],
+  ] as const) {
+    const response = await api.request(canvas + '/generation-history?mediaType=' + mediaType);
+    expect(response.status).toBe(200);
+    const { items } = await response.json();
+    if (legacy) {
+      expect(items).toEqual([]);
+      continue;
+    }
+    expect(items).toMatchObject([{ mediaType, taskId, assetId, outputIndex, displayPrompt: null }]);
+    expect(items[0].sourceSnapshot).toEqual({
+      ...commonSnapshot,
+      operation,
+      targetNodeId,
+      parameters,
+    });
+  }
   const current = await (await api.request(canvas)).json();
   expect(current).toMatchObject({
     revision: 4,
@@ -726,7 +839,12 @@ it('settles confirmed native media into fresh topology, preserves a late manual 
     code: 'MEDIA_HLS_NOT_FOUND',
   });
   expect((await f.pool.query('SELECT id FROM mio_asset_history')).rowCount).toBe(2);
-}, 25000);
+}
+it.each([false, true])(
+  'recovers native media, preserves a late manual selection and serves canvas HLS privately (legacy=%s)',
+  verifyMediaExecutions,
+  25000,
+);
 
 it('rejects edit edges that form cycles or exceed the save limit without changing the graph', async () => {
   const f = await libraryFixture();
@@ -734,11 +852,11 @@ it('rejects edit edges that form cycles or exceed the save limit without changin
   const output = await f.asset(f.ownerId, 'video/mp4');
   type Port = NonNullable<CanvasMediaPorts['media']>;
   type Job = Awaited<ReturnType<Port['get']>>;
-  const create = vi.fn<Port['create']>(async (_actor, body) => ({
+  const create = vi.fn<Port['createForBusiness']>(async (_actor, body) => ({
     created: true,
     job: {
       jobId: randomUUID(),
-      requestId: (body as { requestId: string }).requestId,
+      requestId: body.requestId,
       operation: 'video.trim',
       profile: MEDIA_PROFILE,
       inputs: [{ assetId }],
@@ -763,7 +881,16 @@ it('rejects edit edges that form cycles or exceed the save limit without changin
       updatedAt: '',
     } satisfies Job,
   }));
-  const ports = { media: { create, get: vi.fn<Port['get']>(), recover: vi.fn<Port['recover']>() } };
+  const ports = {
+    media: {
+      create: vi.fn<Port['create']>(),
+      get: vi.fn<Port['get']>(),
+      recover: vi.fn<Port['recover']>(),
+      createForBusiness: create,
+      getForBusiness: vi.fn<Port['getForBusiness']>(),
+      recoverForBusiness: vi.fn<Port['recoverForBusiness']>(),
+    },
+  };
   const api = await serveCanvas(
     f.database.url,
     f.actor,
@@ -858,7 +985,7 @@ it('rejects emotion tags in final narration before admission and publishes real 
       undefined,
       { identity: login.auth.identity, cookie },
     );
-    const { firstCanvasId } = await api.project();
+    const { projectId, firstCanvasId } = await api.project();
     const canvas = 'canvases/' + firstCanvasId;
     const root = canvas + '/executions';
     const { modelRef, voiceRef } = f.audioInput;
@@ -948,7 +1075,36 @@ it('rejects emotion tags in final narration before admission and publishes real 
         .toMatchObject({ status: 'succeeded' });
       await f.deliver();
     };
-    await ready(await execute(line));
+    const delayed = await execute(line);
+    expect(delayed.status).toBe(202);
+    const { executionId: pendingId } = await delayed.clone().json();
+    await expect
+      .poll(async () => (await f.audio.findBusinessAudio(f.actor, pendingId))?.status, {
+        timeout: 10000,
+      })
+      .toBe('ready');
+    // Leave the asset outbox pending for at least one reconciliation after native readiness.
+    const checkpoint = (await f.pool.query('SELECT now()::text AS at')).rows[0].at;
+    await expect
+      .poll(
+        async () =>
+          (
+            await f.pool.query(
+              "SELECT 1 FROM mio_canvas_executions WHERE id=$1 AND (run_after>$2::timestamptz+interval '1 second' OR status='succeeded')",
+              [pendingId, checkpoint],
+            )
+          ).rowCount,
+        { timeout: 5000 },
+      )
+      .toBe(1);
+    expect(await (await api.request(root + '/' + pendingId)).json()).toMatchObject({
+      status: 'running',
+      outputs: [],
+    });
+    const purge = () =>
+      api.request('canvas-projects/' + projectId + '/purge', 'POST', { requestId: randomUUID() });
+    expect((await purge()).status).toBe(409);
+    await ready(delayed);
     expect((await save(1, false)).status).toBe(200);
     expect((await execute(line, 1, 1)).status).toBe(409);
     await ready(await execute(line, 2, 1));
@@ -970,6 +1126,29 @@ it('rejects emotion tags in final narration before admission and publishes real 
         transcript: text,
       })),
     );
+    const history = await api.request(canvas + '/generation-history?mediaType=audio');
+    expect(history.status).toBe(200);
+    const { items } = await history.json();
+    expect(items).toHaveLength(2);
+    for (const item of items) {
+      expect(item.sourceSnapshot).toMatchObject({
+        canvasTitle: '画布1',
+        projectId,
+        context: { type: 'canvas', id: firstCanvasId },
+        nodeId: 'voice',
+        operation: 'audio.generate',
+        kind: 'tts',
+        voiceRef,
+        modelRef,
+        parameters: { format: 'mp3', pitch: 0 },
+      });
+      expect(item.sourceSnapshot).not.toHaveProperty('text');
+      expect(item.sourceSnapshot.usedInputs).toEqual(
+        item.transcript === spoken
+          ? [{ nodeId: 'text', resultId: expect.any(String), outputVersion: 4 }]
+          : [],
+      );
+    }
     const response = await f.call('/turns', {
       kind: 'audio.generate',
       requestId: randomUUID(),
@@ -1019,5 +1198,14 @@ it('rejects emotion tags in final narration before admission and publishes real 
     } finally {
       await resumed.close();
     }
+    expect((await purge()).status).toBe(200);
+    expect(
+      (
+        await f.pool.query(
+          "SELECT source_deleted FROM mio_asset_history WHERE context_type='canvas' AND context_id=$1",
+          [firstCanvasId],
+        )
+      ).rows,
+    ).toEqual([{ source_deleted: true }, { source_deleted: true }]);
   });
 }, 90000);

@@ -96,8 +96,8 @@ export const AUDIO_LEASE_MS = 30 * 60 * 1000;
 export const SEGMENT_POST_MS = 180_000;
 export const SEGMENT_DOWNLOAD_MS = 90_000;
 export const SEGMENT_PUT_MS = 60_000;
-// Reserve compose, bounded readback, inspection, and publication before each paid request.
-const finishingMs = 180_000 + 60_000 + 180_000 + 180_000;
+const renewSegmentLease =
+  "GREATEST(lease_until, clock_timestamp()+$4::integer*interval '1 millisecond')";
 const noIntent = "(segment_progress IS NOT NULL AND segment_progress->>'intent' IS NULL)";
 const segmentLease = `id=$1 AND lease_id=$2 AND lease_until>clock_timestamp()
   AND NOT EXISTS(SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=mio_audio_jobs.owner_id)`;
@@ -107,6 +107,7 @@ export interface SegmentProgress {
   intent: number | null;
   parts: { assetId: string; key: string }[];
   outputKey: string | null;
+  manifestKey?: string | null;
 }
 function newProgress(parts: readonly AudioSegment[]): SegmentProgress {
   const runs = audioRuns(parts);
@@ -119,6 +120,7 @@ function newProgress(parts: readonly AudioSegment[]): SegmentProgress {
     intent: null,
     parts: runs.map(ref),
     outputKey: runs.length > 1 ? ref().key : null,
+    manifestKey: runs.length > 1 ? ref().key : null,
   };
 }
 
@@ -229,6 +231,21 @@ export function createAudioStore(
     assetOutbox: createAudioAssetOutbox(query, transaction),
     owned,
     request,
+    async voiceSnapshotsByJobIds(owner: string, jobIds: readonly string[]) {
+      const { rows } = await query<{
+        jobId: string;
+        assetId: string;
+        voiceSnapshot: { name: string | null; source: string | null };
+      }>(
+        `SELECT job_id AS "jobId",asset_id AS "assetId",
+          jsonb_build_object('name',voice_snapshot->'name','source',voice_snapshot->'source') AS "voiceSnapshot"
+         FROM mio_audio_records WHERE owner_id=$1 AND job_id=ANY($2::uuid[])`,
+        [owner, jobIds],
+      );
+      return new Map(
+        rows.map(({ jobId, assetId, voiceSnapshot }) => [jobId, { assetId, voiceSnapshot }]),
+      );
+    },
     async speechRecords(owner: string, recordIds: readonly string[]) {
       const { rows } = await query<
         Pick<AudioRecordRow, 'recordId' | 'assetId' | 'voiceRef' | 'voiceSnapshot' | 'modelRef'> & {
@@ -472,7 +489,8 @@ export function createAudioStore(
           );
           if (!route.rows.length) throw new AudioError(409, 'AUDIO_OPERATION_UNAVAILABLE');
           // A shot's frozen lines were already admitted together before this per-line job.
-          if (kind === 'tts' && input.voiceSource === 'system' && !input.history) {
+          const admittedShot = input.source === undefined && input.history !== undefined;
+          if (kind === 'tts' && input.voiceSource === 'system' && !admittedShot) {
             const voice = await q<{ published: boolean }>(
               `SELECT o.published FROM mio_provider_voices v JOIN mio_official_voices o ON o.id=v.official_voice_id
                WHERE v.provider_id=$1 AND v.id=$2 FOR SHARE OF o`,
@@ -582,6 +600,10 @@ export function createAudioStore(
         return (
           await q<AudioJobRow>(
             `UPDATE mio_audio_jobs SET lease_id=$1,lease_until=now()+$2::integer*interval '1 millisecond',
+             segment_progress=CASE WHEN status='queued' AND segment_progress->>'outputKey' IS NOT NULL
+                 AND NOT (segment_progress ? 'manifestKey')
+               THEN segment_progress || jsonb_build_object('manifestKey','mio/raw/'||gen_random_uuid()||'/'||gen_random_uuid())
+               ELSE segment_progress END,
              updated_at=now() WHERE id=(
                SELECT id FROM mio_audio_jobs WHERE status IN ('queued','materializing')
                AND (lease_until IS NULL OR lease_until<=now())
@@ -601,16 +623,14 @@ export function createAudioStore(
     async beginSegment(job: AudioJobRow, index: number) {
       const count = job.segment_progress!.parts.length;
       if (index < 0 || index >= count) throw new AudioError(409, 'AUDIO_LEASE_LOST');
-      const remaining =
-        (count - index) * (SEGMENT_POST_MS + SEGMENT_DOWNLOAD_MS + SEGMENT_PUT_MS) + finishingMs;
       const updated = await query(
         `UPDATE mio_audio_jobs
-           SET status='submitted',segment_progress=jsonb_set(segment_progress,'{intent}',to_jsonb($3::integer)),updated_at=clock_timestamp()
+           SET status='submitted',segment_progress=jsonb_set(segment_progress,'{intent}',to_jsonb($3::integer)),
+               lease_until=${renewSegmentLease},updated_at=clock_timestamp()
          WHERE ${segmentLease} AND NOT cancel_requested AND ${noIntent}
            AND (segment_progress->>'confirmed')::integer=$3
-           AND status=CASE WHEN $3=0 THEN 'queued' ELSE 'submitted' END
-           AND lease_until>clock_timestamp()+$4::integer*interval '1 millisecond'`,
-        [job.id, job.lease_id, index, remaining],
+           AND status=CASE WHEN $3=0 THEN 'queued' ELSE 'submitted' END`,
+        [job.id, job.lease_id, index, AUDIO_LEASE_MS],
       );
       if (!updated.rowCount) throw new AudioError(409, 'AUDIO_LEASE_LOST');
     },
@@ -618,10 +638,10 @@ export function createAudioStore(
       const updated = await query<{ cancel_requested: boolean }>(
         `UPDATE mio_audio_jobs
            SET segment_progress=segment_progress||jsonb_build_object('intent',NULL,'confirmed',$3::integer+1),
-               updated_at=clock_timestamp()
+               lease_until=${renewSegmentLease},updated_at=clock_timestamp()
          WHERE ${segmentLease} AND status='submitted' AND (segment_progress->>'intent')::integer=$3
          RETURNING cancel_requested`,
-        [job.id, job.lease_id, index],
+        [job.id, job.lease_id, index, AUDIO_LEASE_MS],
       );
       if (!updated.rowCount) throw new AudioError(409, 'AUDIO_LEASE_LOST');
       return updated.rows[0]!.cancel_requested;
@@ -941,6 +961,10 @@ async function publish(q: AudioQuery, job: AudioJobRow, inspection: AudioInspect
     voiceRef = voice.id;
     cloneUsable = voice.deleted_at === null;
   }
+  const voiceSnapshot = {
+    name: job.input.voiceName ?? job.input.name,
+    source: job.kind === 'clone' ? 'voice_cloning' : (job.input.voiceSource ?? 'catalog'),
+  };
   const record = (
     await q<{ id: string; completed_at: Date }>(
       `INSERT INTO mio_audio_records(id,job_id,owner_id,asset_id,kind,text,parameters,voice_ref,voice_snapshot,model_ref,duration_ms,format,completed_at)
@@ -957,10 +981,7 @@ async function publish(q: AudioQuery, job: AudioJobRow, inspection: AudioInspect
         job.input.text,
         JSON.stringify(job.input.parameters ?? null),
         voiceRef,
-        JSON.stringify({
-          name: job.input.voiceName ?? job.input.name,
-          source: job.kind === 'clone' ? 'voice_cloning' : (job.input.voiceSource ?? 'catalog'),
-        }),
+        JSON.stringify(voiceSnapshot),
         job.input.modelRef,
         inspection.durationMs,
         inspection.format,
@@ -997,21 +1018,20 @@ async function publish(q: AudioQuery, job: AudioJobRow, inspection: AudioInspect
       displayPrompt: job.input.text,
       transcript: job.input.text,
       sourceLabel: history?.sourceLabel ?? (job.kind === 'clone' ? '复刻试听' : '配音'),
-      sourceSnapshot: workbench
-        ? {
-            modelRef: job.input.modelRef,
-            voiceRef,
-            text: job.input.text,
-            ...(job.input.segments && { segments: job.input.segments }),
-            mode: job.input.mode,
-            parameters: job.input.parameters,
-          }
-        : {
-            ...history?.sourceSnapshot,
-            kind: job.kind,
-            modelRef: job.input.modelRef,
-            voiceRef,
-          },
+      sourceSnapshot: {
+        ...(workbench
+          ? {
+              text: job.input.text,
+              ...(job.input.segments && { segments: job.input.segments }),
+              mode: job.input.mode,
+            }
+          : { ...history?.sourceSnapshot, kind: job.kind }),
+        modelRef: job.input.modelRef,
+        voiceRef,
+        ...(job.input.parameters === undefined ? {} : { parameters: job.input.parameters }),
+        ...(typeof voiceSnapshot.name === 'string' &&
+          voiceSnapshot.name.trim() && { voiceSnapshot }),
+      },
       ...(workbench
         ? { context: { contextType: 'workbench' } }
         : history === undefined

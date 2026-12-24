@@ -575,7 +575,12 @@ it('T07 refuses malformed segments before fees on either public endpoint and rem
         'AUDIO_TEXT_INVALID',
       ],
       [
-        { segments: ['happy', 'sad', 'happy', 'sad'].map((emotion) => ({ emotion, text: '好' })) },
+        {
+          segments: ['happy', 'sad', 'happy', 'unsupported'].map((emotion) => ({
+            emotion,
+            text: '好',
+          })),
+        },
         'AUDIO_PARAMETERS_INVALID',
       ],
       ...[

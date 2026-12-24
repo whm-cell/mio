@@ -7,6 +7,7 @@ import { fetchInputFormats } from '../integrations/input-formats.ts';
 import type { FormatTarget } from '../integrations/input-formats.ts';
 import { fetchModelAutofill } from '../integrations/model-autofill.ts';
 import type { AutofillTarget } from '../integrations/model-autofill.ts';
+import { createReadCache } from './read-cache.ts';
 import { createCreationRetentionSnapshot } from './creation-logs.ts';
 import { createDramaSettingsSnapshot, validateDramaSettingsUpdate } from './drama-settings.ts';
 import { validateMaterialAuthUpdate } from './material-auth-settings.ts';
@@ -110,6 +111,7 @@ const AUTH_SETTINGS_KEYS = ['emailPasswordEnabled', 'smsMode', 'smsBypassCode'] 
 const MAX_PG_INT32 = 2_147_483_647;
 const MAX_BATCH_IDS = 20;
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const ADMIN_MODEL_CACHE_TTL_MS = 30_000;
 
 function validateGlobalSettingsUpdate(input: { expectedRevision?: unknown; auth?: unknown }): {
   expectedRevision: number;
@@ -541,6 +543,209 @@ export function createAdminService(
   let dummyHashPromise: Promise<string> | undefined;
   let closing: Promise<void> | undefined;
 
+  const buildUnifiedModels = async () => {
+    const raw = await store.readUnifiedModelSources();
+    const benchmarkMap = new Map(raw.benchmarkRows.map((row) => [row.raw_model_id, row]));
+    const statsMap = new Map(raw.userStatsRows.map((row) => [row.raw_model_id, row]));
+    const sceneBindingsByModel = new Map<string, AdminModelSceneBindingRef[]>();
+    for (const binding of raw.sceneBindingRows) {
+      const scene = findDynamicSceneDefinition(binding.scene_key);
+      const list = sceneBindingsByModel.get(binding.raw_model_id) ?? [];
+      list.push({
+        sceneKey: binding.scene_key,
+        label: scene?.label ?? binding.scene_key,
+        role: binding.priority === 0 ? 'primary' : 'fallback',
+        priority: binding.priority,
+        enabled: binding.enabled,
+      });
+      sceneBindingsByModel.set(binding.raw_model_id, list);
+    }
+    const chatRoutes = new Map<string, PlatformRouteRecord & { updated_at: Date }>();
+    const imageRoutes = new Map<string, PlatformRouteRecord & { updated_at: Date }>();
+    const videoRoutes = new Map<string, PlatformRouteRecord & { updated_at: Date }>();
+    const audioRoutes = new Map<string, AdminAudioRouteView[]>();
+    for (const route of raw.routeRows) {
+      if (route.operation === 'chat') chatRoutes.set(route.raw_model_id, route);
+      else if (route.operation === 'image.generate') imageRoutes.set(route.raw_model_id, route);
+      else if (route.operation === 'video.generate') videoRoutes.set(route.raw_model_id, route);
+      else {
+        const stats = statsMap.get(route.raw_model_id);
+        const verifiedUserCount = {
+          'audio.voices.list': stats?.verified_voice_users ?? 0,
+          'audio.tts': stats?.verified_tts_users ?? 0,
+          'audio.clone': stats?.verified_clone_users ?? 0,
+        }[route.operation];
+        const entries = audioRoutes.get(route.raw_model_id) ?? [];
+        entries.push({
+          operation: route.operation,
+          route: serializeRouteInputSnapshot(route),
+          enabled: route.enabled,
+          ...(route.operation === 'audio.tts'
+            ? { runtimeAvailable: resolveAudioRoute(route, 'tts') !== undefined }
+            : {}),
+          declarationVersion: route.declaration_version,
+          verifiedUserCount,
+          updatedAt: route.updated_at.toISOString(),
+        });
+        audioRoutes.set(route.raw_model_id, entries);
+      }
+    }
+
+    const allItems: AdminModelCatalogItem[] = [...raw.catalogRows]
+      .sort((a, b) =>
+        a.raw_model_id < b.raw_model_id ? -1 : a.raw_model_id > b.raw_model_id ? 1 : 0,
+      )
+      .map((cat) => {
+        const rawModelId = cat.raw_model_id;
+        const benchmark = benchmarkMap.get(rawModelId);
+        const stats = statsMap.get(rawModelId);
+        const chat = chatRoutes.get(rawModelId);
+        const image = imageRoutes.get(rawModelId);
+        const video = videoRoutes.get(rawModelId);
+        const resolvedImage = image && resolveImageRoute(image);
+        const resolvedVideo = video && resolveVideoRoute(video);
+        const voice = audioRoutes.get(rawModelId) ?? [];
+        const category: Category | null =
+          cat.category ??
+          video?.classification ??
+          image?.classification ??
+          chat?.classification ??
+          (voice.length ? 'voice' : null);
+        const supplierMeta =
+          Object.keys(cat.supplier_metadata ?? {}).length > 0
+            ? cat.supplier_metadata
+            : (benchmark?.supplier_metadata ?? stats?.sample_metadata ?? null);
+        return {
+          rawModelId,
+          displayLabel: cat.display_label,
+          vendorLabel: cat.vendor_label ?? video?.vendor ?? image?.vendor ?? chat?.vendor ?? null,
+          category,
+          description: cat.description,
+          originSource: cat.origin_source,
+          inBenchmarkCatalog: Boolean(benchmark),
+          inLatestProbe: benchmark?.in_latest_probe ?? false,
+          benchmarkMetadata: supplierMeta,
+          benchmarkLastSeenAt: benchmark ? benchmark.last_seen_at.toISOString() : null,
+          userDiscoveredCount: stats?.discovered_users ?? 0,
+          userVerifiedChatCount: stats?.verified_chat_users ?? 0,
+          userVerifiedImageCount: stats?.verified_image_users ?? 0,
+          userVerifiedVideoCount: stats?.verified_video_users ?? 0,
+          audioRoutes: voice.sort((a, b) => a.operation.localeCompare(b.operation)),
+          policy: {
+            userVisible: cat.user_visible,
+            displayLabel: cat.display_label,
+            callNotes: cat.call_notes,
+            updatedBy: cat.updated_by,
+            updatedAt: cat.updated_at.toISOString(),
+          },
+          chatRoute: chat ? serializeRouteInputSnapshot(chat) : null,
+          imageRoute: image ? serializeRouteInputSnapshot(image) : null,
+          videoRoute: video ? serializeRouteInputSnapshot(video) : null,
+          chatRouteMeta: chat
+            ? {
+                enabled: chat.enabled,
+                declarationVersion: chat.declaration_version,
+                driver: chat.driver,
+                vendor: chat.vendor,
+                updatedAt: chat.updated_at.toISOString(),
+              }
+            : null,
+          imageRouteMeta: image
+            ? {
+                enabled: image.enabled,
+                runtimeAvailable: resolvedImage?.asyncReady === true,
+                declarationVersion: image.declaration_version,
+                driver: image.driver,
+                vendor: image.vendor,
+                updatedAt: image.updated_at.toISOString(),
+              }
+            : null,
+          videoRouteMeta: video
+            ? {
+                enabled: video.enabled,
+                runtimeAvailable:
+                  resolvedVideo !== undefined && videoRouteRuntimeAvailable(resolvedVideo.route),
+                declarationVersion: video.declaration_version,
+                driver: video.driver,
+                vendor: video.vendor,
+                updatedAt: video.updated_at.toISOString(),
+              }
+            : null,
+          sceneBindings: sceneBindingsByModel.get(rawModelId) ?? [],
+          createdAt: cat.created_at.toISOString(),
+          updatedAt: cat.updated_at.toISOString(),
+        };
+      });
+
+    const routeList = (item: AdminModelCatalogItem) =>
+      [...item.audioRoutes, item.chatRouteMeta, item.imageRouteMeta, item.videoRouteMeta].filter(
+        (route) => route !== null,
+      );
+    const routeStates = new Map(
+      allItems.map((item) => {
+        const configured = routeList(item);
+        return [
+          item.rawModelId,
+          configured.length === 0
+            ? ('pending' as const)
+            : configured.some((route) => route.enabled)
+              ? ('enabled' as const)
+              : ('disabled' as const),
+        ];
+      }),
+    );
+    const summary: AdminCatalogSummary = {
+      totalModels: allItems.length,
+      benchmarkModels: allItems.filter((item) => item.inLatestProbe || item.userDiscoveredCount > 0)
+        .length,
+      configuredEnabled: allItems.filter((item) => routeStates.get(item.rawModelId) === 'enabled')
+        .length,
+      configuredDisabled: allItems.filter((item) => routeStates.get(item.rawModelId) === 'disabled')
+        .length,
+      pendingRoutes: allItems.filter((item) => routeStates.get(item.rawModelId) === 'pending')
+        .length,
+      hiddenFromUsers: allItems.filter((item) => !item.policy.userVisible).length,
+    };
+    return { allItems, routeStates, summary, platformDefaults: raw.platformDefaults };
+  };
+
+  const unifiedModelsCache = createReadCache(buildUnifiedModels, ADMIN_MODEL_CACHE_TTL_MS);
+  const dynamicModelsCache = createReadCache(
+    () => store.listDynamicScenes(),
+    ADMIN_MODEL_CACHE_TTL_MS,
+  );
+  const templatesCache = createReadCache(() => store.listTemplates(), ADMIN_MODEL_CACHE_TTL_MS);
+  const candidatesCache = createReadCache(async () => {
+    const cached = await store.readCachedDiscoveryCandidates();
+    const classified = buildDiscoveryCandidates(
+      cached.probeRows.map((r) => ({
+        raw_model_id: r.raw_model_id,
+        supplier_metadata: r.supplier_metadata,
+        last_seen_at: r.last_seen_at.toISOString(),
+      })),
+      cached.existingIds,
+      cached.ignoredIds,
+    );
+    return {
+      totalProbeModels: cached.probeRows.length,
+      newCount: classified.newCount,
+      existingCount: classified.existingCount,
+      ignoredCount: classified.ignoredCount,
+      candidates: classified.candidates,
+    };
+  }, ADMIN_MODEL_CACHE_TTL_MS);
+
+  const invalidateModelsAndScenes = (includeCandidates = false) => {
+    unifiedModelsCache.invalidate();
+    dynamicModelsCache.invalidate();
+    if (includeCandidates) candidatesCache.invalidate();
+  };
+
+  const unsubscribeProviders = providers.onDataMutated?.((kind) => {
+    if (kind === 'platform') invalidateModelsAndScenes(true);
+    else unifiedModelsCache.invalidate();
+  });
+
   const defaults: AdminAuthRuntimeDefaults = {
     emailPasswordEnabled: authRuntimeDefaults?.emailPasswordEnabled ?? true,
     smsProviderConfigured: authRuntimeDefaults?.smsProviderConfigured ?? false,
@@ -809,35 +1014,39 @@ export function createAdminService(
           };
         }
         const checkedAt = utcISOString();
-        const outcome = await store.recordProbeOutcome({
-          actor: principal.admin,
-          status,
-          models,
-          error: errorCode,
-          ...(savedEnvelope ? { savedEnvelope } : {}),
-        });
-        const sortedModels = [...models].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-        const classified = buildDiscoveryCandidates(
-          sortedModels.map((m) => ({
-            raw_model_id: m.id,
-            supplier_metadata: m.metadata,
-            last_seen_at: checkedAt,
-          })),
-          outcome.existingIds,
-          outcome.ignoredIds,
-        );
-        return {
-          status,
-          checkedAt,
-          discoveredCount: models.length,
-          newCount: classified.newCount,
-          existingCount: classified.existingCount,
-          ignoredCount: classified.ignoredCount,
-          totalCatalogCount: outcome.totalCatalogCount,
-          savedKey: Boolean(savedEnvelope),
-          error: errorCode,
-          candidates: classified.candidates,
-        };
+        try {
+          const outcome = await store.recordProbeOutcome({
+            actor: principal.admin,
+            status,
+            models,
+            error: errorCode,
+            ...(savedEnvelope ? { savedEnvelope } : {}),
+          });
+          const sortedModels = [...models].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+          const classified = buildDiscoveryCandidates(
+            sortedModels.map((m) => ({
+              raw_model_id: m.id,
+              supplier_metadata: m.metadata,
+              last_seen_at: checkedAt,
+            })),
+            outcome.existingIds,
+            outcome.ignoredIds,
+          );
+          return {
+            status,
+            checkedAt,
+            discoveredCount: models.length,
+            newCount: classified.newCount,
+            existingCount: classified.existingCount,
+            ignoredCount: classified.ignoredCount,
+            totalCatalogCount: outcome.totalCatalogCount,
+            savedKey: Boolean(savedEnvelope),
+            error: errorCode,
+            candidates: classified.candidates,
+          };
+        } finally {
+          invalidateModelsAndScenes(true);
+        }
       })();
 
       activeModelRequests.add(task);
@@ -893,7 +1102,11 @@ export function createAdminService(
       items: readonly (FormatPatchItem & { expectedDeclarationVersion: number })[],
     ) {
       assertOpen();
-      return publishFormatPatch(await store.modelRoutes(), items, principal, providers);
+      try {
+        return await publishFormatPatch(await store.modelRoutes(), items, principal, providers);
+      } finally {
+        invalidateModelsAndScenes();
+      }
     },
 
     async fetchOneLinkModelSpecs(input: {
@@ -912,23 +1125,8 @@ export function createAdminService(
 
     async listDiscoveryCandidates() {
       assertOpen();
-      const cached = await store.readCachedDiscoveryCandidates();
-      const classified = buildDiscoveryCandidates(
-        cached.probeRows.map((r) => ({
-          raw_model_id: r.raw_model_id,
-          supplier_metadata: r.supplier_metadata,
-          last_seen_at: r.last_seen_at.toISOString(),
-        })),
-        cached.existingIds,
-        cached.ignoredIds,
-      );
-      return {
-        totalProbeModels: cached.probeRows.length,
-        newCount: classified.newCount,
-        existingCount: classified.existingCount,
-        ignoredCount: classified.ignoredCount,
-        candidates: classified.candidates,
-      };
+      const result = await candidatesCache.get();
+      return { ...result, candidates: [...result.candidates] };
     },
 
     async ignoreDiscoveryModels(
@@ -938,13 +1136,21 @@ export function createAdminService(
       assertOpen();
       const ids = parseCandidateModelIds(input.rawModelIds);
       const reason = parseOptionalBoundedString(input.reason, 500) ?? null;
-      return store.ignoreDiscoveryModels(principal.admin, ids, reason);
+      try {
+        return await store.ignoreDiscoveryModels(principal.admin, ids, reason);
+      } finally {
+        candidatesCache.invalidate();
+      }
     },
 
     async unignoreDiscoveryModels(principal: AdminPrincipal, input: { rawModelIds?: unknown }) {
       assertOpen();
       const ids = parseCandidateModelIds(input.rawModelIds);
-      return store.unignoreDiscoveryModels(principal.admin, ids);
+      try {
+        return await store.unignoreDiscoveryModels(principal.admin, ids);
+      } finally {
+        candidatesCache.invalidate();
+      }
     },
 
     async importModels(principal: AdminPrincipal, input: { items?: unknown }) {
@@ -1006,7 +1212,11 @@ export function createAdminService(
           callNotes: parseOptionalBoundedString(raw.callNotes, 2000) ?? null,
         };
       });
-      return store.importCatalogModels(principal.admin, parsedItems);
+      try {
+        return await store.importCatalogModels(principal.admin, parsedItems);
+      } finally {
+        invalidateModelsAndScenes(true);
+      }
     },
 
     async createModel(
@@ -1028,16 +1238,20 @@ export function createAdminService(
       if (input.userVisible !== undefined && typeof input.userVisible !== 'boolean') {
         throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
       }
-      const created = await store.createCatalogModel(principal.admin, {
-        rawModelId: input.rawModelId,
-        displayLabel: parseOptionalBoundedString(input.displayLabel, 100) ?? null,
-        vendorLabel: parseOptionalVendorLabel(input.vendorLabel) ?? null,
-        category: parseOptionalCategory(input.category) ?? null,
-        description: parseOptionalBoundedString(input.description, 1000) ?? null,
-        userVisible: input.userVisible ?? false,
-        callNotes: parseOptionalBoundedString(input.callNotes, 2000) ?? null,
-      });
-      return { model: created };
+      try {
+        const created = await store.createCatalogModel(principal.admin, {
+          rawModelId: input.rawModelId,
+          displayLabel: parseOptionalBoundedString(input.displayLabel, 100) ?? null,
+          vendorLabel: parseOptionalVendorLabel(input.vendorLabel) ?? null,
+          category: parseOptionalCategory(input.category) ?? null,
+          description: parseOptionalBoundedString(input.description, 1000) ?? null,
+          userVisible: input.userVisible ?? false,
+          callNotes: parseOptionalBoundedString(input.callNotes, 2000) ?? null,
+        });
+        return { model: created };
+      } finally {
+        invalidateModelsAndScenes(true);
+      }
     },
 
     async updateModel(
@@ -1064,16 +1278,20 @@ export function createAdminService(
       const category = parseOptionalCategory(input.category);
       const description = parseOptionalBoundedString(input.description, 1000);
       const callNotes = parseOptionalBoundedString(input.callNotes, 2000);
-      const updated = await store.updateCatalogModel(principal.admin, {
-        rawModelId: input.rawModelId,
-        ...(displayLabel !== undefined ? { displayLabel } : {}),
-        ...(vendorLabel !== undefined ? { vendorLabel } : {}),
-        ...(category !== undefined ? { category } : {}),
-        ...(description !== undefined ? { description } : {}),
-        ...(input.userVisible !== undefined ? { userVisible: input.userVisible } : {}),
-        ...(callNotes !== undefined ? { callNotes } : {}),
-      });
-      return { model: updated };
+      try {
+        const updated = await store.updateCatalogModel(principal.admin, {
+          rawModelId: input.rawModelId,
+          ...(displayLabel !== undefined ? { displayLabel } : {}),
+          ...(vendorLabel !== undefined ? { vendorLabel } : {}),
+          ...(category !== undefined ? { category } : {}),
+          ...(description !== undefined ? { description } : {}),
+          ...(input.userVisible !== undefined ? { userVisible: input.userVisible } : {}),
+          ...(callNotes !== undefined ? { callNotes } : {}),
+        });
+        return { model: updated };
+      } finally {
+        invalidateModelsAndScenes(true);
+      }
     },
 
     async deleteModel(
@@ -1091,16 +1309,20 @@ export function createAdminService(
         throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
       }
       const summary = parseOptionalBoundedString(input.summary, 500) ?? null;
-      const deletedRoutesCount = await store.deleteCatalogModel(principal.admin, {
-        rawModelId: input.rawModelId,
-        ignoreFutureImports: input.ignoreFutureImports === true,
-        summary,
-      });
-      return {
-        ok: true,
-        rawModelId: input.rawModelId,
-        deletedRoutesCount,
-      };
+      try {
+        const deletedRoutesCount = await store.deleteCatalogModel(principal.admin, {
+          rawModelId: input.rawModelId,
+          ignoreFutureImports: input.ignoreFutureImports === true,
+          summary,
+        });
+        return {
+          ok: true,
+          rawModelId: input.rawModelId,
+          deletedRoutesCount,
+        };
+      } finally {
+        invalidateModelsAndScenes(true);
+      }
     },
 
     readVoiceLibrary() {
@@ -1205,170 +1427,7 @@ export function createAdminService(
         throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'QUERY_INVALID');
       }
 
-      const raw = await store.readUnifiedModelSources();
-      const benchmarkMap = new Map(raw.benchmarkRows.map((row) => [row.raw_model_id, row]));
-      const statsMap = new Map(raw.userStatsRows.map((row) => [row.raw_model_id, row]));
-      const sceneBindingsByModel = new Map<string, AdminModelSceneBindingRef[]>();
-      for (const binding of raw.sceneBindingRows) {
-        const scene = findDynamicSceneDefinition(binding.scene_key);
-        const list = sceneBindingsByModel.get(binding.raw_model_id) ?? [];
-        list.push({
-          sceneKey: binding.scene_key,
-          label: scene?.label ?? binding.scene_key,
-          role: binding.priority === 0 ? 'primary' : 'fallback',
-          priority: binding.priority,
-          enabled: binding.enabled,
-        });
-        sceneBindingsByModel.set(binding.raw_model_id, list);
-      }
-      const chatRoutes = new Map<string, PlatformRouteRecord & { updated_at: Date }>();
-      const imageRoutes = new Map<string, PlatformRouteRecord & { updated_at: Date }>();
-      const videoRoutes = new Map<string, PlatformRouteRecord & { updated_at: Date }>();
-      const audioRoutes = new Map<string, AdminAudioRouteView[]>();
-      for (const route of raw.routeRows) {
-        if (route.operation === 'chat') chatRoutes.set(route.raw_model_id, route);
-        else if (route.operation === 'image.generate') imageRoutes.set(route.raw_model_id, route);
-        else if (route.operation === 'video.generate') videoRoutes.set(route.raw_model_id, route);
-        else {
-          const stats = statsMap.get(route.raw_model_id);
-          const verifiedUserCount = {
-            'audio.voices.list': stats?.verified_voice_users ?? 0,
-            'audio.tts': stats?.verified_tts_users ?? 0,
-            'audio.clone': stats?.verified_clone_users ?? 0,
-          }[route.operation];
-          const entries = audioRoutes.get(route.raw_model_id) ?? [];
-          entries.push({
-            operation: route.operation,
-            route: serializeRouteInputSnapshot(route),
-            enabled: route.enabled,
-            ...(route.operation === 'audio.tts'
-              ? { runtimeAvailable: resolveAudioRoute(route, 'tts') !== undefined }
-              : {}),
-            declarationVersion: route.declaration_version,
-            verifiedUserCount,
-            updatedAt: route.updated_at.toISOString(),
-          });
-          audioRoutes.set(route.raw_model_id, entries);
-        }
-      }
-
-      const allItems: AdminModelCatalogItem[] = [...raw.catalogRows]
-        .sort((a, b) =>
-          a.raw_model_id < b.raw_model_id ? -1 : a.raw_model_id > b.raw_model_id ? 1 : 0,
-        )
-        .map((cat) => {
-          const rawModelId = cat.raw_model_id;
-          const benchmark = benchmarkMap.get(rawModelId);
-          const stats = statsMap.get(rawModelId);
-          const chat = chatRoutes.get(rawModelId);
-          const image = imageRoutes.get(rawModelId);
-          const video = videoRoutes.get(rawModelId);
-          const resolvedImage = image && resolveImageRoute(image);
-          const resolvedVideo = video && resolveVideoRoute(video);
-          const voice = audioRoutes.get(rawModelId) ?? [];
-          const category: Category | null =
-            cat.category ??
-            video?.classification ??
-            image?.classification ??
-            chat?.classification ??
-            (voice.length ? 'voice' : null);
-          const supplierMeta =
-            Object.keys(cat.supplier_metadata ?? {}).length > 0
-              ? cat.supplier_metadata
-              : (benchmark?.supplier_metadata ?? stats?.sample_metadata ?? null);
-          return {
-            rawModelId,
-            displayLabel: cat.display_label,
-            vendorLabel: cat.vendor_label ?? video?.vendor ?? image?.vendor ?? chat?.vendor ?? null,
-            category,
-            description: cat.description,
-            originSource: cat.origin_source,
-            inBenchmarkCatalog: Boolean(benchmark),
-            inLatestProbe: benchmark?.in_latest_probe ?? false,
-            benchmarkMetadata: supplierMeta,
-            benchmarkLastSeenAt: benchmark ? benchmark.last_seen_at.toISOString() : null,
-            userDiscoveredCount: stats?.discovered_users ?? 0,
-            userVerifiedChatCount: stats?.verified_chat_users ?? 0,
-            userVerifiedImageCount: stats?.verified_image_users ?? 0,
-            userVerifiedVideoCount: stats?.verified_video_users ?? 0,
-            audioRoutes: voice.sort((a, b) => a.operation.localeCompare(b.operation)),
-            policy: {
-              userVisible: cat.user_visible,
-              displayLabel: cat.display_label,
-              callNotes: cat.call_notes,
-              updatedBy: cat.updated_by,
-              updatedAt: cat.updated_at.toISOString(),
-            },
-            chatRoute: chat ? serializeRouteInputSnapshot(chat) : null,
-            imageRoute: image ? serializeRouteInputSnapshot(image) : null,
-            videoRoute: video ? serializeRouteInputSnapshot(video) : null,
-            chatRouteMeta: chat
-              ? {
-                  enabled: chat.enabled,
-                  declarationVersion: chat.declaration_version,
-                  driver: chat.driver,
-                  vendor: chat.vendor,
-                  updatedAt: chat.updated_at.toISOString(),
-                }
-              : null,
-            imageRouteMeta: image
-              ? {
-                  enabled: image.enabled,
-                  runtimeAvailable: resolvedImage?.asyncReady === true,
-                  declarationVersion: image.declaration_version,
-                  driver: image.driver,
-                  vendor: image.vendor,
-                  updatedAt: image.updated_at.toISOString(),
-                }
-              : null,
-            videoRouteMeta: video
-              ? {
-                  enabled: video.enabled,
-                  runtimeAvailable:
-                    resolvedVideo !== undefined && videoRouteRuntimeAvailable(resolvedVideo.route),
-                  declarationVersion: video.declaration_version,
-                  driver: video.driver,
-                  vendor: video.vendor,
-                  updatedAt: video.updated_at.toISOString(),
-                }
-              : null,
-            sceneBindings: sceneBindingsByModel.get(rawModelId) ?? [],
-            createdAt: cat.created_at.toISOString(),
-            updatedAt: cat.updated_at.toISOString(),
-          };
-        });
-
-      const routes = (item: AdminModelCatalogItem) =>
-        [...item.audioRoutes, item.chatRouteMeta, item.imageRouteMeta, item.videoRouteMeta].filter(
-          (route) => route !== null,
-        );
-      const routeStates = new Map(
-        allItems.map((item) => {
-          const configured = routes(item);
-          return [
-            item.rawModelId,
-            configured.length === 0
-              ? 'pending'
-              : configured.some((route) => route.enabled)
-                ? 'enabled'
-                : 'disabled',
-          ];
-        }),
-      );
-      const summary: AdminCatalogSummary = {
-        totalModels: allItems.length,
-        benchmarkModels: allItems.filter(
-          (item) => item.inLatestProbe || item.userDiscoveredCount > 0,
-        ).length,
-        configuredEnabled: allItems.filter((item) => routeStates.get(item.rawModelId) === 'enabled')
-          .length,
-        configuredDisabled: allItems.filter(
-          (item) => routeStates.get(item.rawModelId) === 'disabled',
-        ).length,
-        pendingRoutes: allItems.filter((item) => routeStates.get(item.rawModelId) === 'pending')
-          .length,
-        hiddenFromUsers: allItems.filter((item) => !item.policy.userVisible).length,
-      };
+      const { allItems, routeStates, summary, platformDefaults } = await unifiedModelsCache.get();
 
       const keyword = filters.q?.trim().toLowerCase() ?? '';
       const filtered = allItems.filter((item) => {
@@ -1405,7 +1464,11 @@ export function createAdminService(
         return true;
       });
 
-      return { summary, items: filtered, platformDefaults: raw.platformDefaults };
+      return {
+        summary: { ...summary },
+        items: filtered,
+        platformDefaults: [...platformDefaults],
+      };
     },
 
     async updatePlatformDefault(principal: AdminPrincipal, input: Record<string, unknown>) {
@@ -1418,17 +1481,21 @@ export function createAdminService(
         (rawModelId !== null && (!isValidRawModelId(rawModelId) || !rawModelId.isWellFormed()))
       )
         throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
-      const platformDefaults = await store.updatePlatformDefault(
-        principal.admin,
-        usage,
-        rawModelId,
-      );
-      return { platformDefaults };
+      try {
+        const platformDefaults = await store.updatePlatformDefault(
+          principal.admin,
+          usage,
+          rawModelId,
+        );
+        return { platformDefaults };
+      } finally {
+        unifiedModelsCache.invalidate();
+      }
     },
 
     async listDynamicModels(): Promise<{ items: AdminDynamicSceneView[] }> {
       assertOpen();
-      return { items: await store.listDynamicScenes() };
+      return { items: [...(await dynamicModelsCache.get())] };
     },
 
     async updateDynamicModel(
@@ -1445,8 +1512,12 @@ export function createAdminService(
       const scene = findDynamicSceneDefinition(sceneKey);
       if (!scene) throw new AdminError(HTTP_STATUS.NOT_FOUND, 'SCENE_NOT_FOUND');
       const validated = validateDynamicSceneUpdate(input);
-      const item = await store.updateDynamicScene(principal.admin, scene, validated);
-      return { item };
+      try {
+        const item = await store.updateDynamicScene(principal.admin, scene, validated);
+        return { item };
+      } finally {
+        invalidateModelsAndScenes();
+      }
     },
 
     async publishRoutes(
@@ -1504,6 +1575,8 @@ export function createAdminService(
       } catch (error) {
         if (error instanceof ProviderError) throw adminErrorFromProvider(error);
         throw error;
+      } finally {
+        invalidateModelsAndScenes();
       }
     },
 
@@ -1516,21 +1589,26 @@ export function createAdminService(
         throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
       }
       const summary = parseOptionalBoundedString(input.summary, 500) ?? null;
-      const deleted = await providers
-        .deleteRoutes(
-          input.rawModelId,
-          {
-            actorType: 'admin',
-            actorId: principal.admin.id,
-            actorName: principal.admin.username,
-            summary,
-          },
-          input.operation,
-        )
-        .catch((error: unknown) => {
-          if (error instanceof ProviderError) throw adminErrorFromProvider(error);
-          throw error;
-        });
+      let deleted;
+      try {
+        deleted = await providers
+          .deleteRoutes(
+            input.rawModelId,
+            {
+              actorType: 'admin',
+              actorId: principal.admin.id,
+              actorName: principal.admin.username,
+              summary,
+            },
+            input.operation,
+          )
+          .catch((error: unknown) => {
+            if (error instanceof ProviderError) throw adminErrorFromProvider(error);
+            throw error;
+          });
+      } finally {
+        invalidateModelsAndScenes();
+      }
       if (deleted.length === 0) {
         throw new AdminError(HTTP_STATUS.NOT_FOUND, 'ROUTE_NOT_FOUND');
       }
@@ -1575,6 +1653,8 @@ export function createAdminService(
       } catch (error) {
         if (error instanceof ProviderError) throw adminErrorFromProvider(error);
         throw error;
+      } finally {
+        invalidateModelsAndScenes();
       }
     },
 
@@ -1616,7 +1696,7 @@ export function createAdminService(
 
     async listTemplates() {
       assertOpen();
-      const items = await store.listTemplates();
+      const items = [...(await templatesCache.get())];
       return {
         mediaProtocols,
         drivers: {
@@ -1643,8 +1723,12 @@ export function createAdminService(
     ) {
       assertOpen();
       const validated = validateTemplatePayload(input);
-      const template = await store.createTemplate(principal.admin, validated);
-      return { template };
+      try {
+        const template = await store.createTemplate(principal.admin, validated);
+        return { template };
+      } finally {
+        templatesCache.invalidate();
+      }
     },
 
     async updateTemplate(
@@ -1664,11 +1748,15 @@ export function createAdminService(
         throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
       }
       const validated = validateTemplatePayload(input);
-      const template = await store.updateTemplate(principal.admin, {
-        id: input.id,
-        ...validated,
-      });
-      return { template };
+      try {
+        const template = await store.updateTemplate(principal.admin, {
+          id: input.id,
+          ...validated,
+        });
+        return { template };
+      } finally {
+        templatesCache.invalidate();
+      }
     },
 
     async deleteTemplate(principal: AdminPrincipal, input: { id?: unknown }) {
@@ -1676,8 +1764,12 @@ export function createAdminService(
       if (typeof input.id !== 'string' || !UUID_PATTERN.test(input.id)) {
         throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
       }
-      await store.deleteTemplate(principal.admin, input.id);
-      return { ok: true };
+      try {
+        await store.deleteTemplate(principal.admin, input.id);
+        return { ok: true };
+      } finally {
+        templatesCache.invalidate();
+      }
     },
 
     async listRevisions(rawModelId: string | undefined, limitRaw: string | undefined) {
@@ -1970,6 +2062,11 @@ export function createAdminService(
     close() {
       if (!closing) {
         cancellation.abort();
+        unsubscribeProviders?.();
+        unifiedModelsCache.close();
+        dynamicModelsCache.close();
+        templatesCache.close();
+        candidatesCache.close();
         closing = (async () => {
           await Promise.allSettled([
             siteDisplay.close(),

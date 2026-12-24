@@ -219,6 +219,7 @@ export async function markDramaProjectDeleted(
 export interface HistoryRow {
   readonly id: string;
   readonly asset_id: string;
+  readonly producer_kind: string;
   readonly business_task_id: string;
   readonly output_index: number;
   readonly media_type: MediaType;

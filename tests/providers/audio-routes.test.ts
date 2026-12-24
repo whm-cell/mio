@@ -1,4 +1,5 @@
 import { expect, it, vi } from 'vitest';
+import { checkSegmentedAudio, workbenchAudioCapabilities } from '../../src/audio/workbench.ts';
 import type { PlatformRouteRecord } from '../../src/providers/contracts.ts';
 import { resolveAudioRoute, routeAudioCapabilities } from '../../src/providers/onelink/audio.ts';
 import { makeAudioRouteFixture } from './fixtures/onelink-audio-route.ts';
@@ -46,7 +47,7 @@ it.each(['tts', 'clone'] as const)(
                 soundEffects: ['spacious_echo', 'auditorium_echo', 'lofi_telephone', 'robotic'],
                 formats: ['mp3'],
               },
-              maxSegmentRequests: 3,
+              supportsSegmentedSynthesis: true,
               emotions: [
                 'calm',
                 'fearful',
@@ -112,3 +113,27 @@ it.each(['tts', 'clone'] as const)(
     }
   },
 );
+
+it('admits alternating runs only on the MP3 workbench route and checks even the last run', () => {
+  const modelId = 'speech-2.8-turbo';
+  const raw = routeAudioCapabilities({ ...makeAudioRouteFixture(modelId) })!;
+  const enabled = workbenchAudioCapabilities(raw, 'tts', modelId);
+  const segments = Array.from({ length: 34 }, (_, index) => ({
+    text: '好',
+    emotion: index % 2 ? 'happy' : 'sad',
+  }));
+  const text = '好'.repeat(segments.length);
+  expect(() => checkSegmentedAudio(text, segments, enabled)).not.toThrow();
+  for (const disabled of [
+    workbenchAudioCapabilities(raw, 'clone', modelId),
+    workbenchAudioCapabilities(raw, 'tts', 'other'),
+    workbenchAudioCapabilities({ ...raw, formats: ['wav'] }, 'tts', modelId),
+  ]) {
+    expect(disabled).not.toHaveProperty('supportsSegmentedSynthesis');
+    expect(() => checkSegmentedAudio(text, segments, disabled)).toThrow('AUDIO_PARAMETERS_INVALID');
+  }
+  segments.at(-1)!.text = '好<#0.5#>';
+  expect(() => checkSegmentedAudio(text + '<#0.5#>', segments, enabled)).toThrow(
+    'AUDIO_TEXT_MARKER_INVALID',
+  );
+});

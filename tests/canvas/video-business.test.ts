@@ -871,6 +871,23 @@ async function verifyCertifiedCanvasVideo(materialType: 'image' | 'video') {
     },
   ]);
   expect(history).toHaveLength(2);
+  expect(history[0].source_snapshot.parameters).toMatchObject({
+    mode: 'full',
+    generateAudio: false,
+  });
+  expect(history[1].source_snapshot.parameters).toMatchObject({ mode: 'video_edit' });
+  for (const { source_snapshot } of history) {
+    for (const field of [
+      'prompt',
+      'references',
+      'firstFrame',
+      'lastFrame',
+      'subjects',
+      'shots',
+      'multiframeSegments',
+    ])
+      expect(source_snapshot.parameters).not.toHaveProperty(field);
+  }
   const durable = (
     await f.pool.query('SELECT prepared FROM mio_canvas_executions WHERE id=$1', [
       accepted.executionId,

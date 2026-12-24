@@ -33,7 +33,7 @@ export class HistoryStore {
     const cursor = query.cursor;
     return (
       await this.pool.query<HistoryRow>(
-        `SELECT id,asset_id,media_type,history_seq,business_task_id,output_index,
+        `SELECT id,asset_id,media_type,history_seq,producer_kind,business_task_id,output_index,
         to_char(completed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS completed_at,
         display_prompt,transcript,display_name,source_snapshot,source_deleted,width,height,duration_seconds
        FROM mio_asset_history WHERE owner_id=$1 AND state='active'

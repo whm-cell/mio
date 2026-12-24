@@ -18,6 +18,7 @@ import type {
 } from './script-contracts.ts';
 import { splitPromptText } from './prompt-plan.ts';
 import { MAX_DRAMA_EPISODES } from './script-contracts.ts';
+import { MAX_EPISODE_TEXT_BYTES } from './structure-limits.ts';
 import {
   dialogueEpisodeBody,
   orderedScriptEpisodes,
@@ -201,7 +202,12 @@ export function titledLongEpisodes(plan: ScriptSplitPlan) {
   return plan.instruction.trim() === '' &&
     (plan.episodeCount === null || plan.episodeCount === episodes.length) &&
     episodes.length <= MAX_DRAMA_EPISODES &&
-    episodes.every(({ title, text }) => Array.from(title).length <= 100 && text.trim())
+    episodes.every(
+      ({ title, text }) =>
+        Array.from(title).length <= 100 &&
+        Buffer.byteLength(text) <= MAX_EPISODE_TEXT_BYTES &&
+        text.trim(),
+    )
     ? episodes
     : [];
 }
@@ -212,14 +218,39 @@ function planLongSource<T extends ScriptPromptSource>(
   requestedParts = 1,
 ) {
   const maxLength = Math.ceil(plan.text.length / requestedParts);
-  const ends: number[] = [];
+  let ends: number[] = [];
   let offset = 0;
+  let episodeBytes = 0;
+  let minimumEpisodes = 1;
   for (const part of splitPromptText(plan.text, (text) => {
-    if (text.length > maxLength) return false;
+    if (text.length > maxLength || Buffer.byteLength(text) > MAX_EPISODE_TEXT_BYTES) return false;
     return scriptPromptFits(snapshot, scriptPartFactsSpec, { project: plan.project, text });
   })) {
     offset += part.length;
     ends.push(offset);
+    const size = Buffer.byteLength(part);
+    if (episodeBytes + size > MAX_EPISODE_TEXT_BYTES) {
+      minimumEpisodes++;
+      episodeBytes = 0;
+    }
+    episodeBytes += size;
+  }
+  // A binary split can leave four 180 KiB fragments for a feasible three-episode request.
+  // Keep every prompt boundary, adding only the missing cuts at whole code points.
+  if (requestedParts > 1 && minimumEpisodes > requestedParts) {
+    const cuts = new Set(ends);
+    offset = 0;
+    episodeBytes = 0;
+    for (const point of plan.text) {
+      const width = Buffer.byteLength(point);
+      if (episodeBytes + width > MAX_EPISODE_TEXT_BYTES) {
+        cuts.add(offset);
+        episodeBytes = 0;
+      }
+      offset += point.length;
+      episodeBytes += width;
+    }
+    ends = [...cuts].sort((a, b) => a - b);
   }
   if (ends.length < requestedParts || ends.length > MAX_DRAMA_EPISODES)
     throw new DramaError(HTTP_STATUS.CONFLICT, 'MODEL_CONTEXT_BUDGET_INSUFFICIENT');

@@ -373,6 +373,9 @@ async function videoFixture() {
         mode,
         prompt: mode === 'video_edit' ? 'Remove the object' : '用户可见的视频提示词',
         durationSeconds: 4,
+        ratio: '16:9',
+        resolution: '720p',
+        generateAudio: false,
         ...(mode === 'video_edit'
           ? { references: inputIds.map((assetId) => ({ assetId, mediaType: 'video' as const })) }
           : {}),
@@ -574,6 +577,13 @@ it('registers video_edit as an edit without a prompt and preserves ordinary vide
     source_snapshot: { name: '视频编辑', modelId: 'fixture-video-model' },
     asset_id: output.assetId,
   });
+  expect(history.source_snapshot.parameters).toEqual({
+    mode: 'video_edit',
+    durationSeconds: 4,
+    ratio: '16:9',
+    resolution: '720p',
+    generateAudio: false,
+  });
   expect(history.display_name).toMatch(/^视频编辑_\d{8}_1\.mp4$/);
   expect(await f.execution.writeOutput(row, 0, output, signal)).toBe('registered');
   expect(
@@ -608,6 +618,13 @@ it('registers video_edit as an edit without a prompt and preserves ordinary vide
   expect(generatedHistory).toMatchObject({
     display_prompt: '用户可见的视频提示词',
     source_snapshot: { name: '视频生成', modelId: 'fixture-video-model' },
+  });
+  expect(generatedHistory.source_snapshot.parameters).toEqual({
+    mode: 'text_to_video',
+    durationSeconds: 4,
+    ratio: '16:9',
+    resolution: '720p',
+    generateAudio: false,
   });
   expect(generatedHistory.display_name).toMatch(/^用户可见_\d{8}_2\.mp4$/);
 });

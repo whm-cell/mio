@@ -51,15 +51,17 @@ export async function deleteProviderAccount(
   );
   if (jobs.length && !gc) throw new Error('ASSET_GC_NOT_READY');
   // Durable media receipt precedes removal of provider-local resource locators. Replaying is idempotent.
-  if (jobs.length)
-    await gc!.enqueue(
-      userId,
-      jobs.flatMap(({ output_key, segment_progress }) => [
-        output_key,
-        ...(segment_progress?.parts.map((part) => part.key) ?? []),
-        ...(segment_progress?.outputKey ? [segment_progress.outputKey] : []),
-      ]),
-    );
+  const keys = jobs.flatMap(({ output_key, segment_progress }) => {
+    const owned = [output_key];
+    if (segment_progress) {
+      for (const part of segment_progress.parts) owned.push(part.key);
+      if (segment_progress.manifestKey) owned.push(segment_progress.manifestKey);
+      if (segment_progress.outputKey) owned.push(segment_progress.outputKey);
+    }
+    return owned;
+  });
+  for (let offset = 0; offset < keys.length; offset += 4000)
+    await gc!.enqueue(userId, keys.slice(offset, offset + 4000));
   return store.batch(userId, 'providers', async (client) => {
     await client.query(
       `DELETE FROM mio_audio_asset_outbox WHERE ctid IN

@@ -291,7 +291,7 @@ async function rejected(pending: Promise<Response>, status: number, code: string
 }
 
 it('rejects malformed requests, obsolete edits and unavailable sources before admitting any work', async () => {
-  const { f, owner, canvas, patch, write, assetId, renders } = await project();
+  const { f, owner, canvas, firstCanvasId, patch, write, assetId, renders } = await project();
   const submit = (body: object) => write('/executions', body);
   await patch(0, draft([], []));
   const request = render(1, 'target');
@@ -318,7 +318,19 @@ it('rejects malformed requests, obsolete edits and unavailable sources before ad
   await rejected(submit(render(2, 'target')), 409, 'COMPOSITION_MEDIA_REQUIRED');
   await rejected(submit({ ...render(2, 'target'), nodeId: 'photo' }), 400, 'BODY_INVALID');
   await rejected(submit(render(2, 'photo')), 409, 'CANVAS_NODE_EXISTS');
-  await patch(2, draft([[image, assetId]], [photo, { ...caption, text: '   ' }]));
+  const legacy = draft([[image, assetId]], [photo, { ...caption, text: '   ' }]);
+  await rejected(
+    write('', { requestId: randomUUID(), baseRevision: 2, document: legacy }, 'PATCH'),
+    400,
+    'BODY_INVALID',
+  );
+  await patch(2, draft([[image, assetId]], [photo, caption]));
+  // A document saved before blank text was rejected must still fail at render admission.
+  const restored = await f.pool.query(
+    'UPDATE mio_canvases SET document=$2 WHERE id=$1 AND revision=3',
+    [firstCanvasId, legacy],
+  );
+  expect(restored.rowCount).toBe(1);
   await rejected(submit(render(3, 'target')), 400, 'BODY_INVALID');
   const large = Array.from({ length: 24 }, (_, i) => ({
     ...caption,

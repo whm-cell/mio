@@ -175,9 +175,16 @@ it('rejects unresolved inputs and subtitle-only exports, but accepts a sound-onl
   });
 });
 
-it('rejects malformed ratios at save and enforces the pixel budget only at render', () => {
+it('enforces the same even output size at save and render for the selected resolution', () => {
   const wide = { sources: [], segments: [], aspectRatio: '16:1' } as const;
-  expect(() => parseCanvasDocument(document([node('cut', 'clip', { clip: wide })]))).not.toThrow();
+  const parse = (settings: object) =>
+    parseCanvasDocument(document([node('cut', 'clip', { clip: { ...wide, ...settings } })]));
+  expect(() => parse({})).toThrow('BODY_INVALID');
+  expect(() => parse({ resolution: '1080p' })).toThrow('BODY_INVALID');
+  expect(() => parse({ resolution: '720p' })).not.toThrow();
+  expect(() => parse({ resolution: '4k', aspectRatio: '1:8' })).toThrow('BODY_INVALID');
+  expect(() => parse({ aspectRatio: '1080:16384' })).not.toThrow();
+  expect(() => parse({ aspectRatio: '1080:16385' })).toThrow('BODY_INVALID');
   expect(() => clipRenderRequest(wide, new Map(), randomUUID())).toThrow(
     'COMPOSITION_MEDIA_REQUIRED',
   );
@@ -200,7 +207,7 @@ it('rejects malformed ratios at save and enforces the pixel budget only at rende
     ).toThrow('BODY_INVALID');
 });
 
-it('preserves storable captions but fails unrenderable text and oversized compute requests before admission', () => {
+it('rejects blank captions on save and rejects unrenderable or oversized requests before admission', () => {
   const caption = {
     id: 'caption',
     type: 'subtitle',
@@ -210,11 +217,14 @@ it('preserves storable captions but fails unrenderable text and oversized comput
     track: 'S1',
   } as const;
   const visual = clip.segments[0]!;
+  const save = (text: string) =>
+    parseCanvasDocument(
+      document([node('cut', 'clip', { clip: { sources: [], segments: [{ ...caption, text }] } })]),
+    );
+  expect(() => save('invalid\u0001')).not.toThrow();
+  for (const blank of ['', '   ', '\t\n　']) expect(() => save(blank)).toThrow('BODY_INVALID');
   for (const text of ['   ', 'invalid\u0001']) {
     const segments = [{ ...caption, text }];
-    expect(() =>
-      parseCanvasDocument(document([node('cut', 'clip', { clip: { sources: [], segments } })])),
-    ).not.toThrow();
     expect(() => clipRenderRequest({ ...clip, segments }, bindings, randomUUID())).toThrow(
       'COMPOSITION_MEDIA_REQUIRED',
     );

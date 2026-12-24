@@ -138,6 +138,38 @@ it('round-trips a saved clip, keeps one upstream position, and rejects stale wri
   });
 });
 
+it('rejects blank subtitles and oversize ratios on PATCH without advancing the saved revision', async () => {
+  const f = await canvasFixture();
+  const { firstCanvasId } = await f.project();
+  const path = 'canvases/' + firstCanvasId;
+  const patch = (clip: object, baseRevision: number) =>
+    f.request(path, 'PATCH', {
+      requestId: randomUUID(),
+      baseRevision,
+      document: document([node('cut', 'clip', { clip })]),
+    });
+  const saved = {
+    sources: [],
+    segments: [{ ...subtitle, text: '  字幕\nhttps://example.org/a  ' }],
+    resolution: '720p',
+    aspectRatio: '16:1',
+  };
+  expect((await patch(saved, 0)).status).toBe(200);
+  for (const clip of [
+    { ...saved, segments: [{ ...subtitle, text: ' \n\t　' }] },
+    { ...saved, resolution: '1080p' },
+    { ...empty, aspectRatio: '1:16' },
+  ]) {
+    const rejected = await patch(clip, 1);
+    expect(rejected.status).toBe(400);
+    expect(await rejected.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
+  }
+  expect(await (await f.request(path)).json()).toMatchObject({
+    revision: 1,
+    document: { records: [{ props: { clip: saved } }] },
+  });
+});
+
 it('closes clip properties and source references while allowing URLs only inside storable subtitle text', () => {
   const assetId = randomUUID();
   for (const segment of [

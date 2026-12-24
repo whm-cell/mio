@@ -1,4 +1,9 @@
-import { MEDIA_MAX_ITEMS, MEDIA_MAX_INPUTS, isCompositionRatio } from '@mio/compute-contracts';
+import {
+  MEDIA_MAX_ITEMS,
+  MEDIA_MAX_INPUTS,
+  compositionDimensions,
+  isCompositionRatio,
+} from '@mio/compute-contracts';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { invalidBody } from './contracts.ts';
@@ -312,7 +317,15 @@ function checkTracks(clip: CanvasProps) {
     resolution !== '4k'
   )
     invalidBody();
-  if (aspectRatio !== undefined && !isCompositionRatio(aspectRatio)) invalidBody();
+  if (aspectRatio !== undefined) {
+    if (!isCompositionRatio(aspectRatio)) invalidBody();
+    try {
+      compositionDimensions(resolution ?? '1080p', aspectRatio);
+    } catch (error) {
+      if (error instanceof Error && error.message === 'MEDIA_INPUT_INVALID') invalidBody();
+      throw error;
+    }
+  }
   if (mainTracks !== undefined) {
     if (!object(mainTracks) || !allowedFields(mainTracks, ['V', 'A', 'S'])) invalidBody();
     for (const [lane, track] of Object.entries(mainTracks))
@@ -378,6 +391,7 @@ function checkSegment(
       track[0] !== 'S' ||
       !isStorableText(segment.text) ||
       segment.text.length > 4096 ||
+      !segment.text.trim() ||
       (sourceId !== null &&
         (!isNodeId(sourceId) || !keys.get(sourceId) || nodes.get(sourceId) !== 'text'))
     )

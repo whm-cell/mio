@@ -1,4 +1,4 @@
-import { MEDIA_MAX_ITEMS, MEDIA_MAX_INPUTS } from '@mio/compute-contracts';
+import { MEDIA_MAX_ITEMS, MEDIA_MAX_INPUTS, isCompositionRatio } from '@mio/compute-contracts';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { invalidBody } from './contracts.ts';
@@ -312,11 +312,7 @@ function checkTracks(clip: CanvasProps) {
     resolution !== '4k'
   )
     invalidBody();
-  if (
-    aspectRatio !== undefined &&
-    (typeof aspectRatio !== 'string' || !/^[1-9]\d{0,5}:[1-9]\d{0,5}$/.test(aspectRatio))
-  )
-    invalidBody();
+  if (aspectRatio !== undefined && !isCompositionRatio(aspectRatio)) invalidBody();
   if (mainTracks !== undefined) {
     if (!object(mainTracks) || !allowedFields(mainTracks, ['V', 'A', 'S'])) invalidBody();
     for (const [lane, track] of Object.entries(mainTracks))

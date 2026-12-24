@@ -1,3 +1,8 @@
+import type {
+  CompositionSubtitleStyle,
+  CompositionTimelineItem,
+  CompositionTrackSettings,
+} from '../compute/media/composition.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
@@ -104,9 +109,6 @@ import type {
   CompositionCreate,
   CompositionFields,
   CompositionPatch,
-  CompositionSubtitleStyle,
-  CompositionTimelineItem,
-  CompositionTrackSettings,
   JianyingExportInput,
   MediaWaveformInput,
 } from './composition-contracts.ts';

@@ -1,20 +1,28 @@
-import { parseMediaRequest } from '@mio/compute-contracts';
+import { MEDIA_MAX_MESSAGE_BYTES, parseMediaRequest } from '@mio/compute-contracts';
 import type { MediaRequest } from '@mio/compute-contracts';
 import type { AudioSegment } from '../audio/contracts.ts';
 import { isValidModelRef } from '../providers/model-ref.ts';
 import { isUuidV4 } from '@mio/foundation/identifiers';
-import { invalidBody } from './contracts.ts';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { CanvasError, invalidBody } from './contracts.ts';
 import { isNodeId, isStorableText } from './document.ts';
 import type { ExecutionRequestIdentity, MediaExecutionInput } from './execution-contracts.ts';
 
 type Body = Readonly<Record<string, unknown>>;
-type NativeMediaEdit = Extract<MediaRequest, { operation: 'frames.extract' | 'video.trim' }>;
+type NativeMediaEdit = Extract<
+  MediaRequest,
+  { operation: 'frames.extract' | 'video.trim' | 'composition.render' }
+>;
 
-export function parseMediaEditRequest(request: NativeMediaEdit): NativeMediaEdit {
+export function parseMediaEditRequest<T extends NativeMediaEdit>(request: T): T {
   try {
-    return parseMediaRequest(request) as NativeMediaEdit;
+    return parseMediaRequest(request) as T;
   } catch (error) {
-    if (error instanceof Error && error.message === 'MEDIA_INPUT_INVALID') return invalidBody();
+    if (error instanceof Error && error.message === 'MEDIA_INPUT_INVALID') {
+      if (Buffer.byteLength(JSON.stringify(request)) > MEDIA_MAX_MESSAGE_BYTES)
+        throw new CanvasError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'CANVAS_EXECUTION_SNAPSHOT_TOO_LARGE');
+      return invalidBody();
+    }
     throw error;
   }
 }

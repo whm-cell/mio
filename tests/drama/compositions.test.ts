@@ -437,6 +437,16 @@ it('enters editing only with a current shot, supports empty drafts and checks re
       409,
     ),
   ).toMatchObject({ error: { code: 'REVISION_CONFLICT' } });
+  for (const aspectRatio of ['4:3', '5:4', '21:9']) {
+    await json(
+      await api(
+        compositionPath(draft.id),
+        { ...request(), baseRevision: draft.revision, aspectRatio },
+        'PATCH',
+      ),
+      400,
+    );
+  }
   const idempotent = { ...request(), baseRevision: 1, name: '' };
   const changed = await json<Composition>(
     await api(compositionPath(draft.id), idempotent, 'PATCH'),

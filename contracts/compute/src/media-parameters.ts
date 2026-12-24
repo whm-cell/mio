@@ -1,11 +1,12 @@
 import type {
+  CompositionRatio,
   MediaOperation,
   MediaParameters,
   SubtitleCue,
   SubtitleStyle,
   TimelineTrack,
 } from './media-types.ts';
-import { MEDIA_MAX_ITEMS, MEDIA_OPERATIONS } from './media-types.ts';
+import { MEDIA_MAX_DIMENSION, MEDIA_MAX_ITEMS, MEDIA_OPERATIONS } from './media-types.ts';
 import {
   mediaArray as array,
   mediaEnum as choice,
@@ -71,10 +72,38 @@ function optionalNumber(
 function inputIndex(value: unknown, count: number): number {
   return number(value, 0, count - 1, true);
 }
+
+export function isCompositionRatio(value: unknown): value is CompositionRatio {
+  return typeof value === 'string' && /^[1-9]\d{0,5}:[1-9]\d{0,5}$/.test(value);
+}
+
+/** Use the same even canvas for pixel transforms and rendering, including auto display sizes. */
+export function compositionDimensions(
+  resolution: MediaParameters['composition.render']['resolution'],
+  aspectRatio: CompositionRatio | { width: number; height: number },
+): { width: number; height: number } {
+  let width: number, height: number;
+  if (typeof aspectRatio === 'string') {
+    const [w, h] = aspectRatio.split(':');
+    width = Number(w);
+    height = Number(h);
+  } else ({ width, height } = aspectRatio);
+  const short = { '720p': 720, '1080p': 1080, '4k': 2160 }[resolution];
+  const long = number(
+    Math.round((short * Math.max(width, height)) / Math.min(width, height) / 2) * 2,
+    short,
+    MEDIA_MAX_DIMENSION,
+  );
+  return width >= height ? { width: long, height: short } : { width: short, height: long };
+}
+
 function timeline(p: Record<string, unknown>, count: number): void {
   fields(p, ['resolution', 'durationSeconds', 'tracks', 'items'], ['fps', 'aspectRatio']);
-  choice(p.resolution, ['720p', '1080p', '4k']);
-  if (p.aspectRatio !== undefined) choice(p.aspectRatio, ['16:9', '9:16', '1:1', 'auto']);
+  const resolution = choice(p.resolution, ['720p', '1080p', '4k']);
+  if (p.aspectRatio !== undefined && p.aspectRatio !== 'auto') {
+    if (!isCompositionRatio(p.aspectRatio)) return invalid();
+    compositionDimensions(resolution, p.aspectRatio);
+  }
   const duration = number(p.durationSeconds, 0.001, 3600);
   optionalNumber(p, 'fps', 1, 60, true);
   const tracks = array(p.tracks, 18, 1).map((v) => {
@@ -135,8 +164,8 @@ function timeline(p: Record<string, unknown>, count: number): void {
       number(f.scale, 0.01, 8);
       number(f.rotation, -360, 360);
       choice(f.fit, ['contain', 'cover', 'manual']);
-      optionalNumber(f, 'width', 2, 16384);
-      optionalNumber(f, 'height', 2, 16384);
+      optionalNumber(f, 'width', 2, MEDIA_MAX_DIMENSION);
+      optionalNumber(f, 'height', 2, MEDIA_MAX_DIMENSION);
       if (f.fit === 'manual' && (f.width === undefined || f.height === undefined)) invalid();
     }
   });

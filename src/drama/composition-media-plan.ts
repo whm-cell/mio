@@ -1,12 +1,9 @@
 import type { PoolClient } from 'pg';
-import { MEDIA_MAX_INPUTS } from '@mio/compute-contracts';
-import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import type { HistoryContext } from '../asset-library/contracts.ts';
 import type { MediaBusinessContext, MediaBusinessRequest } from '../compute/media/model.ts';
 import type { CompositionRow } from './composition-contracts.ts';
-import { compositionDraft } from './composition-model.ts';
-import { DramaError } from './contracts.ts';
+import { compileComposition } from '../compute/media/composition.ts';
 import { syncDramaReferences } from './references.ts';
 
 export interface RenderSnapshot {
@@ -62,41 +59,14 @@ export function compositionHistoryContext(
   return { projectId, contextType: 'drama_composition', contextId: compositionId };
 }
 
-/** Stable input slots preserve shared originals when a video is also on an audio track. */
 export function buildRenderSnapshot(
   composition: CompositionRow,
   renderId: string,
   version: number,
 ): RenderSnapshot {
-  const draft = compositionDraft(composition.draft);
-  const byAsset = new Map<string, number>();
-  let durationSeconds = 0;
-  const items = draft.items.map(({ assetId, ...item }) => {
-    durationSeconds = Math.max(durationSeconds, item.startSeconds + item.durationSeconds);
-    if (assetId === undefined) return item;
-    let inputIndex = byAsset.get(assetId);
-    if (inputIndex === undefined) {
-      inputIndex = byAsset.size;
-      byAsset.set(assetId, inputIndex);
-    }
-    return { ...item, inputIndex };
-  });
-  if (byAsset.size === 0) throw new DramaError(HTTP_STATUS.CONFLICT, 'COMPOSITION_MEDIA_REQUIRED');
-  if (byAsset.size > MEDIA_MAX_INPUTS)
-    throw new DramaError(HTTP_STATUS.BAD_REQUEST, 'COMPOSITION_INPUT_LIMIT');
+  const draft = composition.draft;
   return {
-    request: {
-      requestId: createId(),
-      operation: 'composition.render',
-      inputs: Array.from(byAsset.keys(), (assetId) => ({ assetId })),
-      parameters: {
-        resolution: draft.resolution,
-        aspectRatio: draft.aspectRatio,
-        durationSeconds,
-        tracks: draft.tracks,
-        items,
-      },
-    },
+    request: compileComposition(draft, createId()),
     business: {
       context: compositionHistoryContext(composition.projectId, composition.id),
       output: { role: 'primary' },

@@ -5,6 +5,7 @@ import {
   MEDIA_AVAILABLE_OPERATIONS,
   MEDIA_OPERATIONS,
   MEDIA_PROFILE,
+  compositionDimensions,
   compositionVideoWindowFits,
   mediaWindowFits,
   parseMediaRequest,
@@ -303,20 +304,55 @@ describe('media contract', () => {
     function withRatio(aspectRatio: unknown) {
       return { ...(input.parameters as object), aspectRatio };
     }
-    for (const aspectRatio of ['16:9', '9:16', '1:1', 'auto']) {
+    for (const aspectRatio of [
+      '16:9',
+      '9:16',
+      '4:3',
+      '3:4',
+      '1:1',
+      '3:2',
+      '2:3',
+      '21:9',
+      '5:4',
+      'auto',
+      '16384:1080',
+      '123456:234567',
+    ]) {
       const parameters = withRatio(aspectRatio);
       expect(parseMediaRequest({ ...input, parameters }).parameters).toMatchObject({ aspectRatio });
       expect(
         parseMediaCommand({ ...command(), operation: 'composition.render', parameters }).parameters,
       ).toMatchObject({ aspectRatio });
     }
-    for (const aspectRatio of ['4:3', null, 1]) {
+    for (const aspectRatio of [
+      '0:1',
+      '1:0',
+      '-1:1',
+      '04:3',
+      '4:03',
+      '4:3.5',
+      ' 4:3',
+      '4:3\n',
+      '4:3:2',
+      '1000000:999999',
+      '16385:1080',
+      '1080:16385',
+      null,
+      1,
+    ]) {
       const parameters = withRatio(aspectRatio);
       expect(() => parseMediaRequest({ ...input, parameters })).toThrow('MEDIA_INPUT_INVALID');
       expect(() =>
         parseMediaCommand({ ...command(), operation: 'composition.render', parameters }),
       ).toThrow('MEDIA_INPUT_INVALID');
     }
+  });
+  it('rounds only the long edge to the nearest even pixel and bounds it per resolution', () => {
+    expect(compositionDimensions('720p', '721:720')).toEqual({ width: 722, height: 720 });
+    expect(compositionDimensions('720p', '720:7224')).toEqual({ width: 720, height: 7224 });
+    expect(compositionDimensions('1080p', '5:4')).toEqual({ width: 1350, height: 1080 });
+    expect(compositionDimensions('4k', '21:9')).toEqual({ width: 5040, height: 2160 });
+    expect(() => compositionDimensions('4k', '720:7224')).toThrow('MEDIA_INPUT_INVALID');
   });
   it('supports the opt-in stream timing request and keeps earlier manifests readable', () => {
     const parameters = { sourceRanges: true };

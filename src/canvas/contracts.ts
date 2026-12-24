@@ -1,35 +1,10 @@
+import type { CompositionRatio } from '@mio/compute-contracts';
+import type { NormalizedTransform, NormalizedSubtitleStyle } from '../compute/media/composition.ts';
 import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { MediaType } from '../asset-library/contracts.ts';
 
 export type NodeKind = 'text' | 'clip' | MediaType;
-
-export type ClipTransform =
-  | { readonly mode: 'legacy_contain' | 'cover' }
-  | {
-      readonly mode: 'manual';
-      readonly center_x: number;
-      readonly center_y: number;
-      readonly width: number;
-      readonly height: number;
-    };
-
-export interface ClipSubtitleStyle {
-  readonly fontFamily?: string;
-  readonly fontSize?: number;
-  readonly color?: string;
-  readonly outlineColor?: string;
-  readonly background?: string;
-  readonly textOpacity?: number;
-  readonly outlineOpacity?: number;
-  readonly backgroundOpacity?: number;
-  readonly outlineOn?: boolean;
-  readonly backgroundOn?: boolean;
-  readonly outline?: number;
-  readonly x?: number;
-  readonly y?: number;
-  readonly align?: 'left' | 'center' | 'right';
-}
 
 export type ClipSegment = {
   readonly id: string;
@@ -43,7 +18,7 @@ export type ClipSegment = {
       readonly type: 'subtitle';
       readonly sourceId: string | null;
       readonly text: string;
-      readonly style?: ClipSubtitleStyle;
+      readonly style?: NormalizedSubtitleStyle;
     }
   | {
       readonly type: MediaType;
@@ -53,7 +28,7 @@ export type ClipSegment = {
       readonly volume?: number;
       readonly hasAudio?: boolean;
       readonly useSourceEnd?: boolean;
-      readonly visualTransform?: ClipTransform;
+      readonly visualTransform?: NormalizedTransform;
     }
 );
 
@@ -74,7 +49,7 @@ export interface ClipProject {
   >;
   readonly mainTracks?: Readonly<Partial<Record<'V' | 'A' | 'S', string | null>>>;
   readonly resolution?: '720p' | '1080p' | '4k';
-  readonly aspectRatio?: string;
+  readonly aspectRatio?: CompositionRatio;
 }
 
 export type CanvasProps = Readonly<Record<string, unknown>>;

@@ -120,7 +120,7 @@ it.each(operations)(
   },
 );
 
-it('lets different editors rename and save their own canvases but checks every sibling before archiving or purging', async () => {
+it('lets different editors rename and save independently but rejects a partial project lease', async () => {
   const f = await canvasFixture();
   const target = await pair(f);
   const a = randomUUID(),
@@ -143,7 +143,7 @@ it('lets different editors rename and save their own canvases but checks every s
     );
     expect((await edit.json()).revision).toBe(2);
   }
-  for (const operation of destructive) {
+  for (const operation of destructive.filter((op) => op.scope === 'project')) {
     const [path, method, body] = command(operation, target);
     await occupied(await f.rawRequest(path, method, body, { editor: a }));
   }
@@ -164,14 +164,45 @@ it('lets different editors rename and save their own canvases but checks every s
   const receipt = await f.rawRequest(path, 'DELETE', archive, { editor: a });
   expect(receipt.status).toBe(200);
   await acquire(f, target.other, b);
-  await occupied(await f.rawRequest(path, 'DELETE', archive, { editor: a }));
-  expect(await (await f.rawRequest(path, 'DELETE', archive, { editor: b })).json()).toEqual(
-    await receipt.json(),
-  );
+  const archived = await receipt.json();
+  for (const editor of [a, b]) {
+    const replay = await f.rawRequest(path, 'DELETE', archive, { editor });
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual(archived);
+  }
 });
 
+it.each(['archive', 'purge'] as const)(
+  'allows %s of an idle or self-held canvas while a sibling blocks project management',
+  async (action) => {
+    const f = await canvasFixture();
+    for (const editor of [undefined, randomUUID()]) {
+      const target = await pair(f);
+      const sibling = randomUUID();
+      await acquire(f, target.other, sibling);
+      if (editor) await acquire(f, target.first, editor);
+      const [project, verb, request] = command({ scope: 'project', action }, target);
+      await occupied(await f.rawRequest(project, verb, request, { editor }));
+
+      const [path, method, body] = command({ scope: 'canvas', action }, target);
+      const result = await f.rawRequest(path, method, body, { editor });
+      expect(result.status).toBe(200);
+      expect(await result.json()).toEqual(
+        action === 'archive'
+          ? { id: target.first, archivedAt: expect.any(String) }
+          : { id: target.first, purged: true },
+      );
+      const renewal = await f.rawRequest('canvases/' + target.other + '/edit-lease', 'POST', {
+        action: 'renew',
+        token: sibling,
+      });
+      expect(await renewal.json()).toEqual({ granted: true });
+    }
+  },
+);
+
 it.each(destructive)(
-  'serializes $scope $action and acquire in both orders under real project and sibling row locks',
+  'serializes $scope $action and acquire in both orders under real project and canvas row locks',
   async (operation) => {
     const f = await canvasFixture();
     const editor = randomUUID();
@@ -179,16 +210,16 @@ it.each(destructive)(
       const target = await pair(f);
       const [path, method, body] = command(operation, target);
       const manage = () => f.rawRequest(path, method, body);
+      const leaseId = leaseFirst && operation.scope === 'project' ? target.other : target.first;
       const lease = () =>
-        f.rawRequest(
-          'canvases/' + (leaseFirst ? target.other : target.first) + '/edit-lease',
-          'POST',
-          { action: 'acquire', token: editor },
-        );
+        f.rawRequest('canvases/' + leaseId + '/edit-lease', 'POST', {
+          action: 'acquire',
+          token: editor,
+        });
       const { management, acquisition } = await f.transaction(async (gate) => {
         const { rows } = await gate.query(
           'SELECT pg_backend_pid() AS pid FROM mio_canvases WHERE id=$1 FOR UPDATE',
-          [target.other],
+          [leaseFirst ? leaseId : target.other],
         );
         const first = leaseFirst ? lease() : manage();
         const waiting = await f.waitForBlocked(rows[0].pid);

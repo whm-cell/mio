@@ -84,7 +84,7 @@ export async function lockManagedProject(
       AND edit_until>clock_timestamp() AND edit_token IS DISTINCT FROM $3 AS occupied FROM locked`,
     [owner, project.id, token],
   );
-  if (rows.some((row) => row.occupied))
+  if (rows.some((row) => (scope === 'project' || row.id === id) && row.occupied))
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_EDIT_OCCUPIED');
   return { ...project, canvases: rows };
 }

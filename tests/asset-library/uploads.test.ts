@@ -158,7 +158,7 @@ it('U01: preserves all five suffixes and batch order, signs private write-once d
     receipts.slice(0, 3).map(keyOf),
   );
   expect(f.objects.putImage).toHaveBeenCalledTimes(3);
-  expect(f.objects.readPrefix).not.toHaveBeenCalled();
+  expect(f.objects.readPrefix).toHaveBeenCalledTimes(3);
   expect(f.objects.readMedia).not.toHaveBeenCalled();
   expect(f.objects.readAudio).not.toHaveBeenCalled();
   expect(f.objects.ensureAudioPrivate).not.toHaveBeenCalled();
@@ -393,6 +393,22 @@ it('U07: validates missing, foreign and recycled target folders before issuing a
   );
   expect(f.objects.uploadUrl).not.toHaveBeenCalled();
   expect((await f.pool.query('SELECT * FROM mio_personal_uploads')).rows).toEqual([]);
+});
+
+it('rejects personal image uploads whose bytes do not match the declared MIME', async () => {
+  const f = await uploadsFixture();
+  const jpeg = (await uploadSamples())[0]!;
+  const receipt = (
+    await create(f, [{ ...description(jpeg), filename: '照片.png', contentType: 'image/png' }])
+  )[0]!;
+  f.stage(receipt, jpeg.bytes, 'image/png');
+  await failure(complete(f, receipt.assetId), 400, 'ASSET_INPUT_INVALID');
+  expect(f.objects.readPrefix).toHaveBeenCalled();
+  expect(
+    (await f.pool.query('SELECT state FROM mio_assets WHERE id=$1', [receipt.assetId])).rows[0],
+  ).toMatchObject({
+    state: 'pending',
+  });
 });
 
 it('U03: checks HEAD existence, real size and frozen ETag without reading bytes or copying', async () => {

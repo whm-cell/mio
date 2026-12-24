@@ -1,5 +1,5 @@
-import { parseCanvasDocument } from '../../../src/canvas/document.ts';
-import type { CanvasDocument } from '../../../src/canvas/contracts.ts';
+import { parseCanvasDocument, sourceFields } from '../../../src/canvas/document.ts';
+import type { BusinessBinding, CanvasDocument } from '../../../src/canvas/contracts.ts';
 import type { LegacyCanvas } from './extract-canvas.ts';
 import { invalid } from './input-primitives.ts';
 import type { JsonObject, JsonValue } from './input-primitives.ts';
@@ -121,6 +121,67 @@ function selection(
   return null;
 }
 
+// Older image/audio nodes stored prompt IDs alongside media IDs, by target type.
+// Split only unambiguous lists. Native validation still checks the source and edge.
+function splitPromptInputs(
+  row: LegacyCanvas,
+  textNodes: ReadonlySet<string>,
+  props: JsonObject,
+  nodeId: string,
+  evidence: TransformEvidence,
+): JsonObject {
+  if (props?.nodeType !== 'image' && props?.nodeType !== 'audio') return props;
+  const field = props.nodeType === 'image' ? 'imageSourceIds' : 'audioSourceIds';
+  const ids = props[field];
+  if (!Array.isArray(ids) || Object.hasOwn(props, 'textSourceIds')) return props;
+  const isText = (id: unknown) => typeof id === 'string' && textNodes.has(id);
+  const prompts = ids.filter(isText);
+  if (!prompts.length) return props;
+  issue(evidence.adjustments, 'CANVAS_PROMPT_INPUTS_SPLIT', row.id, nodeId);
+  return { ...props, textSourceIds: prompts, [field]: ids.filter((id) => !isText(id)) };
+}
+
+// Old xyflow saves used the global binding index. Native order is the first
+// occurrence within the target's input fields, in checkSlots traversal order.
+function canvasBindings(
+  row: LegacyCanvas,
+  records: LegacyCanvas['document']['records'],
+  evidence: TransformEvidence,
+): BusinessBinding[] {
+  const { businessBindings } = row.document;
+  const globalOrder = businessBindings.every((edge, index) => edge.order === index);
+  const positions = new Map<string, Map<string, number>>();
+  if (businessBindings.length) {
+    for (const [position, record] of records.entries()) {
+      const props = record.props;
+      if (!props || typeof props !== 'object' || Array.isArray(props)) continue;
+      const original = row.document.records[position]!.props as JsonObject;
+      if (
+        !globalOrder &&
+        (Object.hasOwn(original, 'textSourceIds') || !Object.hasOwn(props, 'textSourceIds'))
+      )
+        continue;
+      const inputs = new Map<string, number>();
+      for (const field of Object.keys(sourceFields)) {
+        const entries = (props as JsonObject)[field];
+        if (!Array.isArray(entries)) continue;
+        for (const [index, item] of entries.entries()) {
+          const source: unknown = field === 'referenceInputs' ? item?.sourceId : item;
+          if (typeof source === 'string' && !inputs.has(source)) inputs.set(source, index);
+        }
+      }
+      positions.set(record.id, inputs);
+    }
+  }
+  return businessBindings.map((edge) => {
+    const role = edge.role === 'material' ? 'reference' : edge.role;
+    const order = positions.get(edge.toId)?.get(edge.fromId) ?? edge.order;
+    if (role !== edge.role || order !== edge.order)
+      issue(evidence.adjustments, 'CANVAS_BINDING_NORMALIZED', row.id, edge.id);
+    return { ...edge, role, order };
+  });
+}
+
 function canvasDocument(
   row: LegacyCanvas,
   media: MigrationMedia,
@@ -134,6 +195,11 @@ function canvasDocument(
     byNode.set(input.nodeId, entries);
   }
   let removed = false;
+  const textNodes = new Set(
+    row.document.records
+      .filter((r) => r.type === 'free-canvas-node' && (r.props as JsonObject)?.nodeType === 'text')
+      .map((r) => r.id),
+  );
   const records = row.document.records.map((record) => {
     let props = clean(record.props, () => {
       removed = true;
@@ -161,12 +227,13 @@ function canvasDocument(
         );
     }
     byNode.delete(record.id);
-    return { ...record, props };
+    return { ...record, props: splitPromptInputs(row, textNodes, props, record.id, evidence) };
   });
   if (byNode.size) return invalid(row.id, 'CANVAS_ATTACHMENT_NODE_MISSING');
   if (removed) issue(evidence.adjustments, 'CANVAS_LEGACY_URL_STATE_RETIRED', row.id);
   const shape: Omit<CanvasDocument, 'records'> & { records: unknown[] } = {
     ...row.document,
+    businessBindings: canvasBindings(row, records, evidence),
     schemaVersion: 1,
     engine: 'xyflow',
     records,

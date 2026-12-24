@@ -214,6 +214,8 @@
     "pnpm-lock.yaml",
     "pnpm-workspace.yaml",
     ".env.example",
+    "deploy/legacy/canvas-directory.sql",
+    "deploy/legacy/project-metadata.sql",
     "deploy/local/compose.yaml",
     "deploy/local/postgres-init.sh",
     "deploy/local/redis-start.sh",

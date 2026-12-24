@@ -129,7 +129,7 @@
 
 输入：项目 ID，无查询参数。
 
-成功：200 `{project,script,episodes,progress,subjects,media}`。media.subjects 为主体当前定稿。media.shots 按集号与镜头顺序给出 `{shotId,episodeId,shotNumber,sortOrder,imageAssetId,videoAssetId}`，未定稿的位置为 null。media.audio 给出当前版本片段及位置 `{clipId,assetId,episodeId,shotId,dialogueIndex,durationMs}`。media.films 给出仍属于本项目分集的成功成片，按完成时间和 ID 倒序，每项含 `renderId`、`compositionId`、`episodeId`、`assetId`、`version`、`completedAt`。
+成功：200 `{project,script,episodes,progress,subjects,media}`。media.subjects 为主体当前图：已定稿取定稿候选，未定稿取该主体最新候选；没有任何候选的主体不出现。`progress.subjects.*.finalized` 仍只统计已定稿主体。media.shots 按集号与镜头顺序给出 `{shotId,episodeId,shotNumber,sortOrder,imageAssetId,videoAssetId}`，未定稿的位置为 null。media.audio 给出当前版本片段及位置 `{clipId,assetId,episodeId,shotId,dialogueIndex,durationMs}`。media.films 给出仍属于本项目分集的成功成片，按完成时间和 ID 倒序，每项含 `renderId`、`compositionId`、`episodeId`、`assetId`、`version`、`completedAt`。
 
 错误：他人或不存在项目 404 PROJECT_NOT_FOUND；其余见共同约定。
 
@@ -1411,7 +1411,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 成功：202 渲染记录，结构同渲染 GET；同 requestId 重放沿用原渲染版本。
 
-错误：无媒体为 409 `COMPOSITION_MEDIA_REQUIRED`，超过 64 个唯一原生输入为 400 `COMPOSITION_INPUT_LIMIT`；revision 冲突为 409 `REVISION_CONFLICT`，媒体计算不可用为 503 `COMPUTE_UNAVAILABLE`。
+错误：时间线超过 256 项时，在创建渲染记录前返回 400 `COMPOSITION_TIMELINE_LIMIT`。无媒体为 409 `COMPOSITION_MEDIA_REQUIRED`，超过 64 个唯一原生输入为 400 `COMPOSITION_INPUT_LIMIT`；revision 冲突为 409 `REVISION_CONFLICT`，媒体计算不可用为 503 `COMPUTE_UNAVAILABLE`。
 
 副作用：冻结草稿时间轴、轨道、画幅和唯一引用，复用原生 `composition.render`。成功版本各保存一项独立视频资产及一条工程上下文的 U1 历史。项目 overview 按完成时间倒序展示。
 
@@ -1452,3 +1452,117 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 错误：其它项目、分集、owner 或已删除任务返回 404 `JIANYING_EXPORT_NOT_FOUND`。
 
 副作用：查询 `unknown` 时异步观察已发出任务的原件探测状态或同一对象回执。特定剪映客户端版本的导入兼容性单独核对。
+
+## GET /api/projects
+
+身份：仅在 `MIO_LEGACY_PROJECTS_ENABLED=true` 且已启用认证时装载。要求有效 Mio Cookie，若携带 Authorization 必须与同一会话的访问标记匹配。当前只列本人所有的迁移项目。
+
+输入：可选 `search` 对名称及描述执行 ILIKE，`project_type` 精确匹配。默认 limit 为 50，范围 1 至 200，offset 默认为 0。
+
+成功：200，返回项目数组，按更新时间和 UUID 倒序。画布及漫剧的名称、归属、归档状态和时间取自新库，展示字段使用同库 `mio_legacy_project_metadata` 的同所有者、同类型记录。无来源记录的内部收纳项目不展示。封面与缩略图仅在配置演练目录并存在有效摘要时返回同源路径，其他情况返回 null。
+
+错误：分页无效返回 400，未认证返回 401，来源不允许返回 403，查询失败返回 503。
+
+副作用：只读，禁止缓存，不读取旧库。
+
+## GET /api/projects/{id}
+
+身份：同上，按服务端会话身份核对项目所有者。
+
+输入：项目 UUID。
+
+成功：200，返回与列表元素相同的单个项目。时间以北京时间显示到秒。
+
+错误：项目不存在、已归档或不属于本人返回 404，其余沿用列表约定。
+
+副作用：只读，不变更最近访问时间。
+
+## GET /api/projects/{id}/cover/{variant}
+
+身份：同项目详情。浏览器直接加载图片时使用同源会话 Cookie。
+
+输入：项目 UUID，variant 为 original 或 thumbnail。
+
+成功：200，返回核对 SHA-256 后的 PNG、JPEG 或 AVIF。只从受控的 `MIO_REHEARSAL_MEDIA_ROOT` 读取按摘要命名的演练副本，前端不传文件名。
+
+错误：无会话为 401。越权、归档、无绑定或未配置演练目录为 404。文件不可读、摘要不符或类型无法确认时为 503。
+
+副作用：只读，禁止缓存及跨站嵌入。此演练入口不承担正式 COS 迁移。
+
+## GET /api/projects/{id}/episodes
+
+身份：同旧项目详情，按当前会话核对项目和分集所有者。
+
+输入：原项目 UUID。
+
+成功：200，按分集序号和 UUID 升序返回原正式分集。正文、标题、摘要、状态来自新库。通过旧分集元数据保留创建及更新时间和原空值语义，未归属分镜及成片的内部恢复分集不在列表中。
+
+错误：无有效会话为 401，项目不可见为 404，存储不可用为 503。
+
+副作用：只读，不更改分集及项目状态。
+
+## POST /api/projects/{id}/episodes/{episodeId}/start-edit
+
+身份：本人会话，要求受信 Origin、有效项目和该项目下的原正式分集。
+
+输入：项目及分集 UUID，Content-Type 为 application/json，请求体为 `{}`。
+
+成功：200，返回与旧分集列表相同的分集详情。已经处于 editing 或 edited 的分集保持原状态。
+
+错误：身份无效为 401，来源不受信为 403，项目或分集不可见为 404，请求体格式或字段错误为 400，缺少可见当前分镜时返回 409 `EPISODE_STORYBOARD_REQUIRED`。
+
+副作用：首次开始剪辑时核对当前分镜、分镜集和兼容记录的归属及版本。存在可见分镜时，在同一事务中把该分集状态推进到 editing、修订号加一并更新兼容时间。重复请求不重复推进，不创建草稿。旧版允许此前仍为 extracted 等状态的分集按此规则进入剪辑。
+
+## GET /api/projects/{id}/compositions
+
+身份：旧项目本人会话，按项目及成片归属筛选。
+
+输入：项目 UUID，可选 `episode_id`。空字符串与不传一致，旧草稿占位符返回空数组。
+
+成功：200，按创建时间和 ID 倒序返回原成片工程数组，保留旧轨道、字幕、素材 ID 及空分集。名称和画幅取自当前成片，旧编辑字段绑定同一修订。
+
+错误：身份无效为 401，项目或指定正式分集不可见为 404。原生修订已变化且没有对应旧编辑字段时返回 409，防止加载过期时间线。
+
+副作用：只读，不启动渲染。
+
+## PATCH /api/projects/{id}/compositions/{compositionId}
+
+身份：本人会话和受信来源。先读取旧版草稿列表，浏览器随请求提交该会话及草稿路径下的 HttpOnly 修订标记。
+
+输入：JSON 以 name、resolution、aspect_ratio、timeline、library_asset_ids、track_settings、subtitle_style 更新已有草稿。省略或 null 保持原值，空列表明确清空。旧轨道和素材 ID 保留供旧版重开。旧版原始比例 `aspect_ratio: "original"` 对应原生 `aspectRatio: "auto"`，列表和保存响应均返回 `original`。
+
+旧版保存最多允许 256 项。已迁入的超长草稿可保留或缩短至当前已保存的长度以内，缩短后按新长度和 256 中较大者限量。每项仍按原生规则校验。此例外仅适用于旧版草稿保存，原生接口与渲染限制保持不变。
+
+成功：200，返回同列表中的单个草稿视图。使用旧版协议时同一浏览器的标签页共享最近读取的修订标记。
+
+错误：无有效会话返回 401，来源不受信返回 403，工程不可见返回 404，未绑定正式分集、未解锁、版本过期或素材不匹配返回 409，输入格式错误返回 400。
+
+副作用：在同一事务写入原生草稿、旧版编辑字段和媒体持有，更新修订及时间。旧版时间线保留转场和锁定标记，不自动渲染。
+
+## GET /api/projects/{id}/compositions/{compositionId}/output
+
+身份：同成片列表，要求同账号同项目的成功导出和可用视频。
+
+输入：项目与成片 UUID。支持单段字节 Range。
+
+成功：200 返回完整 MP4，206 返回指定字节及 Content-Range。演练使用经 SHA-256 校验的私有副本。
+
+错误：身份无效为 401，不可见或无结果为 404，版本冲突为 409，范围不可满足为 416，校验失败为 503。
+
+副作用：只读，禁止缓存和跨站嵌入。
+
+### 旧剪辑素材演练
+
+启用旧项目接口时，GET `/api/assets/{assetId}` 按原个人资产 ID 返回剪辑所用名称、类型、项目、时长等展示信息和同源 file_url。只导入未删除、所有者一致且文件已核对的个人素材。多个旧 ID 可指向同一文件，分别核对归属。有关联项目时须为本人可用项目。旧地址、存储键及摘要不返回。
+
+GET `/api/assets/{assetId}/file` 每次重新校验会话、归属、文件状态、大小、类型和完整 SHA-256，支持单段 Range。完整响应为 200，分段为 206，越界为 416。未登录为 401，不可见为 404，文件校验失败为 503。两个入口均只读，禁止缓存。图片可用原图显示，视频海报、音频波形与衍生文件尚未迁入。
+
+### 旧站分镜列表演练
+
+GET /api/projects/{id}/storyboards 只读返回本人有效项目在迁移时的当前分镜，按原排序值、镜头号、创建时间、ID 升序排列。limit 默认 100，最大 200，offset 默认 0。episode_id 使用旧分集 ID，草稿占位符返回空数组，未归属分镜保留 null。include_gen_params 默认关闭，仅显式开启才返回已审查的参数。分镜或版本与原生记录不再一致时返回 409 STORYBOARD_MIGRATION_PENDING。候选媒体和定稿需分别核对，不能从最近一次生成地址推断定稿。
+
+GET /api/projects/{id}/storyboards/{storyboardId}/media-candidates 在旧站演练中读取本人的当前分镜候选，定稿优先，再按创建时间倒序和 ID 升序。定稿仅取候选记录的 is_finalized。下载走 GET /api/projects/{id}/storyboards/{storyboardId}/media-candidates/{candidateId}/download，核对项目、分镜、版本、候选和本人归属后支持完整与单段文件读取。项目专属素材仅使用该入口，通用素材接口和自由画布不能读取。个人素材仍可通过本人素材接口预览。无权访问或项目不匹配返回 404。旧站仅存图片地址且缺失视频资产的记录，经单独核验后保留原 ID、顺序、来源及定稿标志，url 和 download_url 为空串，metadata.availability 为 unavailable，不提供素材 ID，不替换定稿。版本改变、未完成核验、候选数不符或已绑定的素材不可读时返回 409 STORYBOARD_MEDIA_MIGRATION_PENDING。只有已核验且无候选的分镜返回空数组。此接口不创建候选、不触发派生或生成。
+
+旧剪辑页通过 GET /api/assets 回查缺少资产 ID 的分镜定稿。演练入口要求 scope=project、category=storyboard、project_id 和 asset_type（image、video 或 audio），只读取本人有效项目内可用的分镜候选，排除个人素材与已删除文件。按素材 ID 去重后返回 list、total、has_more、next_cursor，采用 offset 分页，limit 默认 100，最大 200。下载地址仍按项目、分镜和候选校验。
+
+旧剪辑演练通过 GET /api/assets/{id}/waveform 和 GET /api/assets/{id}/composition-preview 读取已核验文件的离线探测结果。按本人会话、项目和候选归属检查，文件摘要、大小及类型须与探测记录匹配。图片的波形状态为 unsupported，无音轨视频为 no_audio，音频不支持构图预览。视频使用已核验的 MP4 原件作为预览，图片返回原图，项目素材沿用分镜下载授权。演练路径为同源会话地址，过期字段为 null，每次读取重新鉴权。缺少探测资料返回 503，不在请求中执行解码。

@@ -77,7 +77,7 @@ const binding = object({
   id: named(128),
   fromId: nodeId,
   toId: nodeId,
-  role: choice('prompt', 'reference'),
+  role: choice('prompt', 'reference', 'material'),
   order: int,
   enabled: boolean,
 });

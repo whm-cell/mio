@@ -475,3 +475,15 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 抽帧和裁剪以源节点当前已选的普通视频提交原生媒体计算。新目标由给定的 `targetNodeId` 原子创建。活动目标须提供与当前一致的 `expectedTargetOutputVersion`，并具备匹配的节点类型。结算在最新保存的文档上添加所需的下游边、节点、结果与媒体持有，源节点及其结果保持原样。目标手选已变更时，只追加新批次。若源或目标的生命周期在执行期间改变，执行以 `CANVAS_MEDIA_TARGET_CHANGED` 收敛。若新增边会形成启用连线环或使文档超出保存规模，执行分别以 `CANVAS_MEDIA_EDGE_CYCLE` 或 `CANVAS_MEDIA_DOCUMENT_LIMIT` 收敛，原文档无增量。媒体计算确认的产物进入统一历史，即使后续节点挂载失败也保留。新执行通过画布执行接口恢复，公开媒体计算接口不允许查询、恢复或取消这些业务任务。发版前已受理、未冻结业务上下文的任务继续使用原通道。[媒体计算接口](compute.md#post-apiv1computemedia)
 
 生成及裁剪视频挂入画布时触发幂等的 `video.derivatives (profile=canvas)`。已确认的 6 秒分片经原有 `/api/v1/compute/media/{id}/hls` 鉴权消费。资产解析按画布返回可用播放入口。HLS 附属派生文件无独立生成历史。
+
+### 旧站画布读取演练
+
+启用旧项目入口时，GET `/api/canvas-documents` 按原所有者和有效项目返回迁移时的活跃画布目录。默认 page 为 1，page_size 为 20，最大为 100。支持 project_id、status、search、roots_only 和 root_canvas_id。树查询按同一根返回整棵树，忽略分页和 roots_only。独立画布的 project_id 保持 null，内部收纳项目不可见。演练库没有运行中的画布任务。
+
+GET `/api/canvas-documents/{id}` 只读返回已验证、版本一致的文档。迁移时将图片节点的混合输入拆分为文字和图片的，旧详情按迁移时核验的原顺序还原 imageSourceIds，保留原生存储中的分组。旧节点的空 assetId 按原节点 ID 还原为空字符串，不创建素材关联。未登录返回 401，不可见或已归档返回 404，尚未完成迁移核验或版本变化返回 409 CANVAS_MIGRATION_PENDING。待核验目录项不提供空白替代文档。分享与运行仍未开放。
+
+PATCH `/api/canvas-documents/{id}` 在演练库仅允许本人保存已完成迁移且不带素材的既有节点。已持有素材输入或历史批次的画布在演练阶段只读。即使旧端保存请求省略了所有素材字段或只提交标题，也返回 409 CANVAS_MEDIA_MIGRATION_PENDING，保留原文、版本和保存标记。请求需要受信 Origin、有效会话及 JSON 正文。以 base_revision 为并发条件，可传 title、document 和 client_save_id。返回 id、revision、updated_at。重复提交最近一次相同保存返回原结果，同标识异内容、版本过期、待核验文档、新素材或节点集合变更返回 409。旧前端同时为视频来源与参考槽位生成的同端点双角色连线，仅当二者均启用、顺序和字段可验证时归为同一原生连接。原始输入和连线保留在同版本的兼容记录中。
+
+旧入口 GET /api/canvas-documents/{id}/share 仅供当前所有者查询。无分享时返回 share_enabled=false 和空的令牌、路径、开启时间。历史分享或已有原生分享尚未接入旧公开路径时返回 409 CANVAS_SHARE_MIGRATION_PENDING。不可见返回 404。演练不签发或恢复公开令牌。
+
+POST /api/canvas-documents/{id}/resolve-assets 在本人活跃画布上按首次出现顺序解析普通 asset_ids（旧素材详情、文件和批量解析支持小写 UUID v4 与 v5，画布和项目 ID 仍要求 v4），去重后最多 200 项。返回 items、missing_ids、forbidden_ids、live_material_items。仅返回本人可读取的已迁入资产的鉴权文件路径。目录中属于他人的 ID 标为 forbidden，未收录的 ID 标为 missing，本人已收录但不可读取的条目标为 unavailable。三者均不返回名称和地址。涉及未迁入的真人素材时返回 409 CANVAS_LIVE_MATERIAL_MIGRATION_PENDING。

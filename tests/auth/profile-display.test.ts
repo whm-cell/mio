@@ -19,6 +19,9 @@ const secret = randomBytes(40).toString('hex');
 const password = 'profile-regression-password-42';
 const verify = vi.fn<NonNullable<Parameters<typeof createAuthHandler>[2]>>(async () => 'ok');
 const sign = vi.fn<() => Promise<string | null>>();
+const hasEnabledProvider = vi.fn<
+  (identity: { userId: string; sessionId: string }) => Promise<boolean>
+>(async () => true);
 const normalize = vi.fn<
   (
     identity: { userId: string; sessionId: string },
@@ -28,6 +31,7 @@ const normalize = vi.fn<
 const callbacks: NonNullable<Parameters<typeof createAuthHandler>[4]> = {
   avatarUrl: sign,
   normalizeAvatar: normalize,
+  hasEnabledProvider,
 };
 const cookie = (response: Response) =>
   response.headers
@@ -436,3 +440,51 @@ it('previews and applies nullable WeChat nickname incrementally without startup 
     await fixture.close();
   }
 }, 30_000);
+
+it('projects the authenticated profile into the old display fields without exposing login identifiers', async () => {
+  const path = '/api/auth/me';
+  expect((await call(path)).status).toBe(401);
+  const user = await signup();
+  expect((await call(path, user.cookie, {})).status).toBe(405);
+  expect(
+    (
+      await fetch(origin + path, {
+        headers: { authorization: 'Bearer other', cookie: user.cookie },
+      })
+    ).status,
+  ).toBe(401);
+  expect(hasEnabledProvider).not.toHaveBeenCalled();
+  await pool.query('UPDATE "user" SET "phoneNumber"=$2,"phoneNumberVerified"=true WHERE id=$1', [
+    user.userId,
+    '+8613800138000',
+  ]);
+  const result = await call(path, user.cookie);
+  expect(result.status).toBe(200);
+  expect(await result.json()).toEqual({
+    id: user.userId,
+    display_id: expect.any(String),
+    nickname: '原昵称',
+    phone: '138****8000',
+    phone_bound: true,
+    avatar_url: null,
+    wechat: null,
+    wechat_nickname: null,
+    wechat_bound: false,
+    onelink_bound: false,
+    has_api_configured: true,
+    is_admin: false,
+  });
+  expect(hasEnabledProvider).toHaveBeenCalledWith({
+    userId: user.userId,
+    sessionId: user.sessionId,
+  });
+  await pool.query('UPDATE "user" SET "phoneNumberVerified"=false WHERE id=$1', [user.userId]);
+  hasEnabledProvider.mockResolvedValueOnce(false);
+  expect(await (await call(path, user.cookie)).json()).toMatchObject({
+    phone: '',
+    phone_bound: false,
+    has_api_configured: false,
+  });
+  await pool.query('DELETE FROM "session" WHERE id=$1', [user.sessionId]);
+  expect((await call(path, user.cookie)).status).toBe(401);
+});

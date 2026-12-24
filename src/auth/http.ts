@@ -10,6 +10,7 @@ import { parseProfilePatch } from './account.ts';
 import { AUTH_BASE_PATH } from './config.ts';
 import type { AuthConfig, AuthPolicyReader } from './config.ts';
 import type { Authentication } from './service.ts';
+import { legacyPostTarget, legacySessionRequest, matchesLegacySession } from './legacy-session.ts';
 import { wechatCallbackURL } from './wechat-input.ts';
 
 type AvatarAssetStatus = 'ok' | 'not_found' | 'not_ready' | 'invalid_type' | 'unavailable';
@@ -18,7 +19,8 @@ type AvatarAssetVerifier = (
   assetId: string,
 ) => Promise<AvatarAssetStatus>;
 
-interface AvatarCallbacks {
+interface ProfileCallbacks {
+  hasEnabledProvider?: (identity: { userId: string; sessionId: string }) => Promise<boolean>;
   accountDeleted?: (userId: string, finalizedAt: string) => void;
   avatarChanged?: (userId: string) => Promise<void>;
   avatarProtect?: (userId: string, assetId: string) => Promise<void>;
@@ -32,9 +34,17 @@ interface AvatarCallbacks {
   ) => Promise<{ avatarAssetId: string }>;
 }
 
-function profileResponse(profile: ProfileRecord, display: boolean, callbacks: AvatarCallbacks) {
+function profileResponse(profile: ProfileRecord, display: boolean, callbacks: ProfileCallbacks) {
   const { wechatNickname, ...legacy } = profile;
   if (!display) return legacy;
+  return displayProfile(profile, wechatNickname, callbacks);
+}
+
+function displayProfile(
+  profile: ProfileRecord,
+  wechatNickname: string | null | undefined,
+  callbacks: ProfileCallbacks,
+) {
   const phone = profile.phoneNumber;
   return {
     userId: profile.userId,
@@ -150,15 +160,52 @@ async function handleProfileRequest(
   auth: Authentication,
   fail: (status: number, code: string) => void,
   verifyAvatarAsset: AvatarAssetVerifier | undefined,
-  callbacks: AvatarCallbacks,
+  callbacks: ProfileCallbacks,
 ): Promise<void> {
-  const display =
-    new URL(request.url ?? '/', 'http://mio.invalid').searchParams.get('view') === 'display';
+  const url = new URL(request.url ?? '/', 'http://mio.invalid');
+  const display = url.searchParams.get('view') === 'display';
   if (request.method === 'GET') {
     const identity = await auth.identity(headers);
     if (!identity) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
+    if (
+      url.pathname === legacyMePath &&
+      headers.has('authorization') &&
+      !matchesLegacySession(headers, identity.sessionId)
+    )
+      return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
     const profile = await auth.profile(identity.userId);
     if (!profile) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
+    if (url.pathname === legacyMePath) {
+      const view = displayProfile(profile, profile.wechatNickname, callbacks);
+      const bound = view.phoneNumberVerified && view.maskedPhoneNumber !== null;
+      const enabled = (await callbacks.hasEnabledProvider?.(identity)) ?? false;
+      let avatarUrl: string | null = null;
+      if (profile.avatarAssetId !== null && callbacks.avatarUrl !== undefined) {
+        try {
+          avatarUrl = await callbacks.avatarUrl(identity, profile.avatarAssetId);
+        } catch {
+          /* Media failures cannot block the legacy profile read. */
+        }
+      }
+      response.writeHead(HTTP_STATUS.OK, { 'content-type': 'application/json' });
+      response.end(
+        JSON.stringify({
+          id: view.userId,
+          display_id: profile.displayId,
+          nickname: view.name,
+          phone: bound ? view.maskedPhoneNumber?.replace(/^\+86/, '') : '',
+          phone_bound: bound,
+          avatar_url: avatarUrl,
+          wechat: view.wechatNickname,
+          wechat_nickname: view.wechatBound ? (profile.wechatNickname ?? null) : null,
+          wechat_bound: view.wechatBound,
+          onelink_bound: view.onelinkBound,
+          has_api_configured: enabled,
+          is_admin: false,
+        }),
+      );
+      return;
+    }
     response.writeHead(HTTP_STATUS.OK, { 'content-type': 'application/json' });
     response.end(JSON.stringify(profileResponse(profile, display, callbacks)));
     return;
@@ -195,11 +242,14 @@ async function handleProfileRequest(
   response.end(JSON.stringify(profileResponse(updated, display, callbacks)));
 }
 
+const legacyMePath = `${AUTH_BASE_PATH}/me`;
+
 function allowedMethodsFor(pathname: string, qrPoll: boolean): readonly string[] | undefined {
   if (pathname === '/api/v1/me') return ['GET', 'DELETE'];
   if (pathname === '/api/v1/me/trial') return ['GET'];
   if (pathname === '/api/v1/me/trial/dismiss-reminder') return ['POST'];
-  if (qrPoll) return ['GET'];
+  if (legacyPostTarget(pathname)) return ['POST'];
+  if (pathname === legacyMePath || qrPoll) return ['GET'];
   if (pathname === '/api/v1/me/profile') return ['GET', 'PATCH'];
   if (pathname === '/api/v1/me/profile/avatar/normalize') return ['POST'];
   if (pathname === '/api/v1/me/wechat' || pathname === '/api/v1/me/onelink') return ['DELETE'];
@@ -214,7 +264,7 @@ export function createAuthHandler(
   auth: Authentication,
   verifyAvatarAsset?: AvatarAssetVerifier,
   getPolicy?: AuthPolicyReader,
-  avatarCallbacks: AvatarCallbacks = {},
+  profileCallbacks: ProfileCallbacks = {},
 ) {
   const allowed = new Set(config.origins);
   const readPolicy: AuthPolicyReader =
@@ -277,10 +327,12 @@ export function createAuthHandler(
       response.setHeader('allow', allowHeader);
       return fail(HTTP_STATUS.METHOD_NOT_ALLOWED, 'METHOD_NOT_ALLOWED');
     }
+    const legacyTarget = legacyPostTarget(pathname);
     const isMutation = method === 'POST' || method === 'PATCH' || method === 'DELETE';
     if (isMutation && !origin) return fail(HTTP_STATUS.FORBIDDEN, 'ORIGIN_REQUIRED');
     if (
       isMutation &&
+      !(legacyTarget === '/sign-out' && request.headers['content-type'] === undefined) &&
       (method !== 'DELETE' || pathname === '/api/v1/me') &&
       request.headers['content-type']?.split(';')[0]?.trim() !== 'application/json'
     )
@@ -335,11 +387,11 @@ export function createAuthHandler(
         if (!identity) return fail(HTTP_STATUS.UNAUTHORIZED, 'UNAUTHORIZED');
         if ((await auth.readAvatarAssetId(identity.userId)) !== avatarId)
           return fail(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');
-        if (!avatarCallbacks.avatarUrl)
+        if (!profileCallbacks.avatarUrl)
           return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
         let location: string | null;
         try {
-          location = await avatarCallbacks.avatarUrl(identity, avatarId);
+          location = await profileCallbacks.avatarUrl(identity, avatarId);
         } catch {
           return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
         }
@@ -395,7 +447,7 @@ export function createAuthHandler(
             'set-cookie',
             `${secure ? '__Secure-' : ''}mio.session_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`,
           );
-          avatarCallbacks.accountDeleted?.(identity.userId, result.finalizedAt);
+          profileCallbacks.accountDeleted?.(identity.userId, result.finalizedAt);
           response.writeHead(HTTP_STATUS.OK, { 'content-type': 'application/json' });
           response.end(JSON.stringify({ status: true, finalizedAt: result.finalizedAt }));
           return;
@@ -404,7 +456,7 @@ export function createAuthHandler(
         response.end(JSON.stringify(identity));
         return;
       }
-      if (pathname === '/api/v1/me/profile') {
+      if (pathname === '/api/v1/me/profile' || pathname === legacyMePath) {
         await handleProfileRequest(
           request,
           response,
@@ -412,7 +464,7 @@ export function createAuthHandler(
           auth,
           fail,
           verifyAvatarAsset,
-          avatarCallbacks,
+          profileCallbacks,
         );
         return;
       }
@@ -426,10 +478,10 @@ export function createAuthHandler(
           !isUuidV4(body.sourceAssetId)
         )
           return fail(HTTP_STATUS.BAD_REQUEST, 'INVALID_INPUT');
-        if (!avatarCallbacks.normalizeAvatar)
+        if (!profileCallbacks.normalizeAvatar)
           return fail(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_UNAVAILABLE');
         try {
-          const result = await avatarCallbacks.normalizeAvatar(identity, body.sourceAssetId);
+          const result = await profileCallbacks.normalizeAvatar(identity, body.sourceAssetId);
           response.writeHead(HTTP_STATUS.OK, { 'content-type': 'application/json' });
           response.end(JSON.stringify(result));
         } catch (error) {
@@ -449,13 +501,15 @@ export function createAuthHandler(
         body = wechatStartBody(body!, config.baseURL);
         if (!body) return fail(HTTP_STATUS.BAD_REQUEST, 'INVALID_INPUT');
       }
-      const result = await auth.handler(
-        new Request(requestUrl, {
-          method,
-          headers,
-          ...(body === undefined ? {} : { body }),
-        }),
-      );
+      const result = legacyTarget
+        ? await legacySessionRequest(auth, config.baseURL, legacyTarget, headers, body ?? '')
+        : await auth.handler(
+            new Request(requestUrl, {
+              method,
+              headers,
+              ...(body === undefined ? {} : { body }),
+            }),
+          );
       const resultBody = Buffer.from(await result.arrayBuffer());
       for (const [name, value] of result.headers)
         if (!['set-cookie', 'cache-control'].includes(name)) response.setHeader(name, value);

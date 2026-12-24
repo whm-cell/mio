@@ -71,7 +71,7 @@ export async function markEpisodeCompositionsDeleted(
   );
 }
 
-async function keepComposition(
+export async function keepComposition(
   client: PoolClient,
   ownerId: string,
   projectId: string,

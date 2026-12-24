@@ -437,6 +437,66 @@ QR 创建按直接连接 IP 共享额度，不额外消费内部复用的普通 
 
 副作用：撤销当前用户全部会话。
 
+## POST /api/auth/send-code
+
+身份：同源旧站登录页，遵循本域 Origin、正文大小和 JSON 要求。
+
+输入：`{phone}`，沿用手机号登录校验与规范化。
+
+成功：200，返回 `{success:true,message,expires_in:300,debug_code:null}`。
+
+错误：额外字段返回 400，其余按原生短信登录入口处理。
+
+副作用：调用同一个 `/phone-number/send-otp` 处理器。沿用现行短信策略、限流、预算和挑战记录；真实发送模式可能产生短信费用。
+
+## POST /api/auth/verify-code-login
+
+身份：同源旧站登录页，手机号登录挑战。
+
+输入：`{phone,code}`，与原生 `/phone-number/verify` 共用校验、手机号归属及禁用检查。
+
+成功：200，设置原生 HttpOnly 会话 Cookie。返回 `access_token`、`refresh_token`、`token_type="bearer"`。两个值分别标识本次会话的访问和刷新用途，不含 Cookie 原文，均不具备独立认证能力。旧前端须与 API 同源才能按默认 fetch 行为携带 Cookie。
+
+错误：额外字段返回 400。验证码错误、已使用、超限或账号禁用沿用原生错误，不能确认新会话时返回 401。
+
+副作用：沿用手机号登录的挑战消费、首次建号与会话创建规则，不导入旧站会话。
+
+## POST /api/auth/refresh
+
+身份：有效 Mio Cookie 和该会话对应的刷新标记。
+
+输入：`{refresh_token}`。
+
+成功：200，返回与验证码登录相同结构的会话标记，续期规则与 `/get-session` 一致。
+
+错误：会话缺失、已撤销或刷新标记不匹配返回 401。
+
+副作用：按原生会话策略检查续期，不从旧站令牌重建会话。
+
+## POST /api/auth/logout
+
+身份：有效 Mio Cookie 和同会话访问标记，后者以 `Authorization: Bearer` 传入。
+
+输入：旧前端允许无正文且无 Content-Type，或传 JSON 空对象。仍要求允许的 Origin。
+
+成功：200，沿用原生退出响应。
+
+错误：缺失、过期或标记与会话不匹配时返回 401。
+
+副作用：通过原生 `/sign-out` 撤销当前会话并清除 Cookie。
+
+## GET /api/auth/me
+
+身份：当前浏览器的有效 Mio 会话。Cookie 必需，携带 Authorization 时还须匹配当前会话的访问标记，防止旧令牌和当前会话分属不同账号。
+
+输入：无正文，不从查询参数读取用户身份。
+
+成功：200，返回本人 `id`、`display_id`、`nickname`、`avatar_url`、`phone_bound`、`phone`、`wechat`、`wechat_nickname`、`wechat_bound`、`onelink_bound`、`has_api_configured`、`is_admin`。手机号只显示已验证号码的脱敏值，未绑定时为空字符串。微信缺昵称时 `wechat` 只显示绑定提示，不返回开放标识符。供应商标记仅反映当前账号是否启用了 OneLink。普通用户会话没有管理员权限，`is_admin` 固定为 false。
+
+错误：无有效会话或访问标记不匹配返回 401，不支持的方法返回 405，Origin 规则同本域。
+
+副作用：读取资料及本人配置状态。头像可用时生成短时地址，不返回供应商密钥，不写入账号，不提升权限。
+
 ## GET /api/v1/me
 
 身份：Cookie 经数据库校验后的未禁用可信身份；服务 token 不能替代。
@@ -583,4 +643,3 @@ QR 创建按直接连接 IP 共享额度，不额外消费内部复用的普通 
 副作用：向私有桶写入不可覆盖的静态 WebP 并幂等登记 ready 资产；不改用户资料，资料 PATCH 由调用方另行完成。
 
 错误：400 `INVALID_INPUT`/`ASSET_INPUT_INVALID`（包含格式、像素、尺寸或解码失败）；401 `UNAUTHORIZED`；403 `ORIGIN_DENIED`/`ORIGIN_REQUIRED`；404 `ASSET_NOT_FOUND`；409 `ASSET_NOT_READY`/`ASSET_SIZE_MISMATCH`/`ASSET_SOURCE_CHANGED`；503 `ASSET_BUSY`/`ASSET_UNAVAILABLE`/`ASSET_STORAGE_UNAVAILABLE`。正文和方法错误沿认证共同约定。无 RabbitMQ、计算 Worker、自动重试或外部供应商调用。
-

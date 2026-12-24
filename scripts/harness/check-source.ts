@@ -590,6 +590,7 @@ export async function checkSource(root: string, files: readonly string[], harnes
         'src/asset-library/references.ts',
         'src/asset-library/project-files.ts',
         'src/drama/schema.ts',
+        'src/legacy-project-store.ts',
         'src/drama/store.ts',
         'src/drama/database.ts',
         'src/drama/copies.ts',

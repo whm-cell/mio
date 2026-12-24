@@ -4246,3 +4246,41 @@ it('compiles scene and prop layout variants without changing the display facts',
   );
   expect(base.displayPrompt).toBe('青石街道');
 });
+
+it('persists uploaded and library subject candidates and shows the latest unfinalized image on overview', async () => {
+  const p = await project(),
+    s = await subject(p.id);
+  const uploaded = await f.asset(),
+    selected = await f.asset();
+  const first = await candidate(s.id, uploaded, 'project_upload');
+  const latest = await candidate(s.id, selected, 'library_selected');
+  expect((await get(s.id)).primaryCandidateId).toBeNull();
+  expect(
+    (await json<{ items: CandidateRow[] }>(await call(`${path(s.id)}/candidates`))).items.map(
+      (item) => item.assetId,
+    ),
+  ).toEqual([uploaded, selected]);
+  expect(
+    (
+      await f.pool.query(
+        'SELECT asset_id FROM mio_asset_holders WHERE holder_type=$1 AND holder_id=$2 ORDER BY asset_id',
+        [`drama_project:${p.id}`, `subject/${s.id}`],
+      )
+    ).rows.map((row: { asset_id: string }) => row.asset_id),
+  ).toEqual([uploaded, selected].sort());
+  const overview = await json<{
+    subjects: { character: { total: number; finalized: number } };
+    media: { subjects: { subjectId: string; candidateId: string; assetId: string }[] };
+  }>(await call(`/api/v1/drama-projects/${p.id}/overview`));
+  expect(overview.subjects.character).toEqual({ total: 1, finalized: 0 });
+  expect(overview.media.subjects).toEqual([
+    {
+      subjectId: s.id,
+      kind: 'character',
+      name: '阿青',
+      candidateId: latest.id,
+      assetId: selected,
+    },
+  ]);
+  expect(first.id).not.toBe(latest.id);
+});

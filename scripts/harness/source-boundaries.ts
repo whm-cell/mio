@@ -41,6 +41,7 @@ export function allowsCapability(
   if (
     name === 'fs' &&
     [
+      'src/legacy-media-files.ts',
       'src/dsh/account-deletion.ts',
       'src/generations/account-deletion.ts',
       'src/generations/image/files.ts',

@@ -1,5 +1,5 @@
 import type { PoolClient } from 'pg';
-import { MEDIA_MAX_INPUTS } from '@mio/compute-contracts';
+import { MEDIA_MAX_INPUTS, MEDIA_MAX_ITEMS } from '@mio/compute-contracts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import type { HistoryContext } from '../asset-library/contracts.ts';
@@ -68,6 +68,9 @@ export function buildRenderSnapshot(
   renderId: string,
   version: number,
 ): RenderSnapshot {
+  // Migrated timelines may exceed the worker contract even after a valid legacy save.
+  if (composition.draft.timeline.length > MEDIA_MAX_ITEMS)
+    throw new DramaError(HTTP_STATUS.BAD_REQUEST, 'COMPOSITION_TIMELINE_LIMIT');
   const draft = compositionDraft(composition.draft);
   const byAsset = new Map<string, number>();
   let durationSeconds = 0;

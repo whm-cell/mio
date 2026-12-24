@@ -1773,3 +1773,36 @@ it('keeps adjacent labeled changes on the explicit rework shot and applies its f
     issues: [{ code: 'STORYBOARD_REQUIREMENTS_UNMET', path: ['shots', 1, 'durationSeconds'] }],
   });
 });
+
+it('keeps an unfinalized subject candidate readable after storyboard generation', async () => {
+  const { projectId, episode } = await projectEpisode();
+  const subject = await addSubject(projectId, 'character', '阿青');
+  const assetId = await f.asset();
+  const current = await json<{ revision: number; primaryCandidateId: string | null }>(
+    await api(`/api/v1/drama-subjects/${subject.id}`),
+  );
+  const saved = await json<{ id: string; assetId: string }>(
+    await api(`/api/v1/drama-subjects/${subject.id}/candidates`, {
+      requestId: randomUUID(),
+      baseRevision: current.revision,
+      assetId,
+      source: 'library_selected',
+    }),
+    201,
+  );
+  expect(saved.assetId).toBe(assetId);
+  await createBoard(projectId, episode.id, modelShot());
+  expect((await board(episode.id)).shots.length).toBeGreaterThan(0);
+  const overview = await json<{
+    subjects: { character: { finalized: number } };
+    media: { subjects: { subjectId: string; candidateId: string; assetId: string }[] };
+  }>(await api(`${projectPath(projectId)}/overview`));
+  expect(overview.subjects.character.finalized).toBe(0);
+  expect(overview.media.subjects).toEqual([
+    expect.objectContaining({
+      subjectId: subject.id,
+      candidateId: saved.id,
+      assetId,
+    }),
+  ]);
+});

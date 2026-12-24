@@ -57,6 +57,20 @@ vi.mock('../../src/integrations/cos.ts', () => ({
       cloud.copies.push(`${source}->${target}`);
       throw new Error('direct uploads must not copy');
     },
+    async readPrefix(
+      key: string,
+      etag: string,
+      size: number,
+      maxBytes: number,
+      signal?: AbortSignal,
+    ) {
+      signal?.throwIfAborted();
+      const value = cloud.bytes.get(key);
+      if (!value) throw { statusCode: 404 };
+      const currentEtag = createHash('sha256').update(value).digest('hex');
+      if (etag !== currentEtag || size !== value.length) throw { statusCode: 412 };
+      return value.subarray(0, Math.min(maxBytes, value.length));
+    },
     async delete(key: string, signal?: AbortSignal) {
       if (cloud.deleteGate) {
         const gate = cloud.deleteGate;
@@ -106,9 +120,10 @@ async function create(
   bytes = Buffer.from('example video'),
   contentType = 'video/mp4',
   canvasId?: string,
+  filename = contentType.replace('/', '.'),
 ) {
   const response = await call('/api/v1/assets/uploads', {
-    filename: contentType.replace('/', '.'),
+    filename,
     contentType,
     canvasId,
     size: bytes.length,
@@ -519,6 +534,21 @@ it('keeps direct derivative previews but omits HLS when restarting a migrated me
       })
     ).status,
   ).toBe(200);
+});
+
+it('rejects PNG/JPEG/WebP uploads whose bytes do not match the declared MIME', async () => {
+  const jpeg = Buffer.from([
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+  ]);
+  const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+  const mismatched = await create(jpeg, 'image/png');
+  const rejected = await call(`/api/v1/assets/${mismatched.assetId}/complete`, {});
+  expect(rejected.status).toBe(400);
+  expect(await rejected.json()).toMatchObject({ error: { code: 'ASSET_INPUT_INVALID' } });
+  const matched = await create(png, 'image/png');
+  const done = await call(`/api/v1/assets/${matched.assetId}/complete`, {});
+  expect(done.status, await done.clone().text()).toBe(200);
+  expect(((await done.json()) as { status: string }).status).toBe('ready');
 });
 
 it('validates direct upload existence, size and frozen ETag via single HEAD without copying', async () => {

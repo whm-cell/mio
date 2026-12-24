@@ -403,11 +403,19 @@ export class ProjectStore {
         id: string;
         kind: SubjectKind;
         name: string;
+        primaryCandidateId: string | null;
         candidateId: string | null;
         assetId: string | null;
       }>(
-        `SELECT s.id,s.kind,s.name,s.primary_candidate_id AS "candidateId",c.asset_id AS "assetId"
-         FROM mio_drama_subjects s LEFT JOIN mio_drama_subject_candidates c ON c.id=s.primary_candidate_id
+        `SELECT s.id,s.kind,s.name,s.primary_candidate_id AS "primaryCandidateId",
+          COALESCE(s.primary_candidate_id, latest.id) AS "candidateId",
+          COALESCE(pc.asset_id, latest.asset_id) AS "assetId"
+         FROM mio_drama_subjects s
+         LEFT JOIN mio_drama_subject_candidates pc ON pc.id=s.primary_candidate_id
+         LEFT JOIN LATERAL (
+           SELECT c.id, c.asset_id FROM mio_drama_subject_candidates c
+           WHERE c.subject_id=s.id ORDER BY c.created_at DESC, c.id DESC LIMIT 1
+         ) latest ON true
          WHERE s.project_id=$1 ORDER BY s.kind,s.name,s.id`,
         [id],
       );
@@ -462,7 +470,7 @@ export class ProjectStore {
       };
       for (const subject of subjectRows.rows) {
         subjects[subject.kind].total++;
-        if (subject.candidateId !== null) subjects[subject.kind].finalized++;
+        if (subject.primaryCandidateId !== null) subjects[subject.kind].finalized++;
       }
       return {
         project,

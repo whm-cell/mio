@@ -877,3 +877,57 @@ it('converges a legacy double final, restores the workbook after history purge a
     ).rows,
   ).toEqual([{ state: 'purged', source_deleted: true }]);
 });
+
+it('persists uploaded and library shot references on creationForm and candidates', async () => {
+  const { episodePath, board } = await projectEpisode();
+  const shot = await json<ShotRow>(
+    await call(episodePath + '/shots', { ...requestId(), ...defaults }),
+    201,
+  );
+  const uploaded = await f.asset();
+  const selected = await f.asset();
+  const patched = await json<ShotRow>(
+    await call(
+      shotPath(shot.id),
+      {
+        ...requestId(),
+        baseRevision: shot.revision,
+        creationForm: {
+          ...shot.creationForm,
+          references: [
+            { assetId: uploaded, mediaType: 'image' },
+            { assetId: selected, mediaType: 'image' },
+          ],
+        },
+      },
+      'PATCH',
+    ),
+  );
+  expect(patched.creationForm.references.map((item) => item.assetId)).toEqual([uploaded, selected]);
+  expect((await json<CurrentBoard>(await call(board))).shots[0]).toMatchObject({
+    creationForm: {
+      references: [
+        { assetId: uploaded, mediaType: 'image' },
+        { assetId: selected, mediaType: 'image' },
+      ],
+    },
+  });
+  const candidate = await json<{ assetId: string; source: string; revision: number }>(
+    await call(shotPath(shot.id) + '/candidates', {
+      ...requestId(),
+      baseRevision: patched.revision,
+      assetId: uploaded,
+      mediaType: 'image',
+      source: 'project_upload',
+    }),
+    201,
+  );
+  expect(candidate).toMatchObject({ assetId: uploaded, source: 'project_upload' });
+  expect(
+    (
+      await json<{ items: { assetId: string; source: string }[] }>(
+        await call(shotPath(shot.id) + '/candidates'),
+      )
+    ).items,
+  ).toEqual([expect.objectContaining({ assetId: uploaded, source: 'project_upload' })]);
+});

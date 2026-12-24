@@ -60,6 +60,21 @@ describe('foundation through actual DSH HTTP and tool services', () => {
     const ids = new Set<string>();
     for (const scenario of [
       { path: '/healthz', status: 200 },
+      { path: '/api/health', status: 200 },
+      {
+        path: '/api/health',
+        method: 'POST',
+        status: 405,
+        code: 'METHOD_NOT_ALLOWED',
+        message: 'Method is not allowed',
+      },
+      {
+        path: '/api/health',
+        origin: 'https://evil.example',
+        status: 403,
+        code: 'ORIGIN_DENIED',
+        message: 'Origin is not allowed',
+      },
       { path: '/readyz', status: 200 },
       {
         path: '/api/v1/capabilities',
@@ -134,6 +149,12 @@ describe('foundation through actual DSH HTTP and tool services', () => {
       } else if (scenario.code) {
         expect(await response.json()).toEqual({
           error: { code: scenario.code, message: scenario.message, requestId: id },
+        });
+      } else if (scenario.path === '/api/health') {
+        expect(await response.json()).toEqual({
+          status: 'ok',
+          service: 'miioo-api',
+          mode: 'desktop',
         });
       } else
         expect(await response.json()).toMatchObject({

@@ -1025,3 +1025,48 @@ it.each(['success', 'session_failure', 'proof_failure'] as const)(
     }
   },
 );
+
+it('binds same-origin legacy phone login, refresh and logout to the exact active native session', async () => {
+  const phone = '13800138755';
+  const send = '/api/auth/send-code';
+  const verify = '/api/auth/verify-code-login';
+  await checked(await call(send, { body: { phone }, origin: false }), 403);
+  expect(delivered.size).toBe(0);
+  await checked(await call(send, { body: { phone, code: '123456' } }), 400);
+  const sent = await checked(await call(send, { body: { phone } }));
+  expect(await sent.json()).toMatchObject({ success: true, debug_code: null, expires_in: 300 });
+  const code = delivered.get('+86' + phone);
+  expect(code).toMatch(/^\d{6}$/);
+  const login = await checked(await call(verify, { body: { phone, code } }));
+  const session = cookie(login);
+  const identity = await me(session);
+  const tokens = (await login.json()) as { access_token: string; refresh_token: string };
+  expect(tokens.access_token).toBeTruthy();
+  expect(tokens.refresh_token).not.toBe(tokens.access_token);
+  expect(JSON.stringify(tokens)).not.toContain(identity.sessionId);
+  const use = (path: string, token: string, jar: string, method = 'GET') =>
+    nativeFetch(origin + '/api/auth/' + path, {
+      method,
+      headers: { origin, cookie: jar, authorization: 'Bearer ' + token },
+    });
+  const profile = await checked(await use('me', tokens.access_token, session));
+  expect(await profile.json()).toMatchObject({
+    id: identity.userId,
+    phone: '138****8755',
+    phone_bound: true,
+    is_admin: false,
+  });
+  const other = await emailUser();
+  await checked(await use('me', tokens.access_token, ''), 401);
+  await checked(await use('me', tokens.access_token, other.cookie), 401);
+  await checked(await use('me', tokens.refresh_token, session), 401);
+  const refresh = (jar: string) =>
+    call('/api/auth/refresh', { body: { refresh_token: tokens.refresh_token }, cookie: jar });
+  await checked(await refresh(other.cookie), 401);
+  expect(await (await checked(await refresh(session))).json()).toEqual(tokens);
+  await checked(await use('logout', tokens.access_token, other.cookie, 'POST'), 401);
+  expect((await me(other.cookie)).userId).toBe(other.userId);
+  await checked(await use('logout', tokens.access_token, session, 'POST'));
+  await checked(await refresh(session), 401);
+  await checked(await use('me', tokens.access_token, session), 401);
+});

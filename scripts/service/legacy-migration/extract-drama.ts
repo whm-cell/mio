@@ -71,6 +71,9 @@ const scriptRevision = object({
     'manual',
     'upload',
     'xlsx_import',
+    'xlsx_upload',
+    'finalize',
+    'reopen',
     'chat',
     'dialogue',
     'confirm',
@@ -193,7 +196,16 @@ const color: Reader<string> = (value, path) => {
   if (!/^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/i.test(checked)) return invalid(path);
   return checked;
 };
+// Omitted editor fields must serialize exactly as in existing v1 source digests.
 const subtitleStyle = object({
+  positionX: optional<number | undefined>(number(0, 100), undefined),
+  positionY: optional<number | undefined>(number(0, 100), undefined),
+  textAlign: optional<'left' | 'center' | 'right' | undefined>(
+    choice('left', 'center', 'right'),
+    undefined,
+  ),
+  fontFamily: optional<string | undefined>(text(400, 1, 100), undefined),
+  outlineOn: optional<boolean | undefined>(boolean, undefined),
   font: maybe(choice('sans', 'serif')),
   fontSize: maybe(number(8, 240)),
   color: maybe(color),
@@ -208,6 +220,8 @@ const track = object({
   index: number(0, 5, true),
   hidden: flag,
   locked: flag,
+  isMain: optional<boolean | undefined>(boolean, undefined),
+  excludeGaps: optional<boolean | undefined>(boolean, undefined),
   volume: maybe(number(0, 2)),
 });
 const timelineItem = object({

@@ -26,6 +26,7 @@ import type {} from '@deepseek-ai/dsh-host-webserver';
 import type {} from '@deepseek-ai/dsh-system-prompt';
 import type {} from '@deepseek-ai/dsh-tools';
 import z from '@deepseek-ai/schemastery';
+import { openLegacyProjects } from './legacy-projects.ts';
 import { createHandler } from './http.ts';
 import {
   AUTH_BASE_PATH,
@@ -420,6 +421,32 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     const closeAudioAssetDelivery = () => audioAssetDelivery?.close();
     let assetResources: { store: AssetStore; objects: AssetObjectStore } | undefined;
     let vision: ReturnType<typeof createConversationVision> | undefined;
+    if (process.env.MIO_LEGACY_PROJECTS_ENABLED === 'true') {
+      const projects = await openLegacyProjects(
+        authConfig.databaseURL,
+        auth.identity,
+        authConfig.origins,
+        process.env.MIO_REHEARSAL_MEDIA_ROOT,
+      );
+      ctx.effect(() => () => projects.close());
+      for (const path of [
+        '/api/projects',
+        '/api/assets',
+        '/api/canvas-documents',
+        '/api/models',
+        '/api/providers',
+        '/api/notifications',
+        '/api/announcements',
+        '/api/users/me/storage-usage',
+      ])
+        ctx.effect(() =>
+          ctx.webServer.register({
+            kind: 'prefix',
+            path,
+            handler: projects.handler,
+          }),
+        );
+    }
     const authHandler = createAuthHandler(
       authConfig,
       auth,
@@ -429,6 +456,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       {
         accountDeleted: (owner, finalizedAt) =>
           deletionRef.current?.wake(owner, new Date(finalizedAt)),
+        hasEnabledProvider: async (identity) =>
+          (await onelinkProviders?.get(identity))?.enabled ?? false,
         avatarChanged: syncAvatarHolder,
         avatarProtect: (owner, assetId) =>
           storage!.store.protectHolder(owner, {
@@ -1596,7 +1625,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   }
 
   // Registered on this fiber, so the guard and routes are removed together on disposal.
-  for (const path of ['/healthz', '/readyz']) {
+  for (const path of ['/healthz', '/readyz', '/api/health']) {
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path, handler }));
   }
   ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/api/v1', handler }));

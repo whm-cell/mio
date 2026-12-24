@@ -7,6 +7,7 @@ import { createId, isUuidV4 } from '@mio/foundation/identifiers';
 import { sha256Bytes, sha256Utf8 } from '@mio/foundation/hash';
 import { HLS_PLAYLIST_CONTENT_TYPE } from '../compute/media/hls.ts';
 import { isValidImageAssetObjectKey } from '../generations/image/contracts.ts';
+import { assertUploadedImageSignature } from './image-signature.ts';
 import {
   AssetError,
   DIRECT_UPLOAD_HEADERS,
@@ -443,6 +444,14 @@ export function createAssetService(
             throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
           if (row.source_etag && row.source_etag !== head.etag)
             throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+          await assertUploadedImageSignature(
+            objects,
+            objectKey,
+            head.etag,
+            head.size,
+            row.content_type,
+            stop.signal,
+          );
           const lease = createId();
           const claimed = await store.claim(id, actor.userId, head.etag, lease);
           if (!claimed) {

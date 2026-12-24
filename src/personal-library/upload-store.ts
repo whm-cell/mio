@@ -5,6 +5,7 @@ import { AssetError, isUploadRawKey, waitForObjectHead } from '../assets/contrac
 import { mediaFormat } from '../assets/media-formats.ts';
 import { enqueueVideoDerivativeIntents, thumbnailForReadyAsset } from '../assets/media-ready.ts';
 import type { AssetObjectStore } from '../assets/contracts.ts';
+import { assertUploadedImageSignature } from '../assets/image-signature.ts';
 import { handoffAssetBootstrap, lockAssetOwner } from '../asset-library/references.ts';
 import { PERSONAL_UPLOAD_MAX_BYTES } from './contracts.ts';
 import type { PersonalUploadInput } from './contracts.ts';
@@ -121,6 +122,14 @@ export class PersonalUploadStore {
       throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
     if (row.source_etag && row.source_etag !== head.etag)
       throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+    await assertUploadedImageSignature(
+      objects,
+      row.staging_key,
+      head.etag,
+      head.size,
+      row.content_type,
+      signal,
+    );
 
     // Step 3: short locked transaction deciding cancel vs publish and committing metadata atomically.
     const result = await this.write(ownerId, async (client) => {

@@ -13,6 +13,33 @@ const legacyDrama = {
 };
 
 describe('legacy drama projection', () => {
+  it('retains original source labels when projecting legacy script operations', () => {
+    const input = migrationFixture();
+    const scriptRevisions = ['xlsx_upload', 'finalize', 'reopen', 'manual'].map((source, i) => ({
+      id: input.id(),
+      source,
+      revision: i + 1,
+      stage: 'draft',
+      text: '旧剧本 ' + i,
+      createdAt: time('script_revisions.created_at'),
+    }));
+    input.add('dramaProject', { ...legacyDrama, ownerId: input.user(), scriptRevisions });
+    const plan = input.plan();
+    expect(plan.dramaProjects[0]!.scriptRevisions.map((r) => r.source)).toEqual([
+      'xlsx_import',
+      'confirm',
+      'migration',
+      'manual',
+    ]);
+    expect(plan.archives.filter((r) => r.kind === 'script-revision-origin')).toEqual(
+      scriptRevisions
+        .slice(0, 3)
+        .map(({ id, source }) =>
+          expect.objectContaining({ sourceId: id, payload: { source, episodeId: null } }),
+        ),
+    );
+  });
+
   it('synthesizes published structure and migrates sources, versions, subjects, shots and renders', () => {
     const input = migrationFixture();
     const ownerId = input.user();
@@ -205,7 +232,23 @@ describe('legacy drama projection', () => {
           resolution: '1080p',
           aspectRatio: '9:16',
           ...timestamps('compositions'),
+          trackSettings: [{ kind: 'video', index: 0, isMain: true, excludeGaps: false }],
           timeline: [
+            {
+              kind: 'subtitle',
+              track: 0,
+              startSeconds: 0,
+              durationSeconds: 2,
+              text: '字幕',
+              style: {
+                positionX: 22,
+                positionY: 70.25,
+                textAlign: 'center',
+                fontFamily: 'Microsoft YaHei',
+                outlineOn: false,
+                outline: 3,
+              },
+            },
             { kind: 'video', track: 0, startSeconds: 0, durationSeconds: 3, asset: timelineLink },
           ],
           renders: [
@@ -317,7 +360,19 @@ describe('legacy drama projection', () => {
       episodeId: project.episodes[2]?.id,
       durationSeconds: 4,
     });
-    expect(project.compositions[0]?.draft.timeline[0]?.assetId).toBe(clip.storageObjectId);
+    expect(project.compositions[0]?.draft.trackSettings[0]).toMatchObject({
+      isMain: true,
+      excludeGaps: false,
+    });
+    expect(project.compositions[0]?.draft.timeline[0]?.style).toEqual({
+      positionX: 22,
+      positionY: 70.25,
+      textAlign: 'center',
+      fontFamily: 'Microsoft YaHei',
+      outlineOn: false,
+      outline: 3,
+    });
+    expect(project.compositions[0]?.draft.timeline[1]?.assetId).toBe(clip.storageObjectId);
     expect(project.renders).toMatchObject([
       { completedAt: '2026-11-27T04:00:00.999999Z', assetId: completed.storageObjectId },
     ]);

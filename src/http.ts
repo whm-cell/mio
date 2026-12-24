@@ -60,7 +60,7 @@ export function createHandler(options: HttpOptions) {
     }
 
     const path = request.url?.split('?')[0];
-    if (!['/healthz', '/readyz', '/api/v1/capabilities'].includes(path ?? '')) {
+    if (!['/healthz', '/readyz', '/api/health', '/api/v1/capabilities'].includes(path ?? '')) {
       fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND', 'Unknown endpoint');
       return;
     }
@@ -73,6 +73,11 @@ export function createHandler(options: HttpOptions) {
     if (request.method !== 'GET') {
       response.setHeader('allow', 'GET, OPTIONS');
       fail(HTTP_STATUS.METHOD_NOT_ALLOWED, 'METHOD_NOT_ALLOWED', 'Method is not allowed');
+      return;
+    }
+    if (path === '/api/health') {
+      // The legacy probe returns fixed compatibility labels even on the cloud host.
+      send(HTTP_STATUS.OK, { status: 'ok', service: 'miioo-api', mode: 'desktop' });
       return;
     }
     if (path === '/healthz') {

@@ -25,6 +25,11 @@ type OldRender = LegacyComposition['renders'][number];
 function subtitleStyle(raw: Style): NonNullable<CompositionFields['subtitleStyle']> {
   const { font, fontSize, color, background, outlineColor, outline, alignment, margin } = raw;
   return {
+    ...(raw.positionX === undefined ? {} : { positionX: raw.positionX }),
+    ...(raw.positionY === undefined ? {} : { positionY: raw.positionY }),
+    ...(raw.textAlign === undefined ? {} : { textAlign: raw.textAlign }),
+    ...(raw.fontFamily === undefined ? {} : { fontFamily: raw.fontFamily }),
+    ...(raw.outlineOn === undefined ? {} : { outlineOn: raw.outlineOn }),
     ...(font === null ? {} : { font }),
     ...(fontSize === null ? {} : { fontSize }),
     ...(color === null ? {} : { color }),
@@ -133,7 +138,9 @@ function projectDraft(scope: DramaScope, raw: LegacyComposition, id: string): Co
     aspectRatio,
     timeline,
     libraryAssetIds: [...new Set(libraryAssetIds)],
-    trackSettings: raw.trackSettings.map(({ volume, ...rest }) => ({
+    trackSettings: raw.trackSettings.map(({ volume, isMain, excludeGaps, ...rest }) => ({
+      ...(isMain === undefined ? {} : { isMain }),
+      ...(excludeGaps === undefined ? {} : { excludeGaps }),
       ...rest,
       ...(volume === null ? {} : { volume }),
     })),

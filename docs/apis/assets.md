@@ -90,7 +90,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 错误：404 ASSET_NOT_FOUND；409 ASSET_UPLOAD_NOT_FOUND/ASSET_SIZE_MISMATCH/ASSET_SOURCE_CHANGED/ASSET_BUSY/ASSET_EXPIRED/ASSET_FINALIZE_SUPERSEDED；个人库尚未完成的绑定返回 409 ASSET_INPUT_INVALID，必须使用个人库 complete；其余见共同约定。冲突可在明确原因后重试，源内容改变后应新建资产。
 
-副作用：在数据库事务外对直传对象键执行单次 `HEAD` 核验对象存在、实际长度等于声明长度且 ETag 合法（不执行桶内复制、整读、前缀读或额外 ACL 往返），再通过抢占租约在短 PG 事务内冻结 `source_etag`、登记 `state='ready'`、`raw_key=staging_key` 与 `staging_deleted_at=now()`。计算已启用时，视频原件的 ready 登记与按 `(assetId, profile)` 唯一的 `poster` 和 `ordinary` 两条派生意图同事务提交，并在提交后立即唤醒后台派生调度器（仍保留 5 秒周期兜底）。后台使用持久的同一请求 ID 受理派生，经计算 outbox 投递。配额不足或暂时故障时保持 `pending`，容量恢复后继续；重复完成或重启不会重复创建派生任务。排队、失败及取消均保留已登记的原件和下载。计算启用时，个人库上传、生成视频、媒体处理及转码首次登记的内容视频（`storage_class=content`）同样在事务内写入双档意图，新增意图才唤醒调度。内部预览、封面、HLS 清单和播放分片（`storage_class=internal`）不触发再次派生。
+副作用：在数据库事务外对直传对象键执行单次 `HEAD` 核验对象存在、实际长度等于声明长度且 ETag 合法；声明 MIME 为 `image/png`、`image/jpeg` 或 `image/webp` 时，再按该 ETag 读取最多 12 字节文件头并核对其与 MIME 一致。不执行桶内复制、整读、解码或额外 ACL 往返。随后通过抢占租约在短 PG 事务内冻结 `source_etag`、登记 `state='ready'`、`raw_key=staging_key` 与 `staging_deleted_at=now()`。计算已启用时，视频原件的 ready 登记与按 `(assetId, profile)` 唯一的 `poster` 和 `ordinary` 两条派生意图同事务提交，并在提交后立即唤醒后台派生调度器（仍保留 5 秒周期兜底）。后台使用持久的同一请求 ID 受理派生，经计算 outbox 投递。配额不足或暂时故障时保持 `pending`，容量恢复后继续；重复完成或重启不会重复创建派生任务。排队、失败及取消均保留已登记的原件和下载。计算启用时，个人库上传、生成视频、媒体处理及转码首次登记的内容视频（`storage_class=content`）同样在事务内写入双档意图，新增意图才唤醒调度。内部预览、封面、HLS 清单和播放分片（`storage_class=internal`）不触发再次派生。
 
 ## GET /api/v1/assets/{id}
 
@@ -347,7 +347,7 @@ GET 严格只读：按用户主键读取 `mio_storage_usage`，不写数据库�
 
 错误：404 ASSET_NOT_FOUND；409 ASSET_CANCELLED / ASSET_EXPIRED / ASSET_UPLOAD_NOT_FOUND / ASSET_SIZE_MISMATCH / ASSET_SOURCE_CHANGED；目标目录已回收为 409 FOLDER_NOT_ACTIVE，绝不暗改根目录；其余沿共同约定。
 
-副作用：采用两段式无长锁确认：先做短只读预检，再在数据库事务和账号锁之外执行单次 COS `HEAD` 核验对象存在、真实长度与声明长度一致（`1..20,971,520`）且 ETag 合法——不执行 `readImage`/`sharp` 解码、`readPrefix` 文件头读取、`ensureAudioPrivate` 或 `copy` 桶内复制，也不预写 `mio_asset_gc_objects` 孤儿定位；随后进入短 PG 事务，在账号计量锁与上传绑定行锁下与取消互斥并复核目标活动目录，原子提交 `state='ready'`、`raw_key=staging_key`、`source_etag`、`staging_deleted_at=now()`、首次个人库文件（`width/height` 为 null）、`personal_item` 持有及视频 `poster` 与 `ordinary` 派生意图（计算启用时，提交后立即唤醒后台派生调度器），交接引导持有且不新增生成历史。原件提交后，图片按上述预览规则读取和写入缩略图。衍生排队或失败均不撤销原件 ready 或下载。
+副作用：采用两段式无长锁确认：先做短只读预检，再在数据库事务和账号锁之外执行单次 COS `HEAD` 核验对象存在、真实长度与声明长度一致（`1..20,971,520`）且 ETag 合法；声明 MIME 为 `image/png`、`image/jpeg` 或 `image/webp` 时，再按该 ETag 读取最多 12 字节文件头并核对其与 MIME 一致。不执行 `readImage`/`sharp` 解码、`ensureAudioPrivate` 或 `copy` 桶内复制，也不预写 `mio_asset_gc_objects` 孤儿定位；随后进入短 PG 事务，在账号计量锁与上传绑定行锁下与取消互斥并复核目标活动目录，原子提交 `state='ready'`、`raw_key=staging_key`、`source_etag`、`staging_deleted_at=now()`、首次个人库文件（`width/height` 为 null）、`personal_item` 持有及视频 `poster` 与 `ordinary` 派生意图（计算启用时，提交后立即唤醒后台派生调度器），交接引导持有且不新增生成历史。原件提交后，图片按上述预览规则读取和写入缩略图。衍生排队或失败均不撤销原件 ready 或下载。
 
 ## DELETE /api/v1/personal-library/uploads/{id}
 

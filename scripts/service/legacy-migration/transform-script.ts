@@ -119,6 +119,23 @@ function prepareEpisodes(project: LegacyDrama, projectId: string, evidence: Tran
   return { episodes, orphanEpisodeId: sourceId };
 }
 
+function revisionSource(
+  source: LegacyDrama['scriptRevisions'][number]['source'],
+): MigrationDrama['scriptRevisions'][number]['source'] {
+  switch (source) {
+    case 'chat':
+      return 'dialogue';
+    case 'xlsx_upload':
+      return 'xlsx_import';
+    case 'finalize':
+      return 'confirm';
+    case 'reopen':
+      return 'migration';
+    default:
+      return source;
+  }
+}
+
 function scriptRevisions(
   project: LegacyDrama,
   projectId: string,
@@ -134,7 +151,8 @@ function scriptRevisions(
         return invalid(row.id, 'SCRIPT_REVISION_EPISODE_BINDING');
       if (row.restoredFrom !== null && !entries.has(row.restoredFrom))
         return invalid(row.id, 'SCRIPT_REVISION_RESTORE_BINDING');
-      if (row.source === 'chat' || episode !== undefined)
+      const source = revisionSource(row.source);
+      if (source !== row.source || episode !== undefined)
         archive(evidence, project.ownerId, projectId, row.id, 'script-revision-origin', {
           source: row.source,
           episodeId: episode?.id ?? null,
@@ -142,7 +160,7 @@ function scriptRevisions(
       return {
         ...identity('script-revision', row),
         revision: row.revision,
-        source: row.source === 'chat' ? ('dialogue' as const) : row.source,
+        source,
         text: row.text,
         stage: row.stage,
         structure: requireStructureBudget(normalizedStructure(row.structure, row.id), row.id),

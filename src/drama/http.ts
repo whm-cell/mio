@@ -1519,7 +1519,10 @@ function createComposition(body: Record<string, unknown>): CompositionCreate {
   };
 }
 
-function patchComposition(body: Record<string, unknown>): CompositionPatch {
+export function patchComposition(
+  body: Record<string, unknown>,
+  migratedTimelineLength = 0,
+): CompositionPatch {
   keys(body, [
     'requestId',
     'baseRevision',
@@ -1532,7 +1535,11 @@ function patchComposition(body: Record<string, unknown>): CompositionPatch {
     'subtitleStyle',
   ]);
   const input = body.timeline;
-  if (input !== undefined && (!Array.isArray(input) || input.length > MEDIA_MAX_ITEMS)) invalid();
+  if (
+    input !== undefined &&
+    (!Array.isArray(input) || input.length > Math.max(MEDIA_MAX_ITEMS, migratedTimelineLength))
+  )
+    invalid();
   const fields: Partial<CompositionFields> = {
     ...(body.name === undefined ? {} : { name: text(body.name, 100) }),
     ...(body.resolution === undefined

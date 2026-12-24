@@ -1,4 +1,5 @@
 import type { MediaRequest } from '@mio/compute-contracts';
+import type { AudioSegment } from '../audio/contracts.ts';
 import type { AudioBusinessHistory } from '../audio/jobs/store.ts';
 import type { MediaBusinessContext } from '../compute/media/model.ts';
 import type { ImageRequestParameters } from '../generations/image/contracts.ts';
@@ -41,6 +42,18 @@ export interface MediaEditTargetInput {
   readonly targetNodeId: string;
   readonly expectedTargetOutputVersion?: number;
 }
+interface CanvasSpeech {
+  readonly voiceRef: string;
+  readonly text?: string;
+  readonly segments?: readonly AudioSegment[];
+  readonly parameters?: {
+    readonly speed?: number;
+    readonly volume?: number;
+    readonly pitch?: number;
+    readonly format?: string;
+    readonly emotion?: string;
+  };
+}
 export type MediaExecutionInput = ExecutionRequestIdentity &
   (
     | {
@@ -52,11 +65,7 @@ export type MediaExecutionInput = ExecutionRequestIdentity &
     | {
         readonly operation: 'audio.generate';
         readonly modelRef: string;
-        readonly parameters: {
-          readonly voiceRef: string;
-          readonly text?: string;
-          readonly parameters?: Readonly<Record<string, string | number>>;
-        };
+        readonly parameters: CanvasSpeech;
       }
     | {
         readonly operation: 'video.extract_frame';
@@ -124,13 +133,10 @@ export type PreparedMediaExecution =
       /** Older accepted executions predate model-specific marker validation. */
       readonly origin?: { readonly source: 'canvas' };
       readonly history?: AudioBusinessHistory;
-      readonly request: {
+      readonly request: CanvasSpeech & {
         readonly requestId: string;
         readonly modelRef: string;
         readonly mode: 'standard';
-        readonly voiceRef: string;
-        readonly text: string;
-        readonly parameters?: Readonly<Record<string, string | number>>;
       };
     }
   | {

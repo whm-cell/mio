@@ -25,7 +25,7 @@ import type { CanvasRow } from './rows.ts';
 function joinedText(authored: unknown, sources: readonly FrozenSource[]): string {
   return [
     ...(typeof authored === 'string' && authored.trim() ? [authored] : []),
-    ...sources.flatMap(({ text }) => (text === null ? [] : [text])),
+    ...sources.flatMap(({ text }) => (text?.trim() ? [text] : [])),
   ].join('\n\n');
 }
 
@@ -221,8 +221,12 @@ export async function prepareMedia(
   usedInputs: readonly UsedInput[],
 ): Promise<PreparedMediaExecution> {
   if (input.operation === 'audio.generate') {
-    const { voiceRef, text, parameters } = input.parameters;
-    const transcript = joinedText(text, sources);
+    const { voiceRef, text, segments, parameters } = input.parameters;
+    const joined = joinedText(text, sources);
+    const speech = segments
+      ? { segments: joined ? [...segments, { text: joined }] : segments }
+      : { text: joined };
+    const transcript = speech.segments ? speech.segments.map((part) => part.text).join('') : joined;
     rejectInlineEmotions(transcript);
     if (!transcript.trim())
       throw new CanvasError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID', undefined, {
@@ -237,7 +241,7 @@ export async function prepareMedia(
         modelRef: input.modelRef,
         voiceRef,
         mode: 'standard',
-        text: transcript,
+        ...speech,
         ...(parameters === undefined ? {} : { parameters }),
       },
     };

@@ -1,5 +1,6 @@
 import { parseMediaRequest } from '@mio/compute-contracts';
 import type { MediaRequest } from '@mio/compute-contracts';
+import type { AudioSegment } from '../audio/contracts.ts';
 import { isValidModelRef } from '../providers/model-ref.ts';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { invalidBody } from './contracts.ts';
@@ -16,6 +17,19 @@ export function parseMediaEditRequest(request: NativeMediaEdit): NativeMediaEdit
     if (error instanceof Error && error.message === 'MEDIA_INPUT_INVALID') return invalidBody();
     throw error;
   }
+}
+
+function audioSegment(value: unknown): AudioSegment {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return invalidBody();
+  const { text, emotion } = value as Body;
+  if (
+    Object.keys(value).some((key) => key !== 'text' && key !== 'emotion') ||
+    !isStorableText(text) ||
+    !text.trim() ||
+    (emotion !== undefined && (!isStorableText(emotion) || !emotion.trim()))
+  )
+    return invalidBody();
+  return emotion === undefined ? { text } : { text, emotion };
 }
 
 export function parseMediaExecution(
@@ -36,12 +50,14 @@ export function parseMediaExecution(
     return { ...identity, operation, modelRef, expectedCapabilitiesVersion, parameters };
   }
   if (operation === 'audio.generate') {
-    const { voiceRef, text, parameters: options } = parameters;
+    const { voiceRef, text, segments, parameters: options } = parameters;
     if (
       typeof modelRef !== 'string' ||
       !isValidModelRef(modelRef) ||
       expectedCapabilitiesVersion !== undefined ||
-      Object.keys(parameters).some((key) => !['voiceRef', 'text', 'parameters'].includes(key)) ||
+      Object.keys(parameters).some(
+        (key) => !['voiceRef', 'text', 'segments', 'parameters'].includes(key),
+      ) ||
       typeof voiceRef !== 'string' ||
       !isUuidV4(voiceRef) ||
       (text !== undefined && !isStorableText(text))
@@ -52,8 +68,8 @@ export function parseMediaExecution(
         return invalidBody();
       for (const [key, value] of Object.entries(options)) {
         if (
-          key === 'format'
-            ? typeof value !== 'string'
+          key === 'format' || key === 'emotion'
+            ? !isStorableText(value) || !value.trim()
             : !['speed', 'volume', 'pitch'].includes(key) ||
               typeof value !== 'number' ||
               !Number.isFinite(value)
@@ -61,6 +77,16 @@ export function parseMediaExecution(
           return invalidBody();
       }
     }
+    const settings = options as Body | undefined;
+    if (
+      segments !== undefined &&
+      (text !== undefined ||
+        !Array.isArray(segments) ||
+        segments.length === 0 ||
+        settings?.format !== 'mp3' ||
+        settings.emotion !== undefined)
+    )
+      return invalidBody();
     return {
       ...identity,
       operation,
@@ -68,9 +94,8 @@ export function parseMediaExecution(
       parameters: {
         voiceRef,
         ...(text === undefined ? {} : { text }),
-        ...(options === undefined
-          ? {}
-          : { parameters: options as Readonly<Record<string, string | number>> }),
+        ...(segments === undefined ? {} : { segments: segments.map(audioSegment) }),
+        ...(options === undefined ? {} : { parameters: options }),
       },
     };
   }

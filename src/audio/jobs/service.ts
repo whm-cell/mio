@@ -112,12 +112,13 @@ function uuid(value: unknown): string {
 function storableString(value: unknown): value is string {
   return typeof value === 'string' && value.isWellFormed() && !value.includes('\0');
 }
-function parameterInput(value: unknown, workbench = false): Record<string, unknown> {
+function parameterInput(value: unknown, source?: TtsSource): Record<string, unknown> {
   if (value === undefined) return {};
   const fields = ['speed', 'volume', 'pitch', 'format'];
-  if (workbench) fields.push('emotion', 'voiceModify');
+  if (source === 'workbench' || source === 'canvas') fields.push('emotion');
+  if (source === 'workbench') fields.push('voiceModify');
   const params = closed(value, fields);
-  if (workbench) {
+  if (source === 'workbench') {
     for (const [key, setting] of Object.entries(params)) {
       if (key === 'format' && !storableString(setting))
         throw new AudioError(400, 'AUDIO_FORMAT_INVALID');
@@ -133,14 +134,14 @@ function parameterInput(value: unknown, workbench = false): Record<string, unkno
 }
 export function decodeAudioCreate(value: unknown, source: TtsSource) {
   const fields = ['requestId', 'modelRef', 'voiceRef', 'text', 'mode', 'parameters'];
-  if (source === 'workbench') fields.push('segments');
+  if (source === 'workbench' || source === 'canvas') fields.push('segments');
   const body = closed(value, fields);
   const requestId = uuid(body.requestId);
   const voiceRef = uuid(body.voiceRef);
   const modelRef = body.modelRef;
   if (!storableString(modelRef) || body.mode !== 'standard')
     throw new AudioError(400, 'BODY_INVALID');
-  const params = parameterInput(body.parameters, source === 'workbench');
+  const params = parameterInput(body.parameters, source);
   let segments: AudioSegment[] | undefined;
   if (Object.hasOwn(body, 'segments')) {
     if (Object.hasOwn(body, 'text') || !Array.isArray(body.segments) || !body.segments.length)
@@ -364,7 +365,8 @@ export function createAudioJobService(
     source?: TtsSource,
   ) {
     const { requestId, modelRef, voiceRef, text, segments } = input;
-    if (segments && source !== 'workbench') throw new AudioError(400, 'BODY_INVALID');
+    if (segments && source !== 'workbench' && source !== 'canvas')
+      throw new AudioError(400, 'BODY_INVALID');
     const replay = (row: RequestRow) => {
       if (
         (input.creationTurnId !== undefined && input.creationTurnId !== row.input.creationTurnId) ||

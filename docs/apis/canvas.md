@@ -388,7 +388,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 - `image.smart_upscale` 提交 `parameters: {imageAssetId,size,prompt?,aspectRatio?}`。指定本人图片为唯一参考图，`size` 取 `2K`、`3K` 或 `4K`。提示词由 `prompt` 或已选上游文本提供，图像连线和独立槽省略。传入 `modelRef`（含 null）或其他参数返回 400 `BODY_INVALID`。[智能超清](../providers.md#智能超清)
 - `image.transform` 登记浏览器裁剪或翻转的已确认私有 PNG。输入 `parameters: {sourceAssetId,assetId}`，二者为不同的本人资产。省略 `modelRef`。
 - `video.generate` 在视频节点生成。提供 `modelRef`、`expectedCapabilitiesVersion` 及原生视频模式参数。上游正文可提供 `prompt`，详情见下文。
-- `audio.generate` 在配音节点生成。提供 `modelRef` 和 `parameters: {voiceRef,text?,parameters?}`，其中内层参数为可选 `speed,volume,pitch,format`。上游文本连线可提供台词。合并后的台词含已知情绪开闭标签（如 `{happy}`、`{/sad}`，不区分大小写）时返回 400 `AUDIO_TEXT_MARKER_INVALID`，不创建执行。普通 `{变量}` 照常保留。
+- `audio.generate` 在配音节点生成。提供 `modelRef` 和 `parameters: {voiceRef,text?,segments?,parameters?}`，内层参数允许 `speed,volume,pitch,format,emotion`，不接受 `voiceModify`。普通台词可指定整段情绪，或仅用上游文本。分段时 `segments` 为非空数组，每段仅含非空 `text` 和可选 `emotion`，必须指定 `format: "mp3"`，不能同时传外层台词或整段情绪。上游非空正文按顺序用两个换行连接，分段时整体作为无情绪尾段。仅支持分段的模型可用，相邻同情绪或相邻普通段合并计费。合并后的台词含已知情绪开闭标签（如 `{happy}`、`{/sad}`，不区分大小写）时返回 400 `AUDIO_TEXT_MARKER_INVALID`，不创建执行。普通 `{变量}` 照常保留。
 - `video.extract_frame` 从已选的源视频提取一帧。顶层 `nodeId` 和 `expectedOutputVersion` 指源，`parameters: {timestampSeconds,targetNodeId,expectedTargetOutputVersion?}` 指时间和图片目标，0 秒有效。
 - `video.trim` 从已选的源视频裁剪时段。顶层字段同抽帧，`parameters: {startSeconds,endSeconds,targetNodeId,expectedTargetOutputVersion?}` 指时间段和视频目标，0 秒可为起点。
 

@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS mio_compute_worker_inbox (
   UNIQUE(instance_id,boot_id,sequence)
 );
 CREATE TABLE IF NOT EXISTS mio_compute_worker_samples (
-  message_id uuid PRIMARY KEY REFERENCES mio_compute_worker_inbox(message_id),
+  message_id uuid PRIMARY KEY,
   instance_id text NOT NULL REFERENCES mio_compute_worker_instances(instance_id),
   boot_id uuid NOT NULL,
   sample_at timestamptz NOT NULL, observed_at timestamptz NOT NULL, received_at timestamptz NOT NULL,
@@ -31,8 +31,6 @@ CREATE TABLE IF NOT EXISTS mio_compute_worker_samples (
 );
 CREATE INDEX IF NOT EXISTS mio_compute_worker_samples_instance_time
   ON mio_compute_worker_samples(instance_id,sample_at DESC,received_at DESC,message_id DESC);
-CREATE INDEX IF NOT EXISTS mio_compute_worker_samples_time
-  ON mio_compute_worker_samples(sample_at DESC);
 CREATE INDEX IF NOT EXISTS mio_compute_worker_samples_retention
   ON mio_compute_worker_samples(received_at);
 CREATE TABLE IF NOT EXISTS mio_compute_worker_events (
@@ -118,6 +116,22 @@ $inbox_kind$;
 CREATE INDEX IF NOT EXISTS mio_compute_worker_inbox_limit_result_retention
   ON mio_compute_worker_inbox(received_at) WHERE kind='limit_result';
 DROP INDEX IF EXISTS mio_compute_worker_inbox_retention;
+CREATE INDEX IF NOT EXISTS mio_compute_worker_inbox_legacy_sample_retention
+  ON mio_compute_worker_inbox(message_id) WHERE kind='sample';
+DROP INDEX IF EXISTS mio_compute_worker_samples_time;
+DO $$
+DECLARE
+  fk_name name;
+BEGIN
+  FOR fk_name IN
+    SELECT conname FROM pg_constraint
+    WHERE conrelid='mio_compute_worker_samples'::regclass
+      AND confrelid='mio_compute_worker_inbox'::regclass AND contype='f'
+  LOOP
+    EXECUTE format('ALTER TABLE mio_compute_worker_samples DROP CONSTRAINT %I', fk_name);
+  END LOOP;
+END
+$$;
 `;
 
 export async function checkWorkerObservabilitySchema(database: Pick<Pool, 'query'>): Promise<void> {

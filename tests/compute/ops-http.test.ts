@@ -228,6 +228,48 @@ it('authenticates known writes once and rejects ambiguous or excessive queries',
   expect(control.reads.workers).not.toHaveBeenCalled();
 });
 
+it('defaults history to one hour and 720 points and accepts up to six hours and 1000 points', async () => {
+  const control = service();
+  const history = vi.fn(async (_id: string | undefined, since: Date, until: Date) => ({
+    since,
+    until,
+    points: [],
+  }));
+  const url = await listen(
+    createComputeOpsHandler(
+      { ...control.reads, history },
+      { request: control.request },
+      adminIdentity,
+      [adminWebOrigin],
+      control.wake,
+    ),
+  );
+  const read = (query: string) =>
+    fetch(url + prefix + '/history?' + query, { headers: adminHeaders });
+  const until = '2026-11-24T06:00:00Z';
+  expect((await read('until=' + until)).status).toBe(200);
+  expect(history).toHaveBeenLastCalledWith(
+    undefined,
+    new Date('2026-11-24T05:00:00Z'),
+    new Date(until),
+    720,
+  );
+  const range = 'since=2026-11-24T00:00:00Z&until=';
+  expect((await read(range + until + '&limit=1000')).status).toBe(200);
+  expect(history).toHaveBeenLastCalledWith(
+    undefined,
+    new Date('2026-11-24T00:00:00Z'),
+    new Date(until),
+    1000,
+  );
+  for (const query of [range + '2026-11-24T06:00:01Z', 'limit=1001']) {
+    const response = await read(query);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: 'QUERY_INVALID' } });
+  }
+  expect(history).toHaveBeenCalledTimes(2);
+});
+
 it('enforces admin auth before returning 503 COMPUTE_OPS_UNAVAILABLE when workers are not configured', async () => {
   const fakeAdminService = {
     authenticate: async (token: string | null) =>

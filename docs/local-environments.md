@@ -191,4 +191,25 @@ MQ 显式探针 `node tests/environment/local-brokers-live.ts --restart-local-br
 
 ### Worker 观测与调限
 
-启用前先执行计算增量迁移，再用部署拓扑入口预置 `MIO_COMPUTE_WORKER_INSTANCE_IDS` 中的准确实例。只要配置了该实例清单，A 即使未启用管理后台也会持续消费并保存这些实例的遥测以防队列积压。需要查询与在线动态调限时，A 启用管理后台 `MIO_ADMIN_ENABLED=true`（并按需配置 `MIO_ADMIN_ALLOWED_ORIGINS`），开放 `/api/v1/admin/compute/*` 纯 JSON 接口，统一复用超级管理员会话 Cookie（`mio.admin_session`）与精确 `Origin`，由独立同级前端工程 `mio-admin-web`（「计算 Worker」菜单）访问。PG 保留样本 7 天、执行或事件 30 天、调限审计 90 天。仍待投递的控制及必要审计保留到可安全清理。隔离回归使用本机专属 PG schema 和 RabbitMQ 临时 vhost。更多见[管理后台 HTTP](apis/admin.md)。
+新版 A 开始消费遥测前先执行 `pnpm compute:migrate --apply`，确认没有锁超时。旧库即使已有 `inbox.kind` 列，未解除样本对 inbox 的外键仍会阻止心跳落库。再用部署拓扑入口预置 `MIO_COMPUTE_WORKER_INSTANCE_IDS` 中的准确实例。只要配置了该实例清单，A 即使未启用管理后台也会持续消费并保存这些实例的遥测以防队列积压。需要查询与在线动态调限时，A 启用管理后台 `MIO_ADMIN_ENABLED=true`（并按需配置 `MIO_ADMIN_ALLOWED_ORIGINS`），开放 `/api/v1/admin/compute/*` 纯 JSON 接口，统一复用超级管理员会话 Cookie（`mio.admin_session`）与精确 `Origin`，由独立同级前端工程 `mio-admin-web`（「计算 Worker」菜单）访问。PG 按接收时间保留样本 6 小时，执行摘要和事件保留 30 天，调限审计和已投递控制消息保留 90 天。仍待投递的控制及必要审计保留到可安全清理。隔离回归使用本机专属 PG schema 和 RabbitMQ 临时 vhost。更多见[管理后台 HTTP](apis/admin.md)。
+
+升级后，A 启动时及此后每分钟独立清理过期样本和旧心跳 inbox 记录，每类每轮最多 2000 条，跳过锁定行。约 1 小时后复查 `mio_compute_worker_inbox` 中 `kind='sample'` 的积压和 `mio_compute_worker_samples` 中接收时间早于 6 小时前的样本。仍有事件或调限审计引用的 inbox 记录会保留。
+
+#### 跨环境业务联调库同步
+
+普通业务联调只同步 Worker 运行态表的结构。实例心跳、任务占槽历史和调限指令属于各自环境。导出计算服务所在的媒体库时，给 `pg_dump` 逐表添加 `--exclude-table-data`。以下示例以 `public` 为业务 schema，`SOURCE_DB` 和 `DUMP_FILE` 分别指向源库和导出文件。
+
+```sh
+pg_dump --format=custom --dbname="$SOURCE_DB" --file="$DUMP_FILE" \
+  --exclude-table-data=public.mio_compute_worker_instances \
+  --exclude-table-data=public.mio_compute_worker_inbox \
+  --exclude-table-data=public.mio_compute_worker_samples \
+  --exclude-table-data=public.mio_compute_worker_events \
+  --exclude-table-data=public.mio_compute_worker_executions \
+  --exclude-table-data=public.mio_compute_worker_limit_changes \
+  --exclude-table-data=public.mio_compute_worker_control_outbox
+```
+
+- **新建联调库**。恢复后确认这 7 张表为空，完成计算迁移和本机实例配置，再启动本机 Worker，由本机遥测建立运行态。
+- **覆盖已有联调库**。排除导出数据不会保护目标表免受删表重建或清空。优先保留本机有效控制态，包括实例期望版本、调限审计和待投递指令。若必须重建，先停本机服务并备份，按实例对账 PG 的 `desired_revision` 与本机 Worker SQLite 的 `worker_observation_state.handled_revision`、已应用版本及命令 ID。需要重置时同步重置两端控制态，避免新指令被当作旧版本拒绝。不要单独改低 `handled_revision` 或删除业务 journal。
+- **完整灾备恢复**。导出时取消以上 7 个排除项，保留全部 7 张表的数据，按[数据与恢复](#数据与恢复)与同一环境的 MQ、Worker journal 和未确认文件一并恢复、对账。

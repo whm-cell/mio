@@ -225,6 +225,7 @@ async function gapEvent(instance: string, at: string) {
     VALUES($1,$2,$3,1,$4,$5,$5,'phase','{}',$6,'{}')`,
     [id, instance, boot, sequence, at, zero],
   );
+  return id;
 }
 async function historyFixture() {
   await sample('worker-c', '2030-01-01T00:00:05.000Z', 3);
@@ -420,7 +421,27 @@ it('migrates the actual historical schema and drains bounded backlog without los
       await old.query('SELECT message_id FROM mio_compute_worker_inbox ORDER BY message_id')
     ).rows;
     await old.query(workerObservabilitySchemaSQL);
+    // Recreate the pre-pruning layout with kind already present and a non-default FK name.
+    await old.query(`ALTER TABLE mio_compute_worker_samples ADD CONSTRAINT "legacy inbox FK"
+      FOREIGN KEY(message_id) REFERENCES mio_compute_worker_inbox(message_id);
+      CREATE INDEX mio_compute_worker_samples_time ON mio_compute_worker_samples(sample_at DESC)`);
     await old.query(workerObservabilitySchemaSQL);
+    await old.query(workerObservabilitySchemaSQL);
+    expect(
+      (
+        await old.query(`SELECT confrelid::regclass::text AS target FROM pg_constraint
+      WHERE conrelid='mio_compute_worker_samples'::regclass AND contype='f'`)
+      ).rows,
+    ).toEqual([{ target: 'mio_compute_worker_instances' }]);
+    expect(
+      (await old.query("SELECT to_regclass('mio_compute_worker_samples_time') AS idx")).rows[0].idx,
+    ).toBeNull();
+    expect(
+      (
+        await old.query(`SELECT indexrelid FROM pg_index
+      WHERE indrelid='mio_compute_worker_instances'::regclass AND NOT indisprimary`)
+      ).rows,
+    ).toEqual([]);
     expect(
       (await old.query('SELECT message_id FROM mio_compute_worker_inbox ORDER BY message_id')).rows,
     ).toEqual(before);
@@ -447,28 +468,50 @@ it('migrates the actual historical schema and drains bounded backlog without los
       FROM mio_compute_worker_inbox WHERE boot_sequence=2`,
       [zero],
     );
+    // Mixed historical references must survive even when classified as samples.
+    await old.query(
+      "UPDATE mio_compute_worker_inbox SET kind='sample' WHERE message_id=ANY($1::uuid[])",
+      [[retainedEvent, receipt]],
+    );
     const observations = new WorkerObservabilityStore(old, ['worker-a']);
     await observations.prune(new Date('2030-02-01'));
     expect(
       Number(
         (
           await old.query(
-            "SELECT count(*) FROM mio_compute_worker_samples WHERE received_at<'2030-01-25'",
+            "SELECT count(*) FROM mio_compute_worker_samples WHERE received_at<'2030-02-01'::timestamptz - interval '6 hours'",
           )
         ).rows[0].count,
       ),
     ).toBe(2);
+    expect(
+      (
+        await old.query(
+          "SELECT count(*)::int AS n FROM mio_compute_worker_inbox WHERE kind='sample'",
+        )
+      ).rows[0].n,
+    ).toBe(5);
     await observations.prune(new Date('2030-02-01'));
     const remaining = (await old.query('SELECT message_id FROM mio_compute_worker_inbox')).rows
       .map((row) => row.message_id)
       .sort();
-    expect(remaining).toEqual([retainedEvent, receipt, fresh].sort());
+    expect(remaining).toEqual([retainedEvent, receipt].sort());
+    expect((await old.query('SELECT message_id FROM mio_compute_worker_samples')).rows).toEqual([
+      { message_id: fresh },
+    ]);
+    expect((await old.query('SELECT message_id FROM mio_compute_worker_events')).rows).toEqual([
+      { message_id: retainedEvent },
+    ]);
+    expect(
+      (await old.query('SELECT result_message_id FROM mio_compute_worker_limit_changes')).rows,
+    ).toEqual([{ result_message_id: receipt }]);
     const indexes = (
       await old.query(
         "SELECT indexname FROM pg_indexes WHERE schemaname=current_schema() AND tablename='mio_compute_worker_inbox'",
       )
     ).rows.map((row) => row.indexname);
     expect(indexes).toContain('mio_compute_worker_inbox_limit_result_retention');
+    expect(indexes).toContain('mio_compute_worker_inbox_legacy_sample_retention');
     expect(indexes).not.toContain('mio_compute_worker_inbox_retention');
     recordProbe('B07_HISTORICAL_MIGRATION', {
       source: '69efaf92 exact old schema',
@@ -612,20 +655,64 @@ it('keeps execution state CASE equivalence across app-clock boundaries, gaps, un
 
 function planSummary(document: Record<string, unknown>) {
   const indexes: string[] = [];
+  const sequential: string[] = [];
   const walk = (node: Record<string, unknown>) => {
     if (typeof node['Index Name'] === 'string') indexes.push(node['Index Name']);
+    if (node['Node Type'] === 'Seq Scan') sequential.push(String(node['Relation Name']));
     for (const child of (node.Plans ?? []) as Array<Record<string, unknown>>) walk(child);
   };
   const root = document.Plan as Record<string, unknown>;
   walk(root);
   return {
     indexes,
+    sequential,
     executionMs: document['Execution Time'],
     sharedHit: root['Shared Hit Blocks'],
     sharedRead: root['Shared Read Blocks'],
     planRows: root['Plan Rows'],
   };
 }
+
+it('uses the instance-time index for raw and aggregated history without the time-only index', async () => {
+  const end = new Date('2030-02-01T12:00:00Z');
+  const start = new Date(end.getTime() - 3600_000);
+  await pool.query(`INSERT INTO mio_compute_worker_instances(instance_id)
+    SELECT 'worker-'||i FROM generate_series(1,12) i`);
+  expect(
+    (await pool.query("SELECT to_regclass('mio_compute_worker_samples_time') AS idx")).rows[0].idx,
+  ).toBeNull();
+  await pool.query(
+    `INSERT INTO mio_compute_worker_samples(message_id,instance_id,boot_id,sample_at,observed_at,received_at,usage,waiting,hard,applied,revision,holds)
+    SELECT md5(instance_id||':'||n)::uuid,instance_id,$1,at,at,at,$2,$2,$2,$2,0,'{}'
+    FROM mio_compute_worker_instances CROSS JOIN generate_series(0,4319) n
+    CROSS JOIN LATERAL (SELECT $3::timestamptz - n * interval '5 seconds' AS at) ts`,
+    [boot, zero, end],
+  );
+  await pool.query('ANALYZE mio_compute_worker_samples');
+  const queries = new WorkerObservabilityQueries(pool, ['worker-1', 'worker-2', 'worker-3']);
+  const spy = vi.spyOn(Client.prototype, 'query');
+  let reads: [string, unknown[]][];
+  try {
+    for (const instance of ['worker-1', undefined]) {
+      expect((await queries.history(instance, start, end, 720)).points).toHaveLength(720);
+    }
+    reads = (spy.mock.calls as unknown as [string, unknown[]][]).filter(([sql]) =>
+      sql.includes('FROM mio_compute_worker_samples'),
+    );
+  } finally {
+    spy.mockRestore();
+  }
+  expect(reads).toHaveLength(3);
+  for (const [sql, values] of reads) {
+    const plan = (
+      await pool.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON, TIMING OFF) ' + sql, values)
+    ).rows[0]['QUERY PLAN'][0];
+    const summary = planSummary(plan);
+    recordProbe('WORKER_HISTORY_PLAN', { read: sql.split('\n')[0], ...summary, plan });
+    expect(summary.indexes).toContain('mio_compute_worker_samples_instance_time');
+    expect(summary.sequential).not.toContain('mio_compute_worker_samples');
+  }
+});
 
 it('measures one-hour peaks across all event kinds/selectivity and proves actual open-index use for active execution', async () => {
   const now = new Date('2030-02-01T12:00:00Z');
@@ -733,7 +820,7 @@ it('measures one-hour peaks across all event kinds/selectivity and proves actual
   );
 });
 
-it('rolls back a failed precise inbox delete, skips locked expired samples, and leaves no orphan after retry', async () => {
+it('skips locked expired samples and legacy inbox rows and retries both independently', async () => {
   const id = await sample('worker-a', '2030-01-01', 1);
   await pool.query("UPDATE mio_compute_worker_inbox SET kind='sample' WHERE message_id=$1", [id]);
   const observations = new WorkerObservabilityStore(pool, ['worker-a']);
@@ -744,7 +831,14 @@ it('rolls back a failed precise inbox delete, skips locked expired samples, and 
       'SELECT message_id FROM mio_compute_worker_samples WHERE message_id=$1 FOR UPDATE',
       [id],
     );
+    await locker.query(
+      'SELECT message_id FROM mio_compute_worker_inbox WHERE message_id=$1 FOR UPDATE',
+      [id],
+    );
     await observations.prune(new Date('2030-02-01'));
+    expect((await pool.query('SELECT message_id FROM mio_compute_worker_inbox')).rows).toEqual([
+      { message_id: id },
+    ]);
     expect((await pool.query('SELECT message_id FROM mio_compute_worker_samples')).rows).toEqual([
       { message_id: id },
     ]);
@@ -752,7 +846,16 @@ it('rolls back a failed precise inbox delete, skips locked expired samples, and 
     await locker.query('ROLLBACK');
     locker.release();
   }
-  const root = new Error('injected inbox delete failure after sample DELETE RETURNING');
+  await observations.prune(new Date('2030-02-01'));
+  expect((await pool.query('SELECT message_id FROM mio_compute_worker_samples')).rows).toEqual([]);
+  expect((await pool.query('SELECT message_id FROM mio_compute_worker_inbox')).rows).toEqual([]);
+});
+
+it('rolls back the event DELETE when the precise inbox delete fails and leaves no orphan after retry', async () => {
+  await pool.query("INSERT INTO mio_compute_worker_instances(instance_id) VALUES('worker-a')");
+  const id = await gapEvent('worker-a', '2030-01-01');
+  const observations = new WorkerObservabilityStore(pool, ['worker-a']);
+  const root = new Error('injected inbox delete failure after event DELETE RETURNING');
   const original = Client.prototype.query;
   const query = vi.spyOn(Client.prototype, 'query').mockImplementation(function (
     this: Client,
@@ -770,14 +873,14 @@ it('rolls back a failed precise inbox delete, skips locked expired samples, and 
   } finally {
     query.mockRestore();
   }
-  expect((await pool.query('SELECT message_id FROM mio_compute_worker_samples')).rows).toEqual([
+  expect((await pool.query('SELECT message_id FROM mio_compute_worker_events')).rows).toEqual([
     { message_id: id },
   ]);
   expect((await pool.query('SELECT message_id FROM mio_compute_worker_inbox')).rows).toEqual([
     { message_id: id },
   ]);
   await observations.prune(new Date('2030-02-01'));
-  expect((await pool.query('SELECT message_id FROM mio_compute_worker_samples')).rows).toEqual([]);
+  expect((await pool.query('SELECT message_id FROM mio_compute_worker_events')).rows).toEqual([]);
   expect((await pool.query('SELECT message_id FROM mio_compute_worker_inbox')).rows).toEqual([]);
 });
 
@@ -810,7 +913,7 @@ it('evicts a history connection after failed rollback and preserves the original
   ).toEqual(await legacyHistory(100));
 });
 
-it('avoids walking retained telemetry during limit-result inbox cleanup with the partial kind index', async () => {
+it('uses partial indexes to clean up receipts and drain legacy samples without walking retained events', async () => {
   const now = new Date('2030-02-01T12:00:00Z');
   await pool.query("INSERT INTO mio_compute_worker_instances(instance_id) VALUES('worker-a')");
   await pool.query('DROP INDEX mio_compute_worker_inbox_limit_result_retention');
@@ -828,15 +931,16 @@ it('avoids walking retained telemetry during limit-result inbox cleanup with the
     SELECT message_id,instance_id,boot_id,boot_sequence,sequence,received_at,received_at,'phase','{}',$1 FROM mio_compute_worker_inbox`,
     [zero],
   );
-  await pool.query(
-    `INSERT INTO mio_compute_worker_inbox(message_id,instance_id,boot_id,boot_sequence,sequence,digest,received_at,kind)
+  const insertReceipts = () =>
+    pool.query(
+      `INSERT INTO mio_compute_worker_inbox(message_id,instance_id,boot_id,boot_sequence,sequence,digest,received_at,kind)
     SELECT md5('receipt-'||i)::uuid,'worker-a',$1,1,i+40000,'receipt',$2::timestamptz-interval '10 days','limit_result'
     FROM generate_series(1,64) i`,
-    [boot, now],
-  );
+      [boot, now],
+    );
+  await insertReceipts();
   await pool.query('ANALYZE mio_compute_worker_inbox; ANALYZE mio_compute_worker_events');
-  const references = `NOT EXISTS (SELECT 1 FROM mio_compute_worker_samples s WHERE s.message_id=t.message_id)
-    AND NOT EXISTS (SELECT 1 FROM mio_compute_worker_events e WHERE e.message_id=t.message_id)
+  const references = `NOT EXISTS (SELECT 1 FROM mio_compute_worker_events e WHERE e.message_id=t.message_id)
     AND NOT EXISTS (SELECT 1 FROM mio_compute_worker_limit_changes l WHERE l.result_message_id=t.message_id)`;
   const scan = `SELECT t.message_id FROM mio_compute_worker_inbox t
     WHERE t.received_at<$1::timestamptz-interval '7 days' AND ${references} LIMIT 2000 FOR UPDATE SKIP LOCKED`;
@@ -848,25 +952,60 @@ it('avoids walking retained telemetry during limit-result inbox cleanup with the
     "CREATE INDEX mio_compute_worker_inbox_limit_result_retention ON mio_compute_worker_inbox(received_at) WHERE kind='limit_result'",
   );
   await pool.query('DROP INDEX mio_compute_worker_inbox_retention');
-  const precise = scan.replace(
-    'WHERE t.received_at',
-    "WHERE kind='limit_result' AND t.received_at",
-  );
+  const spy = vi.spyOn(pool, 'query');
+  let cleanups: [string, unknown[]][];
+  try {
+    await new WorkerObservabilityStore(pool, ['worker-a']).prune(now);
+    cleanups = (spy.mock.calls as unknown as [string, unknown[]][]).filter(([sql]) =>
+      sql.includes('DELETE FROM mio_compute_worker_inbox'),
+    );
+  } finally {
+    spy.mockRestore();
+  }
+  expect(cleanups).toHaveLength(2);
   expect(
-    (await pool.query(precise, [now])).rows.sort((a, b) =>
-      a.message_id.localeCompare(b.message_id),
-    ),
-  ).toEqual(expected.sort((a, b) => a.message_id.localeCompare(b.message_id)));
+    Number((await pool.query('SELECT count(*) FROM mio_compute_worker_inbox')).rows[0].count),
+  ).toBe(40000);
+  const [receipt, args] = cleanups.find(([sql]) => sql.includes("kind='limit_result'"))!;
+  const [drain] = cleanups.find(([sql]) => sql.includes("kind='sample'"))!;
+  await insertReceipts();
+  const deleted = (await pool.query(receipt + ' RETURNING message_id', args)).rows;
+  expect(deleted.map((row) => row.message_id).sort()).toEqual(
+    expected.map((row) => row.message_id).sort(),
+  );
+  await insertReceipts();
   const candidate = (
-    await pool.query('EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON,TIMING OFF) ' + precise, [now])
+    await pool.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON, TIMING OFF) ' + receipt, args)
   ).rows[0]['QUERY PLAN'][0];
   expect(planSummary(candidate).indexes).toContain(
     'mio_compute_worker_inbox_limit_result_retention',
   );
-  await new WorkerObservabilityStore(pool, ['worker-a']).prune(now);
-  expect(
-    Number((await pool.query('SELECT count(*) FROM mio_compute_worker_inbox')).rows[0].count),
-  ).toBe(40000);
+  expect(planSummary(candidate).sequential).not.toContain('mio_compute_worker_events');
+  // EXPLAIN ANALYZE actually deletes each batch. Leave the large backlog for last.
+  for (const pending of [64, 0, 2000, 120000]) {
+    await pool.query(
+      `INSERT INTO mio_compute_worker_inbox(message_id,instance_id,boot_id,boot_sequence,sequence,digest,received_at,kind)
+      SELECT md5('legacy-'||i)::uuid,'worker-a',$1,1,i+50000,'legacy',$2,'sample'
+      FROM generate_series(1,$3::int) i`,
+      [boot, now, pending],
+    );
+    await pool.query('ANALYZE mio_compute_worker_inbox');
+    const plan = (await pool.query('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON, TIMING OFF) ' + drain))
+      .rows[0]['QUERY PLAN'][0];
+    const summary = planSummary(plan);
+    recordProbe('WORKER_LEGACY_INBOX_PLAN', { pending, ...summary, plan });
+    expect(summary.indexes).toContain('mio_compute_worker_inbox_legacy_sample_retention');
+    expect(summary.indexes).toContain('mio_compute_worker_events_pkey');
+    expect(summary.sequential).not.toContain('mio_compute_worker_inbox');
+    expect(summary.sequential).not.toContain('mio_compute_worker_events');
+    expect(
+      (
+        await pool.query(
+          "SELECT count(*)::int AS n FROM mio_compute_worker_inbox WHERE kind='sample'",
+        )
+      ).rows[0].n,
+    ).toBe(Math.max(0, pending - 2000));
+  }
   recordProbe('B07_INBOX_PLANS', {
     retainedEvents: 40000,
     expiredReceipts: 64,

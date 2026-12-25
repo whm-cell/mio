@@ -19,7 +19,7 @@ import type { WorkerExecutionFilters, WorkerObservabilityQueries } from './queri
 
 const base = '/api/v1/admin/compute';
 const prefix = `${base}/`;
-const maxHistoryMs = 7 * 24 * 60 * 60_000;
+const maxHistoryMs = 6 * 60 * 60_000;
 const hourMs = 60 * 60_000;
 const routes = new Set(['summary', 'workers', 'executions', 'history', 'limits']);
 interface ComputeAdminActor {

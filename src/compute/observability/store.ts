@@ -39,11 +39,10 @@ export class WorkerObservationConflict extends Error {
   readonly permanent = true;
 }
 
-async function reserveMessage(
+async function lockInstance(
   client: PoolClient,
   message: WorkerMessage,
-  receivedAt: Date,
-): Promise<WorkerInstanceRow | null> {
+): Promise<WorkerInstanceRow> {
   await client.query(
     'INSERT INTO mio_compute_worker_instances(instance_id) VALUES($1) ON CONFLICT DO NOTHING',
     [message.instanceId],
@@ -54,8 +53,6 @@ async function reserveMessage(
       [message.instanceId],
     )
   ).rows[0]!;
-  const digest = sha256Utf8(JSON.stringify(message));
-  const identity = [message.instanceId, message.bootId, message.bootSequence, message.sequence];
   if (
     current.boot_id &&
     (current.boot_id === message.bootId) !==
@@ -73,7 +70,7 @@ async function reserveMessage(
         (SELECT boot_sequence FROM mio_compute_worker_inbox
           WHERE instance_id=$1 AND boot_id=$2 LIMIT 1) AS seq
     `,
-        identity.slice(0, 3),
+        [message.instanceId, message.bootId, message.bootSequence],
       )
     ).rows[0]!;
     if (
@@ -82,20 +79,32 @@ async function reserveMessage(
     )
       throw new WorkerObservationConflict('WORKER_BOOT_CONFLICT');
   }
+  return current;
+}
+
+async function reserveMessage(
+  client: PoolClient,
+  message: WorkerMessage,
+  receivedAt: Date,
+): Promise<boolean> {
+  const digest = sha256Utf8(JSON.stringify(message));
   const inserted = await client.query(
     `
     INSERT INTO mio_compute_worker_inbox(instance_id,boot_id,boot_sequence,sequence,message_id,digest,received_at,kind)
     VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING
   `,
     [
-      ...identity,
+      message.instanceId,
+      message.bootId,
+      message.bootSequence,
+      message.sequence,
       message.messageId,
       digest,
       receivedAt,
-      message.type === 'worker.limits.result' ? 'limit_result' : message.event ? 'event' : 'sample',
+      message.type === 'worker.limits.result' ? 'limit_result' : 'event',
     ],
   );
-  if (inserted.rowCount) return current;
+  if (inserted.rowCount) return true;
   const previous = (
     await client.query<{ digest: string }>(
       'SELECT digest FROM mio_compute_worker_inbox WHERE message_id=$1',
@@ -103,7 +112,7 @@ async function reserveMessage(
     )
   ).rows[0];
   if (previous?.digest !== digest) throw new WorkerObservationConflict('WORKER_MESSAGE_CONFLICT');
-  return null;
+  return false;
 }
 
 async function updateInstance(
@@ -270,26 +279,15 @@ async function storeTelemetry(
   receivedAt: Date,
 ): Promise<void> {
   const observedAt = new Date(message.observedAt);
-  await updateInstance(client, current, message, observedAt, receivedAt);
   const { event, gap } = message;
-  if (gap) {
-    await client.query(
-      `
-      UPDATE mio_compute_worker_instances SET latest_gap=$2 WHERE instance_id=$1
-        AND (latest_gap IS NULL OR
-          ((latest_gap->'last'->>'bootSequence')::bigint,(latest_gap->'last'->>'sequence')::bigint)
-          < ($3,$4))
-    `,
-      [message.instanceId, gap, gap.last.bootSequence, gap.last.sequence],
-    );
-  }
   if (!event) {
     const sampleAt = new Date(Math.min(message.observedAt, receivedAt.getTime()));
-    await client.query(
+    const inserted = await client.query(
       `
       INSERT INTO mio_compute_worker_samples(message_id,instance_id,boot_id,sample_at,observed_at,
         received_at,usage,waiting,hard,applied,revision,holds,gap)
       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+      ON CONFLICT (message_id) DO NOTHING
     `,
       [
         message.messageId,
@@ -307,8 +305,21 @@ async function storeTelemetry(
         gap ?? null,
       ],
     );
-    return;
+    if (inserted.rowCount === 0) return;
   }
+  await updateInstance(client, current, message, observedAt, receivedAt);
+  if (gap) {
+    await client.query(
+      `
+      UPDATE mio_compute_worker_instances SET latest_gap=$2 WHERE instance_id=$1
+        AND (latest_gap IS NULL OR
+          ((latest_gap->'last'->>'bootSequence')::bigint,(latest_gap->'last'->>'sequence')::bigint)
+          < ($3,$4))
+    `,
+      [message.instanceId, gap, gap.last.bootSequence, gap.last.sequence],
+    );
+  }
+  if (!event) return;
   await client.query(
     `
     INSERT INTO mio_compute_worker_events(message_id,instance_id,boot_id,boot_sequence,sequence,
@@ -401,7 +412,18 @@ async function storeLimitResult(
   );
 }
 
-const retention = [
+const sampleRetentionHours = 6;
+const pruneBatchSize = 2_000;
+// Keep reference checks as keyed probes. A hash anti-join can read all retained events per batch.
+const unreferencedInbox = `NOT EXISTS (SELECT 1 FROM mio_compute_worker_events e WHERE e.message_id=t.message_id OFFSET 0)
+  AND NOT EXISTS (SELECT 1 FROM mio_compute_worker_limit_changes l WHERE l.result_message_id=t.message_id OFFSET 0)`;
+
+const retention: [table: string, id: string, expired: string, params?: Date[]][] = [
+  [
+    'mio_compute_worker_samples',
+    'message_id',
+    `received_at < $1::timestamptz - interval '${sampleRetentionHours} hours'`,
+  ],
   [
     'mio_compute_worker_executions',
     'execution_id',
@@ -421,12 +443,15 @@ const retention = [
   [
     'mio_compute_worker_inbox',
     'message_id',
-    `kind='limit_result' AND received_at < $1::timestamptz - interval '7 days'
-    AND NOT EXISTS (SELECT 1 FROM mio_compute_worker_samples s WHERE s.message_id=t.message_id)
-    AND NOT EXISTS (SELECT 1 FROM mio_compute_worker_events e WHERE e.message_id=t.message_id)
-    AND NOT EXISTS (SELECT 1 FROM mio_compute_worker_limit_changes l WHERE l.result_message_id=t.message_id)`,
+    `kind='limit_result' AND received_at < $1::timestamptz - interval '7 days' AND ${unreferencedInbox}`,
   ],
-] as const;
+  [
+    'mio_compute_worker_inbox',
+    'message_id',
+    `kind='sample' AND ${unreferencedInbox} ORDER BY t.message_id`,
+    [],
+  ],
+];
 
 export class WorkerObservabilityStore {
   readonly #pool: Pool;
@@ -441,8 +466,10 @@ export class WorkerObservabilityStore {
     if (!this.#allowlist.has(message.instanceId))
       throw new WorkerObservationConflict('WORKER_INSTANCE_DENIED');
     await computeTransaction(this.#pool, async (client) => {
-      const current = await reserveMessage(client, message, receivedAt);
-      if (!current) return;
+      const current = await lockInstance(client, message);
+      if (message.type === 'worker.limits.result' || message.event) {
+        if (!(await reserveMessage(client, message, receivedAt))) return;
+      }
       if (message.type === 'worker.telemetry')
         await storeTelemetry(client, current, message, receivedAt);
       else await storeLimitResult(client, current, message, receivedAt);
@@ -450,39 +477,32 @@ export class WorkerObservabilityStore {
   }
 
   async prune(now = new Date(epochMs())): Promise<void> {
-    for (const [table, days] of [
-      ['mio_compute_worker_samples', 7],
-      ['mio_compute_worker_events', 30],
-    ] as const) {
-      await computeTransaction(this.#pool, async (client) => {
-        const { rows } = await client.query<{ message_id: string }>(
-          `DELETE FROM ${table} WHERE message_id IN (
-            SELECT message_id FROM ${table}
-            WHERE received_at < $1::timestamptz - $2 * interval '1 day'
-            LIMIT 2000 FOR UPDATE SKIP LOCKED
-          ) RETURNING message_id`,
-          [now, days],
-        );
-        if (!rows.length) return;
-        // Restrict all reference checks to this batch's PKs, including legacy mixed references.
-        await client.query(
-          `DELETE FROM mio_compute_worker_inbox t WHERE message_id=ANY($1::uuid[])
-            AND NOT EXISTS (SELECT 1 FROM mio_compute_worker_samples s WHERE s.message_id=t.message_id)
-            AND NOT EXISTS (SELECT 1 FROM mio_compute_worker_events e WHERE e.message_id=t.message_id)
-            AND NOT EXISTS (SELECT 1 FROM mio_compute_worker_limit_changes l WHERE l.result_message_id=t.message_id)`,
-          [rows.map((row) => row.message_id)],
-        );
-      });
-    }
+    await computeTransaction(this.#pool, async (client) => {
+      const { rows } = await client.query<{ message_id: string }>(
+        `DELETE FROM mio_compute_worker_events WHERE message_id IN (
+          SELECT message_id FROM mio_compute_worker_events
+          WHERE received_at < $1::timestamptz - interval '30 days'
+          LIMIT ${pruneBatchSize} FOR UPDATE SKIP LOCKED
+        ) RETURNING message_id`,
+        [now],
+      );
+      if (!rows.length) return;
+      await client.query(
+        `DELETE FROM mio_compute_worker_inbox t WHERE message_id=ANY($1::uuid[])
+          AND kind='event' AND ${unreferencedInbox}`,
+        [rows.map((row) => row.message_id)],
+      );
+    });
+    // Materialize only the locked keys. IN (SELECT ...) can hash-join a batch to the entire inbox.
     // Independent bounded deletes release row locks between data classes.
-    for (const [table, id, expired] of retention) {
+    for (const [table, id, expired, params = [now]] of retention) {
       await this.#pool.query(
         `
-        DELETE FROM ${table} WHERE ${id} IN (
-          SELECT t.${id} FROM ${table} t WHERE ${expired} LIMIT 2000 FOR UPDATE SKIP LOCKED
-        )
+        DELETE FROM ${table} WHERE ${id} = ANY(ARRAY(
+          SELECT t.${id} FROM ${table} t WHERE ${expired} LIMIT ${pruneBatchSize} FOR UPDATE SKIP LOCKED
+        ))
       `,
-        [now],
+        params,
       );
     }
   }

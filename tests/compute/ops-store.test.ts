@@ -6,7 +6,7 @@ import type {
   WorkerTelemetry,
   WorkerTelemetryEvent,
 } from '@mio/compute-contracts';
-import { Pool } from 'pg';
+import { Client, Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { computeSchemaSQL } from '../../src/compute/schema.ts';
@@ -89,6 +89,50 @@ function execution(): WorkerExecutionIdentity {
 const record = (at: number, message: WorkerTelemetry) =>
   observations.receive(message, new Date(at));
 
+it('deduplicates heartbeats before updating the instance or gap and rolls back a regressing sample', async () => {
+  const now = Date.now();
+  const a = worker();
+  const first = a(1, now - 5000);
+  await record(first.observedAt, first);
+  const next = a(2, now);
+  next.limits.revision = 1;
+  const lost = { bootSequence: 1, sequence: 3, at: now + 1 };
+  const regression = { ...a(4, now + 2), gap: { first: lost, last: lost, count: 1 } };
+  const spy = vi.spyOn(Client.prototype, 'query');
+  try {
+    await record(now, next);
+    await record(now + 1, next);
+    // A replay with a higher sequence would reach the revision check if updateInstance ran.
+    await record(now + 2, { ...regression, messageId: next.messageId });
+    expect(spy.mock.calls.map(([sql]) => String(sql)).join('\n')).not.toContain(
+      'mio_compute_worker_inbox',
+    );
+  } finally {
+    spy.mockRestore();
+  }
+  await expect(record(now + 2, regression)).rejects.toThrow('WORKER_REVISION_REGRESSION');
+  expect((await pool.query('SELECT message_id FROM mio_compute_worker_inbox')).rows).toEqual([]);
+  expect(
+    (
+      await pool.query(
+        'SELECT message_id,received_at FROM mio_compute_worker_samples ORDER BY received_at',
+      )
+    ).rows,
+  ).toEqual([
+    { message_id: first.messageId, received_at: new Date(first.observedAt) },
+    { message_id: next.messageId, received_at: new Date(now) },
+  ]);
+  expect(await queries.worker('worker-a', now)).toMatchObject({
+    observedAt: new Date(now),
+    gap: null,
+    snapshot: { limits: { revision: 1 } },
+  });
+  await expect(record(now + 3, { ...a(5, now + 3), bootSequence: 2 })).rejects.toThrow(
+    'WORKER_BOOT_CONFLICT',
+  );
+  await expect(record(now + 3, worker()(5, now + 3))).rejects.toThrow('WORKER_BOOT_CONFLICT');
+});
+
 it('keeps new boot and sequence state while reconstructing out-of-order short executions', async () => {
   const now = Date.now();
   const a1 = worker();
@@ -119,6 +163,9 @@ it('keeps new boot and sequence state while reconstructing out-of-order short ex
   await record(now - 37_000, acquired);
   await record(now - 36_000, queued);
   await record(now - 35_000, released);
+  await expect(record(now, { ...released, observedAt: now })).rejects.toThrow(
+    'WORKER_MESSAGE_CONFLICT',
+  );
   const unknown = execution();
   await record(
     now - 32_000,
@@ -133,6 +180,9 @@ it('keeps new boot and sequence state while reconstructing out-of-order short ex
   await record(now - 2_000, current);
   await record(now - 1_500, a1(9, now - 1_500));
   await expect(record(now - 1_000, worker('worker-a', 1)(100, now - 1000))).rejects.toThrow(
+    'WORKER_BOOT_CONFLICT',
+  );
+  await expect(record(now, { ...a1(10, now), bootSequence: 3 })).rejects.toThrow(
     'WORKER_BOOT_CONFLICT',
   );
   await expect(record(now - 500, worker('unlisted')(1, now - 500))).rejects.toThrow(
@@ -309,6 +359,10 @@ it('serializes conflicting edits, correlates applied receipts, and keeps control
     limits: zero,
   };
   await observations.receive(result, new Date(now - 1000));
+  await observations.receive(result, new Date(now));
+  await expect(observations.receive({ ...result, observedAt: now })).rejects.toThrow(
+    'WORKER_MESSAGE_CONFLICT',
+  );
   expect(await queries.worker('worker-a', now)).toMatchObject({
     desired: { revision: 2, status: 'pending' },
   });
@@ -333,7 +387,24 @@ it('serializes conflicting edits, correlates applied receipts, and keeps control
   });
 });
 
-it('prunes 7/30/90-day data without deleting inbox entries still referenced by execution or control audit', async () => {
+it('prunes samples strictly before the six-hour receipt cutoff regardless of observation time', async () => {
+  const now = Date.now();
+  const cutoff = now - 6 * 3600_000;
+  const a = worker();
+  const expired = a(1, now);
+  const boundary = a(2, cutoff - 5000);
+  const fresh = a(3, cutoff - 4000);
+  await record(cutoff - 1, expired);
+  await record(cutoff, boundary);
+  await record(cutoff + 1, fresh);
+  await observations.prune(new Date(now));
+  expect(
+    (await pool.query('SELECT message_id FROM mio_compute_worker_samples ORDER BY received_at'))
+      .rows,
+  ).toEqual([{ message_id: boundary.messageId }, { message_id: fresh.messageId }]);
+});
+
+it('keeps 30-day executions and 90-day audits while pruning expired samples and unreferenced receipts', async () => {
   const now = Date.now();
   const a = worker();
   const sample = a(1, now - 8 * dayMs);
@@ -382,14 +453,26 @@ it('prunes 7/30/90-day data without deleting inbox entries still referenced by e
     (
       await pool.query<{ message_id: string }>('SELECT message_id FROM mio_compute_worker_inbox')
     ).rows.map((row) => row.message_id);
-  expect(await messages()).toEqual(expect.arrayContaining([retained.messageId, receipt.messageId]));
-  expect(await messages()).not.toEqual(expect.arrayContaining([sample.messageId, old.messageId]));
+  expect((await messages()).sort()).toEqual([retained.messageId, receipt.messageId].sort());
+  expect((await pool.query('SELECT message_id FROM mio_compute_worker_samples')).rows).toEqual([]);
+  expect((await pool.query('SELECT message_id FROM mio_compute_worker_events')).rows).toEqual([
+    { message_id: retained.messageId },
+  ]);
   expect((await queries.executions({ limit: 20 })).executions).toHaveLength(1);
   await pool.query(
     "UPDATE mio_compute_worker_control_outbox SET sent_at=now()-interval '91 days' WHERE command_id=$1",
     [update.commandId],
   );
+  await pool.query(
+    'UPDATE mio_compute_worker_limit_changes SET requested_at=$2 WHERE command_id=$1',
+    [update.commandId, new Date(now - 90 * dayMs)],
+  );
   await observations.prune(new Date(now));
+  expect((await messages()).sort()).toEqual([retained.messageId, receipt.messageId].sort());
+  expect(
+    (await pool.query('SELECT command_id FROM mio_compute_worker_control_outbox')).rows,
+  ).toEqual([{ command_id: pending.commandId }]);
+  await observations.prune(new Date(now + 1));
   expect(await messages()).toEqual([retained.messageId]);
   expect(await queries.limits('worker-a', 10)).toMatchObject({
     changes: [{ commandId: pending.commandId, status: 'pending' }],

@@ -105,6 +105,8 @@ export async function releaseDerivativeInput(client: PoolClient, owner: string, 
 
 const historySources: Readonly<Record<MediaOperation, string | null>> = {
   'video.trim': '剪辑',
+  'video.slice': null,
+  'video.concat': null,
   'frames.extract': '抽帧',
   'video.split': '视频分段',
   'audio.trim': null,
@@ -162,7 +164,12 @@ export class MediaStore {
   }
   async sourceProbes(
     ownerId: string,
-    targets: readonly { assetId: string; key: string; requestId: string }[],
+    targets: readonly {
+      assetId: string;
+      key: string;
+      requestId: string;
+      subtitleRemoval?: boolean;
+    }[],
   ) {
     const { rows } = await this.pool.query<{
       assetId: string;
@@ -174,7 +181,7 @@ export class MediaStore {
         CASE WHEN p.state='succeeded' THEN p.data->'probe' END AS probe,
         CASE WHEN p.state='succeeded' THEN p.inputs->0->>'etag' END AS etag,
         COALESCE(own.state,p.state) AS state
-      FROM jsonb_to_recordset($2::jsonb) AS i("assetId" uuid,key text,"requestId" uuid)
+      FROM jsonb_to_recordset($2::jsonb) AS i("assetId" uuid,key text,"requestId" uuid,"subtitleRemoval" boolean)
       LEFT JOIN mio_media_jobs own ON own.owner_id=$1 AND own.request_id=i."requestId"
         AND own.operation='media.probe' AND own.business_context IS NOT NULL
         AND own.inputs->0->>'assetId'=i."assetId"::text AND own.inputs->0->>'key'=i.key
@@ -184,6 +191,7 @@ export class MediaStore {
           AND j.parameters->>'sourceRanges'='true'
           AND j.state IN ('accepted','queued','running','succeeded')
           AND (j.state<>'succeeded' OR j.data->'probe' ? 'sourceRanges')
+          AND (i."subtitleRemoval" OR j.state<>'succeeded' OR (j.data#>>'{probe,durationSeconds}')::float8<=3600)
           AND j.inputs->0->>'assetId'=i."assetId"::text AND j.inputs->0->>'key'=i.key
         ORDER BY (j.state='succeeded') DESC,j.created_at DESC,j.id DESC LIMIT 1
       ) p ON true`,
@@ -312,6 +320,11 @@ export class MediaStore {
     persist?: MediaPersistence,
     origin?: 'canvas',
   ) {
+    if (
+      (request.operation === 'video.slice' || request.operation === 'video.concat') &&
+      (!business || !('publish' in business))
+    )
+      throw new MediaError(HTTP_STATUS.BAD_REQUEST, 'MEDIA_INPUT_INVALID');
     const hash = mediaRequestHash(request, business);
     return computeTransaction(this.pool, async (client) => {
       await lockComputeCapacity(client);
@@ -677,6 +690,10 @@ async function registerFiles(
   const published = business?.output && !('publish' in business) ? business : undefined;
   const sourceLabel =
     business === null ? historySources[job.operation] : (published?.sourceLabel ?? null);
+  // Only the owning video job can publish a verified result and start its derivatives.
+  const parent = business && 'publish' in business && business.subtitleParentId;
+  const intermediate =
+    job.operation === 'video.slice' || job.operation === 'video.concat' || parent;
   const historyIndexes: number[] = [];
   const retainedIds: string[] = [];
   const discardedIds: string[] = [];
@@ -710,7 +727,7 @@ async function registerFiles(
         discardedIds.push(assetId);
         continue;
       } else retainedIds.push(assetId);
-      if (file.contentType.startsWith('video/')) videoIds.push(assetId);
+      if (!intermediate && file.contentType.startsWith('video/')) videoIds.push(assetId);
       if (file.contentType.startsWith('image/'))
         images.push({ ownerId: job.owner_id, assetId, file });
     }
@@ -777,12 +794,20 @@ async function registerFiles(
       });
     }
   }
-  if (retainedIds.length)
+  if (retainedIds.length) {
+    // Storage reconciliation can drop ordinary media:result holds before the next video claim.
+    // The parent owns these private inputs through verification and any manual recovery.
     await client.query(
       `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
-        SELECT $1,id,'media:result',$2 FROM unnest($3::uuid[]) id`,
-      [job.owner_id, job.id, retainedIds],
+        SELECT $1,id,$4,$2 FROM unnest($3::uuid[]) id`,
+      [
+        job.owner_id,
+        parent ? parent : job.id,
+        retainedIds,
+        parent ? 'video_input' : 'media:result',
+      ],
     );
+  }
   if (discardedIds.length)
     await replaceAssetHolders(
       client,
@@ -857,6 +882,15 @@ async function acceptMedia(
       [job.id],
     );
   } else if (result.state === 'succeeded') {
+    // Manifests do not repeat private command parameters. Enforce the ordinary
+    // duration ceiling here, where the original request is available.
+    if (
+      manifest &&
+      !('subtitleRemoval' in job.parameters) &&
+      ((manifest.data.probe && manifest.data.probe.durationSeconds > 3600) ||
+        manifest.data.scenes?.some((time) => time > 3600))
+    )
+      verificationError = 'MEDIA_MANIFEST_MISMATCH';
     if (verificationError) {
       // Keep the immutable wire result and bounded distinct verification facts in the inbox.
       await client.query(

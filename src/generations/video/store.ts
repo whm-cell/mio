@@ -62,27 +62,64 @@ export function canRecoverResult(
   registered: number[],
 ): boolean {
   return (
-    (state === 'materialization_failed' || state === 'partial') &&
     phase === 'done' &&
     !checkpoint?.cleaned &&
-    Array.isArray(checkpoint?.videos) &&
-    checkpoint.videos.length <= 16 &&
-    checkpoint.videos.some(
-      (video, index) => hasVideoResultUrl(video) && !registered.includes(index),
-    )
+    ((state === 'failed' &&
+      checkpoint?.subtitlePipeline !== undefined &&
+      checkpoint.subtitlePipeline.chunks.some((chunk) => chunk.state === 'staged_verified')) ||
+      ((state === 'materialization_failed' || state === 'partial') &&
+        Array.isArray(checkpoint?.videos) &&
+        checkpoint.videos.length <= 16 &&
+        checkpoint.videos.some(
+          (video, index) => hasVideoResultUrl(video) && !registered.includes(index),
+        )))
   );
 }
 
-async function capacity(client: PoolClient, ownerId: string): Promise<void> {
-  const counts = await client.query<{ all_count: string; owner_count: string }>(
+async function activateResult(client: PoolClient, jobId: string) {
+  await client.query(
+    `UPDATE mio_video_jobs SET state='materializing',error_code=NULL,error_message=NULL,
+          completed_at=NULL,updated_at=now() WHERE id=$1`,
+    [jobId],
+  );
+}
+
+async function resumeVideoResult(client: PoolClient, jobId: string) {
+  // Legacy terminal rows did not keep the query window. Their last execution update
+  // followed the automatic reply, so it is a conservative anchor for the first refresh.
+  await client.query(
+    `UPDATE mio_video_executions SET phase='materializing',claim_id=NULL,
+          next_query_at=NULL,checkpoint=(checkpoint-ARRAY['expired','invalidOutputs'])||jsonb_build_object(
+            'materializationAttempts',0,'recoveryQuery','{"state":"available"}'::jsonb,
+            'refreshAt',COALESCE(checkpoint->'refreshAt',to_jsonb(updated_at+$2*interval '1 millisecond'))
+          ),updated_at=now()
+          WHERE job_id=$1`,
+    [jobId, VIDEO_EXECUTOR_QUERY_INTERVAL_MS],
+  );
+}
+
+// Even when every active parent needs slicing, one global slot must be
+// available to make progress. Other video jobs can finish independently.
+async function capacity(
+  client: PoolClient,
+  ownerId: string,
+  kind: 'child' | 'subtitle' | 'job',
+): Promise<void> {
+  const counts = await client.query<{
+    all_count: string;
+    owner_count: string;
+    subtitle_count: string;
+  }>(
     `SELECT count(*) AS all_count,
-       count(*) FILTER (WHERE owner_id=$1) AS owner_count
+       count(*) FILTER (WHERE owner_id=$1 AND parent_job_id IS NULL) AS owner_count,
+       count(*) FILTER (WHERE parent_job_id IS NULL AND command#>>'{request,sceneKey}'='video.subtitle_remove') AS subtitle_count
      FROM mio_video_jobs WHERE state IN (${ACTIVE_STATES})`,
     [ownerId],
   );
   if (
     Number(counts.rows[0]!.all_count) >= VIDEO_GLOBAL_QUOTA ||
-    Number(counts.rows[0]!.owner_count) >= VIDEO_USER_QUOTA
+    (kind !== 'child' && Number(counts.rows[0]!.owner_count) >= VIDEO_USER_QUOTA) ||
+    (kind === 'subtitle' && Number(counts.rows[0]!.subtitle_count) >= VIDEO_GLOBAL_QUOTA - 1)
   )
     throw new GenerationError(HTTP_STATUS.TOO_MANY_REQUESTS, 'VIDEO_QUOTA_EXCEEDED');
 }
@@ -114,7 +151,7 @@ export class VideoGenerationStore {
   async byRequest(ownerId: string, requestId: string) {
     const row = (
       await this.pool.query<{ id: string; input_hash: string }>(
-        'SELECT id,input_hash FROM mio_video_jobs WHERE owner_id=$1 AND request_id=$2',
+        'SELECT id,input_hash FROM mio_video_jobs WHERE owner_id=$1 AND request_id=$2 AND parent_job_id IS NULL',
         [ownerId, requestId],
       )
     ).rows[0];
@@ -131,7 +168,7 @@ export class VideoGenerationStore {
         const execution = await client.query(
           `SELECT e.job_id FROM mio_video_executions e
            JOIN mio_video_jobs j ON j.id=e.job_id
-           WHERE e.job_id=$1 AND j.owner_id=$2 FOR UPDATE OF e`,
+           WHERE e.job_id=$1 AND j.owner_id=$2 AND j.parent_job_id IS NULL FOR UPDATE OF e`,
           [jobId, ownerId],
         );
         signal?.throwIfAborted();
@@ -156,25 +193,65 @@ export class VideoGenerationStore {
           return;
         if (!canRecoverResult(row, row.registered))
           throw new GenerationError(HTTP_STATUS.CONFLICT, 'RESULT_CONFLICT');
-        await capacity(client, ownerId);
+        const pipeline = row.checkpoint?.subtitlePipeline;
+        await capacity(client, ownerId, pipeline ? 'subtitle' : 'job');
         signal?.throwIfAborted();
-        // Legacy terminal rows did not keep the query window. Their last execution update
-        // followed the automatic reply, so it is a conservative anchor for the first refresh.
-        await client.query(
-          `UPDATE mio_video_executions SET phase='materializing',claim_id=NULL,
-          next_query_at=NULL,checkpoint=(checkpoint-ARRAY['expired','invalidOutputs'])||jsonb_build_object(
-            'materializationAttempts',0,'recoveryQuery','{"state":"available"}'::jsonb,
-            'refreshAt',COALESCE(checkpoint->'refreshAt',to_jsonb(updated_at+$2*interval '1 millisecond'))
-          ),updated_at=now()
-          WHERE job_id=$1`,
-          [jobId, VIDEO_EXECUTOR_QUERY_INTERVAL_MS],
-        );
+        await activateResult(client, jobId);
+        if (pipeline) {
+          const chunks = [...pipeline.chunks];
+          for (const chunk of pipeline.chunks) {
+            if (chunk.state !== 'failed') continue;
+            const { index, startSec, endSec, sliceRequestId, sliceAssetId } = chunk;
+            // Generation already succeeded. Reopen the retained URL (or refresh
+            // it via GET on the original upstream ID), never submit another job.
+            if (
+              chunk.errorCode === 'VIDEO_MATERIALIZATION_FAILED' &&
+              chunk.childJobId &&
+              chunk.sliceAssetId
+            ) {
+              await capacity(client, ownerId, 'child');
+              await resumeVideoResult(client, chunk.childJobId);
+              await activateResult(client, chunk.childJobId);
+              chunks[chunk.index] = {
+                index,
+                startSec,
+                endSec,
+                sliceRequestId,
+                childRequestId: chunk.childRequestId,
+                state: 'child_running',
+                childJobId: chunk.childJobId,
+                sliceAssetId: chunk.sliceAssetId,
+              };
+              continue;
+            }
+            chunks[index] = {
+              index,
+              startSec,
+              endSec,
+              state: 'pending' as const,
+              childRequestId: createId(),
+              sliceRequestId: sliceAssetId ? sliceRequestId : createId(),
+              ...(sliceAssetId ? { sliceAssetId } : {}),
+            };
+          }
+          await client.query(
+            `UPDATE mio_video_executions SET phase='materializing',claim_id=NULL,
+               next_query_at=NULL,checkpoint=jsonb_set(checkpoint,'{subtitlePipeline}',$2),updated_at=now()
+             WHERE job_id=$1`,
+            [
+              jobId,
+              JSON.stringify({
+                source: pipeline.source,
+                stage: 'processing_chunks',
+                chunks,
+                requestId: createId(),
+              }),
+            ],
+          );
+        } else {
+          await resumeVideoResult(client, jobId);
+        }
         signal?.throwIfAborted();
-        await client.query(
-          `UPDATE mio_video_jobs SET state='materializing',error_code=NULL,error_message=NULL,
-          completed_at=NULL,updated_at=now() WHERE id=$1`,
-          [jobId],
-        );
       },
       signal,
     );
@@ -206,7 +283,11 @@ export class VideoGenerationStore {
           throw new GenerationError(HTTP_STATUS.CONFLICT, 'REQUEST_CONFLICT');
         return { jobId: existing.rows[0].id, created: false };
       }
-      await capacity(client, ownerId);
+      await capacity(
+        client,
+        ownerId,
+        request.sceneKey === 'video.subtitle_remove' ? 'subtitle' : 'job',
+      );
       signal?.throwIfAborted();
       const jobId = createId();
       if (attached)
@@ -246,7 +327,9 @@ export class VideoGenerationStore {
           ownerId,
           [{ type: 'video_input', id: jobId, assetIds: inputIds }],
           undefined,
-          command.history?.context.contextType === 'canvas'
+          command.history &&
+            'context' in command.history &&
+            command.history.context.contextType === 'canvas'
             ? { source: `canvas_execution:${request.requestId}` }
             : undefined,
         );
@@ -271,7 +354,7 @@ export class VideoGenerationStore {
             FROM mio_video_outputs o WHERE o.job_id=j.id
           ),'[]'::jsonb) AS outputs
          FROM mio_video_jobs j JOIN mio_video_executions e ON e.job_id=j.id
-         WHERE j.owner_id=$1 AND j.id=$2`,
+         WHERE j.owner_id=$1 AND j.id=$2 AND j.parent_job_id IS NULL`,
         [ownerId, jobId],
       )
     ).rows[0];
@@ -354,7 +437,7 @@ export class VideoGenerationStore {
           j.state,e.phase,j.error_code,j.created_at,j.updated_at,
           to_char(j.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_time
          FROM mio_video_jobs j JOIN mio_video_executions e ON e.job_id=j.id
-         WHERE j.owner_id=$1 ${cursorClause}
+         WHERE j.owner_id=$1 AND j.parent_job_id IS NULL ${cursorClause}
          ORDER BY j.created_at DESC,j.id DESC LIMIT ${limitParameter}`,
         parameters,
       )

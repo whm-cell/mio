@@ -46,6 +46,7 @@ function sha(value: unknown): string {
 export function parseMediaRequest(value: unknown): MediaRequest {
   const m = object(payload(value, MEDIA_MAX_MESSAGE_BYTES));
   fields(m, ['requestId', 'operation', 'inputs', 'parameters']);
+  if (Object.hasOwn(object(m.parameters), 'subtitleRemoval')) invalid();
   const requestId = uuid(m.requestId),
     operation = choice(m.operation, MEDIA_OPERATIONS);
   const inputs = array(m.inputs, MEDIA_MAX_INPUTS, 1).map((v) => {
@@ -218,7 +219,7 @@ export function parseMediaResult(value: unknown): MediaResult {
     ]),
   };
 }
-function data(value: unknown): MediaData {
+function data(value: unknown, operation: MediaManifest['operation']): MediaData {
   const d = object(value);
   fields(d, [], ['probe', 'scenes', 'waveform', 'compressed', 'trimmed', 'subtitles']);
   for (const k of ['compressed', 'trimmed'])
@@ -226,7 +227,7 @@ function data(value: unknown): MediaData {
   if (d.scenes !== undefined) {
     let last = -1;
     for (const v of array(d.scenes, 4096)) {
-      const n = number(v, 0, 3600);
+      const n = number(v, 0, operation === 'scenes.detect' ? Number.MAX_SAFE_INTEGER : 3600);
       if (n <= last) invalid();
       last = n;
     }
@@ -261,7 +262,9 @@ function data(value: unknown): MediaData {
       ],
       ['sourceRanges'],
     );
-    const duration = number(p.durationSeconds, 0.001, 3600);
+    const rangedVideo =
+      operation === 'media.probe' && p.sourceRanges !== undefined && p.hasVideo === true;
+    const duration = number(p.durationSeconds, 0.001, rangedVideo ? Number.MAX_SAFE_INTEGER : 3600);
     string(p.format, 120);
     if (typeof p.hasVideo !== 'boolean' || typeof p.hasAudio !== 'boolean') invalid();
     for (const k of ['width', 'height'])
@@ -341,13 +344,14 @@ export function parseMediaManifest(value: unknown): MediaManifest {
       contentType,
     };
   });
+  const operation = choice(m.operation, MEDIA_OPERATIONS);
   return {
     version: MEDIA_VERSION,
     jobId,
     attemptId,
     profile: MEDIA_PROFILE,
-    operation: choice(m.operation, MEDIA_OPERATIONS),
+    operation,
     files,
-    data: data(m.data),
+    data: data(m.data, operation),
   };
 }

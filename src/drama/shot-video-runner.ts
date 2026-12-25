@@ -86,11 +86,11 @@ export class ShotVideoRunner {
 
     // A round uses the native job counts to avoid unnecessary attempts. The producer
     // still enforces capacity under its quota lock when other admissions race this snapshot.
-    const { rows: counts } = await pool.query<{ ownerId: string; active: number }>(
-      `SELECT owner_id AS "ownerId",count(*)::integer AS active FROM mio_video_jobs
+    const { rows: counts } = await pool.query<{ ownerId: string; active: number; total: number }>(
+      `SELECT owner_id AS "ownerId",count(*) FILTER (WHERE parent_job_id IS NULL)::integer AS active, count(*)::integer AS total FROM mio_video_jobs
        WHERE state IN ('accepted','submitted','processing','materializing') GROUP BY owner_id`,
     );
-    let globalActive = counts.reduce((total, { active }) => total + active, 0);
+    let globalActive = counts.reduce((sum, { total }) => sum + total, 0);
     if (globalActive >= VIDEO_GLOBAL_QUOTA) return;
     let globalAttempts = 0;
     const budgets = new Map(
@@ -168,7 +168,7 @@ export class ShotVideoRunner {
     onCapacityRefusal?: () => void,
   ): Promise<void> {
     const edit = task.input.edit;
-    if (edit && edit !== 'upscale' && !edit.source) {
+    if (typeof edit === 'object' && !edit.source) {
       const media = this.media?.();
       if (!media) return;
       try {
@@ -253,9 +253,15 @@ export class ShotVideoRunner {
           : job.state === 'completed'
             ? 'succeeded'
             : 'failed';
-    const errorCode = conflict
+    const nativeCode = conflict
       ? result.errorCode
       : (job.error?.code ?? job.outputs.find((item) => item.errorCode !== null)?.errorCode ?? null);
+    const errorCode =
+      edit === 'subtitle_remove' && nativeCode === 'VIDEO_UPSCALE_DURATION_UNSUPPORTED'
+        ? 'SHOT_VIDEO_EDIT_DURATION_UNSUPPORTED'
+        : edit === 'subtitle_remove' && nativeCode === 'VIDEO_UPSCALE_SOURCE_INVALID'
+          ? 'SHOT_VIDEO_EDIT_SOURCE_INVALID'
+          : nativeCode;
     const next: ShotVideoResult = {
       ...result,
       jobId: job.id,
@@ -263,7 +269,9 @@ export class ShotVideoRunner {
       errorCode,
       errorMessage: status === 'failed' ? (job.error?.message ?? null) : null,
       ...(recovered === undefined
-        ? {}
+        ? edit === 'subtitle_remove' && job.state === 'failed' && job.recovery.available
+          ? { recovery: { nativeState: job.state, observedIndexes: [], candidates: [] } }
+          : {}
         : {
             recovery: {
               ...recovered,
@@ -302,7 +310,7 @@ export class ShotVideoRunner {
       }
       const media = this.media?.();
       const final =
-        edit && edit !== 'upscale' && request.parameters.mode === 'video_ref'
+        typeof edit === 'object' && request.parameters.mode === 'video_ref'
           ? media && (await finishShotVideoEdit(media, task.ownerId, edit, request, job))
           : job;
       if (!final) {
@@ -317,8 +325,7 @@ export class ShotVideoRunner {
         return;
       }
       const publishHistory =
-        edit !== undefined &&
-        edit !== 'upscale' &&
+        typeof edit === 'object' &&
         request.history.publish === false &&
         final.outputs[0]?.assetId === registered[0]?.assetId;
       return await this.results.finish(client, task, index, next, videos, final, publishHistory);

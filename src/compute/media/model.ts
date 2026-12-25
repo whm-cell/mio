@@ -20,6 +20,9 @@ export type MediaBusinessRequest = Extract<
     operation:
       | 'frames.extract'
       | 'video.trim'
+      | 'video.slice'
+      | 'video.concat'
+      | 'scenes.detect'
       | 'composition.render'
       | 'audio.trim'
       | 'audio.speed'
@@ -46,6 +49,7 @@ export type MediaBusinessContext =
   | {
       readonly context?: never;
       readonly publish: false;
+      readonly subtitleParentId?: string;
       readonly output: { readonly role: 'primary' };
     };
 

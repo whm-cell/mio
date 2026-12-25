@@ -1,4 +1,4 @@
-import { MEDIA_VERSION } from '@mio/compute-contracts';
+import { MEDIA_VERSION, parseMediaManifest } from '@mio/compute-contracts';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -202,6 +202,58 @@ describe('real FFmpeg media plans through production process/file adapters', () 
       code: 'SOURCE_INVALID',
     });
   });
+  it('admits a sparse video past an hour only on the internal subtitle path', async () => {
+    const source = join(root, 'subtitle-long-video.mp4');
+    ffmpeg([
+      '-f',
+      'lavfi',
+      '-i',
+      'color=black:size=32x32:rate=1:duration=5',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=500:duration=1',
+      '-vf',
+      'setpts=901*N',
+      '-fps_mode',
+      'passthrough',
+      '-c:v',
+      'libx264',
+      '-bf',
+      '0',
+      '-c:a',
+      'aac',
+      source,
+    ]);
+    const ordinary = setup('media.probe', { sourceRanges: true }, [source]);
+    await expect(executeBasic(ordinary.command, ordinary.context)).rejects.toMatchObject({
+      code: 'INPUT_TOO_LONG',
+    });
+    const internal = setup('media.probe', { sourceRanges: true, subtitleRemoval: true }, [source]);
+    const { data } = await executeBasic(internal.command, internal.context);
+    const { version, jobId, attemptId, profile, operation } = internal.command;
+    const manifest = parseMediaManifest({
+      version,
+      jobId,
+      attemptId,
+      profile,
+      operation,
+      files: [],
+      data,
+    });
+    expect(manifest.data.probe?.sourceRanges?.video).toEqual({ start: 0, end: 3605 });
+    const scenes = setup('scenes.detect', { subtitleRemoval: true }, [source]);
+    expect((await executeBasic(scenes.command, scenes.context)).data.scenes).toEqual([]);
+    const remux = setup('audio.remux', { sourceDurationSeconds: 3605, subtitleRemoval: true }, [
+      source,
+      source,
+    ]);
+    const result = await executeBasic(remux.command, remux.context);
+    expect(
+      await probeFile(result.files[0]!.name, 'long-result', remux.context, true),
+    ).toMatchObject({ durationSeconds: 3605, hasAudio: true });
+  });
+
   it('rejects malformed media, actual overlong input and source windows beyond EOF', async () => {
     const bad = join(root, 'bad'),
       long = join(root, 'long.wav');
@@ -679,6 +731,60 @@ describe('real FFmpeg media plans through production process/file adapters', () 
       expect(step.args.slice(-3)).toEqual(['-f', 'null', '-']);
     }
   });
+  it('starts subtitle remux at the first source picture without shifting ordinary remux', async () => {
+    const original = join(root, 'late-picture.mp4');
+    ffmpeg([
+      '-itsoffset',
+      '0.5',
+      '-i',
+      video,
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=880:duration=2:sample_rate=48000,adelay=500:all=1',
+      '-map',
+      '0:V:0',
+      '-map',
+      '1:a:0',
+      '-c:v',
+      'copy',
+      '-c:a',
+      'aac',
+      original,
+    ]);
+    for (const parameters of [{}, { subtitleRemoval: true as const }]) {
+      const remux = setup('audio.remux', { sourceDurationSeconds: 2, ...parameters }, [
+        video,
+        original,
+      ]);
+      const { files } = await executeBasic(remux.command, remux.context);
+      const name = files[0]!.name;
+      expect(await probeFile(name, 'aligned-audio', remux.context)).toMatchObject({
+        durationSeconds: 2,
+        audioCodec: 'aac',
+      });
+      const head = execFileSync('ffmpeg', [
+        '-v',
+        'error',
+        '-i',
+        remux.files.path(name),
+        '-map',
+        '0:a:0',
+        '-t',
+        '0.2',
+        '-f',
+        's16le',
+        '-',
+      ]);
+      expect(head.length).toBe(19_200);
+      let peak = 0;
+      for (let offset = 0; offset < head.length; offset += 2)
+        peak = Math.max(peak, Math.abs(head.readInt16LE(offset)));
+      if (parameters.subtitleRemoval) expect(peak).toBeGreaterThan(1000);
+      else expect(peak).toBeLessThan(20);
+    }
+  });
+
   it('remuxes audio against measured source length without padding', async () => {
     const task = setup('audio.remux', {}, [video, audio]);
     const result = await executeBasic(task.command, task.context);

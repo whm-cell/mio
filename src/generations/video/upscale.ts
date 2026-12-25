@@ -18,7 +18,8 @@ import {
 export type UpscaleMedia = Pick<
   ReturnType<typeof createMediaService>,
   'createForBusiness' | 'sourceProbes' | 'findForBusiness'
->;
+> &
+  Partial<Pick<ReturnType<typeof createMediaService>, 'recoverForBusiness'>>;
 
 export function upscaleTarget(sceneKey: string): '1080p' | '4k' | undefined {
   if (sceneKey === 'video.smart_upscale_1080p') return '1080p';
@@ -123,13 +124,11 @@ export function videoSceneRequest<T extends VideoSceneRequest>(
   };
 }
 
-export function subtitleRemovalPrompt(region: SubtitleRemovalRegion | undefined) {
-  const base =
-    '去除参考视频画面中的字幕、标题、贴字和其它叠加文字。以周边真实画面填补遮挡，保持纹理、光照、透视、运镜及其余画面元素连续，保留原始音轨和时长。';
-  if (!region) return base;
-  const { x, y, width, height } = region;
-  const percent = (value: number) => `${Math.round(Math.min(1, value) * 100)}%`;
-  return `${base}\n优先处理框选区域（横向 ${percent(x)}〜${percent(x + width)}，纵向 ${percent(y)}〜${percent(y + height)}）；框外若有其它字幕也一并清除。`;
+export function subtitleRemovalPrompt(
+  { x, y, width, height }: SubtitleRemovalRegion = { x: 0, y: 0.65, width: 1, height: 0.35 },
+) {
+  const percent = (value: number) => `${(value * 100).toFixed(1)}%`;
+  return `指定区域（横向 ${percent(x)}〜${percent(x + width)}，纵向 ${percent(y)}〜${percent(y + height)}）。仅清除指定区域内随对白出现的字幕主体、描边、阴影及发光效果，以周边真实画面填补遮挡。保留区域外所有画面、片名、角标、招牌、人物面部、口型、动作及无字幕帧原貌，保持原始音轨和时长。`;
 }
 
 export function upscalePrompt(resolution: string) {
@@ -191,7 +190,7 @@ export function selectUpscaleFormat(
   return format;
 }
 
-function videoSeconds(probe: MediaProbe | undefined) {
+export function videoSeconds(probe: MediaProbe | undefined) {
   const range = probe?.sourceRanges?.video;
   if (probe?.hasVideo && range && range.end > range.start)
     return Number((range.end - range.start).toFixed(6));
@@ -210,7 +209,10 @@ export async function prepareVideoScene(media: UpscaleMedia, row: VideoExecution
   const { assetId } = command.inputSnapshot[0]!;
   const { key, etag } = command.inputObjects![assetId]!;
   const requestId = upscale.probeId;
-  const result = (await media.sourceProbes(ownerId, [{ assetId, key, requestId }]))[0]!;
+  const subtitleRemoval = command.request.sceneKey === 'video.subtitle_remove';
+  const result = (
+    await media.sourceProbes(ownerId, [{ assetId, key, requestId, subtitleRemoval }])
+  )[0]!;
   if (result.state === null) {
     try {
       await media.createForBusiness(
@@ -219,7 +221,10 @@ export async function prepareVideoScene(media: UpscaleMedia, row: VideoExecution
           operation: 'media.probe',
           requestId,
           inputs: [{ assetId }],
-          parameters: { sourceRanges: true },
+          parameters: {
+            sourceRanges: true,
+            ...(subtitleRemoval ? { subtitleRemoval: true } : {}),
+          },
         },
         { output: null },
       );
@@ -228,6 +233,10 @@ export async function prepareVideoScene(media: UpscaleMedia, row: VideoExecution
         return false;
       throw error;
     }
+    return false;
+  }
+  if (subtitleRemoval && result.state === 'reconciling') {
+    await media.findForBusiness({ userId: ownerId }, requestId);
     return false;
   }
   if (
@@ -246,6 +255,11 @@ export async function prepareVideoScene(media: UpscaleMedia, row: VideoExecution
     );
   const { width, height, hasAudio } = probe;
   const sceneKey = command.request.sceneKey!;
+  if (sceneKey === 'video.subtitle_remove' && durationSeconds < 3 - 0.01)
+    throw new VideoInputRejected(
+      '去字幕需要至少 3 秒的有效画面',
+      'VIDEO_UPSCALE_DURATION_UNSUPPORTED',
+    );
   const target = upscaleTarget(sceneKey);
   const { route } = row.route_snapshot;
   const plan = planVideoSceneRoute(route, sceneKey);
@@ -274,18 +288,33 @@ export async function prepareVideoScene(media: UpscaleMedia, row: VideoExecution
     );
   Object.assign(command.request.parameters, format);
   upscale.source = { durationSeconds, hasAudio };
+  if (subtitleRemoval && durationSeconds > 15 + 0.01) {
+    // yuv420p cannot reproduce odd display dimensions. Refuse before paying for slices.
+    if (width % 2 || height % 2)
+      throw new VideoInputRejected('原视频显示宽高须为偶数', 'VIDEO_UPSCALE_SOURCE_INVALID');
+    const fps = probe.fps && probe.fps > 8 ? Math.max(9, Math.min(60, Math.round(probe.fps))) : 24;
+    return {
+      durationSeconds,
+      hasAudio,
+      width,
+      height,
+      start: probe.sourceRanges!.video!.start,
+      fps,
+    };
+  }
   return true;
 }
 
 export function finishUpscalePlan(
   source: { durationSeconds: number; hasAudio: boolean },
   output: MediaProbe | undefined,
+  audioSetting?: string,
 ) {
   const seconds = videoSeconds(output);
-  if (!seconds || (!source.hasAudio && output!.hasAudio)) return;
+  if (!seconds || !output?.width || !output.height || (!source.hasAudio && output.hasAudio)) return;
   const delta = Number((seconds - source.durationSeconds).toFixed(6));
   if (delta < -0.3) return;
-  if (source.hasAudio)
+  if (source.hasAudio && !(audioSetting === 'origin' && output.hasAudio && delta <= 0.2))
     return {
       operation: 'audio.remux',
       durationSeconds: Math.min(source.durationSeconds, seconds),
@@ -295,7 +324,12 @@ export function finishUpscalePlan(
   return { operation: 'direct', durationSeconds: seconds } as const;
 }
 
-async function resultMedia(media: UpscaleMedia, userId: string, request: MediaBusinessRequest) {
+export async function resultMedia(
+  media: UpscaleMedia,
+  userId: string,
+  request: MediaBusinessRequest,
+  subtitleParentId?: string,
+) {
   const actor = { userId };
   let job = await media.findForBusiness(actor, request.requestId);
   if (!job) {
@@ -304,9 +338,13 @@ async function resultMedia(media: UpscaleMedia, userId: string, request: MediaBu
         await media.createForBusiness(
           actor,
           request,
-          request.operation === 'media.probe'
+          request.operation === 'media.probe' || request.operation === 'scenes.detect'
             ? { output: null }
-            : { output: { role: 'primary' }, publish: false },
+            : {
+                output: { role: 'primary' },
+                publish: false,
+                ...(subtitleParentId ? { subtitleParentId } : {}),
+              },
         )
       ).job;
     } catch (error) {
@@ -336,11 +374,14 @@ export async function finishUpscale(
     parameters: { sourceRanges: true },
   });
   if (probe === null) return null;
-  const plan = probe !== 'failed' && finishUpscalePlan(source!, probe.data.probe);
+  const plan =
+    probe !== 'failed' &&
+    finishUpscalePlan(source!, probe.data.probe, row.command.request.parameters.audioSetting);
   if (!plan) return 'VIDEO_UPSCALE_OUTPUT_INVALID';
   const { durationSeconds } = plan;
   const durationMs = Math.round(durationSeconds * 1000);
-  if (plan.operation === 'direct') return { ...staged, durationMs, hasAudio: false };
+  if (row.parent_job_id || plan.operation === 'direct')
+    return { ...staged, durationMs, hasAudio: source!.hasAudio };
   const processed = await resultMedia(
     media,
     row.owner_id,
@@ -349,7 +390,12 @@ export async function finishUpscale(
           operation: 'audio.remux',
           requestId: postprocessId,
           inputs: [output, { assetId: row.command.inputSnapshot[0]!.assetId }],
-          parameters: { sourceDurationSeconds: durationSeconds },
+          parameters: {
+            sourceDurationSeconds: durationSeconds,
+            ...(row.command.request.sceneKey === 'video.subtitle_remove'
+              ? { subtitleRemoval: true }
+              : {}),
+          },
         }
       : {
           operation: 'video.trim',

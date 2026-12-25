@@ -5,6 +5,7 @@ import type {
   VideoRouteConfig,
   VideoAdmissionSnapshot,
 } from '../../providers/contracts.ts';
+import type { SubtitlePipeline } from './subtitle-chunks.ts';
 import type { CertifiedVideoMaterial, VideoBusinessHistory } from './business.ts';
 import type {
   SubtitleRemovalRegion,
@@ -21,11 +22,12 @@ export interface VideoJobCommand {
   providerPrompt?: string;
   // Retain the historical command key. Slots without mediaType represent images.
   certifiedImages?: readonly CertifiedVideoMaterial[];
-  history?: VideoBusinessHistory;
+  history?: VideoBusinessHistory | { publish: false };
   source?: 'workbench';
   // Existing jobs persist their scene probe and fallback order under this key.
   upscale?: {
     region?: SubtitleRemovalRegion;
+    explicitModel?: true;
     probeId: string;
     outputProbeId: string;
     postprocessId: string;
@@ -81,6 +83,7 @@ export interface VideoCheckpoint {
   videos: VideoResultSource[];
   materializationAttempts: number;
   staged?: VideoMaterializedOutput;
+  subtitlePipeline?: SubtitlePipeline;
   cleaned?: boolean;
   expired?: Record<number, true>;
   invalidOutputs?: Record<number, true>;
@@ -90,6 +93,7 @@ export interface VideoCheckpoint {
 
 export interface VideoExecution {
   id: string;
+  parent_job_id: string | null;
   owner_id: string;
   error_code: string | null;
   command: VideoJobCommand;

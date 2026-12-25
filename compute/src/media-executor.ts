@@ -6,11 +6,16 @@ import { renderMix } from './plans/mix.ts';
 import { renderNarration } from './plans/narration.ts';
 import { renderSubtitleCommand } from './plans/subtitles.ts';
 import { executeTrim } from './plans/trim.ts';
+import { concatVideo, sliceVideo } from './plans/video-segments.ts';
 
 export const executeMedia: MediaExecutor = (command, context) => {
   switch (command.operation) {
     case 'video.derivatives':
       return executeDerivatives(command, context);
+    case 'video.slice':
+      return sliceVideo(command.parameters, context);
+    case 'video.concat':
+      return concatVideo(command, context);
     case 'video.trim':
       return executeTrim(command, context);
     case 'composition.render':

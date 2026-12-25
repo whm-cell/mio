@@ -268,6 +268,7 @@ it('publishes core and render operations through real HTTP, PostgreSQL, RabbitMQ
       journal = new Journal(root, 'media-integration', true);
       relay = await workerRelay(broker.workerBrokerUrl);
       const slots = new ResourceSlots();
+      let missingScenesId: string | undefined;
       runtime = runMediaRuntime(
         {
           url: relay.url,
@@ -277,7 +278,11 @@ it('publishes core and render operations through real HTTP, PostgreSQL, RabbitMQ
         },
         objects.worker,
         journal,
-        executeMedia,
+        async (command, context) => {
+          const result = await executeMedia(command, context);
+          if (command.jobId === missingScenesId) delete result.data.scenes;
+          return result;
+        },
         stop.signal,
         slots,
       ).catch((error) => {
@@ -325,6 +330,8 @@ it('publishes core and render operations through real HTTP, PostgreSQL, RabbitMQ
           parameters,
         });
         if (
+          request.operation === 'video.slice' ||
+          request.operation === 'video.concat' ||
           request.operation === 'audio.trim' ||
           request.operation === 'audio.speed' ||
           (request.operation === 'frames.extract' && request.parameters.mode === 'single')
@@ -332,17 +339,25 @@ it('publishes core and render operations through real HTTP, PostgreSQL, RabbitMQ
           const denied = await call('', request);
           expect(denied.status).toBe(400);
           expect(await denied.json()).toMatchObject({ error: { code: 'MEDIA_INPUT_INVALID' } });
+          const privateVideo =
+            request.operation === 'video.slice' || request.operation === 'video.concat';
           const {
             job: { jobId },
-          } = await admitted.createForBusiness(actor, request, {
-            context: { contextType: 'workbench' },
-            output:
-              request.operation === 'frames.extract'
-                ? { role: 'frame', name: 'frame-0.jpg' }
-                : { role: 'audio' },
-            sourceLabel: '二次编辑',
-            sourceSnapshot: { operation },
-          });
+          } = await admitted.createForBusiness(
+            actor,
+            request,
+            privateVideo
+              ? { publish: false, output: { role: 'primary' } }
+              : {
+                  context: { contextType: 'workbench' },
+                  output:
+                    request.operation === 'frames.extract'
+                      ? { role: 'frame', name: 'frame-0.jpg' }
+                      : { role: 'audio' },
+                  sourceLabel: '二次编辑',
+                  sourceSnapshot: { operation },
+                },
+          );
           const job: Job = await vi.waitFor(
             async () => {
               const result = await admitted.getForBusiness(actor, jobId);
@@ -359,14 +374,27 @@ it('publishes core and render operations through real HTTP, PostgreSQL, RabbitMQ
                 [actor.userId, jobId],
               )
             ).rows,
-          ).toEqual([
-            {
-              asset_id: job.outputs[0]!.assetId,
-              output_index: 0,
-              context_type: 'workbench',
-              display_prompt: null,
-            },
-          ]);
+          ).toEqual(
+            privateVideo
+              ? []
+              : [
+                  {
+                    asset_id: job.outputs[0]!.assetId,
+                    output_index: 0,
+                    context_type: 'workbench',
+                    display_prompt: null,
+                  },
+                ],
+          );
+          if (privateVideo)
+            expect(
+              (
+                await pool.query(
+                  "SELECT asset_id FROM mio_asset_holders WHERE owner_id=$1 AND holder_type='media:result' AND holder_id=$2",
+                  [actor.userId, jobId],
+                )
+              ).rows,
+            ).toEqual([{ asset_id: job.outputs[0]!.assetId }]);
           return { job, request };
         }
         const saved = await call('', request);
@@ -386,6 +414,13 @@ it('publishes core and render operations through real HTTP, PostgreSQL, RabbitMQ
         ['media.probe', [video.assetId], {}, 0],
         ['video.reference_prepare', [silent.assetId], {}, 0],
         ['video.trim', [video.assetId], { startSeconds: 0.2, endSeconds: 1.5 }, 1],
+        ['video.slice', [video.assetId], { startSeconds: 0.7, endSeconds: 2.9 }, 1],
+        [
+          'video.concat',
+          [video.assetId, silent.assetId],
+          { width: 160, height: 90, fps: 25, targetDurations: [2.44, 2.56] },
+          1,
+        ],
         [
           'frames.extract',
           [video.assetId],
@@ -542,6 +577,36 @@ it('publishes core and render operations through real HTTP, PostgreSQL, RabbitMQ
         if (operation === 'audio.concat')
           expect(job.data.subtitles?.[0]?.startSeconds).toBeCloseTo(3, 1);
         console.info('COMPUTE_MEDIA', operation, job.status, outputs);
+      }
+
+      // A single long shot has an explicit empty scene list. A missing key must
+      // instead retain the failed verification for reconciliation.
+      for (const omitScenes of [false, true]) {
+        const request = {
+          operation: 'scenes.detect' as const,
+          requestId: randomUUID(),
+          inputs: [{ assetId: video.assetId }],
+          parameters: { minSceneSeconds: 4, subtitleRemoval: true as const },
+        };
+        expect((await call('', request)).status).toBe(400);
+        const { job } = await admitted.createForBusiness(
+          actor,
+          request,
+          { output: null },
+          async (_client, id) => {
+            if (omitScenes) missingScenesId = id;
+          },
+        );
+        await vi.waitFor(
+          async () => {
+            expect(await admitted.getForBusiness(actor, job.jobId)).toMatchObject(
+              omitScenes
+                ? { status: 'reconciling', errorCode: 'MEDIA_MANIFEST_MISMATCH', outputs: [] }
+                : { status: 'succeeded', data: { scenes: [] }, outputs: [] },
+            );
+          },
+          { timeout: 8000, interval: 25 },
+        );
       }
 
       const frame = await submit('frames.extract', [video.assetId], {

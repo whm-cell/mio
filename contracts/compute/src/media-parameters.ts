@@ -6,7 +6,12 @@ import type {
   SubtitleStyle,
   TimelineTrack,
 } from './media-types.ts';
-import { MEDIA_MAX_DIMENSION, MEDIA_MAX_ITEMS, MEDIA_OPERATIONS } from './media-types.ts';
+import {
+  MEDIA_MAX_DIMENSION,
+  MEDIA_MAX_ITEMS,
+  MEDIA_OPERATIONS,
+  VIDEO_CONCAT_MAX_INPUTS,
+} from './media-types.ts';
 import {
   mediaArray as array,
   mediaEnum as choice,
@@ -179,8 +184,9 @@ export function parseMediaParameters<O extends MediaOperation>(
 ): MediaParameters[O] {
   choice(operation, MEDIA_OPERATIONS);
   const p = object(value);
+  if (p.subtitleRemoval !== undefined && p.subtitleRemoval !== true) invalid();
   if (operation === 'media.probe') {
-    fields(p, [], ['sourceRanges']);
+    fields(p, [], ['sourceRanges', 'subtitleRemoval']);
     if (p.sourceRanges !== undefined && p.sourceRanges !== true) invalid();
   } else if (operation === 'video.reference_prepare') fields(p, []);
   else if (operation === 'video.derivatives') {
@@ -191,6 +197,25 @@ export function parseMediaParameters<O extends MediaOperation>(
     const start = number(p.startSeconds, 0, 3600),
       end = number(p.endSeconds, 0.001, 3600);
     if (end <= start || end - start > 600) invalid();
+  } else if (operation === 'video.slice') {
+    fields(p, ['startSeconds', 'endSeconds'], ['fps', 'maxLongEdge']);
+    const start = number(p.startSeconds, 0, Number.MAX_SAFE_INTEGER);
+    const end = number(p.endSeconds, 0, Number.MAX_SAFE_INTEGER);
+    if (end <= start || end - start > 15.5) invalid();
+    if (p.fps !== undefined && number(p.fps, 8, 1000) <= 8) invalid();
+    optionalNumber(p, 'maxLongEdge', 320, MEDIA_MAX_DIMENSION, true);
+  } else if (operation === 'video.concat') {
+    fields(p, ['width', 'height', 'fps'], ['targetDurations', 'streamCopy']);
+    if (inputCount < 2 || inputCount > VIDEO_CONCAT_MAX_INPUTS) invalid();
+    for (const size of [p.width, p.height])
+      if (number(size, 2, MEDIA_MAX_DIMENSION, true) % 2 !== 0) invalid();
+    number(p.fps, 0.001, 1000);
+    if (p.streamCopy !== undefined && typeof p.streamCopy !== 'boolean') invalid();
+    if (p.targetDurations !== undefined) {
+      if (p.streamCopy) invalid();
+      for (const duration of array(p.targetDurations, inputCount, inputCount))
+        number(duration, 0.001, Number.MAX_SAFE_INTEGER);
+    }
   } else if (operation === 'frames.extract' && p.mode === 'single') {
     fields(p, ['mode', 'timestamp']);
     number(p.timestamp, 0, 3600);
@@ -206,7 +231,7 @@ export function parseMediaParameters<O extends MediaOperation>(
     else if (p.intervalSeconds !== undefined) invalid();
     if (p.mode !== 'scene' && p.threshold !== undefined) invalid();
   } else if (operation === 'scenes.detect') {
-    fields(p, [], ['threshold', 'minSceneSeconds']);
+    fields(p, [], ['threshold', 'minSceneSeconds', 'subtitleRemoval']);
     optionalNumber(p, 'threshold', 0.01, 1);
     optionalNumber(p, 'minSceneSeconds', 0.04, 600);
   } else if (operation === 'video.split') {
@@ -236,8 +261,13 @@ export function parseMediaParameters<O extends MediaOperation>(
     fields(p, [], ['points']);
     optionalNumber(p, 'points', 1, 4096, true);
   } else if (operation === 'audio.remux') {
-    fields(p, [], ['sourceDurationSeconds']);
-    optionalNumber(p, 'sourceDurationSeconds', 0.001, 3600);
+    fields(p, [], ['sourceDurationSeconds', 'subtitleRemoval']);
+    optionalNumber(
+      p,
+      'sourceDurationSeconds',
+      0.001,
+      p.subtitleRemoval ? Number.MAX_SAFE_INTEGER : 3600,
+    );
     if (inputCount !== 2) invalid();
   } else if (operation === 'audio.concat') {
     fields(p, [], ['subtitles']);
@@ -295,6 +325,7 @@ export function parseMediaParameters<O extends MediaOperation>(
       'composition.render',
       'video.mix',
       'video.narration_render',
+      'video.concat',
       'audio.concat',
       'audio.remux',
     ].includes(operation) &&

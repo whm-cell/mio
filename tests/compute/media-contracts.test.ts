@@ -30,6 +30,8 @@ const examples: Record<MediaOperation, unknown> = {
   'video.reference_prepare': {},
   'video.derivatives': { profile: 'canvas' },
   'video.trim': { startSeconds: 1, endSeconds: 4 },
+  'video.slice': { startSeconds: 3601, endSeconds: 3616.5, fps: 24, maxLongEdge: 2160 },
+  'video.concat': { width: 640, height: 360, fps: 24, targetDurations: [4, 3.5] },
   'frames.extract': { mode: 'first_last' },
   'scenes.detect': {},
   'video.split': { boundaries: [1, 2] },
@@ -56,7 +58,7 @@ function request(operation: MediaOperation = 'media.probe') {
     operation,
     inputs: [
       { assetId },
-      ...(['audio.remux', 'video.narration_render'].includes(operation)
+      ...(['audio.remux', 'video.narration_render', 'video.concat'].includes(operation)
         ? [{ assetId: randomUUID() }]
         : []),
     ],
@@ -127,13 +129,13 @@ describe('media contract', () => {
     expect(compositionVideoWindowFits(6.01, 0.07, video, audio, 6.2)).toBe(false);
   });
 
-  it('registers all eighteen stable media operations in both runtimes', () => {
-    expect(MEDIA_OPERATIONS).toHaveLength(18);
+  it('registers all twenty stable media operations in both runtimes', () => {
+    expect(MEDIA_OPERATIONS).toHaveLength(20);
     expect([...MEDIA_AVAILABLE_OPERATIONS].sort()).toEqual([...MEDIA_OPERATIONS].sort());
   });
 
-  it('accepts exactly the eighteen application operations with typed bounded parameters', () => {
-    expect(MEDIA_OPERATIONS).toHaveLength(18);
+  it('accepts exactly the twenty application operations with typed bounded parameters', () => {
+    expect(MEDIA_OPERATIONS).toHaveLength(20);
     for (const operation of MEDIA_OPERATIONS) {
       const example = request(operation);
       expect(parseMediaRequest(example).operation).toBe(operation);
@@ -146,6 +148,67 @@ describe('media contract', () => {
     }
     expect(parseMediaCommand(command()).inputs[0]?.etag).toBe('frozen-etag');
   });
+  it('bounds video slicing and concatenation while preserving the internal long-video gate', () => {
+    for (const parameters of [
+      { startSeconds: -1, endSeconds: 1 },
+      { startSeconds: 10, endSeconds: 10 },
+      { startSeconds: 10, endSeconds: 25.51 },
+      { startSeconds: 0, endSeconds: 3, fps: 8 },
+      { startSeconds: 0, endSeconds: 3, maxLongEdge: 319 },
+    ]) {
+      expect(() => parseMediaRequest({ ...request('video.slice'), parameters })).toThrow(
+        'MEDIA_INPUT_INVALID',
+      );
+    }
+    const concat = request('video.concat');
+    const parameters = { width: 640, height: 360, fps: 24, streamCopy: true };
+    const inputs = Array.from({ length: 64 }, () => ({ assetId: randomUUID() }));
+    expect(
+      parseMediaRequest({ ...concat, parameters, inputs: inputs.slice(1) }).inputs,
+    ).toHaveLength(63);
+    for (const count of [1, 64]) {
+      expect(() =>
+        parseMediaRequest({ ...concat, parameters, inputs: inputs.slice(0, count) }),
+      ).toThrow('MEDIA_INPUT_INVALID');
+    }
+    for (const invalid of [
+      { fps: 0 },
+      { height: 361 },
+      { streamCopy: 'true' },
+      { streamCopy: false, targetDurations: [1] },
+      { streamCopy: false, targetDurations: [3, 0] },
+      { targetDurations: [3, 5] },
+    ])
+      expect(() =>
+        parseMediaRequest({ ...concat, parameters: { ...parameters, ...invalid } }),
+      ).toThrow('MEDIA_INPUT_INVALID');
+    for (const operation of ['media.probe', 'scenes.detect', 'audio.remux'] as const) {
+      const long = operation === 'audio.remux' ? { sourceDurationSeconds: 3700 } : {};
+      const parameters = {
+        ...long,
+        subtitleRemoval: true,
+        ...(operation === 'media.probe' ? { sourceRanges: true } : {}),
+      };
+      const base = command();
+      const inputs =
+        operation === 'audio.remux'
+          ? [
+              ...base.inputs,
+              { ...base.inputs[0], assetId: randomUUID(), key: 'mio/media/source.mp4' },
+            ]
+          : base.inputs;
+      expect(parseMediaCommand({ ...base, operation, inputs, parameters }).parameters).toEqual(
+        parameters,
+      );
+      expect(() => parseMediaRequest({ ...request(operation), parameters })).toThrow(
+        'MEDIA_INPUT_INVALID',
+      );
+    }
+    expect(() =>
+      parseMediaRequest({ ...request('audio.remux'), parameters: { sourceDurationSeconds: 3601 } }),
+    ).toThrow('MEDIA_INPUT_INVALID');
+  });
+
   it('accepts only closed single-frame and MP3 edits in worker commands', () => {
     for (const [operation, parameters] of [
       ['frames.extract', { mode: 'single', timestamp: 0 }],
@@ -391,6 +454,24 @@ describe('media contract', () => {
         data: { probe: metadata },
       }).data.probe;
     expect(withProbe(probe)).toEqual(probe);
+    expect(() => withProbe({ ...probe, durationSeconds: 3700 })).toThrow('MEDIA_INPUT_INVALID');
+    const long = {
+      ...probe,
+      durationSeconds: 3700,
+      sourceRanges: { video: { start: 0, end: 3700 }, audio: null },
+    };
+    expect(withProbe(long)).toEqual(long);
+    expect(
+      parseMediaManifest({
+        version: 1,
+        jobId,
+        attemptId,
+        profile: MEDIA_PROFILE,
+        operation: 'scenes.detect',
+        files: [],
+        data: { scenes: [3601, 3610] },
+      }).data.scenes,
+    ).toEqual([3601, 3610]);
     const sourceRanges = { video: { start: 0, end: 4 }, audio: { start: 0.5, end: 2.5 } };
     expect(withProbe({ ...probe, sourceRanges })).toMatchObject({ sourceRanges });
     for (const audio of [

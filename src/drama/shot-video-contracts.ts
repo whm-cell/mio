@@ -70,7 +70,7 @@ export interface ShotVideoEditPlan {
 export type DramaVideos = Pick<
   ReturnType<typeof createVideoGenerationService>,
   | 'admissionForBusiness'
-  | 'editAdmissionForBusiness'
+  | 'planSubtitleRemoveForBusiness'
   | 'planUpscaleForBusiness'
   | 'preflightForBusiness'
   | 'reserveForBusiness'
@@ -132,7 +132,7 @@ export interface ShotVideoPlan {
   readonly targets: readonly ShotVideoTarget[];
   readonly preflight: VideoBusinessPreflight | null;
   // Native upscale jobs own probing and postprocessing. Queued edits retain the old plan.
-  readonly edit?: ShotVideoEditPlan | 'upscale';
+  readonly edit?: ShotVideoEditPlan | 'upscale' | 'subtitle_remove';
 }
 
 export interface ShotVideoTaskRow extends Omit<TaskRow, 'action' | 'input' | 'output'> {

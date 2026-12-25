@@ -28,7 +28,7 @@ export async function deleteGenerationFiles(
     [owner],
   );
   const videos = await store.read<{ id: string }>(
-    'SELECT id FROM mio_video_jobs WHERE owner_id=$1 ORDER BY id LIMIT 25',
+    'SELECT id FROM mio_video_jobs WHERE owner_id=$1 ORDER BY parent_job_id NULLS LAST,id LIMIT 25',
     [owner],
   );
   if ((images.length || videos.length) && !directory)

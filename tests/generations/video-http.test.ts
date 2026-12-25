@@ -65,6 +65,15 @@ import { legacyVideoRouteEntries } from '../../scripts/service/legacy-video-rout
 import { authDatabase } from '../support/auth-database.ts';
 import { observeOwnerStateReads } from '../support/provider-state-queries.ts';
 import { writeVideoProbeFixture } from '../support/video-probe-fixtures.ts';
+import { AccountDomainStore } from '../../src/account-deletion/domain-store.ts';
+import { createAssetGc, createMediaAssetGc } from '../../src/assets/gc.ts';
+import { StorageAccounting } from '../../src/assets/storage-store.ts';
+import { defaultStoragePolicy } from '../../src/assets/storage.ts';
+import {
+  deleteGenerationFiles,
+  deleteGenerationRows,
+} from '../../src/generations/account-deletion.ts';
+import { subtitleWorker } from './subtitle-worker.ts';
 import { measuredVideo, upscaleMedia } from './video-upscale-media.ts';
 
 const actor = { userId: randomUUID(), sessionId: 'video-http-test' };
@@ -633,6 +642,7 @@ async function startAssetHttpFixture(
       materialCredentialAvailable = !disabled;
     },
     execution,
+    receipts,
     server,
     directory,
     applicationName: database.applicationName,
@@ -3323,6 +3333,7 @@ describe('workbench video editing scenes', () => {
     output: MediaProbe,
     remux: 'success' | 'failure' = 'success',
     models = sceneKey === uhd ? [seedance, fallback] : [happyHorse],
+    cuts?: readonly number[] | 'reconcile',
   ) {
     const f = await assetHttpFixture({ providerModelIds: models, workbenchPath: sceneKey === hd });
     onTestFinished(f.close);
@@ -3341,7 +3352,9 @@ describe('workbench video editing scenes', () => {
     );
     const mp4 = Buffer.from('000000106674797069736f6d0000000000', 'hex');
     const { assetId, key } = await f.addAsset(actor.userId, 'ready', 'video/mp4', false, mp4);
-    const worker = await upscaleMedia(f, assetId, source, output, remux);
+    const worker = cuts
+      ? await subtitleWorker(f, assetId, source, output, cuts)
+      : await upscaleMedia(f, assetId, source, output, remux);
     onTestFinished(worker.close);
     f.transports.media = worker.media;
     f.probe.mockResolvedValue({
@@ -3498,6 +3511,403 @@ describe('workbench video editing scenes', () => {
     };
   }
 
+  async function libraryTurn(
+    { f, assetId }: Awaited<ReturnType<typeof setup>>,
+    operation: string,
+    parameters: object,
+  ) {
+    const itemId = randomUUID();
+    await f.pool.query(
+      `WITH item AS (
+        INSERT INTO mio_personal_items(id,owner_id,name,asset_id,media_type,source)
+        VALUES ($1,$2,'original.mp4',$3,'video','{"kind":"test"}') RETURNING *
+      )
+      INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+      SELECT owner_id,asset_id,'personal_item',id::text FROM item`,
+      [itemId, actor.userId, assetId],
+    );
+    const library = createAssetLibraryService(
+      new AssetLibraryStore(f.pool, {
+        materials: false,
+        derivatives: false,
+        automaticDerivatives: false,
+      }),
+      { ...f.objects, originalUrl: (key) => 'https://cos.fixture/' + key },
+      false,
+    );
+    const creation = await createCreationService(
+      f.pool,
+      {
+        createImage: async () => {
+          throw new Error('unexpected image call');
+        },
+      },
+      f.service,
+      {
+        workbenchJobs: async () => {
+          throw new Error('unexpected audio call');
+        },
+      },
+      library,
+      f.objects,
+    );
+    const handler = createCreationHandler(creation, async () => actor, [origin]);
+    const body = {
+      requestId: randomUUID(),
+      kind: 'media.edit',
+      input: { operation, source: { type: 'library_item', assetId, itemId }, parameters },
+    };
+    const url = '/api/v1/creation/turns';
+    const submit = (value: object) =>
+      send(
+        handler,
+        'POST',
+        url,
+        { origin, 'content-type': 'application/json' },
+        JSON.stringify(value),
+      );
+    return { handler, body, url, submit };
+  }
+
+  async function runSubtitle(t: Awaited<ReturnType<typeof setup>>, id: string, steps = 85) {
+    const { f } = t;
+    for (let step = 0; step < steps; step++) {
+      const parent = await t.read(id);
+      if (parent.stage === 'done') return parent;
+      await vi.waitFor(
+        async () => {
+          const { rows } = await f.pool.query(
+            "SELECT operation,state,error_code FROM mio_media_jobs WHERE state NOT IN ('succeeded','failed','reconciling')",
+          );
+          expect(rows).toEqual([]);
+        },
+        { interval: 8, timeout: 3000 },
+      );
+      const { rows } = await f.pool.query(
+        `SELECT j.id,j.state,e.phase,e.claim_id FROM mio_video_jobs j JOIN mio_video_executions e ON e.job_id=j.id
+          WHERE j.parent_job_id=$1 AND e.phase<>'done'`,
+        [id],
+      );
+      expect(rows.length).toBeLessThanOrEqual(2);
+      expect(rows.every((r) => r.claim_id === null)).toBe(true);
+      // Give the parent a chance to fill both slots before polling either upstream task.
+      const busy = rows.length === 1 && rows[0].phase === 'waiting' && step % 3 !== 0;
+      await f.pool.query(
+        `UPDATE mio_video_executions SET next_query_at=CASE WHEN job_id=$1 THEN now() ELSE now()+interval '2 seconds' END
+         WHERE phase<>'done'`,
+        [!busy && rows.length ? rows[0].id : id],
+      );
+      await f.runNext();
+    }
+    throw new Error('subtitle pipeline did not settle');
+  }
+
+  it('resumes only the failed subtitle slice via HTTP and publishes one verified history and card', async () => {
+    const source = measuredVideo(25, 854, 480, true);
+    source.sourceRanges!.video = { start: 0.5, end: 24.5 };
+    const t = await setup(
+      subtitles,
+      source,
+      measuredVideo(24, 854, 480, true),
+      'success',
+      [happyHorse],
+      [12.5],
+    );
+    const { f } = t;
+    const { body, submit } = await libraryTurn(t, subtitles, {
+      region: { x: 0.2, y: 0.8, width: 0.6, height: 0.1 },
+    });
+    const response = await submit(body);
+    expect(response.status, response.body).toBe(202);
+    const {
+      turn: { taskId: id },
+    } = JSON.parse(response.body);
+    const posts: string[] = [];
+    f.upstream.mockImplementation(async (url, opts) => {
+      if (opts?.method === 'POST') {
+        const payload = JSON.parse(String(opts.body));
+        expect(payload.input.prompt).toContain('20.0%〜80.0%');
+        expect(payload.parameters.audio_setting).toBe('origin');
+        posts.push(payload.input.media[0].url);
+        return Response.json({ output: { task_id: 'subtitle-' + posts.length } });
+      }
+      const task_id = new URL(String(url)).pathname.split('/').at(-1);
+      return Response.json({
+        output:
+          task_id === 'subtitle-2'
+            ? { task_id, task_status: 'FAILED', message: 'fixture rejected' }
+            : {
+                task_id,
+                task_status: 'SUCCEEDED',
+                video_url: 'https://video.fixture/render.mp4',
+              },
+      });
+    });
+    const failed = await runSubtitle(t, id);
+    expect(failed).toMatchObject({ state: 'failed', recovery: { available: true }, outputs: [] });
+    expect(posts).toHaveLength(2);
+    expect(await t.history()).toEqual([]);
+    const replay = await submit(body);
+    expect(JSON.parse(replay.body).turn.cards).toMatchObject([
+      { status: 'failed', recoverable: true },
+    ]);
+    expect(replay.body).not.toMatch(
+      /chunks|childJobId|subtitlePipeline|stagedAssetId|estimatedCost/,
+    );
+    const {
+      rows: [{ chunks }],
+    } = await f.pool.query(
+      "SELECT checkpoint#>'{subtitlePipeline,chunks}' AS chunks FROM mio_video_executions WHERE job_id=$1",
+      [id],
+    );
+    expect(chunks).toMatchObject([
+      { state: 'staged_verified', stagedAssetId: expect.any(String) },
+      { state: 'failed' },
+    ]);
+    const first = chunks[0],
+      second = chunks[1];
+    await new StorageAccounting(f.pool, () => defaultStoragePolicy).reconcileOwner(actor.userId);
+    expect(
+      (
+        await f.pool.query('SELECT holder_id FROM mio_asset_holders WHERE asset_id=$1', [
+          first.stagedAssetId,
+        ])
+      ).rows,
+    ).toEqual([{ holder_id: id }]);
+    const gc = createMediaAssetGc(new AccountDomainStore(f.pool), f.objects, [], false);
+    expect(await gc.inspect(actor.userId, first.stagedAssetId)).toBeNull();
+    expect(await gc.inspect(actor.userId, second.sliceAssetId)).toBeNull();
+    expect((await f.get(first.childJobId)).status).toBe(404);
+    expect((await f.recover(second.childJobId)).status).toBe(404);
+    expect((await f.recover(id, {}, 'other')).status).toBe(404);
+    expect((await f.recover(id)).status).toBe(202);
+    expect((await f.recover(id)).status).toBe(202);
+    const done = await runSubtitle(t, id);
+    expect(done).toMatchObject({
+      state: 'completed',
+      outputs: [{ hasAudio: true, width: 854, height: 480, durationSeconds: 24 }],
+    });
+    expect(await gc.inspect(actor.userId, first.stagedAssetId)).toMatchObject({
+      assetId: first.stagedAssetId,
+    });
+    expect(posts).toEqual([posts[0], posts[1], posts[1]]);
+    expect(posts[0]).not.toEqual(posts[1]);
+    const children = await f.pool.query(
+      'SELECT request_id,command FROM mio_video_jobs WHERE parent_job_id=$1 ORDER BY created_at',
+      [id],
+    );
+    expect(children.rows).toHaveLength(3);
+    expect(children.rows[2].request_id).not.toBe(second.childRequestId);
+    expect(
+      children.rows.every(
+        (r) => r.command.history.publish === false && !r.command.upscale.fallbacks.length,
+      ),
+    ).toBe(true);
+    expect(t.commands.filter((c) => c.operation === 'video.slice')).toMatchObject([
+      { parameters: { startSeconds: 0.5, endSeconds: 12.5 } },
+      { parameters: { startSeconds: 12.5, endSeconds: 24.5 } },
+    ]);
+    expect(t.commands.filter((c) => c.operation === 'video.concat')).toMatchObject([
+      {
+        parameters: { streamCopy: false, width: 854, height: 480, targetDurations: [12, 12] },
+        inputs: [{ assetId: first.stagedAssetId }, { assetId: expect.any(String) }],
+      },
+    ]);
+    expect(t.commands.filter((c) => c.operation === 'audio.remux')).toMatchObject([
+      {
+        parameters: { sourceDurationSeconds: 24 },
+        inputs: [{ assetId: expect.any(String) }, { assetId: t.assetId }],
+      },
+    ]);
+    expect((await f.pool.query('SELECT job_id FROM mio_video_outputs')).rows).toEqual([
+      { job_id: id },
+    ]);
+    expect(
+      (
+        await f.pool.query(
+          "SELECT holder_type FROM mio_asset_holders WHERE holder_type IN ('video_input','video_output','media:result','media:input')",
+        )
+      ).rows,
+    ).toEqual([]);
+    expect(await t.history()).toMatchObject([
+      { business_task_id: id, asset_id: done.outputs[0]!.assetId },
+    ]);
+    const list = await (await f.list()).json();
+    expect(list.items).toMatchObject([{ id }]);
+    expect(JSON.stringify([failed, done, list])).not.toMatch(
+      /chunk|staged|childJob|estimatedCost/i,
+    );
+    expect(JSON.parse((await submit(body)).body).turn.cards).toMatchObject([
+      { status: 'ready', assetId: done.outputs[0]!.assetId },
+    ]);
+  }, 30000);
+
+  it.each(['silent', 'truncated', 'lost audio', 'wrong size'] as const)(
+    'checks the final subtitle film for %s before publication',
+    async (reason) => {
+      const source = measuredVideo(35, 854, 480, reason !== 'silent');
+      const final = measuredVideo(
+        reason === 'truncated' ? 34.64 : 35,
+        reason === 'wrong size' ? 852 : 854,
+        480,
+        reason !== 'silent' && reason !== 'lost audio',
+      );
+      const t = await setup(subtitles, source, final, 'success', [happyHorse], [10]);
+      const response = await t.f.postRequest(t.body);
+      expect(response.status).toBe(202);
+      const { id } = await response.json();
+      const done = await runSubtitle(t, id);
+      expect(t.commands.filter((c) => c.operation === 'video.slice')).toHaveLength(3);
+      expect(t.commands.filter((c) => c.operation === 'audio.remux')).toHaveLength(
+        source.hasAudio ? 1 : 0,
+      );
+      if (reason === 'silent') {
+        expect(done).toMatchObject({
+          state: 'completed',
+          outputs: [{ hasAudio: false, durationSeconds: 35 }],
+        });
+        expect(await t.history()).toHaveLength(1);
+      } else {
+        expect(done).toMatchObject({
+          state: 'failed',
+          error: { code: 'VIDEO_UPSCALE_OUTPUT_INVALID' },
+          outputs: [],
+          recovery: { available: true },
+        });
+        expect(await t.history()).toEqual([]);
+      }
+    },
+    30000,
+  );
+
+  it('reconciles an unreadable private subtitle manifest once on the original attempt', async () => {
+    const source = measuredVideo(24, 854, 480, false);
+    const t = await setup(subtitles, source, source, 'success', [happyHorse], 'reconcile');
+    const { id } = await (await t.f.postRequest(t.body)).json();
+    expect(await runSubtitle(t, id)).toMatchObject({ state: 'completed' });
+    const scenes = t.commands.filter((c) => c.operation === 'scenes.detect');
+    expect(scenes).toHaveLength(1);
+    expect(
+      (await t.f.pool.query('SELECT job_id,attempt_id,action FROM mio_media_controls')).rows,
+    ).toEqual([{ job_id: scenes[0]!.jobId, attempt_id: scenes[0]!.attemptId, action: 'recover' }]);
+  }, 30_000);
+
+  it('drives 65 subtitle chunks through two leaf batches and a stream-copy root', async () => {
+    const source = measuredVideo(65 * 14.5, 854, 480, false);
+    const t = await setup(subtitles, source, source, 'success', [happyHorse], []);
+    const { id } = await (await t.f.postRequest(t.body)).json();
+    const done = await runSubtitle(t, id, 800);
+    expect(done).toMatchObject({
+      state: 'completed',
+      outputs: [{ durationSeconds: 942.5, hasAudio: false }],
+    });
+    expect(t.f.upstream.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(65);
+    expect(
+      t.commands
+        .filter((c) => c.operation === 'video.concat')
+        .map((c) => [c.inputs.length, c.parameters.streamCopy]),
+    ).toEqual([
+      [63, false],
+      [2, false],
+      [2, true],
+    ]);
+    expect(t.commands.some((c) => c.operation === 'audio.remux')).toBe(false);
+    expect((await t.f.pool.query('SELECT job_id FROM mio_video_outputs')).rows).toEqual([
+      { job_id: id },
+    ]);
+  }, 90_000);
+
+  it('keeps a global slot for subtitle children even when the owner is at the top-level limit', async () => {
+    const source = measuredVideo(24, 854, 480, false);
+    const t = await setup(subtitles, source, source, 'success', [happyHorse], []);
+    const { f } = t;
+    await f.pool.query(
+      `INSERT INTO mio_video_jobs(id,owner_id,request_id,input_hash,command,state)
+       SELECT gen_random_uuid(),gen_random_uuid()::text,gen_random_uuid(),'fixture',
+         '{"request":{"sceneKey":"video.subtitle_remove"}}','accepted' FROM generate_series(1,48)`,
+    );
+    const { id } = await (await f.postRequest(t.body)).json();
+    const blocked = await f.postRequest({ ...t.body, requestId: randomUUID() });
+    expect(blocked.status).toBe(429);
+    await f.pool.query(
+      `UPDATE mio_video_jobs SET owner_id=$1 WHERE id IN
+        (SELECT id FROM mio_video_jobs WHERE input_hash='fixture' LIMIT 4)`,
+      [actor.userId],
+    );
+    expect(await runSubtitle(t, id)).toMatchObject({ state: 'completed' });
+    expect(t.f.upstream.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(2);
+  }, 30_000);
+
+  it('resumes a subtitle result download on the original child without another POST', async () => {
+    const source = measuredVideo(24, 854, 480, false);
+    const t = await setup(subtitles, source, source, 'success', [happyHorse], []);
+    const { f } = t;
+    // The first child has a valid upstream result but exhausts its storage attempts.
+    for (let i = 0; i < 3; i++) f.probe.mockRejectedValueOnce(new Error('VIDEO_PROBE_FAILED'));
+    const { id } = await (await f.postRequest(t.body)).json();
+    expect(await runSubtitle(t, id)).toMatchObject({
+      state: 'failed',
+      error: { code: 'VIDEO_MATERIALIZATION_FAILED' },
+      recovery: { available: true },
+    });
+    const children = async () =>
+      (
+        await f.pool.query(
+          'SELECT id,request_id FROM mio_video_jobs WHERE parent_job_id=$1 ORDER BY id',
+          [id],
+        )
+      ).rows;
+    const before = await children();
+    expect(before).toHaveLength(2);
+    expect((await f.recover(id)).status).toBe(202);
+    expect(await runSubtitle(t, id)).toMatchObject({ state: 'completed' });
+    expect(await children()).toEqual(before);
+    expect(f.upstream.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(2);
+  }, 30_000);
+
+  it('cleans subtitle children before their parent across account deletion batches', async () => {
+    const f = await assetHttpFixture();
+    onTestFinished(f.close);
+    const domain = new AccountDomainStore(f.pool);
+    const gc = createAssetGc(domain, f.objects, false);
+    const id = '00000000-0000-4000-8000-000000000001';
+    await f.pool.query(generationSchemaSQL);
+    await f.pool.query(
+      "INSERT INTO mio_video_jobs(id,owner_id,request_id,input_hash,command,state) VALUES($1,$2,$1,'fixture','{}','completed')",
+      [id, actor.userId],
+    );
+    await f.pool.query(
+      `WITH children AS (
+      INSERT INTO mio_video_jobs(id,parent_job_id,owner_id,request_id,input_hash,command,state)
+      SELECT gen_random_uuid(),$1,$2,gen_random_uuid(),'fixture','{}','completed' FROM generate_series(1,26) RETURNING id)
+      INSERT INTO mio_video_executions(job_id,phase,snapshot) SELECT id,'done','{}' FROM children`,
+      [id, actor.userId],
+    );
+    await domain.closeAccount(actor.userId, new Date());
+    const batch = () =>
+      deleteGenerationFiles(
+        domain,
+        gc,
+        actor.userId,
+        f.directory,
+        new AbortController().signal,
+        async () => {},
+      );
+    const first = await batch();
+    expect(first.videos).toHaveLength(25);
+    expect(first.videos).not.toContain(id);
+    expect(await deleteGenerationRows(domain, actor.userId, first)).toEqual({
+      remaining: 2,
+      done: false,
+    });
+    const second = await batch();
+    expect(second.videos[1]).toBe(id);
+    expect(await deleteGenerationRows(domain, actor.userId, second)).toEqual({
+      remaining: 0,
+      done: true,
+    });
+  });
+
   it.each([
     [hd, 'video.upscale', { resolution: '1080p' }],
     [uhd, 'video.upscale', { resolution: '4k' }],
@@ -3513,56 +3923,7 @@ describe('workbench video editing scenes', () => {
           : measuredVideo(4.5, 1920, 1080, true);
       const t = await setup(sceneKey, source, output);
       const { f, assetId } = t;
-      const itemId = randomUUID();
-      await f.pool.query(
-        `WITH item AS (
-        INSERT INTO mio_personal_items(id,owner_id,name,asset_id,media_type,source)
-        VALUES ($1,$2,'original.mp4',$3,'video','{"kind":"test"}') RETURNING *
-      )
-      INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
-      SELECT owner_id,asset_id,'personal_item',id::text FROM item`,
-        [itemId, actor.userId, assetId],
-      );
-      const library = createAssetLibraryService(
-        new AssetLibraryStore(f.pool, {
-          materials: false,
-          derivatives: false,
-          automaticDerivatives: false,
-        }),
-        { ...f.objects, originalUrl: (key) => 'https://cos.fixture/' + key },
-        false,
-      );
-      const creation = await createCreationService(
-        f.pool,
-        {
-          createImage: async () => {
-            throw new Error('unexpected image call');
-          },
-        },
-        f.service,
-        {
-          workbenchJobs: async () => {
-            throw new Error('unexpected audio call');
-          },
-        },
-        library,
-        f.objects,
-      );
-      const handler = createCreationHandler(creation, async () => actor, [origin]);
-      const body = {
-        requestId: randomUUID(),
-        kind: 'media.edit',
-        input: { operation, source: { type: 'library_item', assetId, itemId }, parameters },
-      };
-      const url = '/api/v1/creation/turns';
-      const submit = (value: object) =>
-        send(
-          handler,
-          'POST',
-          url,
-          { origin, 'content-type': 'application/json' },
-          JSON.stringify(value),
-        );
+      const { handler, body, url, submit } = await libraryTurn(t, operation, parameters);
       if ('region' in parameters) {
         const invalid = await submit({
           ...body,
@@ -3597,11 +3958,16 @@ describe('workbench video editing scenes', () => {
           input: { media: [{ type: 'video', url: expect.stringContaining(t.key) }] },
           parameters: { audio_setting: 'origin', resolution: '1080P' },
         });
-        expect(prompt).toContain('去除参考视频画面中的字幕');
-        if ('region' in parameters)
-          expect(prompt).toContain('优先处理框选区域（横向 20%〜80%，纵向 80%〜90%）');
-        else expect(prompt).not.toContain('框选');
-        expect(t.commands).toHaveLength(1);
+        expect(prompt).toContain('仅清除指定区域内随对白出现的字幕主体、描边、阴影及发光效果');
+        expect(prompt).toContain('保留区域外所有画面');
+        expect(prompt).not.toContain('一并清除');
+        expect(prompt).toContain(
+          'region' in parameters
+            ? '横向 20.0%〜80.0%，纵向 80.0%〜90.0%'
+            : '横向 0.0%〜100.0%，纵向 65.0%〜100.0%',
+        );
+        expect(t.commands.map((c) => c.operation)).toEqual(['media.probe', 'media.probe']);
+        expect(done.outputs[0]?.hasAudio).toBe(true);
       } else expect(prompt).toContain(sceneKey === hd ? '1080P' : '4K');
       const finalId = await t.checkFinal(created, done, prompt);
       const [history] = await t.history();
@@ -3668,13 +4034,159 @@ describe('workbench video editing scenes', () => {
     expect(t.f.upstream).not.toHaveBeenCalled();
   });
 
+  it('rejects invalid subtitle MP4 before staging without public output placeholders', async () => {
+    const t = await setup(subtitles, sourceVideo, resultVideo);
+    t.f.probe.mockRejectedValueOnce(new Error('VIDEO_SOURCE_INVALID'));
+    const { id } = await t.submit();
+    expect(await t.publish(id)).toMatchObject({
+      state: 'failed',
+      error: { code: 'VIDEO_UPSCALE_OUTPUT_INVALID' },
+      outputs: [],
+    });
+    expect(await t.history()).toEqual([]);
+  });
+
+  it('rejects short subtitle footage using only the picture range and never submits it', async () => {
+    const source = measuredVideo(18, 854, 480, true);
+    source.sourceRanges!.video = { start: 1, end: 3.98 };
+    const t = await setup(subtitles, source, resultVideo);
+    const { id } = await t.submit();
+    expect(await t.read(id)).toMatchObject({
+      state: 'rejected',
+      error: { code: 'VIDEO_UPSCALE_DURATION_UNSUPPORTED' },
+    });
+    expect(t.f.upstream).not.toHaveBeenCalled();
+  });
+
+  it.each([2.99, 15.01])(
+    'keeps the inclusive %ss subtitle boundary on the single path',
+    async (seconds) => {
+      const source = measuredVideo(seconds, 854, 480, true);
+      const t = await setup(subtitles, source, source);
+      const { id } = await t.submit();
+      expect(await t.publish(id)).toMatchObject({
+        state: 'completed',
+        outputs: [{ hasAudio: true }],
+      });
+      expect(t.commands.map((c) => c.operation)).toEqual(['media.probe', 'media.probe']);
+    },
+  );
+
+  it('waits for the original subtitle child receipt after 503 and never retries its POST', async () => {
+    const source = measuredVideo(16, 854, 480, false);
+    const t = await setup(
+      subtitles,
+      source,
+      source,
+      'success',
+      [happyHorse, 'happyhorse-1.1-video-edit'],
+      [],
+    );
+    const { f } = t;
+    f.upstream.mockResolvedValueOnce(Response.json({ error: 'unavailable' }, { status: 503 }));
+    const { id } = await t.submit();
+    // Make the parent due only until it has committed its first child.
+    for (let step = 0; step < 12; step++) {
+      await t.advance(id);
+      if (
+        (await f.pool.query('SELECT 1 FROM mio_video_jobs WHERE parent_job_id=$1', [id])).rowCount
+      )
+        break;
+    }
+    await f.runNext();
+    const {
+      rows: [child],
+    } = await f.pool.query(
+      'SELECT id,request_id,state,error_code FROM mio_video_jobs WHERE parent_job_id=$1',
+      [id],
+    );
+    expect(child).toMatchObject({ state: 'unknown', error_code: 'VIDEO_SUBMISSION_UNKNOWN' });
+    await t.advance(id);
+    await t.advance(id);
+    expect(f.upstream).toHaveBeenCalledTimes(1);
+    expect(
+      await f.receipts.record(
+        {
+          version: 1,
+          ownerId: actor.userId,
+          jobId: child.id,
+          requestId: child.request_id,
+          upstreamTaskId: 'fixture-task',
+        },
+        (receipt, replay) => f.execution.receive(receipt, replay),
+      ),
+    ).toBe(true);
+    expect(await runSubtitle(t, id)).toMatchObject({ state: 'completed' });
+    const posts = f.upstream.mock.calls.filter(([, init]) => init?.method === 'POST');
+    expect(posts).toHaveLength(2);
+    expect(
+      new Set(posts.map(([, init]) => JSON.parse(String(init!.body)).input.media[0].url)).size,
+    ).toBe(2);
+    expect(String(f.upstream.mock.calls[1]![0])).toContain('fixture-task');
+  }, 30_000);
+
+  it('keeps a subtitle 5xx on the original submission without a second POST', async () => {
+    const t = await setup(subtitles, sourceVideo, resultVideo, 'success', [
+      happyHorse,
+      'happyhorse-1.1-video-edit',
+    ]);
+    expect(await t.f.provider.snapshotSceneVideo(actor, subtitles)).toHaveLength(2);
+    t.f.upstream.mockResolvedValueOnce(Response.json({ error: 'unavailable' }, { status: 503 }));
+    const { id } = await t.submit();
+    expect(await t.read(id)).toMatchObject({ state: 'unknown', outputs: [] });
+    const { rows } = await t.f.pool.query('SELECT command FROM mio_video_jobs WHERE id=$1', [id]);
+    expect(rows[0].command.upscale.fallbacks).toEqual([]);
+    expect(t.f.upstream).toHaveBeenCalledTimes(1);
+    expect((await t.f.recover(id)).status).toBe(409);
+  });
+
+  it.each([
+    [true, false, 4.5, 'audio.remux'],
+    [true, true, 4.71, 'audio.remux'],
+    [false, false, 4.71, 'video.trim'],
+    [false, true, 4.5, 'invalid'],
+    [true, true, 4.19, 'invalid'],
+  ] as const)(
+    'verifies subtitle audio %s -> %s and %ss before %s',
+    async (audio, out, seconds, expected) => {
+      const t = await setup(
+        subtitles,
+        measuredVideo(4.5, 854, 480, audio),
+        measuredVideo(seconds, 854, 480, out),
+      );
+      const { id } = await t.submit();
+      const done = await t.publish(id);
+      if (expected === 'invalid') {
+        expect(done).toMatchObject({
+          state: 'failed',
+          error: { code: 'VIDEO_UPSCALE_OUTPUT_INVALID' },
+          outputs: [],
+        });
+        expect(await t.history()).toEqual([]);
+      } else {
+        expect(done).toMatchObject({
+          state: 'completed',
+          outputs: [{ hasAudio: audio, durationSeconds: 4.5 }],
+        });
+        expect(t.commands.map((c) => c.operation)).toEqual([
+          'media.probe',
+          'media.probe',
+          expected,
+        ]);
+      }
+    },
+  );
+
   it('accepts only a scene and owned ready video without exposing route controls', async () => {
     const { f, body } = await setup(hd, sourceVideo, resultVideo);
     for (const patch of [
       { modelRef: f.modelRef },
       { expectedCapabilitiesVersion: 'fixture' },
       { sceneKey: 'video.smart_upscale_720p' },
-      { sceneKey: subtitles },
+      {
+        sceneKey: subtitles,
+        parameters: { ...body.parameters, region: { x: 0.7, y: 0, width: 0.4, height: 1 } },
+      },
       { parameters: { ...body.parameters, prompt: 'override' } },
       { parameters: { ...body.parameters, modelRef: f.modelRef } },
       { parameters: { sourceAssetId: 'not-a-uuid' } },

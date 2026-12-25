@@ -183,7 +183,7 @@ function mediaResult(command: MediaCommand) {
   } as const;
 }
 
-async function publishMedia(command: MediaCommand, probe?: MediaProbe) {
+async function publishMedia(command: MediaCommand, probe?: MediaProbe, scenes?: number[]) {
   const prefix = mediaObjectPrefix(command.jobId, command.attemptId);
   const name = command.operation === 'video.trim' ? 'trim.mp4' : 'remux.mp4';
   const file = (name: string, bytes: Buffer) => {
@@ -202,17 +202,18 @@ async function publishMedia(command: MediaCommand, probe?: MediaProbe) {
         jobId: command.jobId,
         attemptId: command.attemptId,
         operation: command.operation,
-        data: probe ? { probe } : {},
-        files: probe
-          ? []
-          : [
-              {
-                ...file(name, mp4),
-                name,
-                role: 'primary',
-                contentType: 'video/mp4',
-              },
-            ],
+        data: probe ? { probe } : scenes ? { scenes } : {},
+        files:
+          probe || scenes
+            ? []
+            : [
+                {
+                  ...file(name, mp4),
+                  name,
+                  role: 'primary',
+                  contentType: 'video/mp4',
+                },
+              ],
       }),
     ),
   );
@@ -263,6 +264,7 @@ async function publishRenderedProbe(
   s: Awaited<ReturnType<typeof stage>>,
   task: EditTask,
   duration: number,
+  hasAudio = false,
 ) {
   const first = f.mediaCommands.length;
   const command = await vi.waitFor(
@@ -279,9 +281,54 @@ async function publishRenderedProbe(
   const jobId = (await s.observe(task)).output[0]!.jobId;
   const native = await s.native.native.get(s.native.actor, jobId);
   expect(native.outputs.filter(({ status }) => status === 'registered')).toEqual([]);
-  await publishMedia(command, probe(duration, false));
+  await publishMedia(command, probe(duration, hasAudio));
   return command.inputs[0]!.assetId;
 }
+
+it('follows a recovered subtitle parent and adds one edited shot candidate', async () => {
+  const s = await stage({ modelId: 'happyhorse-1.0-video-edit' });
+  s.native.responses.push('succeeded', 'failed', 'succeeded');
+  let next = f.mediaCommands.length;
+  const task = await json<EditTask>(await s.submit(s.subtitle), 202);
+  const pump = async (state: 'failed' | 'succeeded') => {
+    for (let step = 0; step < 140; step++) {
+      await f.pool.query(
+        `UPDATE mio_video_executions e SET next_query_at=now() FROM mio_video_jobs j
+         WHERE e.job_id=j.id AND j.owner_id=$1 AND e.phase IN ('ready','materializing')
+           AND (j.parent_job_id IS NOT NULL OR NOT EXISTS(
+             SELECT 1 FROM mio_video_jobs c JOIN mio_video_executions ce ON ce.job_id=c.id
+             WHERE c.parent_job_id=j.id AND ce.phase<>'done'))`,
+        [s.ownerId],
+      );
+      await s.native.advance();
+      for (const command of f.mediaCommands.slice(next)) {
+        next++;
+        if (command.operation === 'scenes.detect') await publishMedia(command, undefined, [12]);
+        else if (command.operation === 'media.probe') {
+          const input = command.inputs[0]!;
+          const child = input.key.startsWith('mio/derived/video/');
+          await publishMedia(command, probe(child ? 12 : 24, !child));
+        } else await publishMedia(command);
+      }
+      await s.native.runner.round();
+      const current = await s.observe(task);
+      if (current.state === state) return current;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    throw new Error('subtitle edit did not settle');
+  };
+  const failed = await pump('failed');
+  expect(failed.output).toMatchObject([{ candidateIds: [] }]);
+  expect(JSON.stringify(failed)).not.toMatch(/recovery|chunks|childJobId|estimatedCost/);
+  await s.native.native.recover(s.native.actor, failed.output[0]!.jobId);
+  const done = await pump('succeeded');
+  expect(done.output[0]!.candidateIds).toHaveLength(1);
+  expect(JSON.stringify(done)).not.toMatch(/recovery|chunks|childJobId|estimatedCost/);
+  await s.native.runner.round();
+  expect((await s.observe(task)).output).toEqual(done.output);
+  expect(s.native.submissions).toHaveLength(3);
+  expect((await s.current()).finalVideoCandidateId).toBe(s.candidate.id);
+}, 30_000);
 
 it('submits native 1080p edits for a held candidate, isolates the region and preserves the final choice', async () => {
   const s = await stage({ modelId: 'happyhorse-1.0-video-edit' });
@@ -320,12 +367,13 @@ it('submits native 1080p edits for a held candidate, isolates the region and pre
   const sourceProbe = await nextMedia(s, 'media.probe', s.source);
   expect(s.native.submissions).toHaveLength(0);
   await publishMedia(sourceProbe, probe(4.25));
+  await publishRenderedProbe(s, task, 4.25, true);
   const done = await settle(s, task, 'succeeded');
   const [candidateId] = done.output[0]!.candidateIds;
   expect(s.native.submissions).toHaveLength(1);
   expect(s.native.submissions[0]).toMatchObject({
     input: {
-      prompt: expect.stringContaining('横向 10%〜80%'),
+      prompt: expect.stringContaining('横向 10.0%〜80.0%'),
       media: [{ type: 'video', url: expect.stringContaining(s.source) }],
     },
     parameters: { resolution: '1080P', audio_setting: 'origin' },
@@ -388,6 +436,7 @@ async function checkSameLevel1080p(s: Awaited<ReturnType<typeof stage>>) {
   });
   expect(s.native.submissions).toHaveLength(submitted);
   const subtitle = await json<EditTask>(await s.submit({ ...s.subtitle, ...requestId() }), 202);
+  await publishRenderedProbe(s, subtitle, 4, true);
   expect((await settle(s, subtitle, 'succeeded')).output[0]?.candidateIds).toHaveLength(1);
   expect(s.native.submissions).toHaveLength(submitted + 1);
   expect((await s.current()).finalVideoCandidateId).toBe(s.candidate.id);

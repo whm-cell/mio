@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { TimelineItem, TimelineTrack } from '@mio/compute-contracts';
 import { Journal } from '../src/adapters/journal.ts';
 import { MEDIA_FILE_LIMIT } from '../src/adapters/media-files.ts';
+import { executeMedia } from '../src/media-executor.ts';
 import { executeBasic } from '../src/plans/basic.ts';
 import { renderComposition } from '../src/plans/composition.ts';
 import { renderMix } from '../src/plans/mix.ts';
@@ -160,6 +161,155 @@ function tracks(kind: TimelineTrack['kind']): TimelineTrack[] {
 }
 
 describe('M4 real media through the process, journal, and file adapters', () => {
+  it('extracts silent, square-pixel H.264 slices at a non-keyframe display timestamp', async () => {
+    const task = renderFixture(
+      root,
+      journal,
+      'video.slice',
+      { startSeconds: 0.76, endSeconds: 1.76, fps: 25 },
+      [cut],
+    );
+    const context = task.context();
+    const result = await executeMedia(task.command, context);
+    const output = result.files[0]!;
+    expect(result.files).toHaveLength(1);
+    expect(await probeFile(output.name, 'probe-slice', context)).toMatchObject({
+      width: 568,
+      height: 320,
+      hasAudio: false,
+      videoCodec: 'h264',
+      sampleAspectRatio: '1:1',
+      rotation: 0,
+      fps: 25,
+      durationSeconds: 1,
+    });
+    const path = task.files.path(output.name);
+    expect(dominantColors(pixels(path, 0.16, 'crop=4:4:0:0')).red).toBe(16);
+    expect(dominantColors(pixels(path, 0.28, 'crop=4:4:0:0')).blue).toBe(16);
+    const rotated = join(root, 'slice-rotated.mp4');
+    ffmpeg('-display_rotation', '90', '-i', red, '-c', 'copy', rotated);
+    const portrait = renderFixture(
+      root,
+      journal,
+      'video.slice',
+      { startSeconds: 0.1, endSeconds: 1 },
+      [rotated],
+    );
+    const stripped = await executeMedia(portrait.command, portrait.context());
+    expect(
+      await probeFile(stripped.files[0]!.name, 'probe-portrait', portrait.context()),
+    ).toMatchObject({
+      width: 320,
+      height: 568,
+      hasAudio: false,
+      rotation: 0,
+    });
+  });
+
+  it('rejects overrun or oversized slices before publishing the media manifest', async () => {
+    const overrun = renderFixture(
+      root,
+      journal,
+      'video.slice',
+      { startSeconds: 1.2, endSeconds: 2.4 },
+      [red],
+    );
+    await expect(executeMedia(overrun.command, overrun.context())).rejects.toMatchObject({
+      code: 'OUTPUT_INVALID',
+    });
+    const large = renderFixture(
+      root,
+      journal,
+      'video.slice',
+      { startSeconds: 0, endSeconds: 0.5 },
+      [red],
+    );
+    const context = large.context();
+    await expect(
+      executeMedia(large.command, {
+        ...context,
+        async run(step) {
+          const result = await context.run(step);
+          if (step.tool === 'ffmpeg')
+            truncateSync(large.files.path(step.outputs![0]!.name), 100 * 1024 ** 2 + 1);
+          return result;
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'OUTPUT_INVALID' });
+  });
+
+  it('normalizes leaf clips on a cumulative frame clock then joins 65 groups by packet copy', async () => {
+    const format = { width: 160, height: 90, fps: 25 };
+    const leaf = renderFixture(
+      root,
+      journal,
+      'video.concat',
+      { ...format, targetDurations: [0.21, 0.19], streamCopy: false },
+      [red, portrait],
+    );
+    const encoded = await executeMedia(leaf.command, leaf.context());
+    const first = leaf.files.path(encoded.files[0]!.name);
+    expect(videoPacketTimes(first)).toHaveLength(10);
+    const short = renderFixture(
+      root,
+      journal,
+      'video.concat',
+      { ...format, targetDurations: [0.21, 0.19] },
+      [portrait, blue],
+    );
+    const other = await executeMedia(short.command, short.context());
+    const second = short.files.path(other.files[0]!.name);
+    expect(dominantColors(pixels(second, 0.24, 'crop=4:4:0:0')).blue).toBe(16);
+    expect(videoPacketTimes(second)).toHaveLength(10);
+    const combine = async (files: string[]) => {
+      const tree = renderFixture(
+        root,
+        journal,
+        'video.concat',
+        { ...format, streamCopy: true },
+        files,
+      );
+      const result = await executeMedia(tree.command, tree.context());
+      const ffmpegSteps = tree.steps.filter((step) => step.tool === 'ffmpeg');
+      expect(ffmpegSteps).toHaveLength(1);
+      expect(ffmpegSteps[0]!.args).toContain('copy');
+      return tree.files.path(result.files[0]!.name);
+    };
+    const batch = await combine(Array.from({ length: 63 }, () => first));
+    const tail = await combine([first, second]);
+    const full = await combine([batch, tail]);
+    const packets = videoPacketTimes(full);
+    expect(packets).toHaveLength(650);
+    expect(
+      packets.every(
+        ({ presentation, decode }, index) =>
+          presentation === decode && Math.abs(presentation - index / 25) < 0.00001,
+      ),
+    ).toBe(true);
+    expect(dominantColors(pixels(full, 25.96, 'crop=4:4:0:0')).blue).toBe(16);
+  }, 30000);
+
+  it('rejects a short video stream even with a long audio tail or an unnormalized upper batch', async () => {
+    const format = { width: 160, height: 90, fps: 25 };
+    const bad = renderFixture(
+      root,
+      journal,
+      'video.concat',
+      { ...format, targetDurations: [6.4, 0.4] },
+      [longTail, blue],
+    );
+    await expect(executeMedia(bad.command, bad.context())).rejects.toMatchObject({
+      code: 'OUTPUT_INVALID',
+    });
+    const copied = renderFixture(root, journal, 'video.concat', { ...format, streamCopy: true }, [
+      red,
+      blue,
+    ]);
+    await expect(executeMedia(copied.command, copied.context())).rejects.toMatchObject({
+      code: 'OUTPUT_INVALID',
+    });
+  });
+
   it('renders six video, audio, and subtitle tracks with lock, hide, crop, and a black gap', async () => {
     const visuals = tracks('video').map(({ index }): TimelineItem =>
       index === 0

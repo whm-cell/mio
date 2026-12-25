@@ -40,8 +40,14 @@ import type {
   VideoCapabilitiesView,
   VideoMode,
   VideoSceneRequest,
+  SubtitleRemovalRegion,
 } from './contracts.ts';
-import { subtitleRemovalPrompt, upscalePrompt, videoSceneRequest } from './upscale.ts';
+import {
+  planVideoSceneRoute,
+  subtitleRemovalPrompt,
+  upscalePrompt,
+  videoSceneRequest,
+} from './upscale.ts';
 import { freezeVideoSnapshot, type VideoJobCommand } from './execution.ts';
 import type { VideoJobCursor } from './store.ts';
 
@@ -275,10 +281,15 @@ export function createVideoGenerationService(
     {
       toolSnapshot,
       sceneHistory,
+      subtitleModel,
       business,
       workbench,
     }: {
       sceneHistory?: VideoBusinessHistory;
+      subtitleModel?: Pick<
+        VideoBusinessCreateRequest,
+        'modelRef' | 'expectedCapabilitiesVersion' | 'providerPrompt'
+      >;
       toolSnapshot?: () => VideoAdmissionSnapshot;
       business?: { input: DecodedBusinessVideo; preflight: VideoBusinessPreflight };
       workbench?: WorkbenchVideoAdmission;
@@ -288,7 +299,13 @@ export function createVideoGenerationService(
     readSignal.throwIfAborted();
     const certifiedSlots = workbench?.certifiedSlots;
     const hash = sceneHistory
-      ? sha256Utf8(JSON.stringify(canonicalImageValue([input, sceneHistory])))
+      ? sha256Utf8(
+          JSON.stringify(
+            canonicalImageValue(
+              subtitleModel ? [input, sceneHistory, subtitleModel] : [input, sceneHistory],
+            ),
+          ),
+        )
       : (business?.input.inputHash ?? videoRequestHash(input, certifiedSlots));
     const replay = async () => {
       const previous = await store.byRequest(actor.userId, input.requestId);
@@ -310,7 +327,17 @@ export function createVideoGenerationService(
     let candidates: readonly VideoAdmissionSnapshot[] | undefined;
     try {
       if (!('modelRef' in input)) {
-        candidates = await sceneCandidates(actor, input.sceneKey);
+        candidates = subtitleModel
+          ? [
+              await currentSnapshot(
+                actor,
+                subtitleModel.modelRef,
+                subtitleModel.expectedCapabilitiesVersion,
+                'video_edit',
+                signal,
+              ),
+            ]
+          : await sceneCandidates(actor, input.sceneKey);
         snapshot = candidates[0]!;
         request = videoSceneRequest(input, snapshot);
       } else {
@@ -413,7 +440,9 @@ export function createVideoGenerationService(
       const region = 'region' in input.parameters ? input.parameters.region : undefined;
       command.providerPrompt =
         request.sceneKey === 'video.subtitle_remove'
-          ? subtitleRemovalPrompt(region)
+          ? subtitleModel
+            ? subtitleModel.providerPrompt
+            : subtitleRemovalPrompt(region)
           : upscalePrompt(effective.resolution!);
       if (sceneHistory) command.history = sceneHistory;
       command.upscale = {
@@ -421,7 +450,11 @@ export function createVideoGenerationService(
         probeId: createId(),
         outputProbeId: createId(),
         postprocessId: createId(),
-        fallbacks: candidates.slice(1).map((candidate) => candidate.capabilitiesVersion),
+        ...(subtitleModel ? { explicitModel: true } : {}),
+        fallbacks:
+          request.sceneKey === 'video.subtitle_remove'
+            ? []
+            : candidates.slice(1).map((candidate) => candidate.capabilitiesVersion),
       };
     }
     if (business) {
@@ -501,24 +534,33 @@ export function createVideoGenerationService(
         };
       });
     },
-    editAdmissionForBusiness(
+    planSubtitleRemoveForBusiness(
       actor: Pick<ProviderPrincipal, 'userId'>,
-      modelRef: string,
-      expectedCapabilitiesVersion: string,
-      mode: 'video_edit' | 'video_ref',
-    ) {
+      requestId: string,
+      sourceAssetId: string,
+      input: {
+        modelRef: string;
+        expectedCapabilitiesVersion: string;
+        region?: SubtitleRemovalRegion;
+      },
+      history: VideoBusinessHistory,
+    ): Promise<VideoBusinessCreateRequest> {
       return admit(async () => {
-        const {
-          route,
-          modelId,
-          providerKind = 'onelink',
-        } = await currentSnapshot(actor, modelRef, expectedCapabilitiesVersion, mode, writable);
+        const snapshot = await currentSnapshot(
+          actor,
+          input.modelRef,
+          input.expectedCapabilitiesVersion,
+          'video_edit',
+          writable,
+        );
+        const sceneKey = 'video.subtitle_remove';
+        const route = planVideoSceneRoute(snapshot.route, sceneKey);
+        if (snapshot.providerKind === 'custom' || route?.resolution?.toLowerCase() !== '1080p')
+          throw new GenerationError(HTTP_STATUS.CONFLICT, 'VIDEO_MODE_UNSUPPORTED');
         return {
-          providerKind,
-          vendor: route.vendor,
-          driver: route.driver,
-          modelId,
-          parameters: route.paramSpec.parameters!,
+          ...videoSceneRequest({ requestId, sceneKey, parameters: { sourceAssetId } }, snapshot),
+          history,
+          providerPrompt: subtitleRemovalPrompt(input.region),
         };
       });
     },
@@ -644,16 +686,23 @@ export function createVideoGenerationService(
           const reference = request.parameters.references![0]!;
           if ('materialId' in reference)
             throw new GenerationError(HTTP_STATUS.BAD_REQUEST, 'VIDEO_INPUT_INVALID');
-          return create(
-            actor,
-            {
-              requestId: request.requestId,
-              sceneKey: request.sceneKey,
-              parameters: { sourceAssetId: reference.assetId },
-            },
-            turnSignal,
-            { sceneHistory: request.history },
-          );
+          const common = {
+            requestId: request.requestId,
+            parameters: { sourceAssetId: reference.assetId },
+          };
+          const {
+            sceneKey,
+            history: sceneHistory,
+            modelRef,
+            expectedCapabilitiesVersion,
+            providerPrompt,
+          } = request;
+          if (sceneKey === 'video.subtitle_remove')
+            return create(actor, { ...common, sceneKey }, turnSignal, {
+              sceneHistory,
+              subtitleModel: { modelRef, expectedCapabilitiesVersion, providerPrompt },
+            });
+          return create(actor, { ...common, sceneKey }, turnSignal, { sceneHistory });
         }
         const input = decodeBusinessVideo(request);
         return create(actor, input.request, turnSignal, { business: { input, preflight } });

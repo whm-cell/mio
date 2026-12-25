@@ -28,6 +28,7 @@ export async function probeFile(
   name: string,
   id: string,
   context: MediaExecutionContext,
+  subtitleRemoval = false,
 ): Promise<MediaProbe> {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(name)) throw mediaError('INPUT_INVALID');
   let stdout: string;
@@ -73,7 +74,7 @@ export async function probeFile(
     .map(Number);
   if (durations.some((v) => !Number.isFinite(v) || v < 0)) throw mediaError('INPUT_INVALID');
   const durationSeconds = Math.max(0, ...durations);
-  if (durationSeconds > 3600) throw mediaError('INPUT_TOO_LONG');
+  if (durationSeconds > 3600 && !(subtitleRemoval && video)) throw mediaError('INPUT_TOO_LONG');
   if (!durationSeconds && !video) throw mediaError('INPUT_INVALID');
   const display = video ? videoDisplayGeometry(video) : null;
   if (video && !display) throw mediaError('INPUT_INVALID');
@@ -99,10 +100,11 @@ export async function probeFile(
 
 export async function probeInput(
   index: number,
-  context: MediaExecutionContext,
+  context: MediaExecutionContext & { subtitleRemoval?: true },
+  subtitleRemoval = context.subtitleRemoval === true,
 ): Promise<MediaProbe> {
   if (!Number.isInteger(index) || index < 0 || index > 63) throw mediaError('INPUT_INVALID');
-  return probeFile(`input-${index}`, `probe-input-${index}`, context);
+  return probeFile(`input-${index}`, `probe-input-${index}`, context, subtitleRemoval);
 }
 
 export type { MediaStreamRange } from '@mio/compute-contracts';

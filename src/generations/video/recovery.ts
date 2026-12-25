@@ -3,6 +3,8 @@
 export const videoRecoverableSQL = `(e.phase='done' AND (
         (j.state='unknown' AND j.error_code='VIDEO_SUBMISSION_UNKNOWN' AND e.checkpoint IS NULL
           AND e.query_attempt<e.async_max_queries AND e.async_deadline>statement_timestamp())
+        OR (j.state='failed' AND e.checkpoint->>'cleaned' IS DISTINCT FROM 'true'
+          AND e.checkpoint @? '$.subtitlePipeline.chunks[*] ? (@.state == "staged_verified")')
         OR (j.state IN ('partial','materialization_failed') AND e.checkpoint->>'cleaned' IS DISTINCT FROM 'true'
           AND CASE WHEN jsonb_typeof(e.checkpoint->'videos')='array' THEN
             jsonb_array_length(e.checkpoint->'videos')<=16 AND EXISTS(

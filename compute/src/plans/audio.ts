@@ -17,7 +17,7 @@ import type {
   MediaExecutionContext,
   MediaExecutionResult,
 } from '../media-execution.ts';
-import { mediaError, primaryVideoEnd, probeFile, probeInput } from './probe.ts';
+import { mediaError, primaryStreamRange, primaryVideoEnd, probeFile, probeInput } from './probe.ts';
 import { audioTempo } from './render-video.ts';
 
 export async function editAudio(
@@ -144,6 +144,14 @@ export async function remuxAudio(
     throw mediaError('INPUT_INVALID');
   const videoEnd = await primaryVideoEnd(video, context);
   if (!videoEnd) throw mediaError('INPUT_INVALID');
+  // Subtitle slices start at the first picture. Keep the original soundtrack
+  // on that same timeline when the container has an audio lead-in.
+  const seekAudio: string[] = [];
+  if (parameters.subtitleRemoval) {
+    const picture = await primaryStreamRange(audio, context, 1, 'V');
+    if (!picture) throw mediaError('INPUT_INVALID');
+    if (picture.start > 0) seekAudio.push('-ss', String(picture.start));
+  }
   const duration = parameters.sourceDurationSeconds ?? videoEnd;
   if (duration > videoEnd + 0.000001) throw mediaError('INPUT_INVALID');
   const file: LocalMediaFile = { name: 'remux.mp4', role: 'primary', contentType: 'video/mp4' };
@@ -162,6 +170,7 @@ export async function remuxAudio(
       'error',
       '-i',
       '@file:input-0',
+      ...seekAudio,
       '-i',
       '@file:input-1',
       '-map',

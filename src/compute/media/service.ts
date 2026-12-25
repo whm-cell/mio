@@ -375,7 +375,10 @@ async function verifyMediaManifest(
 ): Promise<MediaManifest> {
   const manifest = await readVerifiedMediaManifest(objects, job, object, signal);
   const business = job.business_context;
-  if (business?.output === null) {
+  if (business?.output === null && job.operation === 'scenes.detect') {
+    if (manifest.files.length !== 0 || manifest.data.scenes === undefined)
+      throw new MediaError(HTTP_STATUS.CONFLICT, 'MEDIA_MANIFEST_MISMATCH');
+  } else if (business?.output === null) {
     if (
       manifest.files.length !== 0 ||
       (manifest.data.probe?.durationSeconds ?? 0) <= 0 ||

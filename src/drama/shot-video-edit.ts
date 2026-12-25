@@ -10,7 +10,6 @@ import {
   finishUpscalePlan,
   isAtUpscaleTarget,
   selectUpscaleFormat,
-  subtitleRemovalPrompt,
 } from '../generations/video/upscale.ts';
 import type { VideoJobView } from '../generations/video/contracts.ts';
 import { DramaError } from './contracts.ts';
@@ -61,54 +60,20 @@ export async function planShotVideoEdit(
     return { request, edit: 'upscale' as const };
   }
 
-  const unsupported = () =>
-    new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VIDEO_EDIT_ROUTE_UNSUPPORTED');
-  const route = await videos
-    .editAdmissionForBusiness(
+  try {
+    const request = await videos.planSubtitleRemoveForBusiness(
       { userId: ownerId },
-      input.modelRef,
-      input.expectedCapabilitiesVersion,
-      'video_edit',
-    )
-    .catch((error: unknown) => {
-      if (error instanceof HttpError && error.code === 'VIDEO_MODE_UNSUPPORTED')
-        throw unsupported();
-      throw error;
-    });
-  const spec = route.parameters;
-  const resolution = spec.resolutions.find((value) => value.toLowerCase() === '1080p');
-  if (
-    resolution === undefined ||
-    spec.maxVideos < 1 ||
-    spec.maxInputs < 1 ||
-    route.driver !== 'happyhorse-videos' ||
-    !spec.audioSettings.includes('origin')
-  )
-    throw unsupported();
-
-  const request: VideoBusinessCreateRequest = {
-    requestId: createId(),
-    modelRef: input.modelRef,
-    expectedCapabilitiesVersion: input.expectedCapabilitiesVersion,
-    parameters: {
-      mode: 'video_edit',
-      resolution,
-      prompt: '',
-      references: [{ assetId: asset.assetId, mediaType: 'video', role: 'reference_video' }],
-      audioSetting: 'origin',
-    },
-    providerPrompt: subtitleRemovalPrompt(input.region),
-    history,
-  };
-  const edit: ShotVideoEditPlan = {
-    assetId: asset.assetId,
-    key: asset.key,
-    requestId: createId(),
-    postprocessRequestId: createId(),
-    ratios: spec.ratios,
-    durations: spec.durations,
-  };
-  return { request, edit };
+      createId(),
+      asset.assetId,
+      input,
+      history,
+    );
+    return { request, edit: 'subtitle_remove' as const };
+  } catch (error) {
+    if (error instanceof HttpError && error.code === 'VIDEO_MODE_UNSUPPORTED')
+      throw new DramaError(HTTP_STATUS.CONFLICT, 'SHOT_VIDEO_EDIT_ROUTE_UNSUPPORTED');
+    throw error;
+  }
 }
 
 export async function probeShotVideoEdit(

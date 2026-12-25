@@ -1,3 +1,5 @@
+import { createId } from '@mio/foundation/identifiers';
+import { advanceSubtitlePipeline } from './subtitle-pipeline.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createLogger, type LogContext } from '@mio/foundation/logging';
 import { epochMs, monotonicMs } from '@mio/foundation/time';
@@ -167,6 +169,13 @@ export function createVideoRunner(
       else if (error instanceof Error && MATERIALIZATION_ERRORS.has(error.message))
         errorCode = error.message;
     }
+    if (
+      row.command.request.sceneKey === 'video.subtitle_remove' &&
+      VIDEO_INVALID_OUTPUT_ERRORS.has(errorCode)
+    ) {
+      await store.terminal(row, 'failed', 'VIDEO_UPSCALE_OUTPUT_INVALID', null, stop);
+      return { phase: undefined, errorCode };
+    }
     const phase = await store.writeOutput(row, index, errorCode, stop);
     return { phase, errorCode };
   };
@@ -322,6 +331,26 @@ export function createVideoRunner(
       );
   };
 
+  // A private media job is invisible to the public recover route. Use its
+  // durable control receipt to reconcile the original attempt at most once.
+  const sceneMedia = (row: VideoExecution, media: UpscaleMedia): UpscaleMedia => {
+    if (row.command.request.sceneKey !== 'video.subtitle_remove') return media;
+    return {
+      ...media,
+      async findForBusiness(actor, requestId) {
+        const job = await media.findForBusiness(actor, requestId);
+        if (
+          media.recoverForBusiness &&
+          job?.status === 'reconciling' &&
+          !job.cancelRequested &&
+          !(await store.hasMediaRecovery(job.jobId))
+        )
+          return media.recoverForBusiness(actor, job.jobId);
+        return job;
+      },
+    };
+  };
+
   const materializeResult = async (row: VideoExecution, freshResult = false) => {
     try {
       stop.throwIfAborted();
@@ -330,9 +359,14 @@ export function createVideoRunner(
           await store.terminal(row, 'failed', 'VIDEO_UPSCALE_POSTPROCESS_FAILED', null);
           return;
         }
-        const final = await finishUpscale(transports.media, row, row.checkpoint.staged);
+        const final = await finishUpscale(
+          sceneMedia(row, transports.media),
+          row,
+          row.checkpoint.staged,
+        );
         if (final === null) await store.release(row);
         else if (typeof final === 'string') await store.terminal(row, 'failed', final, null);
+        else if (row.parent_job_id) await store.terminal(row, 'completed', null, null, stop);
         else if (await store.writeOutput(row, final.index, final, stop)) {
           if (await store.terminal(row, 'completed', null, null, stop)) await verify(row);
         }
@@ -379,7 +413,7 @@ export function createVideoRunner(
 
   const submit = async (row: VideoExecution) => {
     const providers = provider();
-    if (!providers || !row.snapshot.credential) {
+    if (!providers || (!row.parent_job_id && !row.snapshot.credential)) {
       await store.terminal(row, 'rejected', 'VIDEO_CREDENTIAL_UNAVAILABLE', null);
       return;
     }
@@ -406,9 +440,16 @@ export function createVideoRunner(
     try {
       if (row.command.upscale) {
         if (!transports.media) throw new Error('VIDEO_INPUT_UNAVAILABLE');
-        if (!(await prepareVideoScene(transports.media, row))) {
-          await store.release(row);
-          return;
+        if (!row.parent_job_id) {
+          const prepared = await prepareVideoScene(sceneMedia(row, transports.media), row);
+          if (!prepared) return store.release(row);
+          if (prepared !== true)
+            return store.saveSubtitle(row, {
+              stage: 'detecting_scenes',
+              source: prepared,
+              chunks: [],
+              requestId: createId(),
+            });
         }
         requireVideoParameters(
           { ...row.command.request.parameters, prompt: row.command.providerPrompt! },
@@ -425,7 +466,7 @@ export function createVideoRunner(
       // Signing may wait on COS. Check the owner's current admission after it finishes.
       const { sceneKey, modelRef } = row.command.request;
       let current: VideoAdmissionSnapshot | undefined;
-      if (sceneKey) {
+      if (sceneKey && !row.command.upscale?.explicitModel) {
         candidates = await providers.snapshotSceneVideo?.({ userId: row.owner_id }, sceneKey);
         current = candidates?.find((candidate) => candidate.modelRef === modelRef);
       } else current = await providers.snapshotVideo({ userId: row.owner_id }, modelRef);
@@ -433,14 +474,16 @@ export function createVideoRunner(
       if (
         !current ||
         current.capabilitiesVersion !== row.command.request.expectedCapabilitiesVersion ||
-        current.credentialVersion !== row.snapshot.credentialVersion
+        current.credentialVersion !==
+          (row.parent_job_id ? row.admitted.credentialVersion : row.snapshot.credentialVersion) ||
+        (row.parent_job_id && current.providerConfigId !== row.admitted.providerConfigId)
       )
         throw new Error('VIDEO_ADMISSION_CHANGED');
       if (endpoint) {
         if (!providers.assertImageDispatch) throw new Error('VIDEO_CREDENTIAL_UNAVAILABLE');
         await providers.assertImageDispatch(endpoint);
       }
-      key = providers.openImageSnapshot(row.owner_id, row.snapshot);
+      key = providers.openImageSnapshot(row.owner_id, row.parent_job_id ? current : row.snapshot);
     } catch (error) {
       if (stop.aborted) await store.release(row);
       else if (error instanceof VideoInputRejected)
@@ -512,6 +555,8 @@ export function createVideoRunner(
     }
     if (
       candidates &&
+      !row.parent_job_id &&
+      row.command.request.sceneKey !== 'video.subtitle_remove' &&
       row.command.upscale!.fallbacks.length &&
       status !== undefined &&
       !bounded.aborted &&
@@ -625,7 +670,19 @@ export function createVideoRunner(
       await store.release(row);
       return;
     }
-    if (row.phase === 'ready') await submit(row);
+    if (row.checkpoint?.subtitlePipeline) {
+      if (!transports.media) return store.release(row);
+      if (
+        await advanceSubtitlePipeline(
+          store,
+          sceneMedia(row, transports.media),
+          row,
+          row.checkpoint.subtitlePipeline,
+          stop,
+        )
+      )
+        await verify(row);
+    } else if (row.phase === 'ready') await submit(row);
     else if (row.phase === 'waiting') await query(row);
     else if (row.phase === 'materializing') await materializeResult(row);
     else if (row.phase === 'submitting' && !(await receipts.recover(row.id, receive)))

@@ -5,6 +5,7 @@ export const MEDIA_MAX_MESSAGE_BYTES = 256 * 1024;
 export const MEDIA_MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
 export const MEDIA_MAX_FILES = 4096;
 export const MEDIA_MAX_INPUTS = 64;
+export const VIDEO_CONCAT_MAX_INPUTS = 63;
 export const MEDIA_MAX_ITEMS = 256;
 export const MEDIA_MAX_DIMENSION = 16384;
 export const MEDIA_STREAM_RANGE_DRIFT_SECONDS = 0.35;
@@ -68,10 +69,18 @@ export interface TimelineItem {
 }
 export type CompositionRatio = `${number}:${number}`;
 export interface MediaParameters {
-  'media.probe': { sourceRanges?: true };
+  'media.probe': { sourceRanges?: true; subtitleRemoval?: true };
   'video.reference_prepare': Record<string, never>;
   'video.derivatives': { profile: 'ordinary' | 'canvas' | 'poster' };
   'video.trim': { startSeconds: number; endSeconds: number };
+  'video.slice': { startSeconds: number; endSeconds: number; fps?: number; maxLongEdge?: number };
+  'video.concat': {
+    width: number;
+    height: number;
+    fps: number;
+    targetDurations?: number[];
+    streamCopy?: boolean;
+  };
   'frames.extract':
     | { mode: 'single'; timestamp: number; maxFrames?: never }
     | {
@@ -82,13 +91,13 @@ export interface MediaParameters {
         maxFrames?: number;
         width?: number;
       };
-  'scenes.detect': { threshold?: number; minSceneSeconds?: number };
+  'scenes.detect': { threshold?: number; minSceneSeconds?: number; subtitleRemoval?: true };
   'video.split': { boundaries: number[] };
   'audio.trim': { startSeconds: number; endSeconds: number };
   'audio.speed': { speed: number; preservePitch?: true };
   'audio.extract': { profile: 'original' | 'asr'; format?: 'wav' | 'mp3' | 'm4a' };
   'audio.waveform': { points?: number };
-  'audio.remux': { sourceDurationSeconds?: number };
+  'audio.remux': { sourceDurationSeconds?: number; subtitleRemoval?: true };
   'audio.concat': { subtitles?: { inputIndex: number; cues: SubtitleCue[] }[] };
   'media.export': { format: 'mp4' | 'webm' | 'gif' | 'mp3'; height?: number; fps?: number };
   'subtitle.burn': { cues: SubtitleCue[]; style?: SubtitleStyle };
@@ -120,6 +129,8 @@ export const MEDIA_OPERATIONS: readonly MediaOperation[] = [
   'composition.render',
   'video.derivatives',
   'video.trim',
+  'video.slice',
+  'video.concat',
   'video.mix',
   'video.narration_render',
   'media.export',
@@ -141,6 +152,8 @@ export const MEDIA_CORE_OPERATIONS: readonly MediaOperation[] = [
   'media.probe',
   'video.reference_prepare',
   'video.trim',
+  'video.slice',
+  'video.concat',
   'frames.extract',
   'scenes.detect',
   'video.split',

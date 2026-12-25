@@ -118,7 +118,12 @@ export async function executeBasic(
     command.parameters.timestamps!.length > (command.parameters.maxFrames ?? 256)
   )
     throw mediaError('INPUT_INVALID');
-  const probe = await probeInput(0, context);
+  // remuxAudio probes the original soundtrack separately through the same context.
+  const inputContext =
+    'subtitleRemoval' in command.parameters && command.parameters.subtitleRemoval
+      ? { run: context.run.bind(context), subtitleRemoval: true as const }
+      : context;
+  const probe = await probeInput(0, inputContext);
   switch (command.operation) {
     case 'media.probe':
       if (command.parameters.sourceRanges) {
@@ -147,7 +152,7 @@ export async function executeBasic(
     case 'audio.waveform':
       return waveform(command.parameters, probe, context);
     case 'audio.remux':
-      return remuxAudio(command.parameters, probe, context);
+      return remuxAudio(command.parameters, probe, inputContext);
     case 'media.export':
       return exportMedia(command.parameters, probe, context);
     default:

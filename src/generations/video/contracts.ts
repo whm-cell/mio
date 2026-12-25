@@ -105,11 +105,12 @@ export type PublicVideoParameters = Omit<VideoRequestParameters, 'references'> &
   references?: (VideoAssetReference | { materialId: string })[];
 };
 
-export type VideoUpscaleSceneKey = 'video.smart_upscale_1080p' | 'video.smart_upscale_4k';
+// The stored business request uses this legacy name for native video editing scenes.
+export type VideoUpscaleSceneKey = VideoSceneRequest['sceneKey'];
 
 export interface VideoUpscaleRequest {
   requestId: string;
-  sceneKey: VideoUpscaleSceneKey;
+  sceneKey: 'video.smart_upscale_1080p' | 'video.smart_upscale_4k';
   parameters: { sourceAssetId: string };
 }
 
@@ -494,19 +495,38 @@ function decodeParameters(
   };
 }
 
-export function decodeVideoUpscaleRequest(value: Record<string, unknown>): VideoUpscaleRequest {
+export function decodeVideoUpscaleRequest(value: Record<string, unknown>): VideoSceneRequest {
   exactFields(value, new Set(['requestId', 'sceneKey', 'parameters']));
   const { requestId, sceneKey, parameters } = value;
   if (
     typeof requestId !== 'string' ||
     !isUuidV4(requestId) ||
-    (sceneKey !== 'video.smart_upscale_1080p' && sceneKey !== 'video.smart_upscale_4k') ||
+    (sceneKey !== 'video.smart_upscale_1080p' &&
+      sceneKey !== 'video.smart_upscale_4k' &&
+      sceneKey !== 'video.subtitle_remove') ||
     !isPlainObject(parameters)
   )
     return invalid();
-  exactFields(parameters, new Set(['sourceAssetId']));
-  const { sourceAssetId } = parameters;
+  const { sourceAssetId, region } = parameters;
+  exactFields(
+    parameters,
+    new Set(sceneKey === 'video.subtitle_remove' ? ['sourceAssetId', 'region'] : ['sourceAssetId']),
+  );
   if (typeof sourceAssetId !== 'string' || !isUuidV4(sourceAssetId)) return invalid();
+  if (sceneKey === 'video.subtitle_remove' && region !== undefined) {
+    if (!isPlainObject(region)) return invalid();
+    exactFields(region, new Set(['x', 'y', 'width', 'height']));
+    const { x, y, width, height } = region;
+    if (
+      typeof x !== 'number' ||
+      typeof y !== 'number' ||
+      typeof width !== 'number' ||
+      typeof height !== 'number' ||
+      !(x >= 0 && y >= 0 && width > 0 && height > 0 && x + width <= 1 && y + height <= 1)
+    )
+      return invalid();
+    return { requestId, sceneKey, parameters: { sourceAssetId, region: { x, y, width, height } } };
+  }
   return { requestId, sceneKey, parameters: { sourceAssetId } };
 }
 

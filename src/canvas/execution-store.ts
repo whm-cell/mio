@@ -34,6 +34,7 @@ import { authorizeCanvasMedia, enqueueCanvasDerivatives } from './media-bindings
 import {
   canvasGenerationHistory,
   canvasMediaPrompts,
+  isExplicitMaskedImageEdit,
   prepareImage,
   readExecutionSources,
   visibleImagePrompt,
@@ -239,7 +240,10 @@ export async function createExecution(
   const id = video?.prepared.request.requestId ?? createId();
   const mediaEdit = operation === 'video.extract_frame' || operation === 'video.trim';
   const sources =
-    operation === 'image.transform' || mediaEdit || operation === 'clip.render'
+    operation === 'image.transform' ||
+    mediaEdit ||
+    operation === 'clip.render' ||
+    isExplicitMaskedImageEdit(input)
       ? []
       : await readExecutionSources(
           client,

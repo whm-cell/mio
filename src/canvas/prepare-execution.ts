@@ -141,6 +141,15 @@ export function canvasGenerationHistory(
   };
 }
 
+export function isExplicitMaskedImageEdit(input: ExecutionInput): boolean {
+  return (
+    input.operation === 'image.edit' &&
+    input.parameters.maskAssetId !== undefined &&
+    (input.parameters.imageAssetId !== undefined ||
+      (input.parameters.imageAssetIds?.length ?? 0) > 0)
+  );
+}
+
 export async function prepareImage(
   client: PoolClient,
   owner: string,
@@ -153,10 +162,11 @@ export async function prepareImage(
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_IMAGE_REFERENCE_UNSUPPORTED');
   const operation = input.operation === 'image.edit' ? 'edit' : 'generate';
   const { imageAssetId, imageAssetIds, maskAssetId, prompt, ...options } = input.parameters;
-  const explicitSourceOnly =
+  const dedicatedScene =
     input.operation === 'image.smart_upscale' || input.operation === 'image.outpaint';
+  const explicitSourceOnly = dedicatedScene || isExplicitMaskedImageEdit(input);
   const savedInputs =
-    input.operation === 'image.edit'
+    input.operation === 'image.edit' && !explicitSourceOnly
       ? (
           await client.query<{
             position_id: string;
@@ -209,7 +219,7 @@ export async function prepareImage(
     displayPrompt: prompt ?? null,
     parameters: {
       ...options,
-      ...(explicitSourceOnly ? {} : { operation }),
+      ...(dedicatedScene ? {} : { operation }),
       ...(references.length === 0 ? {} : { imageAssetIds: references }),
       ...(maskAssetId === undefined ? {} : { maskAssetId }),
     },

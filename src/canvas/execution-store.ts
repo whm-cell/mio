@@ -25,7 +25,11 @@ import type {
   PreparedExecution,
   MediaOperation,
 } from './execution-contracts.ts';
-import { mediaOperations, remoteImageOperations } from './execution-contracts.ts';
+import {
+  isVideoJobOperation,
+  mediaOperations,
+  remoteImageOperations,
+} from './execution-contracts.ts';
 import { nativeMediaCheckpoint } from './media-recovery.ts';
 import { materializeMediaTarget } from './media-topology.ts';
 import type { createVideoGenerationService } from '../generations/video/service.ts';
@@ -231,14 +235,15 @@ export async function createExecution(
           ? 'CANVAS_AUDIO_UNAVAILABLE'
           : kind === 'text'
             ? 'CANVAS_TEXT_UNAVAILABLE'
-            : operation === 'video.generate'
+            : isVideoJobOperation(operation)
               ? 'CANVAS_VIDEO_UNAVAILABLE'
               : 'CANVAS_MEDIA_UNAVAILABLE';
     throw new CanvasError(HTTP_STATUS.SERVICE_UNAVAILABLE, code);
   }
 
   const id = video?.prepared.request.requestId ?? createId();
-  const mediaEdit = operation === 'video.extract_frame' || operation === 'video.trim';
+  const mediaEdit =
+    operation === 'video.extract_frame' || operation === 'video.trim' || 'sceneKey' in input;
   const sources =
     operation === 'image.transform' ||
     mediaEdit ||
@@ -495,12 +500,11 @@ export async function requestExecutionRecovery(
   } else if (mediaOperations.some((operation) => operation === row.operation)) {
     if (!available(row.operation)) {
       const operation = row.operation as MediaOperation;
-      const code =
-        operation === 'video.generate'
-          ? 'CANVAS_VIDEO_UNAVAILABLE'
-          : operation === 'audio.generate'
-            ? 'CANVAS_AUDIO_UNAVAILABLE'
-            : 'CANVAS_MEDIA_UNAVAILABLE';
+      const code = isVideoJobOperation(operation)
+        ? 'CANVAS_VIDEO_UNAVAILABLE'
+        : operation === 'audio.generate'
+          ? 'CANVAS_AUDIO_UNAVAILABLE'
+          : 'CANVAS_MEDIA_UNAVAILABLE';
       throw new CanvasError(HTTP_STATUS.SERVICE_UNAVAILABLE, code);
     }
     const nativeRevision = await nativeMediaCheckpoint(client, row, row.downstream_id);
@@ -654,7 +658,7 @@ export function settleExecution(store: CanvasStore, row: ExecutionRow, outcome: 
       } else {
         const added = await appendExecutionBatch(client, row, outcome.outputs, destination);
         if (
-          row.operation === 'video.generate' ||
+          isVideoJobOperation(row.operation) ||
           row.operation === 'video.trim' ||
           row.operation === 'clip.render'
         ) {

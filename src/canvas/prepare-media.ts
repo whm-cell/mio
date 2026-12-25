@@ -1,4 +1,3 @@
-import type { MediaBusinessContext } from '../compute/media/model.ts';
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { rejectInlineEmotions } from '../audio/workbench.ts';
@@ -15,6 +14,8 @@ import { topLevelInputPositionId } from './document.ts';
 import type {
   FrozenSource,
   MediaEditOperation,
+  VideoSceneEditOperation,
+  MediaEditTarget,
   MediaExecutionInput,
   PreparedBusinessVideo,
   PreparedMediaExecution,
@@ -261,7 +262,7 @@ async function prepareMediaEdit(
   owner: string,
   canvas: CanvasRow,
   executionId: string,
-  input: Extract<MediaExecutionInput, { operation: MediaEditOperation }>,
+  input: Extract<MediaExecutionInput, { operation: MediaEditOperation | VideoSceneEditOperation }>,
   usedInputs: readonly UsedInput[],
 ): Promise<PreparedMediaExecution> {
   const { targetNodeId, expectedTargetOutputVersion, ...parameters } = input.parameters;
@@ -303,16 +304,43 @@ async function prepareMediaEdit(
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'OUTPUT_VERSION_CONFLICT');
 
   const assetId = target.asset_id;
+  const destination: MediaEditTarget = {
+    nodeId: targetNodeId,
+    nodeType,
+    generation: target.target_generation,
+    expectedOutputVersion: existing ? target.target_version : null,
+  };
+  const history = mediaHistory(canvas, input, usedInputs, parameters);
+  if ('sceneKey' in input) {
+    return {
+      operation: input.operation,
+      inputAssetIds: [assetId],
+      destination,
+      request: {
+        requestId: executionId,
+        sceneKey: input.sceneKey,
+        parameters: {
+          sourceAssetId: assetId,
+          ...('region' in parameters ? { region: parameters.region } : {}),
+        },
+      },
+      history: {
+        ...history,
+        outputKind: 'edit',
+        sourceLabel:
+          input.operation === 'video.subtitle_remove' ? '画布视频去字幕' : '画布视频智能超清',
+      },
+    };
+  }
   return {
     operation: input.operation,
     inputAssetIds: [assetId],
-    business: mediaHistory(canvas, input, usedInputs, parameters),
-    destination: {
-      nodeId: targetNodeId,
-      nodeType,
-      generation: target.target_generation,
-      expectedOutputVersion: existing ? target.target_version : null,
+    business: {
+      ...history,
+      output: frame ? { role: 'frame', name: 'frame-0.jpg' as const } : { role: 'primary' },
+      sourceLabel: frame ? '画布视频抽帧' : '画布视频裁剪',
     },
+    destination,
     request: parseMediaEditRequest(
       frame
         ? {
@@ -336,19 +364,15 @@ async function prepareMediaEdit(
 
 function mediaHistory(
   canvas: CanvasRow,
-  input: Extract<MediaExecutionInput, { operation: MediaEditOperation | 'clip.render' }>,
+  input: Extract<
+    MediaExecutionInput,
+    { operation: MediaEditOperation | VideoSceneEditOperation | 'clip.render' }
+  >,
   usedInputs: readonly UsedInput[],
   parameters: Readonly<Record<string, unknown>>,
-): MediaBusinessContext {
-  const frame = input.operation === 'video.extract_frame';
+) {
   return {
-    context: { projectId: canvas.project_id, contextType: 'canvas', contextId: canvas.id },
-    output: frame ? { role: 'frame', name: 'frame-0.jpg' } : { role: 'primary' },
-    sourceLabel: frame
-      ? '画布视频抽帧'
-      : input.operation === 'clip.render'
-        ? '画布剪辑'
-        : '画布视频裁剪',
+    context: { projectId: canvas.project_id, contextType: 'canvas' as const, contextId: canvas.id },
     sourceSnapshot: {
       canvasTitle: canvas.title,
       context: { type: 'canvas', id: canvas.id },
@@ -473,7 +497,11 @@ export async function prepareClip(
   const request = clipRenderRequest(clip, assets, executionId);
   const prepared: PreparedMediaExecution = {
     operation: input.operation,
-    business: mediaHistory(canvas, input, usedInputs, { baseRevision: canvas.revision }),
+    business: {
+      ...mediaHistory(canvas, input, usedInputs, { baseRevision: canvas.revision }),
+      output: { role: 'primary' },
+      sourceLabel: '画布剪辑',
+    },
     request,
     inputAssetIds: request.inputs.map(({ assetId }) => assetId),
     destination: { nodeId: targetNodeId, nodeType: 'video', position: { x: x + 360, y } },

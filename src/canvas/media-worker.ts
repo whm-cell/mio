@@ -7,29 +7,33 @@ import type { VideoBusinessPreflight } from '../generations/video/business.ts';
 import type { VideoCreateRequest, VideoJobView } from '../generations/video/contracts.ts';
 import type { createVideoGenerationService } from '../generations/video/service.ts';
 import { readReservedVideoMaterials } from '../materials/video-references.ts';
-import { mediaOperations } from './execution-contracts.ts';
+import { isVideoJobOperation, mediaOperations } from './execution-contracts.ts';
 import type {
   ExecutionRow,
   MediaEditOperation,
   MediaOperation,
   PreparedMediaExecution,
+  VideoSceneEditOperation,
 } from './execution-contracts.ts';
 import type { ExecutionOutcome } from './execution-store.ts';
 import { startExecutionReconciler } from './execution-worker.ts';
 import { consumeAudioRecovery, nativeMediaCheckpoint } from './media-recovery.ts';
 import type { CanvasStore } from './store.ts';
 
+type VideoService = ReturnType<typeof createVideoGenerationService>;
+
 export interface CanvasMediaPorts {
   readonly video?:
-    | Pick<
-        ReturnType<typeof createVideoGenerationService>,
+    | (Pick<
+        VideoService,
         | 'create'
         | 'createForBusiness'
         | 'get'
         | 'preflightForBusiness'
         | 'recover'
         | 'reserveForBusiness'
-      >
+      > &
+        Partial<Pick<VideoService, 'createSceneForBusiness'>>)
     | undefined;
   readonly audio?:
     Pick<AudioJobService, 'create' | 'get' | 'recover' | 'getBusinessAudio'> | undefined;
@@ -49,13 +53,11 @@ export interface CanvasMediaPorts {
 }
 
 export function mediaAvailable(ports: CanvasMediaPorts, operation: MediaOperation): boolean {
-  return Boolean(
-    operation === 'video.generate'
-      ? ports.video
-      : operation === 'audio.generate'
-        ? ports.audio
-        : ports.media,
-  );
+  if (isVideoJobOperation(operation))
+    return Boolean(
+      ports.video && (operation === 'video.generate' || ports.video.createSceneForBusiness),
+    );
+  return Boolean(operation === 'audio.generate' ? ports.audio : ports.media);
 }
 
 type MediaJob = Awaited<ReturnType<NonNullable<CanvasMediaPorts['media']>['get']>>;
@@ -186,9 +188,15 @@ async function admitVideo(
   store: CanvasStore,
   video: NonNullable<CanvasMediaPorts['video']>,
   actor: { userId: string },
-  prepared: Extract<PreparedMediaExecution, { operation: 'video.generate' }>,
+  prepared: Extract<
+    PreparedMediaExecution,
+    { operation: 'video.generate' | VideoSceneEditOperation }
+  >,
   signal: AbortSignal,
 ): Promise<VideoJobView> {
+  if (prepared.operation !== 'video.generate')
+    return (await video.createSceneForBusiness!(actor, prepared.request, prepared.history, signal))
+      .job;
   if ('requestJson' in prepared)
     return (
       await video.create(actor, JSON.parse(prepared.requestJson) as VideoCreateRequest, signal)
@@ -217,12 +225,16 @@ async function runMedia(
   const prepared = row.prepared;
   const actor = { userId: row.owner_id, sessionId: 'canvas-execution' };
   const id = row.downstream_id;
-  if (prepared.operation === 'video.generate') {
-    const video = ports.video!;
-    const get = (jobId: string) => video.get(actor, jobId);
-    const job =
-      id === null ? await admitVideo(store, video, actor, prepared, signal) : await get(id);
-    return reconcile(store, row, job, videoOutcome, (jobId) => video.recover(actor, jobId), get);
+  switch (prepared.operation) {
+    case 'video.generate':
+    case 'video.upscale':
+    case 'video.subtitle_remove': {
+      const video = ports.video!;
+      const get = (jobId: string) => video.get(actor, jobId);
+      const job =
+        id === null ? await admitVideo(store, video, actor, prepared, signal) : await get(id);
+      return reconcile(store, row, job, videoOutcome, (jobId) => video.recover(actor, jobId), get);
+    }
   }
   if (prepared.operation === 'audio.generate') {
     const audio = ports.audio!;

@@ -110,10 +110,12 @@ export function parseMediaExecution(
   if (
     operation !== 'video.extract_frame' &&
     operation !== 'video.trim' &&
+    operation !== 'video.subtitle_remove' &&
+    operation !== 'video.upscale' &&
     operation !== 'clip.render'
   )
     return;
-  const { targetNodeId, expectedTargetOutputVersion, ...time } = parameters;
+  const { targetNodeId, expectedTargetOutputVersion, ...options } = parameters;
   if (
     modelRef !== undefined ||
     expectedCapabilitiesVersion !== undefined ||
@@ -136,15 +138,54 @@ export function parseMediaExecution(
     targetNodeId,
     ...(expectedTargetOutputVersion === undefined ? {} : { expectedTargetOutputVersion }),
   };
+  if (operation === 'video.upscale') {
+    const { resolution } = options;
+    if (Object.keys(options).length !== 1 || (resolution !== '1080p' && resolution !== '4k'))
+      return invalidBody();
+    return {
+      ...identity,
+      operation,
+      sceneKey: resolution === '4k' ? 'video.smart_upscale_4k' : 'video.smart_upscale_1080p',
+      parameters: { ...target, resolution },
+    };
+  }
+  if (operation === 'video.subtitle_remove') {
+    const { region } = options;
+    if (Object.keys(options).some((key) => key !== 'region')) return invalidBody();
+    if (region === undefined)
+      return { ...identity, operation, sceneKey: operation, parameters: target };
+    if (
+      !region ||
+      typeof region !== 'object' ||
+      Array.isArray(region) ||
+      Object.keys(region).length !== 4
+    )
+      return invalidBody();
+    const { x, y, width, height } = region as Body;
+    if (
+      typeof x !== 'number' ||
+      typeof y !== 'number' ||
+      typeof width !== 'number' ||
+      typeof height !== 'number' ||
+      !(x >= 0 && y >= 0 && width > 0 && height > 0 && x + width <= 1 && y + height <= 1)
+    )
+      return invalidBody();
+    return {
+      ...identity,
+      operation,
+      sceneKey: operation,
+      parameters: { ...target, region: { x, y, width, height } },
+    };
+  }
   if (operation === 'video.extract_frame') {
-    const { timestampSeconds } = time;
-    if (Object.keys(time).length !== 1 || typeof timestampSeconds !== 'number')
+    const { timestampSeconds } = options;
+    if (Object.keys(options).length !== 1 || typeof timestampSeconds !== 'number')
       return invalidBody();
     return { ...identity, operation, parameters: { ...target, timestampSeconds } };
   }
-  const { startSeconds, endSeconds } = time;
+  const { startSeconds, endSeconds } = options;
   if (
-    Object.keys(time).length !== 2 ||
+    Object.keys(options).length !== 2 ||
     typeof startSeconds !== 'number' ||
     typeof endSeconds !== 'number'
   )

@@ -4,7 +4,15 @@ import type { AudioBusinessHistory } from '../audio/jobs/store.ts';
 import type { MediaBusinessContext } from '../compute/media/model.ts';
 import type { ImageRequestParameters } from '../generations/image/contracts.ts';
 import type { ImageBusinessHistory, ImageRouteTarget } from '../generations/image/execution.ts';
-import type { VideoBusinessCreateRequest } from '../generations/video/business.ts';
+import type {
+  VideoBusinessCreateRequest,
+  VideoBusinessHistory,
+} from '../generations/video/business.ts';
+import type {
+  SubtitleRemovalRegion,
+  VideoSceneRequest,
+  VideoUpscaleRequest,
+} from '../generations/video/contracts.ts';
 import type { ChatSelection, ModelObservation } from '../providers/contracts.ts';
 import type { CanvasResult, NodeKind, UsedInput } from './contracts.ts';
 
@@ -15,17 +23,28 @@ export const remoteImageOperations = [
   'image.smart_upscale',
 ] as const;
 export type RemoteImageOperation = (typeof remoteImageOperations)[number];
+export type VideoSceneEditOperation = 'video.upscale' | 'video.subtitle_remove';
 export type MediaEditOperation = 'video.extract_frame' | 'video.trim';
 export type MediaOperation = (typeof mediaOperations)[number];
 export type CanvasOperation =
   RemoteImageOperation | 'image.transform' | 'text.generate' | MediaOperation;
 export const mediaOperations = [
   'video.generate',
+  'video.upscale',
+  'video.subtitle_remove',
   'audio.generate',
   'video.extract_frame',
   'video.trim',
   'clip.render',
 ] as const;
+
+export function isVideoJobOperation(operation: CanvasOperation) {
+  return (
+    operation === 'video.generate' ||
+    operation === 'video.upscale' ||
+    operation === 'video.subtitle_remove'
+  );
+}
 
 export type CanvasExecutionStatus =
   'queued' | 'running' | 'succeeded' | 'partial' | 'failed' | 'unknown' | 'cancelled';
@@ -67,6 +86,16 @@ export type MediaExecutionInput = ExecutionRequestIdentity &
         readonly operation: 'audio.generate';
         readonly modelRef: string;
         readonly parameters: CanvasSpeech;
+      }
+    | {
+        readonly operation: 'video.upscale';
+        readonly sceneKey: VideoUpscaleRequest['sceneKey'];
+        readonly parameters: MediaEditTargetInput & { readonly resolution: '1080p' | '4k' };
+      }
+    | {
+        readonly operation: 'video.subtitle_remove';
+        readonly sceneKey: 'video.subtitle_remove';
+        readonly parameters: MediaEditTargetInput & { readonly region?: SubtitleRemovalRegion };
       }
     | {
         readonly operation: 'video.extract_frame';
@@ -133,6 +162,13 @@ export interface PreparedBusinessVideo {
 
 export type PreparedMediaExecution =
   | PreparedBusinessVideo
+  | {
+      readonly operation: VideoSceneEditOperation;
+      readonly destination: MediaEditTarget;
+      readonly request: VideoSceneRequest;
+      readonly history: VideoBusinessHistory;
+      readonly inputAssetIds: readonly string[];
+    }
   | {
       readonly operation: 'video.generate';
       readonly requestJson: string;

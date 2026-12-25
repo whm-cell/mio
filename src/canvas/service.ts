@@ -366,9 +366,11 @@ export function createCanvasService(
       let textSnapshot: ChatRuntimeSnapshot | undefined;
       let video: Awaited<ReturnType<typeof preflightVideoExecution>> | undefined;
       const scene =
-        'routeTarget' in input && input.routeTarget.kind === 'scene'
-          ? input.routeTarget
-          : undefined;
+        'sceneKey' in input
+          ? input
+          : 'routeTarget' in input && input.routeTarget.kind === 'scene'
+            ? input.routeTarget
+            : undefined;
       if (
         input.operation === 'image.transform' ||
         input.operation === 'text.generate' ||

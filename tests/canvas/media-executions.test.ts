@@ -1,8 +1,26 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Pool } from 'pg';
 import { MEDIA_PROFILE, MEDIA_VERSION, mediaObjectPrefix } from '@mio/compute-contracts';
 import type { MediaCommand, MediaManifest, MediaResult } from '@mio/compute-contracts';
 import { expect, it, onTestFinished, vi } from 'vitest';
+import { probeVideoFile } from '../../compute/src/adapters/media.ts';
+import { legacyVideoRouteEntries } from '../../scripts/service/legacy-video-routes.ts';
+import { AssetStore } from '../../src/assets/store.ts';
+import { generationSchemaSQL } from '../../src/generations/schema.ts';
+import { createVideoInputResolver } from '../../src/generations/video/inputs.ts';
+import { createVideoMaterializer } from '../../src/generations/video/media.ts';
+import { createVideoRunner } from '../../src/generations/video/runner.ts';
+import { createVideoGenerationService } from '../../src/generations/video/service.ts';
+import { VideoGenerationStore } from '../../src/generations/video/store.ts';
+import { VideoSubmissionReceipts } from '../../src/generations/video/submission-receipts.ts';
+import { createVideoProtocol } from '../../src/integrations/onelink/video/index.ts';
+import { createProviderService } from '../../src/providers/service.ts';
+import { createProviderStore } from '../../src/providers/store.ts';
+import { clipMediaFixture } from './clip-media-fixture.ts';
 import type { AudioJobView } from '../../src/audio/contracts.ts';
 import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import { startCanvasDerivatives } from '../../src/canvas/derivatives.ts';
@@ -1214,3 +1232,491 @@ it('rejects emotion tags in final narration before admission and publishes real 
     ).toEqual([{ source_deleted: true }, { source_deleted: true }]);
   });
 }, 90000);
+
+const buildSceneProvider = createProviderService;
+const horse = 'happyhorse-1.0-video-edit';
+const seedance = 'doubao-seedance-2-0';
+const region = { x: 0.2, y: 0.8, width: 0.6, height: 0.1 };
+
+async function canvasVideoScene(seconds = 5, size = '640x360') {
+  const localFetch = globalThis.fetch;
+  const { f, worker } = await clipMediaFixture();
+  // The clip fixture only recognizes its own HTTP origin. Canvas has a second loopback port.
+  const fixtureFetch = globalThis.fetch;
+  vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+    typeof input === 'string' && input.startsWith('http://127.0.0.1:')
+      ? localFetch(input, init)
+      : fixtureFetch(input, init),
+  );
+  const { pool } = f;
+  await pool.query(generationSchemaSQL);
+  const actor = { userId: f.owner.userId, sessionId: randomUUID() };
+  const config = {
+    databaseURL: f.database.url,
+    masterKey: randomBytes(32),
+    masterKeyId: 'canvas-video',
+  };
+  const provider = buildSceneProvider(
+    await createProviderStore(config),
+    config,
+    async () => Response.json({ data: [{ id: horse }, { id: seedance }] }),
+    true,
+  );
+  onTestFinished(() => provider.close());
+  await provider.save(actor, 0, 'synthetic-canvas-video-key');
+  await provider.discover(actor);
+  await provider.importRoutes(legacyVideoRouteEntries([horse, seedance]));
+  const directory = await mkdtemp(join(tmpdir(), 'mio-canvas-scene-'));
+  onTestFinished(() => rm(directory, { recursive: true, force: true }));
+  const movie = async (dimensions: string) => {
+    const path = join(directory, dimensions + '.mp4');
+    execFileSync('ffmpeg', [
+      '-nostdin',
+      '-loglevel',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=blue:s=' + dimensions + ':r=10:d=' + seconds,
+      '-an',
+      '-c:v',
+      'libx264',
+      '-threads',
+      '1',
+      '-preset',
+      'ultrafast',
+      '-pix_fmt',
+      'yuv420p',
+      '-movflags',
+      '+faststart',
+      path,
+    ]);
+    return readFile(path);
+  };
+  const assetId = await f.uploadOriginal('source.mp4', 'video/mp4', await movie(size));
+  const objects: AssetObjectStore = {
+    ...f.objects,
+    materialUrl: (key) => 'https://cos.invalid/' + key,
+    readPrefix: async (key, etag, bytes, max, signal) =>
+      (await f.objects.readMedia(key, etag, bytes, signal)).subarray(0, max),
+    async putVideo(key, stream, sizeBytes, sha256) {
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+      const bytes = Buffer.concat(chunks);
+      const etag = randomUUID();
+      const contentType = 'video/mp4';
+      expect(bytes.length).toBe(sizeBytes);
+      expect(createHash('sha256').update(bytes).digest('hex')).toBe(sha256);
+      f.stored.set(key, { bytes, etag, sha256, contentType });
+      return { key, etag, sizeBytes, contentType, sha256 };
+    },
+    async copy(source, target, etag) {
+      await f.objects.copy(source, target, etag);
+      return { etag };
+    },
+  };
+  const inputs = createVideoInputResolver(new AssetStore(pool), objects);
+  const store = new VideoGenerationStore(pool, (id) => canvasWorker.wakeDownstream(id));
+  const executor = store.executorStore();
+  await executor.startExecutor(() => {});
+  onTestFinished(() => executor.close());
+  const receipts = new VideoSubmissionReceipts(directory);
+  onTestFinished(() => receipts.close());
+  const stop = new AbortController();
+  const video = createVideoGenerationService(
+    store,
+    () => provider,
+    { signal: stop.signal, wake: () => {} },
+    inputs.inspect,
+  );
+  onTestFinished(() => video.close());
+  const api = await serveCanvas(
+    f.database.url,
+    actor,
+    f.other.userId,
+    true,
+    undefined,
+    undefined,
+    objects,
+    undefined,
+    { ports: { video }, start: false },
+    provider,
+  );
+  const canvasWorker = startCanvasMediaExecutions(api.store, { video });
+  onTestFinished(() => canvasWorker.close());
+  const { projectId, firstCanvasId } = await api.project();
+  const canvas = 'canvases/' + firstCanvasId;
+  const root = canvas + '/executions';
+  const patch = (baseRevision: number, document: unknown) =>
+    api.request(canvas, 'PATCH', { requestId: randomUUID(), baseRevision, document });
+  const initial = {
+    ...document([node('empty', 'text'), node('source', 'video')]),
+    businessBindings: [link('empty', 'source', 0, 'prompt')],
+  };
+  expect((await patch(0, initial)).status).toBe(200);
+  const append = await api.request(canvas + '/nodes/source/results', 'POST', {
+    requestId: randomUUID(),
+    expectedOutputVersion: 0,
+    assetId,
+  });
+  expect(append.status, await append.clone().text()).toBe(201);
+  const { currentResultId } = await append.json();
+  const submit = (operation: string, parameters: object, extra = {}) =>
+    api.request(root, 'POST', {
+      requestId: randomUUID(),
+      baseRevision: 1,
+      expectedOutputVersion: 1,
+      nodeId: 'source',
+      operation,
+      parameters,
+      ...extra,
+    });
+  const posts: Record<string, unknown>[] = [];
+  const results = new Map<string, Buffer>();
+  let failedDownloads = 0;
+  const materialize = await createVideoMaterializer(
+    objects,
+    directory,
+    async ({ source }, signal) => {
+      const path = join(directory, 'output.mp4');
+      await writeFile(path, f.stored.get(source.stagingKey)!.bytes);
+      return probeVideoFile(path, signal);
+    },
+    async (url, signal, consume) => {
+      signal.throwIfAborted();
+      if (failedDownloads > 0) {
+        failedDownloads--;
+        throw new Error('VIDEO_STORAGE_UNAVAILABLE');
+      }
+      return consume(new Response(new Uint8Array(results.get(url.href)!)));
+    },
+  );
+  const run = createVideoRunner(
+    executor,
+    () => provider,
+    materialize,
+    stop.signal,
+    {
+      protocol: createVideoProtocol,
+      media: f.dramaMedia!,
+      references: (row, signal) =>
+        inputs.resolve(row.owner_id, row.command.inputSnapshot, signal, row.command.inputObjects),
+      transport: async (url, options) => {
+        const path = new URL(String(url)).pathname;
+        const happy = path.startsWith('/happyhorse/');
+        if (options?.method === 'POST') {
+          const body = JSON.parse(String(options.body));
+          posts.push(body);
+          const id = 'scene-' + posts.length;
+          const bytes =
+            happy && body.input.prompt.includes('字幕')
+              ? f.stored.get(new URL(body.input.media[0].url).pathname.slice(1))!.bytes
+              : await movie(happy ? '1920x1080' : '3840x2160');
+          results.set('https://video.invalid/' + id + '.mp4', bytes);
+          return Response.json(happy ? { output: { task_id: id } } : { id });
+        }
+        const id = path.split('/').at(-1)!;
+        const video_url = 'https://video.invalid/' + id + '.mp4';
+        return Response.json(
+          happy
+            ? { output: { task_id: id, task_status: 'SUCCEEDED', video_url } }
+            : { id, status: 'succeeded', content: { video_url } },
+        );
+      },
+    },
+    receipts,
+  );
+  const start = async (operation: string, parameters: object, sceneKey: string) => {
+    await pool.query(
+      'INSERT INTO mio_provider_scene_bindings(scene_key,enabled) VALUES ($1,true)',
+      [sceneKey],
+    );
+    await pool.query(
+      'INSERT INTO mio_provider_scene_binding_models(scene_key,priority,raw_model_id) VALUES ($1,0,$2)',
+      [sceneKey, sceneKey === 'video.smart_upscale_4k' ? seedance : horse],
+    );
+    const response = await submit(operation, {
+      targetNodeId: 'target',
+      expectedTargetOutputVersion: 0,
+      ...parameters,
+    });
+    expect(response.status, await response.clone().text()).toBe(202);
+    const { executionId } = await response.json();
+    canvasWorker.wake();
+    const path = root + '/' + executionId;
+    const read = async () => (await api.request(path)).json();
+    const downstream = async () =>
+      (
+        await pool.query('SELECT downstream_id,prepared FROM mio_canvas_executions WHERE id=$1', [
+          executionId,
+        ])
+      ).rows[0];
+    await vi.waitFor(
+      async () => {
+        const row = await downstream();
+        expect(row.downstream_id, JSON.stringify(await read())).toEqual(expect.any(String));
+      },
+      { timeout: 5000 },
+    );
+    const { downstream_id: id, prepared } = await downstream();
+    expect(prepared.request).toEqual({
+      requestId: executionId,
+      sceneKey,
+      parameters: {
+        sourceAssetId: assetId,
+        ...('region' in parameters ? { region: parameters.region } : {}),
+      },
+    });
+    expect(prepared.history).toEqual({
+      context: { projectId, contextType: 'canvas', contextId: firstCanvasId },
+      outputKind: 'edit',
+      sourceLabel: operation === 'video.upscale' ? '画布视频智能超清' : '画布视频去字幕',
+      sourceSnapshot: {
+        canvasTitle: '画布1',
+        projectId,
+        context: { type: 'canvas', id: firstCanvasId },
+        nodeId: 'source',
+        targetNodeId: 'target',
+        operation,
+        parameters,
+        usedInputs: [{ nodeId: 'source', resultId: currentResultId, outputVersion: 1 }],
+      },
+    });
+    const children = async () =>
+      (await pool.query('SELECT id,request_id FROM mio_video_jobs WHERE parent_job_id=$1', [id]))
+        .rows;
+    const recover = async () => {
+      const response = await api.request(path + '/recover', 'POST', { requestId: randomUUID() });
+      expect(response.status, await response.clone().text()).toBe(202);
+      canvasWorker.wake();
+      await expect.poll(async () => (await video.get(actor, id)).stage).toBe('materializing');
+    };
+    let cursor = 0;
+    const finish = async () => {
+      for (let step = 0; step < 80; step++) {
+        if ((await video.get(actor, id)).stage === 'done') {
+          await expect.poll(async () => (await read()).status).toMatch(/^(succeeded|failed)$/);
+          return read();
+        }
+        await vi.waitFor(
+          async () => {
+            while (cursor < f.mediaCommands.length) {
+              const command = f.mediaCommands[cursor++]!;
+              if (command.operation !== 'video.derivatives') await worker.handle(command, () => {});
+            }
+            const pending = await pool.query(
+              "SELECT operation,state FROM mio_media_jobs WHERE operation<>'video.derivatives' AND state NOT IN ('succeeded','failed')",
+            );
+            expect(pending.rows).toEqual([]);
+          },
+          { interval: 10, timeout: 5000 },
+        );
+        // Finish any admitted child before the parent can submit another paid request.
+        await pool.query(`UPDATE mio_video_executions SET next_query_at=CASE WHEN job_id=(
+          SELECT j.id FROM mio_video_jobs j JOIN mio_video_executions e ON e.job_id=j.id
+          WHERE e.phase<>'done' ORDER BY j.parent_job_id NULLS LAST,j.created_at LIMIT 1
+        ) THEN now() ELSE now()+interval '2 seconds' END WHERE phase<>'done'`);
+        const row = await executor.claim();
+        expect(row).toBeDefined();
+        await run(row!);
+      }
+      throw new Error('canvas video did not settle');
+    };
+    const check = async () => {
+      const view = await finish();
+      expect(view).toMatchObject({
+        status: 'succeeded',
+        displayPrompt: null,
+        operation,
+        targetNodeId: 'target',
+        canRecover: false,
+        usedInputs: prepared.history.sourceSnapshot.usedInputs,
+        outputs: [{ assetId: expect.any(String), resultId: expect.any(String) }],
+      });
+      const [output] = view.outputs;
+      const current = await (await api.request(canvas)).json();
+      expect(current.document.records).toContainEqual(
+        expect.objectContaining({
+          id: 'target',
+          props: expect.objectContaining({ nodeType: 'video' }),
+        }),
+      );
+      expect(current.document.businessBindings).toContainEqual(
+        expect.objectContaining({ fromId: 'source', toId: 'target', enabled: true }),
+      );
+      expect(current.nodeStates).toContainEqual(
+        expect.objectContaining({
+          nodeId: 'target',
+          currentResultId: output.resultId,
+          outputVersion: 1,
+        }),
+      );
+      const history = await f.api(
+        '/api/v1/' + canvas + '/generation-history?mediaType=video',
+        undefined,
+        f.owner.cookie,
+      );
+      expect(history.status, await history.clone().text()).toBe(200);
+      expect((await history.json()).items).toMatchObject([
+        {
+          taskId: id,
+          assetId: output.assetId,
+          displayName: expect.stringContaining(prepared.history.sourceLabel),
+          displayPrompt: null,
+          sourceSnapshot: {
+            canvasTitle: '画布1',
+            context: { type: 'canvas', id: firstCanvasId },
+            operation,
+            projectId,
+            nodeId: 'source',
+            targetNodeId: 'target',
+            usedInputs: view.usedInputs,
+          },
+        },
+      ]);
+      const derivatives = async () =>
+        (
+          await pool.query(
+            `SELECT j.operation,j.parameters FROM mio_canvas_derivatives d
+              JOIN mio_media_jobs j ON j.id=d.job_id AND j.request_id=d.request_id
+              WHERE d.owner_id=$1 AND d.asset_id=$2 AND j.inputs->0->>'assetId'=d.asset_id::text`,
+            [actor.userId, output.assetId],
+          )
+        ).rows;
+      await expect
+        .poll(derivatives, { timeout: 8500 })
+        .toMatchObject([{ operation: 'video.derivatives', parameters: { profile: 'canvas' } }]);
+    };
+    return { finish, check, children, recover };
+  };
+  return {
+    start,
+    submit,
+    patch,
+    posts,
+    pool,
+    commands: f.mediaCommands,
+    failDownloads: () => {
+      failedDownloads = 3;
+    },
+  };
+}
+
+it.each([5, 24])(
+  'canvas video scene removes subtitles from %is and recovers a failed chunk in place',
+  async (seconds) => {
+    const t = await canvasVideoScene(seconds);
+    const job = await t.start('video.subtitle_remove', { region }, 'video.subtitle_remove');
+    if (seconds === 24) {
+      t.failDownloads();
+      expect(await job.finish()).toMatchObject({
+        status: 'failed',
+        errorCode: 'VIDEO_MATERIALIZATION_FAILED',
+        canRecover: true,
+        outputs: [],
+      });
+      const before = await job.children();
+      expect(before).toHaveLength(1);
+      expect(t.posts).toHaveLength(1);
+      await job.recover();
+      await job.check();
+      const after = await job.children();
+      expect(after).toHaveLength(2);
+      expect(after).toContainEqual(before[0]);
+      expect(t.posts).toHaveLength(2);
+      expect(t.commands.filter((command) => command.operation === 'video.slice')).toHaveLength(2);
+      expect(t.commands.filter((command) => command.operation === 'video.concat')).toHaveLength(1);
+    } else {
+      await job.check();
+      expect(await job.children()).toEqual([]);
+      expect(t.posts).toHaveLength(1);
+      expect(t.commands.some((command) => command.operation === 'video.slice')).toBe(false);
+    }
+    for (const post of t.posts)
+      expect(post).toMatchObject({
+        model: horse,
+        input: { prompt: expect.stringContaining('横向 20.0%〜80.0%，纵向 80.0%〜90.0%') },
+      });
+  },
+  30000,
+);
+
+it.each(['1080p', '4k'])(
+  'canvas video scene upscales to %s and publishes a linked video',
+  async (resolution) => {
+    const t = await canvasVideoScene();
+    const job = await t.start('video.upscale', { resolution }, 'video.smart_upscale_' + resolution);
+    await job.check();
+    expect(t.posts).toMatchObject(
+      resolution === '4k'
+        ? [{ model: seedance, resolution: '4k' }]
+        : [{ model: horse, parameters: { resolution: '1080P' } }],
+    );
+  },
+  30000,
+);
+
+it('canvas video scene rejects an already HD video before any model POST', async () => {
+  const t = await canvasVideoScene(5, '1920x1080');
+  const job = await t.start('video.upscale', { resolution: '1080p' }, 'video.smart_upscale_1080p');
+  expect(await job.finish()).toMatchObject({
+    status: 'failed',
+    errorCode: 'VIDEO_UPSCALE_ALREADY_AT_TARGET',
+    canRecover: false,
+    outputs: [],
+  });
+  expect(t.posts).toEqual([]);
+}, 30000);
+
+it('canvas video scene rejects invalid inputs and disabled scenes before queuing, and never replaces a removed source', async () => {
+  const t = await canvasVideoScene();
+  const targetNodeId = 'target';
+  for (const [operation, options] of [
+    ['video.upscale', { resolution: '4k' }],
+    ['video.subtitle_remove', { region }],
+  ] as const) {
+    const parameters = { targetNodeId, ...options };
+    for (const bad of [
+      options,
+      { ...parameters, targetNodeId: 'source' },
+      { ...parameters, expectedTargetOutputVersion: -1 },
+      { ...parameters, expectedTargetOutputVersion: 0.5 },
+      { ...parameters, expectedTargetOutputVersion: 2147483648 },
+      { ...parameters, extra: true },
+    ]) {
+      expect((await t.submit(operation, bad)).status).toBe(400);
+    }
+    for (const field of [{ modelRef }, { expectedCapabilitiesVersion: '1' }])
+      expect((await t.submit(operation, parameters, field)).status).toBe(400);
+    const rejected = await t.submit(operation, parameters);
+    expect(rejected.status, await rejected.clone().text()).toBe(409);
+    expect(await rejected.json()).toMatchObject({ error: { code: 'SCENE_NOT_ENABLED' } });
+  }
+  for (const invalid of [
+    null,
+    {},
+    { ...region, x: '0' },
+    { ...region, y: -0.1 },
+    { ...region, width: 0 },
+    { ...region, height: 0 },
+    { ...region, height: 0.3 },
+    { ...region, x: 0.6 },
+    { ...region, label: 'subtitle' },
+    [0, 0, 1, 1],
+  ])
+    expect(
+      (await t.submit('video.subtitle_remove', { targetNodeId, region: invalid })).status,
+    ).toBe(400);
+  for (const resolution of [undefined, 1080, '720p', '4K'])
+    expect((await t.submit('video.upscale', { targetNodeId, resolution })).status).toBe(400);
+  expect((await t.pool.query('SELECT id FROM mio_canvas_executions')).rows).toEqual([]);
+  const job = await t.start('video.subtitle_remove', {}, 'video.subtitle_remove');
+  expect((await t.patch(1, document())).status).toBe(200);
+  expect(await job.finish()).toMatchObject({
+    status: 'failed',
+    errorCode: 'CANVAS_MEDIA_TARGET_CHANGED',
+    canRecover: false,
+    outputs: [],
+  });
+  expect(t.posts).toHaveLength(1);
+}, 30000);

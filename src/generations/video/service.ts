@@ -534,6 +534,14 @@ export function createVideoGenerationService(
         };
       });
     },
+    createSceneForBusiness(
+      actor: Pick<ProviderPrincipal, 'userId'>,
+      request: VideoSceneRequest,
+      history: VideoBusinessHistory,
+      turnSignal?: AbortSignal,
+    ) {
+      return admit(() => create(actor, request, turnSignal, { sceneHistory: history }));
+    },
     planSubtitleRemoveForBusiness(
       actor: Pick<ProviderPrincipal, 'userId'>,
       requestId: string,

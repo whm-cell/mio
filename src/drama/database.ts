@@ -49,6 +49,14 @@ export class DramaDatabase {
     return transaction(this.pool, (client) => this.writeLocked(client, ownerId, run));
   }
 
+  /** A child edit must not invalidate project revisions held by other editors or running tasks. */
+  async recordContentEdit(client: PoolClient, ownerId: string, projectId: string) {
+    await client.query(
+      'UPDATE mio_drama_projects SET content_edited_at=clock_timestamp() WHERE owner_id=$1 AND id=$2',
+      [ownerId, projectId],
+    );
+  }
+
   /** The task lock owns this session's error listener and release. */
   async writeOnSession<T>(
     client: PoolClient,

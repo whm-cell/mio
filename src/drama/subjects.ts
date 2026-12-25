@@ -13,16 +13,21 @@ import type {
   SubjectPatch,
   SubjectQuery,
   SubjectRow,
+  SubjectWithPrimaryAsset,
 } from './subject-contracts.ts';
 import { subjectView } from './subject-contracts.ts';
 import { syncDramaReferences } from './references.ts';
 import { markHistorySourceDeleted } from '../asset-library/history.ts';
 import { editedSubjectMetadata } from './subject-facts.ts';
+import { flattenSubjectReferences } from './storyboard-references.ts';
 
 export const subjectColumns = `id,owner_id AS "ownerId",project_id AS "projectId",kind,name,description,attributes,
   display_prompt AS "displayPrompt",art_style AS "artStyle",constraint_text AS "constraint",
   generation_mode AS "generationMode",voice_ref AS "voiceRef",material_id AS "materialId",
   primary_candidate_id AS "primaryCandidateId",revision,extraction`;
+
+const subjectsWithPrimary = `SELECT s.*,c.asset_id AS "primaryAssetId"
+  FROM mio_drama_subjects s LEFT JOIN mio_drama_subject_candidates c ON c.id=s.primary_candidate_id`;
 
 export class SubjectStore {
   readonly db: DramaDatabase;
@@ -40,8 +45,9 @@ export class SubjectStore {
     access: boolean | 'active' = false,
   ) {
     const subject = (
-      await client.query<SubjectRow>(
-        `SELECT ${subjectColumns} FROM mio_drama_subjects WHERE owner_id=$1 AND id=$2${access === true ? ' FOR UPDATE' : ''}`,
+      await client.query<SubjectWithPrimaryAsset>(
+        `SELECT ${subjectColumns},"primaryAssetId" FROM (${subjectsWithPrimary}
+          WHERE s.owner_id=$1 AND s.id=$2${access === true ? ' FOR UPDATE OF s' : ''}) subject`,
         [ownerId, id],
       )
     ).rows[0];
@@ -55,7 +61,7 @@ export class SubjectStore {
     ownerId: string,
     id: string,
     writing = false,
-  ): Promise<SubjectRow> {
+  ): Promise<SubjectWithPrimaryAsset> {
     return (await this.snapshot(client, ownerId, id, writing)).subject;
   }
 
@@ -63,8 +69,8 @@ export class SubjectStore {
     await this.db.project(this.db.pool, ownerId, projectId);
     return {
       items: (
-        await this.db.pool.query<SubjectRow>(
-          `SELECT ${subjectColumns} FROM mio_drama_subjects s WHERE owner_id=$1 AND project_id=$2
+        await this.db.pool.query<SubjectWithPrimaryAsset>(
+          `SELECT ${subjectColumns},"primaryAssetId" FROM (${subjectsWithPrimary}) s WHERE owner_id=$1 AND project_id=$2
        AND ($3::text IS NULL OR kind=$3) AND ($4::uuid IS NULL OR EXISTS(
        SELECT 1 FROM mio_drama_episode_subjects e WHERE e.subject_id=s.id AND e.episode_id=$4)) ORDER BY kind,name,id`,
           [ownerId, projectId, query.kind, query.episodeId],
@@ -133,6 +139,7 @@ export class SubjectStore {
       this.db.replay(client, ownerId, `subjects:${projectId}`, input.requestId, input, async () => {
         await this.db.project(client, ownerId, projectId, true);
         await this.bindings(ownerId, input.kind, input);
+        await this.db.recordContentEdit(client, ownerId, projectId);
         return subjectView(
           await insertSubject(client, ownerId, projectId, createId(), {
             ...input,
@@ -150,26 +157,26 @@ export class SubjectStore {
       checkRevision(row.revision, input.baseRevision);
       await this.bindings(ownerId, row.kind, input, row.voiceRef);
       const fields = { ...row, ...input };
-      return subjectView(
-        (
-          await client.query<SubjectRow>(
-            `UPDATE mio_drama_subjects SET name=$3,description=$4,attributes=$5,display_prompt=$6,generation_mode=$7,
+      const updated = (
+        await client.query<SubjectRow>(
+          `UPDATE mio_drama_subjects SET name=$3,description=$4,attributes=$5,display_prompt=$6,generation_mode=$7,
         voice_ref=$8,material_id=$9,extraction=$10,revision=revision+1 WHERE owner_id=$1 AND id=$2 RETURNING ${subjectColumns}`,
-            [
-              ownerId,
-              id,
-              fields.name,
-              fields.description,
-              JSON.stringify(fields.attributes),
-              fields.displayPrompt,
-              fields.generationMode,
-              fields.voiceRef,
-              fields.materialId,
-              JSON.stringify(editedSubjectMetadata(row, fields)),
-            ],
-          )
-        ).rows[0]!,
-      );
+          [
+            ownerId,
+            id,
+            fields.name,
+            fields.description,
+            JSON.stringify(fields.attributes),
+            fields.displayPrompt,
+            fields.generationMode,
+            fields.voiceRef,
+            fields.materialId,
+            JSON.stringify(editedSubjectMetadata(row, fields)),
+          ],
+        )
+      ).rows[0]!;
+      await this.db.recordContentEdit(client, ownerId, row.projectId);
+      return subjectView({ ...updated, primaryAssetId: row.primaryAssetId });
     });
   }
 
@@ -177,6 +184,7 @@ export class SubjectStore {
     return this.db.write(ownerId, async (client) => {
       const row = await this.load(client, ownerId, id, true);
       checkRevision(row.revision, baseRevision);
+      await flattenSubjectReferences(client, row);
       await syncDramaReferences(client, ownerId, row.projectId, [
         { position: { kind: 'subject', id }, assetIds: [] },
       ]);
@@ -186,6 +194,7 @@ export class SubjectStore {
         contextId: id,
       });
       await client.query('DELETE FROM mio_drama_subjects WHERE id=$1', [id]);
+      await this.db.recordContentEdit(client, ownerId, row.projectId);
       return { id, deleted: true };
     });
   }
@@ -231,7 +240,8 @@ export class SubjectStore {
           primaryCandidateId,
         ]);
         await syncSubjectReferences(client, ownerId, row.projectId, target);
-        return { ...subjectView(copied), primaryCandidateId };
+        await this.db.recordContentEdit(client, ownerId, row.projectId);
+        return subjectView({ ...copied, primaryCandidateId, primaryAssetId: row.primaryAssetId });
       }),
     );
   }
@@ -263,6 +273,7 @@ export class SubjectStore {
       await client.query('UPDATE mio_drama_episodes SET revision=revision+1 WHERE id=$1', [
         episodeId,
       ]);
+      await this.db.recordContentEdit(client, ownerId, episode.projectId);
       return { episodeId, subjectIds, revision: episode.revision + 1 };
     });
   }
@@ -278,12 +289,12 @@ export async function insertSubject(
     'id' | 'ownerId' | 'projectId' | 'revision' | 'primaryCandidateId' | 'extraction'
   > &
     Partial<Pick<SubjectRow, 'extraction'>>,
-): Promise<SubjectRow> {
+): Promise<SubjectWithPrimaryAsset> {
   return (
-    await client.query<SubjectRow>(
+    await client.query<SubjectWithPrimaryAsset>(
       `INSERT INTO mio_drama_subjects(id,owner_id,project_id,kind,name,description,attributes,
     display_prompt,art_style,constraint_text,generation_mode,voice_ref,material_id,extraction)
-    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING ${subjectColumns}`,
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING ${subjectColumns},NULL::uuid AS "primaryAssetId"`,
       [
         id,
         ownerId,

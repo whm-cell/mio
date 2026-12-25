@@ -2,7 +2,7 @@ import type { PoolClient } from 'pg';
 import { createId } from '@mio/foundation/identifiers';
 import type { BusinessBinding, CanvasDocument, CanvasRecord } from './contracts.ts';
 import { MAX_BINDINGS, MAX_DOCUMENT_REQUEST_BYTES, MAX_RECORDS, sourceFields } from './document.ts';
-import type { ExecutionRow, MediaEditTarget } from './execution-contracts.ts';
+import type { ClipTarget, ExecutionRow, MediaEditTarget } from './execution-contracts.ts';
 import type { NodeRow } from './rows.ts';
 
 type TopologyError =
@@ -12,35 +12,46 @@ type MediaDestination = { node: NodeRow; expectedOutputVersion: number };
 export async function materializeMediaTarget(
   client: PoolClient,
   execution: ExecutionRow,
-  target: MediaEditTarget,
+  target: MediaEditTarget | ClipTarget,
 ): Promise<MediaDestination | TopologyError> {
   const { owner_id: owner, canvas_id: canvasId, node_id: sourceId } = execution;
+  const detached = 'position' in target;
   const { rows } = await client.query<NodeRow & { removed: boolean }>(
     `SELECT node_id,node_type,current_result_id,output_version,generation,removed
       FROM mio_canvas_nodes WHERE owner_id=$1 AND canvas_id=$2 AND node_id=ANY($3::text[])`,
-    [owner, canvasId, [sourceId, target.nodeId]],
+    [owner, canvasId, detached ? [target.nodeId] : [sourceId, target.nodeId]],
   );
-  const source = rows.find(({ node_id }) => node_id === sourceId);
   const destination = rows.find(({ node_id }) => node_id === target.nodeId);
-  if (!source || source.removed || source.generation !== execution.node_generation)
-    return 'CANVAS_MEDIA_TARGET_CHANGED';
-  if ((destination?.generation ?? null) !== target.generation) return 'CANVAS_MEDIA_TARGET_CHANGED';
-  const create = target.expectedOutputVersion === null;
-  const active = destination !== undefined && !destination.removed;
-  if (create ? active : !active || destination.node_type !== target.nodeType)
-    return 'CANVAS_MEDIA_TARGET_CHANGED';
-
+  const create = detached || target.expectedOutputVersion === null;
+  if (detached) {
+    if (destination) return 'CANVAS_MEDIA_TARGET_CHANGED';
+  } else {
+    const source = rows.find(({ node_id }) => node_id === sourceId);
+    if (!source || source.removed || source.generation !== execution.node_generation)
+      return 'CANVAS_MEDIA_TARGET_CHANGED';
+    if ((destination?.generation ?? null) !== target.generation)
+      return 'CANVAS_MEDIA_TARGET_CHANGED';
+    const active = destination !== undefined && !destination.removed;
+    if (create ? active : !active || destination.node_type !== target.nodeType)
+      return 'CANVAS_MEDIA_TARGET_CHANGED';
+  }
   const { document, revision } = (
     await client.query<{ document: CanvasDocument; revision: number }>(
       'SELECT document,revision FROM mio_canvases WHERE owner_id=$1 AND id=$2',
       [owner, canvasId],
     )
   ).rows[0]!;
-  const originalSource = document.records.find(({ id }) => id === sourceId);
   const originalTarget = document.records.find(({ id }) => id === target.nodeId);
   // A group may have claimed a new target's ID while the job ran.
-  if (!originalSource || create === Boolean(originalTarget)) return 'CANVAS_MEDIA_TARGET_CHANGED';
-  const next = addMediaEdge(document, originalSource, originalTarget, target);
+  if (create === Boolean(originalTarget)) return 'CANVAS_MEDIA_TARGET_CHANGED';
+  let next: CanvasDocument | TopologyError;
+  if (detached) {
+    next = appendRenderedVideo(document, target);
+  } else {
+    const source = document.records.find(({ id }) => id === sourceId);
+    if (!source) return 'CANVAS_MEDIA_TARGET_CHANGED';
+    next = addMediaEdge(document, source, originalTarget, target);
+  }
   if (typeof next === 'string') return next;
   if (next !== document) {
     const encoded = JSON.stringify(next);
@@ -68,7 +79,36 @@ export async function materializeMediaTarget(
         )
       ).rows[0]!
     : destination!;
-  return { node, expectedOutputVersion: target.expectedOutputVersion ?? node.output_version };
+  return {
+    node,
+    expectedOutputVersion: detached ? 0 : (target.expectedOutputVersion ?? node.output_version),
+  };
+}
+
+function appendRenderedVideo(
+  document: CanvasDocument,
+  target: ClipTarget,
+): CanvasDocument | TopologyError {
+  if (document.records.length >= MAX_RECORDS) return 'CANVAS_MEDIA_DOCUMENT_LIMIT';
+  // Successive exports share a frozen origin. Keep each new card visible without moving existing nodes.
+  const { x, y } = target.position;
+  const occupied = new Set<number>();
+  for (const record of document.records) {
+    if (record.props.parentId !== undefined || Math.abs(record.x - x) >= 320) continue;
+    const slot = (record.y - y) / 360;
+    occupied.add(Math.floor(slot));
+    occupied.add(Math.ceil(slot));
+  }
+  let slot = 0;
+  while (occupied.has(slot)) slot++;
+  const record: CanvasRecord = {
+    id: target.nodeId,
+    type: 'free-canvas-node',
+    x,
+    y: y + slot * 360,
+    props: { nodeType: 'video' },
+  };
+  return { ...document, records: [...document.records, record] };
 }
 
 function addMediaEdge(

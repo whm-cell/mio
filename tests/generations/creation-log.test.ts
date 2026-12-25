@@ -36,9 +36,11 @@ async function image() {
   const command = {
     input: { n: 2, model: 'fixture-image', prompt: 'fixture image', operation: 'generate' },
   };
+  const admitted: GenerationExecution['admitted'] = { modelRef: command.input.model };
   await pool.query(
-    `INSERT INTO mio_image_jobs(id,owner_id,request_id,input_hash,command,state) VALUES($1,'same-owner',$2,'hash',$3::jsonb,'materializing');`,
-    [id, randomUUID(), JSON.stringify(command)],
+    `INSERT INTO mio_image_jobs(id,owner_id,request_id,input_hash,command,admitted,state)
+    VALUES($1,'same-owner',$2,'hash',$3::jsonb,$4::jsonb,'materializing')`,
+    [id, randomUUID(), JSON.stringify(command), JSON.stringify(admitted)],
   );
   await pool.query(
     "INSERT INTO mio_image_executions(job_id,phase,claim_id) VALUES($1,'materializing',$2)",
@@ -49,6 +51,7 @@ async function image() {
     owner_id: 'same-owner',
     claim_id: claim,
     command,
+    admitted,
   } as GenerationExecution;
 }
 async function video() {
@@ -86,20 +89,23 @@ it('commits image outputs and distinct partial/completed results together, prese
   // Generated keys follow the existing public output-key convention.
   const { imageOutputKey } = await import('../../src/generations/image/contracts.ts');
   const first = { ...output(row.id, 0), key: imageOutputKey(row.id, 0, randomUUID(), 'png') };
-  await pool.query(`CREATE FUNCTION fail_image_log() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture log failure'; END $$;
-    CREATE TRIGGER fail_image_log BEFORE INSERT ON mio_creation_logs FOR EACH ROW EXECUTE FUNCTION fail_image_log()`);
-  await expect(images.acceptOutputs(row, [first], 'partial', ref)).rejects.toThrow(
-    'fixture log failure',
-  );
-  expect(
-    (await pool.query('SELECT * FROM mio_image_outputs WHERE job_id=$1', [row.id])).rowCount,
-  ).toBe(0);
-  expect(
-    (await pool.query('SELECT state FROM mio_image_jobs WHERE id=$1', [row.id])).rows[0].state,
-  ).toBe('materializing');
-  await pool.query(
-    'DROP TRIGGER fail_image_log ON mio_creation_logs;DROP FUNCTION fail_image_log()',
-  );
+  try {
+    await pool.query(`CREATE FUNCTION fail_image_log() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture log failure'; END $$;
+      CREATE TRIGGER fail_image_log BEFORE INSERT ON mio_creation_logs FOR EACH ROW EXECUTE FUNCTION fail_image_log()`);
+    await expect(images.acceptOutputs(row, [first], 'partial', ref)).rejects.toThrow(
+      'fixture log failure',
+    );
+    expect(
+      (await pool.query('SELECT * FROM mio_image_outputs WHERE job_id=$1', [row.id])).rowCount,
+    ).toBe(0);
+    expect(
+      (await pool.query('SELECT state FROM mio_image_jobs WHERE id=$1', [row.id])).rows[0].state,
+    ).toBe('materializing');
+  } finally {
+    await pool.query(
+      'DROP TRIGGER IF EXISTS fail_image_log ON mio_creation_logs; DROP FUNCTION IF EXISTS fail_image_log()',
+    );
+  }
   expect(await images.acceptOutputs(row, [first], 'partial', ref)).toBe(true);
   const partial = (await pool.query('SELECT * FROM mio_creation_logs WHERE job_id=$1', [row.id]))
     .rows[0];
@@ -157,17 +163,20 @@ it('uses registered video output facts for partial then completed and atomically
     "INSERT INTO mio_video_outputs(job_id,output_index,asset_id,phase) VALUES($1,0,$2,'registered')",
     [row.id, asset],
   );
-  await pool.query(`CREATE FUNCTION fail_video_log() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture log failure'; END $$;
-    CREATE TRIGGER fail_video_log BEFORE INSERT ON mio_creation_logs FOR EACH ROW EXECUTE FUNCTION fail_video_log()`);
-  await expect(videos.executorStore().terminal(row, 'partial', null, null)).rejects.toThrow(
-    'fixture log failure',
-  );
-  expect(
-    (await pool.query('SELECT state FROM mio_video_jobs WHERE id=$1', [row.id])).rows[0].state,
-  ).toBe('materializing');
-  await pool.query(
-    'DROP TRIGGER fail_video_log ON mio_creation_logs;DROP FUNCTION fail_video_log()',
-  );
+  try {
+    await pool.query(`CREATE FUNCTION fail_video_log() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture log failure'; END $$;
+      CREATE TRIGGER fail_video_log BEFORE INSERT ON mio_creation_logs FOR EACH ROW EXECUTE FUNCTION fail_video_log()`);
+    await expect(videos.executorStore().terminal(row, 'partial', null, null)).rejects.toThrow(
+      'fixture log failure',
+    );
+    expect(
+      (await pool.query('SELECT state FROM mio_video_jobs WHERE id=$1', [row.id])).rows[0].state,
+    ).toBe('materializing');
+  } finally {
+    await pool.query(
+      'DROP TRIGGER IF EXISTS fail_video_log ON mio_creation_logs; DROP FUNCTION IF EXISTS fail_video_log()',
+    );
+  }
   expect(await videos.executorStore().terminal(row, 'partial', null, null)).toBe(true);
   await pool.query(
     "UPDATE mio_video_executions SET claim_id=$2,phase='materializing' WHERE job_id=$1",
@@ -182,6 +191,7 @@ it('uses registered video output facts for partial then completed and atomically
       )
     ).rows,
   ).toEqual([{ event_kind: 'completed' }, { event_kind: 'partial' }]);
+  await images.terminal(await image(), 'failed', 'IMAGE_UPSTREAM_REJECTED', null);
   await feed.receiveAudio(randomUUID(), {
     ownerId: 'same-owner',
     jobId: randomUUID(),

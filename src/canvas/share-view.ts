@@ -155,7 +155,9 @@ function sharedLayout(
 }
 
 export function publicSnapshot(row: SharedCanvasRow, includeClone: boolean) {
-  const { records, businessBindings, viewport, engineVersion } = row.document;
+  const { businessBindings, viewport, engineVersion } = row.document;
+  // Clip projects stay private. Exported videos are independent, ordinary nodes.
+  const records = row.document.records.filter((record) => record.props.nodeType !== 'clip');
   const ids = new Map(records.map((record, index) => [record.id, 'item-' + (index + 1)]));
   const direct = new Map(row.direct.map((input) => [input.node_id, input.asset_id]));
   const results = new Map<string, SharedResultRow[]>();
@@ -195,16 +197,23 @@ export function publicSnapshot(row: SharedCanvasRow, includeClone: boolean) {
     engineVersion,
     viewport: { x: viewport.x, y: viewport.y, zoom: viewport.zoom },
     records: publicRecords,
-    businessBindings: businessBindings.map((binding, index) => ({
-      id: 'edge-' + (index + 1),
-      fromId: ids.get(binding.fromId)!,
-      toId: ids.get(binding.toId)!,
-      role: binding.role,
-      order: binding.order,
-      enabled: binding.enabled,
-    })),
+    businessBindings: businessBindings
+      .filter(({ fromId, toId }) => ids.has(fromId) && ids.has(toId))
+      .map((binding, index) => ({
+        id: 'edge-' + (index + 1),
+        fromId: ids.get(binding.fromId)!,
+        toId: ids.get(binding.toId)!,
+        role: binding.role,
+        order: binding.order,
+        enabled: binding.enabled,
+      })),
   };
-  return { snapshot: { title: row.title, document, nodeStates }, nodeTypes, inputs };
+  return {
+    snapshot: { title: row.title, document, nodeStates },
+    nodeTypes,
+    inputs,
+    originals: records,
+  };
 }
 
 export async function readShareSnapshot(database: Query, token: string, includeClone = false) {
@@ -215,10 +224,13 @@ export async function readShareSnapshot(database: Query, token: string, includeC
     [token],
   );
   const row = rows[0] ?? shareNotFound();
+  const { snapshot, nodeTypes, inputs } = publicSnapshot(row, includeClone);
   return {
     sourceOwnerId: row.owner_id,
     sourceCanvasId: row.id,
-    ...publicSnapshot(row, includeClone),
+    snapshot,
+    nodeTypes,
+    inputs,
   };
 }
 

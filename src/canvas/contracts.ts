@@ -1,8 +1,57 @@
+import type { CompositionRatio } from '@mio/compute-contracts';
+import type { NormalizedTransform, NormalizedSubtitleStyle } from '../compute/media/composition.ts';
 import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { MediaType } from '../asset-library/contracts.ts';
 
-export type NodeKind = 'text' | MediaType;
+export type NodeKind = 'text' | 'clip' | MediaType;
+
+export type ClipSegment = {
+  readonly id: string;
+  readonly track: string;
+  readonly start: number;
+  readonly duration: number;
+  readonly hidden?: boolean;
+  readonly muted?: boolean;
+} & (
+  | {
+      readonly type: 'subtitle';
+      readonly sourceId: string | null;
+      readonly text: string;
+      readonly style?: NormalizedSubtitleStyle;
+    }
+  | {
+      readonly type: MediaType;
+      readonly sourceId: string;
+      readonly offset?: number;
+      readonly speed?: number;
+      readonly volume?: number;
+      readonly hasAudio?: boolean;
+      readonly useSourceEnd?: boolean;
+      readonly visualTransform?: NormalizedTransform;
+    }
+);
+
+export interface ClipProject {
+  readonly sources: readonly { readonly sourceId: string; readonly key: string | null }[];
+  readonly segments: readonly ClipSegment[];
+  readonly trackSettings?: Readonly<
+    Record<
+      string,
+      {
+        readonly hidden?: boolean;
+        readonly locked?: boolean;
+        readonly volume?: number;
+        readonly excludeGaps?: boolean;
+        readonly isMain?: boolean;
+      }
+    >
+  >;
+  readonly mainTracks?: Readonly<Partial<Record<'V' | 'A' | 'S', string | null>>>;
+  readonly resolution?: '720p' | '1080p' | '4k';
+  readonly aspectRatio?: CompositionRatio;
+}
+
 export type CanvasProps = Readonly<Record<string, unknown>>;
 interface RecordPosition {
   readonly id: string;
@@ -14,7 +63,7 @@ export type CanvasRecord = RecordPosition &
     | { readonly type: 'canvasGroup'; readonly props: CanvasProps }
     | {
         readonly type: 'free-canvas-node';
-        readonly props: CanvasProps & { readonly nodeType: NodeKind };
+        readonly props: CanvasProps & { readonly nodeType: NodeKind; readonly clip?: ClipProject };
       }
   );
 export interface BusinessBinding {
@@ -98,6 +147,8 @@ export interface SelectResult {
 
 export class CanvasError extends HttpError<
   | 'CANVAS_NOT_FOUND'
+  | 'CANVAS_EDIT_LOST'
+  | 'CANVAS_EDIT_OCCUPIED'
   | 'PROJECT_NOT_FOUND'
   | 'NODE_NOT_FOUND'
   | 'RESULT_NOT_FOUND'
@@ -116,6 +167,7 @@ export class CanvasError extends HttpError<
   | 'PROJECT_ARCHIVED'
   | 'LAST_ACTIVE_CANVAS'
   | 'NODE_TYPE_CONFLICT'
+  | 'CANVAS_NODE_EXISTS'
   | 'BODY_INVALID'
   | 'QUERY_INVALID'
   | 'ACCOUNT_DELETED'

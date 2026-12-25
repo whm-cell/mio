@@ -1,15 +1,21 @@
 import type { AssetObjectStore } from '../assets/contracts.ts';
-import type { NodeKind } from '../canvas/contracts.ts';
+import type { CanvasRecord, NodeKind } from '../canvas/contracts.ts';
 import { publicSnapshot } from '../canvas/share-view.ts';
 import { HOME_EXAMPLE_OWNER_ID as system, type AssetTransaction } from './contracts.ts';
+import { savedDisplay } from './canvas-display.ts';
+import type { CanvasDisplayMeta } from './contracts.ts';
 import { previewMedia } from './preview-media.ts';
 
 type SharedCanvas = Parameters<typeof publicSnapshot>[0];
-type Result = SharedCanvas['selected'][number] & { transcript: string | null; node_type: NodeKind };
+type OutputKind = Exclude<NodeKind, 'clip'>;
+type Result = SharedCanvas['selected'][number] & {
+  transcript: string | null;
+  node_type: OutputKind;
+};
 type Canvas = Omit<SharedCanvas, 'selected' | 'direct'> & {
   active: string[];
   selected: Result[];
-  direct: { node_id: string; asset_id: string; node_type: NodeKind }[];
+  direct: { node_id: string; asset_id: string; node_type: OutputKind }[];
 };
 
 export async function previewCanvas(
@@ -18,6 +24,7 @@ export async function previewCanvas(
   objects: AssetObjectStore,
   revision: number,
   previewText: (value: string) => string,
+  displayMeta: CanvasDisplayMeta,
 ) {
   const { rows } = await client.query<Canvas>(
     `SELECT c.id,c.owner_id,c.title,c.document,
@@ -69,10 +76,18 @@ export async function previewCanvas(
       const asset = node_type !== 'text' && reference(asset_id, node_type);
       return asset ? [{ node_id, asset_id: asset }] : [];
     });
-    const { snapshot } = publicSnapshot(
+    const { snapshot, originals } = publicSnapshot(
       { ...row, document: { ...row.document, records, businessBindings }, direct },
       false,
     );
+    // Metadata is keyed by original IDs, in the projection's filtered record order.
+    const frozen = displayMeta[row.id];
+    const publicRecords: CanvasRecord[] = snapshot.document.records.map((record, ordinal) => {
+      if (record.type === 'canvasGroup') return record;
+      const original = originals[ordinal]!;
+      const display = frozen?.[original.id] ?? savedDisplay(original.props, previewText);
+      return { ...record, props: { ...record.props, ...display } };
+    });
     const results = new Map(row.selected.map((r) => [r.result_id, r]));
     let ordinal = 0;
     const nodeStates = snapshot.nodeStates.map((state) => {
@@ -106,7 +121,7 @@ export async function previewCanvas(
     return {
       id: 'canvas-' + (index + 1),
       title: previewText(row.title),
-      document: snapshot.document,
+      document: { ...snapshot.document, records: publicRecords },
       nodeStates,
     };
   });

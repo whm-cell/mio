@@ -418,6 +418,18 @@ export function createProviderService(
   const audio = createProviderAudioService(store, config, assertOpen);
   return {
     ...audio,
+    resolveModelNames(ownerId: string, refs: readonly string[]) {
+      assertOpen();
+      return store.resolveModelNames(ownerId, refs);
+    },
+    privateVoiceLabels(ownerId: string, jobIds: readonly string[]) {
+      assertOpen();
+      return store.privateVoiceLabels(ownerId, jobIds);
+    },
+    resolveVoiceNames(ownerId: string, refs: readonly string[]) {
+      assertOpen();
+      return store.resolveVoiceNames(ownerId, refs);
+    },
     sealMaterialAuth(
       ownerId: string,
       sessionId: string,

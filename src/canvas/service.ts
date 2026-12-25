@@ -1,5 +1,6 @@
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { createId } from '@mio/foundation/identifiers';
 import type { ChatRuntimeSnapshot } from '../providers/contracts.ts';
 import { assertSceneRouteAvailable } from '../providers/service.ts';
 import type { SceneRouteProvider } from '../providers/service.ts';
@@ -7,6 +8,8 @@ import type { AssetObjectStore, AssetPrincipal } from '../assets/contracts.ts';
 import type { AssetLibraryService } from '../asset-library/service.ts';
 import type { HistoryQuery } from '../asset-library/contracts.ts';
 import { canonicalMedia } from '../compute/media/model.ts';
+import { loadWaveformSource, requestWaveform } from '../compute/media/waveform.ts';
+import { checkEditor, updateLease, type LeaseInput } from './edit-lease.ts';
 import { CanvasError } from './contracts.ts';
 import type { OwnCopy } from './copy-store.ts';
 import { scopedHistoryCursor } from './history-query.ts';
@@ -94,21 +97,34 @@ export function createCanvasService(
         (client) => store.renameProject(client, owner, projectId, name),
       );
     },
-    archiveProject(owner: string, projectId: string, requestId: string) {
-      return store.write(owner, 'DELETE project:' + projectId, requestId, '', (client) =>
-        store.archiveProject(client, owner, projectId),
+    archiveProject(owner: string, projectId: string, requestId: string, token: string | undefined) {
+      return store.write(
+        owner,
+        'DELETE project:' + projectId,
+        requestId,
+        '',
+        (client) => store.archiveProject(client, owner, projectId),
+        { editor: { scope: 'project', id: projectId, token } },
       );
     },
-    purge(owner: string, kind: 'projectPurge' | 'canvasPurge', id: string, requestId: string) {
+    purge(
+      owner: string,
+      kind: 'projectPurge' | 'canvasPurge',
+      id: string,
+      requestId: string,
+      token: string | undefined,
+    ) {
       const project = kind === 'projectPurge';
       return store.write(
         owner,
         'POST ' + kind + ':' + id,
         requestId,
         '',
-        (client) => purgeCanvasScope(client, owner, id, project),
-        project ? undefined : id,
-        project ? id : undefined,
+        (client, locked) => purgeCanvasScope(client, owner, id, project, locked),
+        {
+          ...(project ? { grantProjectId: id } : { grantCanvasId: id }),
+          editor: { scope: project ? 'project' : 'canvas', id, token },
+        },
       );
     },
     createCanvas(owner: string, requestId: string, projectId: string, title: string) {
@@ -123,6 +139,39 @@ export function createCanvasService(
     canvases: (owner: string, projectId: string, query: PageInput, archived = false) =>
       store.canvases(owner, projectId, query, archived),
     canvas: (owner: string, canvasId: string) => store.canvas(owner, canvasId),
+    async mediaWaveform(owner: string, canvasId: string, requestId: string, assetId: string) {
+      const port = media().media;
+      if (!port) throw new CanvasError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'CANVAS_MEDIA_UNAVAILABLE');
+      const authorize = async (db: Parameters<typeof ownedCanvas>[0]) => {
+        const canvas = await ownedCanvas(db, owner, canvasId);
+        requireActive(canvas);
+        const source = await loadWaveformSource(
+          db,
+          owner,
+          { type: 'canvas', id: canvasId },
+          assetId,
+        );
+        return { projectId: canvas.project_id, source };
+      };
+      let admitted: Awaited<ReturnType<typeof authorize>> | undefined;
+      const { nativeRequestId } = await store.write(
+        owner,
+        'POST media-waveforms:' + canvasId,
+        requestId,
+        fingerprint(assetId),
+        async (client) => {
+          admitted = await authorize(client);
+          return { nativeRequestId: createId() };
+        },
+      );
+      // A replay skips the admission callback. Its receipt grants no access to removed positions.
+      const { projectId, source } = admitted ?? (await authorize(store.pool));
+      return requestWaveform(port, owner, nativeRequestId, source, () => ({
+        projectId,
+        contextType: 'canvas',
+        contextId: canvasId,
+      }));
+    },
     async generationHistory(
       actor: AssetPrincipal,
       canvasId: string,
@@ -228,7 +277,14 @@ export function createCanvasService(
       store.operations.wake();
       return result;
     },
-    async patchCanvas(owner: string, canvasId: string, input: CanvasPatch) {
+    updateLease: (owner: string, canvasId: string, input: LeaseInput) =>
+      updateLease(store.pool, owner, canvasId, input),
+    async patchCanvas(
+      owner: string,
+      canvasId: string,
+      input: CanvasPatch,
+      token: string | undefined,
+    ) {
       const { requestId, baseRevision, title, parsed } = input;
       const inputHash = fingerprint({
         baseRevision,
@@ -256,20 +312,33 @@ export function createCanvasService(
             );
           return store.saveCanvas(client, owner, canvas, title, parsed?.document);
         },
-        parsed === undefined ? undefined : canvasId,
+        parsed
+          ? { grantCanvasId: canvasId, editor: { action: 'content', canvasId, token } }
+          : { editor: { action: 'rename', canvasId, token } },
       );
       for (const id of stopped) cancelLocalText(id);
       if (stopped.length > 0) wakeExecutions();
       return result;
     },
-    archiveCanvas(owner: string, canvasId: string, requestId: string) {
-      return store.write(owner, 'DELETE canvas:' + canvasId, requestId, '', (client) =>
-        store.archiveCanvas(client, owner, canvasId),
+    archiveCanvas(owner: string, canvasId: string, requestId: string, token: string | undefined) {
+      return store.write(
+        owner,
+        'DELETE canvas:' + canvasId,
+        requestId,
+        '',
+        (client) => store.archiveCanvas(client, owner, canvasId),
+        { editor: { scope: 'canvas', id: canvasId, token } },
       );
     },
     results: (owner: string, canvasId: string, nodeId: string) =>
       readNodeResults(store.pool, owner, canvasId, nodeId),
-    appendResult(owner: string, canvasId: string, nodeId: string, input: AppendResult) {
+    appendResult(
+      owner: string,
+      canvasId: string,
+      nodeId: string,
+      input: AppendResult,
+      token: string | undefined,
+    ) {
       return store.write(
         owner,
         'POST results:' + canvasId + ':' + nodeId,
@@ -277,9 +346,16 @@ export function createCanvasService(
         fingerprint(input),
         (client) =>
           appendManualResult(client, owner, canvasId, nodeId, input, store.materialsInstalled),
+        { editor: { action: 'content', canvasId, token } },
       );
     },
-    async startExecution(owner: string, canvasId: string, input: ExecutionInput) {
+    async startExecution(
+      owner: string,
+      canvasId: string,
+      input: ExecutionInput,
+      token: string | undefined,
+    ) {
+      const editor = { action: 'content' as const, canvasId, token };
       const scope = 'POST execution:' + canvasId;
       let hash: string;
       if ('routeTarget' in input && input.routeTarget.kind === 'model') {
@@ -299,8 +375,10 @@ export function createCanvasService(
         input.operation === 'video.generate' ||
         scene !== undefined
       ) {
-        const previous = () =>
-          store.replay<ExecutionView>(store.pool, owner, scope, input.requestId, hash);
+        const previous = async () => {
+          await checkEditor(store.pool, owner, editor, 'check');
+          return store.replay<ExecutionView>(store.pool, owner, scope, input.requestId, hash);
+        };
         const replay = await previous();
         if (replay !== undefined) return replay;
         try {
@@ -326,18 +404,24 @@ export function createCanvasService(
           throw error;
         }
       }
-      const result = await store.write(owner, scope, input.requestId, hash, (client) =>
-        createExecution(
-          store,
-          client,
-          owner,
-          canvasId,
-          input,
-          available,
-          transformProof,
-          textSnapshot,
-          video,
-        ),
+      const result = await store.write(
+        owner,
+        scope,
+        input.requestId,
+        hash,
+        (client) =>
+          createExecution(
+            store,
+            client,
+            owner,
+            canvasId,
+            input,
+            available,
+            transformProof,
+            textSnapshot,
+            video,
+          ),
+        { editor },
       );
       wakeExecutions();
       return result;
@@ -346,18 +430,31 @@ export function createCanvasService(
       listExecutions(store, owner, canvasId, query),
     execution: (owner: string, canvasId: string, id: string) =>
       readExecution(store, owner, canvasId, id),
-    async recoverExecution(owner: string, canvasId: string, id: string, requestId: string) {
+    async recoverExecution(
+      owner: string,
+      canvasId: string,
+      id: string,
+      requestId: string,
+      token: string | undefined,
+    ) {
       const result = await store.write(
         owner,
         'POST execution recover:' + canvasId + ':' + id,
         requestId,
         '',
         (client) => requestExecutionRecovery(client, owner, canvasId, id, available),
+        { editor: { action: 'content', canvasId, token } },
       );
       wakeExecutions();
       return result;
     },
-    async cancelExecution(owner: string, canvasId: string, id: string, requestId: string) {
+    async cancelExecution(
+      owner: string,
+      canvasId: string,
+      id: string,
+      requestId: string,
+      token: string | undefined,
+    ) {
       let signal = false;
       const result = await store.write(
         owner,
@@ -369,18 +466,26 @@ export function createCanvasService(
           signal = requested.signal;
           return requested.view;
         },
+        { editor: { action: 'content', canvasId, token } },
       );
       if (signal) cancelLocalText(id);
       wakeExecutions();
       return result;
     },
-    selectResult(owner: string, canvasId: string, nodeId: string, input: SelectResult) {
+    selectResult(
+      owner: string,
+      canvasId: string,
+      nodeId: string,
+      input: SelectResult,
+      token: string | undefined,
+    ) {
       return store.write(
         owner,
         'PUT result:' + canvasId + ':' + nodeId,
         input.requestId,
         fingerprint(input),
         (client) => selectCurrentResult(client, owner, canvasId, nodeId, input),
+        { editor: { action: 'content', canvasId, token } },
       );
     },
   };

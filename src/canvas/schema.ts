@@ -7,6 +7,15 @@ import { transaction } from '../generations/transaction.ts';
 import { parseCanvasDocument } from './document.ts';
 import { canvasTables } from './tables.ts';
 
+// Use PostgreSQL's canonical CHECK form for both installation and read-only discovery.
+const nodeTypeCheck =
+  "CHECK ((node_type = ANY (ARRAY['text'::text, 'image'::text, 'video'::text, 'audio'::text, 'clip'::text])))";
+const currentNodeTypeSQL = `
+  SELECT 1 FROM pg_constraint
+  WHERE conrelid='mio_canvas_nodes'::regclass AND conname='mio_canvas_nodes_node_type_check'
+    AND contype='c' AND convalidated AND conenforced
+    AND pg_get_constraintdef(oid)=$definition$${nodeTypeCheck}$definition$`;
+
 const canvasSchemaSQL = `
 CREATE TABLE IF NOT EXISTS mio_canvas_projects (
   id uuid PRIMARY KEY, owner_id text NOT NULL, name text NOT NULL,
@@ -26,6 +35,7 @@ CREATE TABLE IF NOT EXISTS mio_canvases (
   FOREIGN KEY(owner_id,project_id) REFERENCES mio_canvas_projects(owner_id,id)
 );
 ALTER TABLE mio_canvases ADD COLUMN IF NOT EXISTS sort_order bigint;
+ALTER TABLE mio_canvases ADD COLUMN IF NOT EXISTS edit_token text, ADD COLUMN IF NOT EXISTS edit_until timestamptz;
 CREATE INDEX IF NOT EXISTS mio_canvases_project ON mio_canvases(owner_id,project_id,list_order);
 CREATE INDEX IF NOT EXISTS mio_canvases_sorted_page
   ON mio_canvases(owner_id,project_id,(COALESCE(sort_order,list_order))) WHERE archived_at IS NULL;
@@ -44,12 +54,19 @@ CREATE INDEX IF NOT EXISTS mio_canvas_grants_source_asset
   ON mio_canvas_granted_assets(source_owner_id,asset_id);
 CREATE TABLE IF NOT EXISTS mio_canvas_nodes (
   owner_id text NOT NULL, canvas_id uuid NOT NULL, node_id text NOT NULL,
-  node_type text NOT NULL CHECK(node_type IN ('text','image','video','audio')),
+  node_type text NOT NULL ${nodeTypeCheck},
   output_version integer NOT NULL DEFAULT 0 CHECK(output_version>=0), current_result_id uuid,
   removed boolean NOT NULL DEFAULT false CHECK(NOT removed OR current_result_id IS NULL),
   PRIMARY KEY(owner_id,canvas_id,node_id),
   FOREIGN KEY(owner_id,canvas_id) REFERENCES mio_canvases(owner_id,id)
 );
+DO $$ BEGIN
+  IF NOT EXISTS (${currentNodeTypeSQL}) THEN
+    ALTER TABLE mio_canvas_nodes
+      DROP CONSTRAINT IF EXISTS mio_canvas_nodes_node_type_check,
+      ADD CONSTRAINT mio_canvas_nodes_node_type_check ${nodeTypeCheck};
+  END IF;
+END $$;
 ALTER TABLE mio_canvas_nodes ADD COLUMN IF NOT EXISTS generation integer NOT NULL DEFAULT 0 CHECK(generation>=0);
 CREATE TABLE IF NOT EXISTS mio_canvas_inputs (
   owner_id text NOT NULL, canvas_id uuid NOT NULL, node_id text NOT NULL, position_id text NOT NULL,
@@ -159,7 +176,7 @@ const expectedColumns = {
   mio_canvas_projects:
     'id,owner_id,name,list_order,created_at,updated_at,archived_at,canvas_order_version',
   mio_canvases:
-    'id,owner_id,project_id,title,list_order,sort_order,revision,document,created_at,updated_at,archived_at',
+    'id,owner_id,project_id,title,list_order,sort_order,revision,document,created_at,updated_at,archived_at,edit_token,edit_until',
   mio_canvas_shares: 'owner_id,canvas_id,token',
   mio_canvas_granted_assets: 'owner_id,canvas_id,asset_id,source_owner_id',
   mio_canvas_nodes:
@@ -188,6 +205,14 @@ export async function checkCanvasSchema(database: Pick<Pool, 'query'>): Promise<
   if (installed !== canvasTables.length) throw new Error('CANVAS_SCHEMA: incomplete installation');
   for (const [table, columns] of Object.entries(expectedColumns))
     await database.query(`SELECT ${columns} FROM ${table} LIMIT 0`);
+  if (!(await database.query(currentNodeTypeSQL)).rowCount)
+    throw new Error('CANVAS_SCHEMA: invalid node type constraint');
+  const leaseColumns = await database.query(
+    `SELECT 1 FROM pg_attribute WHERE attrelid='mio_canvases'::regclass AND NOT attisdropped AND NOT attnotnull
+      AND ((attname='edit_token' AND atttypid='text'::regtype)
+        OR (attname='edit_until' AND atttypid='timestamptz'::regtype))`,
+  );
+  if (leaseColumns.rowCount !== 2) throw new Error('CANVAS_SCHEMA: invalid edit lease columns');
   const fences = (
     await database.query<{ count: number }>(
       `SELECT count(*)::int AS count FROM pg_trigger WHERE NOT tgisinternal AND tgenabled='O'

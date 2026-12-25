@@ -5,7 +5,7 @@ import { AssetStore } from '../../src/assets/store.ts';
 import { checkUploadCanvas } from '../../src/canvas/media-bindings.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import sharp from 'sharp';
-import { expect, it, vi } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import { startCanvasExecutions } from '../../src/canvas/execution-worker.ts';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { canonicalMedia } from '../../src/compute/media/model.ts';
@@ -910,6 +910,295 @@ async function canvasMask() {
     .png()
     .toBuffer();
 }
+
+async function maskedEditFixture() {
+  const f = await generationFixture();
+  onTestFinished(f.close);
+  const otherId = randomUUID();
+  await bindImageSceneFixture(f.pool, f.provider, 'image.inpaint', [
+    { ...findFixtureRoute('gpt-image-2', 'image.generate'), rawModelId: 'canvas-inpaint' },
+  ]);
+  const api = await serveCanvas(
+    f.database.url,
+    f.actor,
+    otherId,
+    false,
+    undefined,
+    await f.start(),
+    f.objects,
+    undefined,
+    undefined,
+    f.provider,
+  );
+  // Each original pixel differs from the fixture provider's uniform output.
+  const pixels = Buffer.from('102030ff405060ff708090ff112233ff445566ff778899ff', 'hex');
+  const original = await sharp(pixels, { raw: { width: 3, height: 2, channels: 4 } })
+    .png()
+    .toBuffer();
+  const maskBytes = await canvasMask();
+  const [target, mask, linked, slot] = await Promise.all([
+    f.addImageSource(original),
+    f.addImageSource(maskBytes),
+    f.addImageSource(),
+    f.addImageSource(maskBytes),
+  ]);
+  await f.pool.query("UPDATE mio_assets SET staging_key='mio/staging/'||id WHERE owner_id=$1", [
+    f.actor.userId,
+  ]);
+  return { f, api, otherId, original, pixels, target, mask, linked, slot };
+}
+
+async function linkedEditFixture(withPendingImage: boolean) {
+  const fixture = await maskedEditFixture();
+  const { api, slot, linked } = fixture;
+  const path = 'canvases/' + (await api.project()).firstCanvasId;
+  const saved = await api.request(path, 'PATCH', {
+    requestId: randomUUID(),
+    baseRevision: 0,
+    document: {
+      ...document([
+        node('edit', 'image', { references: [{ assetId: slot.assetId }] }),
+        node('ready', 'image'),
+        node('text', 'text'),
+        node('pending', 'image'),
+      ]),
+      businessBindings: [
+        bound('ready', 'edit', 'reference', 0),
+        bound('text', 'edit', 'prompt', 1),
+        ...(withPendingImage ? [bound('pending', 'edit', 'reference', 2)] : []),
+      ],
+    },
+  });
+  expect(saved.status, await saved.clone().text()).toBe(200);
+  const results = [];
+  for (const [nodeId, result] of [
+    ['ready', { assetId: linked.assetId }],
+    ['text', { text: '保留上游提示词' }],
+  ] as const) {
+    const created = await api.request(path + '/nodes/' + nodeId + '/results', 'POST', {
+      requestId: randomUUID(),
+      expectedOutputVersion: 0,
+      ...result,
+    });
+    expect(created.status, await created.clone().text()).toBe(201);
+    results.push({ nodeId, resultId: (await created.json()).currentResultId, outputVersion: 1 });
+  }
+  return { ...fixture, path, results };
+}
+
+it.each(['imageAssetId', 'imageAssetIds'])(
+  'isolates masked edits with %s from linked images, text and saved references',
+  async (field) => {
+    const { f, api, path, original, pixels, target, mask } = await linkedEditFixture(true);
+    const prompt = '移除画面中央的路牌';
+    const response = await api.request(path + '/executions', 'POST', {
+      requestId: randomUUID(),
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      nodeId: 'edit',
+      operation: 'image.edit',
+      parameters: {
+        [field]: field === 'imageAssetId' ? target.assetId : [target.assetId],
+        maskAssetId: mask.assetId,
+        prompt,
+      },
+    });
+    expect(response.status, await response.clone().text()).toBe(202);
+    const { executionId, usedInputs } = await response.json();
+    expect(usedInputs).toEqual([]);
+    const { rows } = await f.pool.query('SELECT prepared FROM mio_canvas_executions WHERE id=$1', [
+      executionId,
+    ]);
+    expect(rows[0].prepared).toMatchObject({
+      routeTarget: { kind: 'scene', sceneKey: 'image.inpaint' },
+      sources: [],
+      selectedSlots: [],
+      providerPrompt: prompt,
+      inputAssetIds: [target.assetId, mask.assetId],
+      parameters: { operation: 'edit', imageAssetIds: [target.assetId], maskAssetId: mask.assetId },
+    });
+    const read = async () => (await api.request(path + '/executions/' + executionId)).json();
+    await expect
+      .poll(read, { timeout: 7000 })
+      .toMatchObject({ status: 'succeeded', usedInputs: [] });
+    const { outputs } = await read();
+    expect(outputs).toHaveLength(1);
+    expect(await (await api.request(path + '/nodes/edit/results')).json()).toMatchObject({
+      batches: [{ usedInputs: [], outputs }],
+    });
+
+    expect(f.transport).toHaveBeenCalledOnce();
+    const form = f.transport.mock.calls[0]![1]!.body as FormData;
+    expect(form.getAll('image')).toHaveLength(1);
+    expect(form.has('image[]')).toBe(false);
+    expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(original);
+    expect(form.get('input_fidelity')).toBe('high');
+    expect(form.get('prompt')).toContain(prompt + '\n\n严格仅在蒙版透明区域内执行上述修改');
+    expect(form.get('prompt')).not.toContain('<mio_material');
+    const sentMask = await sharp(await (form.get('mask') as File).arrayBuffer())
+      .raw()
+      .toBuffer();
+    const asset = await f.pool.query(
+      "SELECT raw_key FROM mio_assets WHERE id=$1 AND state='ready'",
+      [outputs[0].assetId],
+    );
+    const output = await sharp(f.stored.get(asset.rows[0].raw_key)!.bytes).raw().toBuffer();
+    const generated = await sharp(f.bytes).raw().toBuffer();
+    expect(output).toHaveLength(pixels.length);
+    expect(sentMask).toHaveLength(pixels.length);
+    for (let i = 0; i < 6; i++) {
+      const selected = i % 3 === 1;
+      expect(sentMask.readUInt32BE(4 * i)).toBe(selected ? 0xffffff00 : 0x000000ff);
+      expect(output.readUInt32BE(4 * i)).toBe((selected ? generated : pixels).readUInt32BE(4 * i));
+    }
+  },
+);
+
+it('keeps multiple explicit masked sources in request order without merging other inputs', async () => {
+  const { f, api, path, target, mask, linked } = await linkedEditFixture(true);
+  const imageAssetIds = [target.assetId, linked.assetId];
+  const response = await api.request(path + '/executions', 'POST', {
+    requestId: randomUUID(),
+    baseRevision: 1,
+    expectedOutputVersion: 0,
+    nodeId: 'edit',
+    operation: 'image.edit',
+    parameters: { imageAssetIds, maskAssetId: mask.assetId, prompt: '按参考图修改' },
+  });
+  expect(response.status, await response.clone().text()).toBe(202);
+  const { executionId, usedInputs } = await response.json();
+  expect(usedInputs).toEqual([]);
+  const read = async () => (await api.request(path + '/executions/' + executionId)).json();
+  await expect.poll(read, { timeout: 7000 }).toMatchObject({ status: 'succeeded' });
+  const form = f.transport.mock.calls[0]![1]!.body as FormData;
+  const images = form.getAll('image[]') as File[];
+  expect(
+    await Promise.all(images.map(async (file) => Buffer.from(await file.arrayBuffer()))),
+  ).toEqual([f.stored.get(target.key)!.bytes, f.stored.get(linked.key)!.bytes]);
+  expect(form.get('prompt')).toBe('按参考图修改');
+  expect(form.has('input_fidelity')).toBe(false);
+});
+
+it('requires a prompt for explicit masked edits and preserves input merging for other edits', async () => {
+  const { f, api, path, target, mask, linked, slot, results } = await linkedEditFixture(false);
+  const edit = { nodeId: 'edit', operation: 'image.edit', baseRevision: 1 };
+  for (const prompt of [undefined, '   ']) {
+    const denied = await api.request(path + '/executions', 'POST', {
+      ...edit,
+      requestId: randomUUID(),
+      expectedOutputVersion: 0,
+      parameters: { imageAssetId: target.assetId, maskAssetId: mask.assetId, prompt },
+    });
+    expect(denied.status).toBe(400);
+    expect(await denied.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
+  }
+  expect(f.transport).not.toHaveBeenCalled();
+
+  for (const [expectedOutputVersion, request, imageAssetIds] of [
+    [
+      0,
+      { parameters: { imageAssetIds: [], maskAssetId: mask.assetId } },
+      [linked.assetId, slot.assetId],
+    ],
+    [
+      1,
+      { modelRef: f.modelRef, parameters: { imageAssetId: target.assetId } },
+      [linked.assetId, slot.assetId, target.assetId],
+    ],
+  ] as const) {
+    const accepted = await api.request(path + '/executions', 'POST', {
+      ...edit,
+      requestId: randomUUID(),
+      expectedOutputVersion,
+      ...request,
+    });
+    expect(accepted.status, await accepted.clone().text()).toBe(202);
+    const { executionId, usedInputs } = await accepted.json();
+    expect(usedInputs).toEqual(results);
+    const { rows } = await f.pool.query('SELECT prepared FROM mio_canvas_executions WHERE id=$1', [
+      executionId,
+    ]);
+    expect(rows[0].prepared).toMatchObject({
+      selectedSlots: [{ assetId: slot.assetId }],
+      parameters: { operation: 'edit', imageAssetIds },
+      providerPrompt: '<mio_material name="text">保留上游提示词</mio_material>',
+    });
+    const read = async () => (await api.request(path + '/executions/' + executionId)).json();
+    await expect.poll(read, { timeout: 7000 }).toMatchObject({ status: 'succeeded' });
+  }
+});
+
+it('rejects an explicitly selected read-only grant but ignores a linked grant for a masked edit', async () => {
+  const { f, api, otherId, target, mask, linked } = await maskedEditFixture();
+  await f.pool.query('UPDATE mio_assets SET owner_id=$2 WHERE id=$1', [linked.assetId, otherId]);
+  const source = 'canvases/' + (await api.project('分享画布', 'bob')).firstCanvasId;
+  const saved = await api.request(
+    source,
+    'PATCH',
+    {
+      requestId: randomUUID(),
+      baseRevision: 0,
+      document: {
+        ...document([node('shared', 'image'), node('edit', 'image'), node('direct', 'image')]),
+        businessBindings: [bound('shared', 'edit', 'reference', 0)],
+      },
+    },
+    'bob',
+  );
+  expect(saved.status).toBe(200);
+  const linkedResult = await api.request(
+    source + '/nodes/shared/results',
+    'POST',
+    {
+      requestId: randomUUID(),
+      expectedOutputVersion: 0,
+      assetId: linked.assetId,
+    },
+    'bob',
+  );
+  expect(linkedResult.status).toBe(201);
+  const share = await api.request(
+    source + '/share',
+    'PUT',
+    {
+      requestId: randomUUID(),
+      enabled: true,
+    },
+    'bob',
+  );
+  expect(share.status).toBe(200);
+  const { token } = await share.json();
+  const imported = await api.request('canvas-shares/' + token + '/imports', 'POST', {
+    requestId: randomUUID(),
+  });
+  expect(imported.status).toBe(202);
+  const { operationId } = await imported.json();
+  const read = async () => (await api.request('canvas-operations/' + operationId)).json();
+  await expect.poll(read, { timeout: 6000 }).toMatchObject({ status: 'succeeded' });
+  const path = 'canvases/' + (await read()).result.canvasId;
+  const execute = (nodeId: string, imageAssetId: string) =>
+    api.request(path + '/executions', 'POST', {
+      requestId: randomUUID(),
+      nodeId,
+      baseRevision: 0,
+      expectedOutputVersion: 0,
+      operation: 'image.edit',
+      parameters: { prompt: '局部重绘', imageAssetId, maskAssetId: mask.assetId },
+    });
+  const denied = await execute('item-3', linked.assetId);
+  expect(denied.status).toBe(409);
+  expect(await denied.json()).toMatchObject({ error: { code: 'CANVAS_GRANTED_MEDIA_READ_ONLY' } });
+  const accepted = await execute('item-2', target.assetId);
+  expect(accepted.status, await accepted.clone().text()).toBe(202);
+  const { executionId, usedInputs } = await accepted.json();
+  expect(usedInputs).toEqual([]);
+  await expect
+    .poll(async () => (await api.request(path + '/executions/' + executionId)).json(), {
+      timeout: 7000,
+    })
+    .toMatchObject({ status: 'succeeded', usedInputs: [] });
+  expect(f.transport).toHaveBeenCalledOnce();
+});
 
 it.each([false, true])('repaints selected pixels (leased mask %s)', async (leased) => {
   const f = await generationFixture();

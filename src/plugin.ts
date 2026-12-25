@@ -893,6 +893,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       const examples = createHomeExamples({
         pool,
         objects: assetResources.objects,
+        resolveModelNames: onelinkProviders?.resolveModelNames,
+        privateVoiceLabels: onelinkProviders?.privateVoiceLabels,
+        resolveVoiceNames: onelinkProviders?.resolveVoiceNames,
         voices:
           onelinkProviders?.exampleVoices ??
           (async () => {

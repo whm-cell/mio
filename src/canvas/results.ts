@@ -48,7 +48,11 @@ export async function readNodeResults(pool: Pool, owner: string, canvasId: strin
   };
 }
 
-function requireVersion(node: NodeRow, expected: number) {
+function requireResultTarget(
+  node: NodeRow,
+  expected: number,
+): asserts node is NodeRow & { node_type: Exclude<NodeRow['node_type'], 'clip'> } {
+  if (node.node_type === 'clip') invalidBody();
   if (node.output_version !== expected)
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'OUTPUT_VERSION_CONFLICT');
 }
@@ -59,6 +63,7 @@ async function setCurrent(
   canvasId: string,
   node: NodeRow,
   result: ResultRow,
+  source: 'manual' | 'generation',
 ) {
   const outputVersion =
     result.id === node.current_result_id
@@ -70,6 +75,11 @@ async function setCurrent(
             [owner, canvasId, node.node_id, result.id],
           )
         ).rows[0]!.output_version;
+  if (source === 'manual' && result.id !== node.current_result_id)
+    await client.query(
+      'UPDATE mio_canvases SET updated_at=clock_timestamp() WHERE owner_id=$1 AND id=$2',
+      [owner, canvasId],
+    );
   return {
     nodeId: node.node_id,
     currentResultId: result.id,
@@ -89,7 +99,7 @@ export async function appendManualResult(
 ) {
   requireActive(await ownedCanvas(client, owner, canvasId));
   const node = await ownedNode(client, owner, canvasId, nodeId);
-  requireVersion(node, input.expectedOutputVersion);
+  requireResultTarget(node, input.expectedOutputVersion);
   const value = input.value;
   const resultId = createId();
   let grantedAssetId: string | null = null;
@@ -145,10 +155,17 @@ export async function appendManualResult(
       ],
     )
   ).rows[0]!;
-  const state = await setCurrent(client, owner, canvasId, node, {
-    ...result,
-    used_inputs: usedInputs,
-  });
+  const state = await setCurrent(
+    client,
+    owner,
+    canvasId,
+    node,
+    {
+      ...result,
+      used_inputs: usedInputs,
+    },
+    'manual',
+  );
   return {
     ...state,
     batch: {
@@ -169,7 +186,7 @@ export async function selectCurrentResult(
 ) {
   requireActive(await ownedCanvas(client, owner, canvasId));
   const node = await ownedNode(client, owner, canvasId, nodeId);
-  requireVersion(node, input.expectedOutputVersion);
+  requireResultTarget(node, input.expectedOutputVersion);
   const result = (
     await client.query<ResultRow>(
       `SELECT r.id,r.output_index,r.text_body,COALESCE(r.asset_id,r.granted_asset_id) AS asset_id,r.material_id,r.transcript,b.used_inputs
@@ -179,7 +196,7 @@ export async function selectCurrentResult(
     )
   ).rows[0];
   if (!result) throw new CanvasError(HTTP_STATUS.NOT_FOUND, 'RESULT_NOT_FOUND');
-  return setCurrent(client, owner, canvasId, node, result);
+  return setCurrent(client, owner, canvasId, node, result, 'manual');
 }
 
 /** A recovered image task can add missing original indexes without changing existing result IDs. */
@@ -241,7 +258,8 @@ export async function appendExecutionBatch(
           },
         ],
   );
-  if (holds.length > 0) await replaceAssetHolders(client, owner, holds, undefined, { work });
+  if (holds.length > 0)
+    await replaceAssetHolders(client, owner, holds, undefined, { work, ownerLocked: true });
   const results = added
     .sort((left, right) => left.output_index - right.output_index)
     .map((row) => ({ ...row, used_inputs: execution.used_inputs }));
@@ -249,6 +267,6 @@ export async function appendExecutionBatch(
     node.output_version ===
     (destination?.expectedOutputVersion ?? execution.expected_output_version)
   )
-    await setCurrent(client, owner, canvasId, node, results[0]!);
+    await setCurrent(client, owner, canvasId, node, results[0]!, 'generation');
   return results.map(resultView);
 }

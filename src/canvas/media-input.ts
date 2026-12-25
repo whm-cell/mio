@@ -1,21 +1,43 @@
-import { parseMediaRequest } from '@mio/compute-contracts';
+import { MEDIA_MAX_MESSAGE_BYTES, parseMediaRequest } from '@mio/compute-contracts';
 import type { MediaRequest } from '@mio/compute-contracts';
+import type { AudioSegment } from '../audio/contracts.ts';
 import { isValidModelRef } from '../providers/model-ref.ts';
 import { isUuidV4 } from '@mio/foundation/identifiers';
-import { invalidBody } from './contracts.ts';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { CanvasError, invalidBody } from './contracts.ts';
 import { isNodeId, isStorableText } from './document.ts';
 import type { ExecutionRequestIdentity, MediaExecutionInput } from './execution-contracts.ts';
 
 type Body = Readonly<Record<string, unknown>>;
-type NativeMediaEdit = Extract<MediaRequest, { operation: 'frames.extract' | 'video.trim' }>;
+type NativeMediaEdit = Extract<
+  MediaRequest,
+  { operation: 'frames.extract' | 'video.trim' | 'composition.render' }
+>;
 
-export function parseMediaEditRequest(request: NativeMediaEdit): NativeMediaEdit {
+export function parseMediaEditRequest<T extends NativeMediaEdit>(request: T): T {
   try {
-    return parseMediaRequest(request) as NativeMediaEdit;
+    return parseMediaRequest(request) as T;
   } catch (error) {
-    if (error instanceof Error && error.message === 'MEDIA_INPUT_INVALID') return invalidBody();
+    if (error instanceof Error && error.message === 'MEDIA_INPUT_INVALID') {
+      if (Buffer.byteLength(JSON.stringify(request)) > MEDIA_MAX_MESSAGE_BYTES)
+        throw new CanvasError(HTTP_STATUS.PAYLOAD_TOO_LARGE, 'CANVAS_EXECUTION_SNAPSHOT_TOO_LARGE');
+      return invalidBody();
+    }
     throw error;
   }
+}
+
+function audioSegment(value: unknown): AudioSegment {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return invalidBody();
+  const { text, emotion } = value as Body;
+  if (
+    Object.keys(value).some((key) => key !== 'text' && key !== 'emotion') ||
+    !isStorableText(text) ||
+    !text.trim() ||
+    (emotion !== undefined && (!isStorableText(emotion) || !emotion.trim()))
+  )
+    return invalidBody();
+  return emotion === undefined ? { text } : { text, emotion };
 }
 
 export function parseMediaExecution(
@@ -36,12 +58,14 @@ export function parseMediaExecution(
     return { ...identity, operation, modelRef, expectedCapabilitiesVersion, parameters };
   }
   if (operation === 'audio.generate') {
-    const { voiceRef, text, parameters: options } = parameters;
+    const { voiceRef, text, segments, parameters: options } = parameters;
     if (
       typeof modelRef !== 'string' ||
       !isValidModelRef(modelRef) ||
       expectedCapabilitiesVersion !== undefined ||
-      Object.keys(parameters).some((key) => !['voiceRef', 'text', 'parameters'].includes(key)) ||
+      Object.keys(parameters).some(
+        (key) => !['voiceRef', 'text', 'segments', 'parameters'].includes(key),
+      ) ||
       typeof voiceRef !== 'string' ||
       !isUuidV4(voiceRef) ||
       (text !== undefined && !isStorableText(text))
@@ -52,8 +76,8 @@ export function parseMediaExecution(
         return invalidBody();
       for (const [key, value] of Object.entries(options)) {
         if (
-          key === 'format'
-            ? typeof value !== 'string'
+          key === 'format' || key === 'emotion'
+            ? !isStorableText(value) || !value.trim()
             : !['speed', 'volume', 'pitch'].includes(key) ||
               typeof value !== 'number' ||
               !Number.isFinite(value)
@@ -61,6 +85,16 @@ export function parseMediaExecution(
           return invalidBody();
       }
     }
+    const settings = options as Body | undefined;
+    if (
+      segments !== undefined &&
+      (text !== undefined ||
+        !Array.isArray(segments) ||
+        segments.length === 0 ||
+        settings?.format !== 'mp3' ||
+        settings.emotion !== undefined)
+    )
+      return invalidBody();
     return {
       ...identity,
       operation,
@@ -68,13 +102,17 @@ export function parseMediaExecution(
       parameters: {
         voiceRef,
         ...(text === undefined ? {} : { text }),
-        ...(options === undefined
-          ? {}
-          : { parameters: options as Readonly<Record<string, string | number>> }),
+        ...(segments === undefined ? {} : { segments: segments.map(audioSegment) }),
+        ...(options === undefined ? {} : { parameters: options }),
       },
     };
   }
-  if (operation !== 'video.extract_frame' && operation !== 'video.trim') return;
+  if (
+    operation !== 'video.extract_frame' &&
+    operation !== 'video.trim' &&
+    operation !== 'clip.render'
+  )
+    return;
   const { targetNodeId, expectedTargetOutputVersion, ...time } = parameters;
   if (
     modelRef !== undefined ||
@@ -89,6 +127,11 @@ export function parseMediaExecution(
   )
     return invalidBody();
 
+  if (operation === 'clip.render') {
+    if (identity.expectedOutputVersion !== 0 || Object.keys(parameters).length !== 1)
+      return invalidBody();
+    return { ...identity, operation, parameters: { targetNodeId } };
+  }
   const target = {
     targetNodeId,
     ...(expectedTargetOutputVersion === undefined ? {} : { expectedTargetOutputVersion }),

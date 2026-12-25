@@ -1,6 +1,6 @@
 import type { AssetTransaction } from './contracts.ts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { addAssetHolders } from '../asset-library/references.ts';
+import { addAssetHolders, businessHolderType } from '../asset-library/references.ts';
 import { DramaError } from '../drama/contracts.ts';
 import type { ProjectRow, StyleFields } from '../drama/contracts.ts';
 import { dramaVoiceRefs, restoreDramaCopy, snapshotDramaCopy } from '../drama/copies.ts';
@@ -10,7 +10,7 @@ import { resolveMediaSpeaker } from '../drama/shot-media-plan.ts';
 import type { ShotCandidate, ShotDialogue } from '../drama/storyboard-contracts.ts';
 import type { CandidateRow } from '../drama/subject-contracts.ts';
 import type { ProviderService } from '../providers/service.ts';
-import type { ProjectSnapshot, VoiceBindings } from './contracts.ts';
+import type { DramaFilm, ProjectSnapshot, VoiceBindings } from './contracts.ts';
 
 export type ExampleVoices = ProviderService['exampleVoices'];
 
@@ -148,12 +148,34 @@ function mappedCopy(
   };
 }
 
+export async function latestDramaFilms(
+  client: AssetTransaction,
+  ownerId: string,
+  projectId: string,
+) {
+  const { rows } = await client.query<DramaFilm>(
+    `SELECT DISTINCT ON (r.episode_id) r.episode_id AS "episodeId",r.asset_id AS "assetId",
+       to_char(r.completed_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "completedAt"
+     FROM mio_drama_composition_renders r
+     JOIN mio_drama_episodes e ON e.id=r.episode_id AND e.owner_id=r.owner_id AND e.project_id=r.project_id
+     JOIN mio_assets a ON a.id=r.asset_id AND a.owner_id=r.owner_id
+     WHERE r.owner_id=$1 AND r.project_id=$2 AND r.state='succeeded' AND r.completed_at IS NOT NULL
+       AND a.state='ready' AND a.raw_key IS NOT NULL AND lower(a.content_type) LIKE 'video/%'
+       AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects g WHERE g.object_key=a.raw_key
+         AND g.state IN ('pending','deleting','deleted'))
+     ORDER BY r.episode_id,r.completed_at DESC,r.id DESC`,
+    [ownerId, projectId],
+  );
+  return rows;
+}
+
 /** The source is locked by the job. The returned restore runs only after all target assets exist. */
 export async function snapshotDrama(
   client: AssetTransaction,
   ownerId: string,
   projectId: string,
   voices: ExampleVoices | undefined,
+  films: readonly DramaFilm[],
   bindings?: VoiceBindings,
 ): Promise<ProjectSnapshot> {
   const project = (
@@ -175,12 +197,20 @@ export async function snapshotDrama(
     ).rows[0];
     if (!style) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'STYLE_NOT_FOUND');
   }
-  const { snapshot, holders } = await snapshotDramaCopy(client, project, 'all');
+  const { snapshot, holders, episodeIds } = await snapshotDramaCopy(client, project, 'all');
+  const assets = new Map(snapshot.references.map(({ assetId }) => [assetId, ownerId]));
+  const type = businessHolderType({ type: 'drama_project', id: snapshot.project.id });
+  const frozenFilms = films.map((film) => {
+    const episodeId = episodeIds.get(film.episodeId)!;
+    assets.set(film.assetId, ownerId);
+    holders.push({ type, id: 'film/' + episodeId, assetIds: [film.assetId] });
+    return { ...film, episodeId };
+  });
   const voiceBindings = bindings ?? (await freezeVoices(snapshot, voices));
   return {
     name: project.name,
     coverId: project.coverId,
-    assets: new Map(snapshot.references.map(({ assetId }) => [assetId, ownerId])),
+    assets,
     voiceBindings,
     async restore(target, targetOwner, ids) {
       const voice =
@@ -206,7 +236,10 @@ export async function snapshotDrama(
         undefined,
         { ownerLocked: true, work: { type: 'drama_project', id } },
       );
-      return id;
+      return {
+        projectId: id,
+        dramaFilms: frozenFilms.map((film) => ({ ...film, assetId: asset(film.assetId) })),
+      };
     },
   };
 }

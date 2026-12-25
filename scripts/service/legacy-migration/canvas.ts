@@ -46,7 +46,7 @@ function resultPositions(canvas: Canvas, nodes: ReadonlyMap<string, NodeKind>): 
   const outputOwner = new Map<string, string>();
   for (const batch of canvas.batches) {
     const nodeType = nodes.get(batch.nodeId);
-    if (nodeType === undefined) unavailable(canvas);
+    if (nodeType === undefined || nodeType === 'clip') unavailable(canvas);
     for (const result of batch.outputs) {
       if (outputOwner.has(result.id)) unavailable(canvas);
       outputOwner.set(result.id, batch.nodeId);

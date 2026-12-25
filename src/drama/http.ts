@@ -1,9 +1,15 @@
+import type {
+  CompositionSubtitleStyle,
+  CompositionTimelineItem,
+  CompositionTrackSettings,
+} from '../compute/media/composition.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isValidModelRef } from '../providers/model-ref.ts';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { AssetPrincipal } from '../assets/contracts.ts';
+import { mediaTerminal, type MediaJobRow } from '../compute/media/model.ts';
 import {
   IMAGE_MAX_PROMPT_CHARACTERS,
   SMART_UPSCALE_SIZES,
@@ -103,9 +109,6 @@ import type {
   CompositionCreate,
   CompositionFields,
   CompositionPatch,
-  CompositionSubtitleStyle,
-  CompositionTimelineItem,
-  CompositionTrackSettings,
   JianyingExportInput,
   MediaWaveformInput,
 } from './composition-contracts.ts';
@@ -2270,7 +2273,7 @@ export function createDramaHandler(
         selected.kind === 'copies' || asyncTask
           ? HTTP_STATUS.ACCEPTED
           : selected.kind === 'media-waveforms'
-            ? ['succeeded', 'failed', 'cancelled'].includes((result as { state: string }).state)
+            ? mediaTerminal(result as Pick<MediaJobRow, 'state'>)
               ? HTTP_STATUS.OK
               : HTTP_STATUS.ACCEPTED
             : selected.kind === 'project-purge' ||

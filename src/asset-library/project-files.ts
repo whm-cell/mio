@@ -7,6 +7,7 @@ import { enqueueAssetGc } from '../assets/gc.ts';
 import { PERSONAL_SUBTREE_LIMIT } from '../personal-library/contracts.ts';
 import type { BusinessDownloadSource } from './download-contracts.ts';
 import { AssetLibraryError } from './contracts.ts';
+import type { ResolveContext } from './contracts.ts';
 import { businessHolderType, ordinaryUploadSQL, savedPositionSQL } from './references.ts';
 
 const textTypes = ['text/plain', 'text/markdown', 'text/x-markdown'];
@@ -64,10 +65,10 @@ export interface ReadyProjectMedia {
 }
 
 /** Ready project content for private processing. A generated asset's raw object is also an original input. */
-export async function loadDramaProjectMedia(
+export async function loadProjectMedia(
   db: Pick<PoolClient, 'query'>,
   ownerId: string,
-  projectId: string,
+  context: ResolveContext,
   assetIds: readonly string[],
 ): Promise<ReadyProjectMedia[]> {
   if (assetIds.length === 0) return [];
@@ -81,7 +82,7 @@ export async function loadDramaProjectMedia(
         AND h.asset_id=a.id AND h.holder_type=$3 AND ${savedPositionSQL})
       AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
         AND gc.state IN ('pending','deleting','deleted'))`,
-    [ownerId, assetIds, businessHolderType({ type: 'drama_project', id: projectId })],
+    [ownerId, assetIds, businessHolderType(context)],
   );
   if (rows.length !== new Set(assetIds).size)
     throw new AssetLibraryError(HTTP_STATUS.NOT_FOUND, 'ASSET_NOT_FOUND');

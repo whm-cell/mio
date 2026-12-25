@@ -146,6 +146,7 @@ export class CompositionStore {
           ).rows[0]!;
           if (episode.status !== 'storyboarded' || !board.hasShots)
             throw new DramaError(HTTP_STATUS.CONFLICT, 'STORYBOARD_REQUIRED');
+          await this.db.recordContentEdit(client, ownerId, episode.projectId);
           return (
             await client.query<EpisodeRow>(
               `UPDATE mio_drama_episodes SET status='editing',revision=revision+1 WHERE id=$1 RETURNING ${episodeColumns}`,
@@ -219,6 +220,7 @@ export class CompositionStore {
               subtitleStyle: null,
             },
           };
+          await this.db.recordContentEdit(client, ownerId, project.id);
           return compositionView(
             (await insertCompositions(client, ownerId, project.id, [seed]))[0]!,
           );
@@ -242,6 +244,7 @@ export class CompositionStore {
             [id, JSON.stringify(draft)],
           )
         ).rows[0]!;
+        await this.db.recordContentEdit(client, ownerId, row.projectId);
         return compositionView(updated);
       }),
     );
@@ -264,6 +267,7 @@ export class CompositionStore {
             draft: { ...row.draft, name: input.name ?? row.draft.name },
           };
           await keepComposition(client, ownerId, row.projectId, seed);
+          await this.db.recordContentEdit(client, ownerId, row.projectId);
           return compositionView(
             (await insertCompositions(client, ownerId, row.projectId, [seed]))[0]!,
           );
@@ -291,6 +295,7 @@ export class CompositionStore {
             ownerId,
             id,
           ]);
+          await this.db.recordContentEdit(client, ownerId, row.projectId);
           return { id, deleted: true as const };
         },
       ),

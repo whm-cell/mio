@@ -9,7 +9,7 @@ import { sha256Utf8 } from '@mio/foundation/hash';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { mediaExtension } from '../assets/contracts.ts';
-import type { JianyingExportFormat } from './composition-contracts.ts';
+import type { CompositionAspectRatio, JianyingExportFormat } from './composition-contracts.ts';
 import { DramaError } from './contracts.ts';
 import {
   draftDefaults,
@@ -35,7 +35,7 @@ export interface JianyingShotListRow {
 export interface JianyingDraft {
   readonly name: string;
   readonly resolution: CompositionParameters['resolution'];
-  readonly aspectRatio: NonNullable<CompositionParameters['aspectRatio']>;
+  readonly aspectRatio: CompositionAspectRatio;
   readonly tracks: readonly TimelineTrack[];
   readonly items: readonly DraftItem[];
   readonly shotList?: readonly JianyingShotListRow[];

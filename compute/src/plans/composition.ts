@@ -1,4 +1,5 @@
 import {
+  compositionDimensions,
   compositionVideoWindowFits,
   mediaWindowFits,
   sourceEndDuration,
@@ -237,7 +238,7 @@ async function renderPictureTimeline(
 ): Promise<{ base: string; canvas: Canvas }> {
   const fps = p.fps ?? 30;
   const frames = frameNumber(p.durationSeconds, fps);
-  const pictures: Picture[] = clips
+  const visible: Picture[] = clips
     .filter(({ item }) => visual(item))
     .map(({ item, probe, sourceStart }) => ({
       item,
@@ -246,28 +247,21 @@ async function renderPictureTimeline(
       first: frameNumber(item.startSeconds, fps),
       end: Math.min(frames, frameNumber(item.startSeconds + item.durationSeconds, fps)),
     }))
+    .filter((picture) => picture.end > picture.first)
     .sort((a, b) => a.item.startSeconds - b.item.startSeconds);
-  const first = pictures.find((picture) => picture.end > picture.first);
-  const ratios = {
-    '16:9': { width: 16, height: 9 },
-    '9:16': { width: 9, height: 16 },
-    '1:1': { width: 1, height: 1 },
-  };
   const ratio = p.aspectRatio ?? 'auto';
-  const source =
-    ratio === 'auto' && first
-      ? displaySize(first.probe)
-      : ratios[ratio === 'auto' ? '16:9' : ratio];
-  const shortEdge = { '720p': 720, '1080p': 1080, '4k': 2160 }[p.resolution];
-  const scale = shortEdge / Math.min(source.width, source.height);
-  const canvas = {
-    width: evenDimension(source.width * scale),
-    height: evenDimension(source.height * scale),
-    fps,
-  };
+  const source = ratio !== 'auto' ? ratio : visible[0] ? displaySize(visible[0].probe) : '16:9';
+  let canvas: Canvas;
+  try {
+    canvas = { ...compositionDimensions(p.resolution, source), fps };
+  } catch (error) {
+    // Auto geometry is only known once the first visible source has been probed.
+    if (error instanceof Error && error.message === 'MEDIA_INPUT_INVALID')
+      throw mediaError('INPUT_INVALID');
+    throw error;
+  }
   // Slice on a single global frame clock so fractional windows do not grow
   // the output by an independent rounding error at every boundary.
-  const visible = pictures.filter((picture) => picture.end > picture.first);
   const boundaries = [
     ...new Set([0, frames, ...visible.flatMap(({ first, end }) => [first, end])]),
   ].sort((a, b) => a - b);

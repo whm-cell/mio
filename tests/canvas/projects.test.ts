@@ -262,6 +262,43 @@ it('enforces route-specific JSON byte limits and rejects old canvas write fields
   expect((await tooLarge.json()).error.code).toBe('BODY_TOO_LARGE');
 });
 
+it.each(['archive', 'purge'])(
+  'advances project activity after removing the latest canvas via %s exactly once',
+  async (operation) => {
+    const f = await canvasFixture();
+    const { projectId, firstCanvasId } = await f.project();
+    const key = () => ({ requestId: randomUUID() });
+    const created = await f.request('canvases', 'POST', { ...key(), projectId, title: 'second' });
+    expect(created.status).toBe(201);
+    const old = '2020-01-01T00:00:00.000Z';
+    const latest = '2020-01-02T00:00:00.000Z';
+    await f.pool.query('UPDATE mio_canvas_projects SET updated_at=$2 WHERE id=$1', [
+      projectId,
+      old,
+    ]);
+    await f.pool.query(
+      `UPDATE mio_canvases SET updated_at=CASE WHEN id=$1 THEN $2::timestamptz ELSE $3::timestamptz END
+       WHERE project_id=$4`,
+      [firstCanvasId, latest, old, projectId],
+    );
+    const read = async () => (await (await f.request('canvas-projects')).json()).items[0];
+    expect(await read()).toMatchObject({ id: projectId, updatedAt: old, lastActivityAt: latest });
+    const path = 'canvases/' + firstCanvasId;
+    const body = key();
+    const remove = () =>
+      operation === 'archive'
+        ? f.request(path, 'DELETE', body)
+        : f.request(path + '/purge', 'POST', body);
+    expect((await remove()).status).toBe(200);
+    const after = await read();
+    expect(after.updatedAt > latest).toBe(true);
+    expect(after.lastActivityAt).toBe(after.updatedAt);
+    expect((await remove()).status).toBe(200);
+    if (operation === 'archive') expect((await f.request(path, 'DELETE', key())).status).toBe(200);
+    expect(await read()).toEqual(after);
+  },
+);
+
 it('isolates archive cursors and purges an owned scope once, refusing unsettled work and the last active canvas', async () => {
   const f = await canvasFixture();
   const { projectId, firstCanvasId } = await f.project();
@@ -589,4 +626,52 @@ it('uses ready video posters ahead of frozen thumbnails, never a preview or the 
   expect(await cover()).toContain('/mio/raw/' + fallback);
   await collect(fallback);
   expect(await cover()).toBeNull();
+});
+
+it('counts manual result writes and changed selections, preserving document revision and replay semantics', async () => {
+  const f = await canvasFixture();
+  const { projectId, firstCanvasId } = await f.project();
+  const path = 'canvases/' + firstCanvasId;
+  const key = () => ({ requestId: randomUUID() });
+  expect(
+    (
+      await f.request(path, 'PATCH', {
+        ...key(),
+        baseRevision: 0,
+        document: document([node('txt', 'text')]),
+      })
+    ).status,
+  ).toBe(200);
+  const out = path + '/nodes/txt';
+  const old = '2000-01-01T00:00:00.000Z';
+  await f.pool.query('UPDATE mio_canvas_projects SET updated_at=$2 WHERE id=$1', [projectId, old]);
+  const reset = () =>
+    f.pool.query('UPDATE mio_canvases SET updated_at=$2 WHERE id=$1', [firstCanvasId, old]);
+  const activity = async () =>
+    (await (await f.request('canvas-projects')).json()).items[0].lastActivityAt;
+  await reset();
+  const body = { ...key(), expectedOutputVersion: 0, text: '第一次' };
+  const add = await f.request(out + '/results', 'POST', body);
+  expect(add.status).toBe(201);
+  const { currentResultId: resultId } = await add.json();
+  expect(await activity()).not.toBe(old);
+  await reset();
+  expect((await f.request(out + '/results', 'POST', body)).status).toBe(201);
+  const select = (expectedOutputVersion: number) =>
+    f.request(out + '/current-result', 'PUT', { ...key(), expectedOutputVersion, resultId });
+  expect((await select(1)).status).toBe(200);
+  expect(await activity()).toBe(old);
+  expect(
+    (
+      await f.request(out + '/results', 'POST', {
+        ...key(),
+        text: '第二次',
+        expectedOutputVersion: 1,
+      })
+    ).status,
+  ).toBe(201);
+  await reset();
+  expect((await select(2)).status).toBe(200);
+  expect(await activity()).not.toBe(old);
+  expect((await (await f.request(path)).json()).revision).toBe(1);
 });

@@ -529,19 +529,22 @@ export class StoryboardTaskStore {
     assertProjectActive(source.status);
     if ('mode' in input && source.setId === null)
       throw new DramaError(HTTP_STATUS.CONFLICT, 'STORYBOARD_REQUIRED');
-    checkSetRevision(
-      source.setRevision === null ? null : { revision: source.setRevision },
-      input.baseSetRevision,
-    );
     checkRevision(source.projectRevision, plan.projectRevision);
     checkRevision(source.episodeRevision, plan.episodeRevision);
     if (source.setId !== (plan.current?.id ?? null))
       throw new DramaError(HTTP_STATUS.CONFLICT, 'REVISION_CONFLICT');
 
+    const current = source.setRevision === null ? null : { revision: source.setRevision };
+    if (requiredSubjects === undefined) checkSetRevision(current, input.baseSetRevision);
     const { rows: subjects } = await client.query<StoryboardTaskSubject>(
       `SELECT id,kind,name,revision FROM mio_drama_subjects s ${subjectScope}`,
       [ownerId, source.projectId],
     );
+    if (requiredSubjects !== undefined) {
+      // Removing a mentioned subject also advances the current set revision.
+      checkRequiredSubjects(subjects, requiredSubjects);
+      checkSetRevision(current, input.baseSetRevision);
+    }
     if (
       subjects.length !== plan.subjects.length ||
       subjects.some(({ id, kind, name, revision }, index) => {
@@ -553,10 +556,8 @@ export class StoryboardTaskStore {
           revision !== frozen.revision
         );
       })
-    ) {
-      if (requiredSubjects !== undefined) checkRequiredSubjects(subjects, requiredSubjects);
+    )
       throw new DramaError(HTTP_STATUS.CONFLICT, 'REVISION_CONFLICT');
-    }
   }
 
   settle(

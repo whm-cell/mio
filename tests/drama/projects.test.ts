@@ -1225,3 +1225,50 @@ it('fences the late video submission receipt window but not exhausted unknown qu
   );
   expect(await json(await purge())).toEqual({ id: p.id, purged: true });
 });
+
+it('includes script, episode and subject saves in list activity without editing project metadata', async () => {
+  const p = await project({ name: '手动保存回归' });
+  const path = '/api/v1/drama-projects/' + p.id;
+  const old = '2000-01-01T00:00:00.000Z';
+  const reset = () =>
+    f.pool.query('UPDATE mio_drama_projects SET updated_at=$2,content_edited_at=NULL WHERE id=$1', [
+      p.id,
+      old,
+    ]);
+  const activity = async () => {
+    const { items } = await json<{ items: { lastActivityAt: string }[] }>(
+      await call('/api/v1/drama-projects?q=' + encodeURIComponent('手动保存回归')),
+    );
+    expect(items).toMatchObject([{ id: p.id, updatedAt: old, revision: p.revision }]);
+    expect(items[0]).not.toHaveProperty('content_edited_at');
+    return items[0]!.lastActivityAt;
+  };
+  await reset();
+  expect(await activity()).toBe(old);
+  await json(
+    await call(
+      path + '/script/text',
+      { requestId: randomUUID(), baseRevision: 1, text: '手动修改剧本' },
+      'PUT',
+    ),
+  );
+  expect(await activity()).not.toBe(old);
+  await reset();
+  const e = await episode(p.id);
+  expect(await activity()).not.toBe(old);
+  await reset();
+  await json(
+    await call(
+      '/api/v1/drama-episodes/' + e.id + '/script',
+      { requestId: randomUUID(), baseRevision: e.revision, text: '分集内容' },
+      'PUT',
+    ),
+  );
+  expect(await activity()).not.toBe(old);
+  await reset();
+  await json(
+    await call(path + '/subjects', { requestId: randomUUID(), kind: 'character', name: '小雨' }),
+    201,
+  );
+  expect(await activity()).not.toBe(old);
+});

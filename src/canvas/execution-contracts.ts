@@ -1,4 +1,5 @@
 import type { MediaRequest } from '@mio/compute-contracts';
+import type { AudioSegment } from '../audio/contracts.ts';
 import type { AudioBusinessHistory } from '../audio/jobs/store.ts';
 import type { MediaBusinessContext } from '../compute/media/model.ts';
 import type { ImageRequestParameters } from '../generations/image/contracts.ts';
@@ -15,7 +16,7 @@ export const remoteImageOperations = [
 ] as const;
 export type RemoteImageOperation = (typeof remoteImageOperations)[number];
 export type MediaEditOperation = 'video.extract_frame' | 'video.trim';
-export type MediaOperation = 'video.generate' | 'audio.generate' | MediaEditOperation;
+export type MediaOperation = (typeof mediaOperations)[number];
 export type CanvasOperation =
   RemoteImageOperation | 'image.transform' | 'text.generate' | MediaOperation;
 export const mediaOperations = [
@@ -23,6 +24,7 @@ export const mediaOperations = [
   'audio.generate',
   'video.extract_frame',
   'video.trim',
+  'clip.render',
 ] as const;
 
 export type CanvasExecutionStatus =
@@ -41,6 +43,18 @@ export interface MediaEditTargetInput {
   readonly targetNodeId: string;
   readonly expectedTargetOutputVersion?: number;
 }
+interface CanvasSpeech {
+  readonly voiceRef: string;
+  readonly text?: string;
+  readonly segments?: readonly AudioSegment[];
+  readonly parameters?: {
+    readonly speed?: number;
+    readonly volume?: number;
+    readonly pitch?: number;
+    readonly format?: string;
+    readonly emotion?: string;
+  };
+}
 export type MediaExecutionInput = ExecutionRequestIdentity &
   (
     | {
@@ -52,15 +66,15 @@ export type MediaExecutionInput = ExecutionRequestIdentity &
     | {
         readonly operation: 'audio.generate';
         readonly modelRef: string;
-        readonly parameters: {
-          readonly voiceRef: string;
-          readonly text?: string;
-          readonly parameters?: Readonly<Record<string, string | number>>;
-        };
+        readonly parameters: CanvasSpeech;
       }
     | {
         readonly operation: 'video.extract_frame';
         readonly parameters: MediaEditTargetInput & { readonly timestampSeconds: number };
+      }
+    | {
+        readonly operation: 'clip.render';
+        readonly parameters: { readonly targetNodeId: string };
       }
     | {
         readonly operation: 'video.trim';
@@ -91,7 +105,7 @@ export type ExecutionInput =
       ));
 
 export interface FrozenSource extends UsedInput {
-  readonly nodeType: NodeKind;
+  readonly nodeType: Exclude<NodeKind, 'clip'>;
   readonly text: string | null;
   readonly assetId: string | null;
   readonly materialId: string | null;
@@ -102,6 +116,12 @@ export interface MediaEditTarget {
   readonly nodeType: 'image' | 'video';
   readonly generation: number | null;
   readonly expectedOutputVersion: number | null;
+}
+
+export interface ClipTarget {
+  readonly nodeId: string;
+  readonly nodeType: 'video';
+  readonly position: { readonly x: number; readonly y: number };
 }
 
 export interface PreparedBusinessVideo {
@@ -124,14 +144,18 @@ export type PreparedMediaExecution =
       /** Older accepted executions predate model-specific marker validation. */
       readonly origin?: { readonly source: 'canvas' };
       readonly history?: AudioBusinessHistory;
-      readonly request: {
+      readonly request: CanvasSpeech & {
         readonly requestId: string;
         readonly modelRef: string;
         readonly mode: 'standard';
-        readonly voiceRef: string;
-        readonly text: string;
-        readonly parameters?: Readonly<Record<string, string | number>>;
       };
+    }
+  | {
+      readonly operation: 'clip.render';
+      readonly business: MediaBusinessContext;
+      readonly request: Extract<MediaRequest, { operation: 'composition.render' }>;
+      readonly destination: ClipTarget;
+      readonly inputAssetIds: readonly string[];
     }
   | {
       readonly operation: MediaEditOperation;

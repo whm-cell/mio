@@ -1,9 +1,6 @@
-import type {
-  MediaParameters,
-  SubtitleStyle,
-  TimelineItem,
-  TimelineTrack,
-} from '@mio/compute-contracts';
+import type { MediaParameters } from '@mio/compute-contracts';
+import type { CompositionDraft } from '../compute/media/composition.ts';
+export type { CompositionTimelineItem } from '../compute/media/composition.ts';
 import type { RevisionInput } from './script-contracts.ts';
 
 export const COMPOSITION_ASPECT_RATIOS = ['16:9', '9:16', '1:1', 'auto'] as const;
@@ -11,34 +8,10 @@ export const COMPOSITION_RESOLUTIONS = ['720p', '1080p', '4k'] as const;
 export type CompositionAspectRatio = (typeof COMPOSITION_ASPECT_RATIOS)[number];
 export type CompositionResolution = MediaParameters['composition.render']['resolution'];
 
-export interface CompositionSubtitleStyle extends SubtitleStyle {
-  readonly fontFamily?: string;
-  readonly outlineOn?: boolean;
-}
-
-export interface CompositionTimelineItem extends Omit<
-  TimelineItem,
-  'inputIndex' | 'transform' | 'style'
-> {
-  readonly assetId?: string;
-  readonly visualTransform?: TimelineItem['transform'];
-  readonly hasAudio?: boolean;
-  readonly style?: CompositionSubtitleStyle;
-}
-
-export interface CompositionTrackSettings extends TimelineTrack {
-  readonly isMain?: boolean;
-  readonly excludeGaps?: boolean;
-}
-
-export interface CompositionFields {
+export interface CompositionFields extends CompositionDraft {
   readonly name: string;
-  readonly resolution: CompositionResolution;
   readonly aspectRatio: CompositionAspectRatio;
-  readonly timeline: readonly CompositionTimelineItem[];
   readonly libraryAssetIds: readonly string[];
-  readonly trackSettings: readonly CompositionTrackSettings[];
-  readonly subtitleStyle: CompositionSubtitleStyle | null;
 }
 
 export interface CompositionRow {

@@ -8,6 +8,7 @@ import type {
   MediaResult,
 } from './media-types.ts';
 import {
+  MEDIA_MAX_DIMENSION,
   MEDIA_MAX_FILES,
   MEDIA_MAX_INPUTS,
   MEDIA_MAX_MANIFEST_BYTES,
@@ -263,7 +264,8 @@ function data(value: unknown): MediaData {
     const duration = number(p.durationSeconds, 0.001, 3600);
     string(p.format, 120);
     if (typeof p.hasVideo !== 'boolean' || typeof p.hasAudio !== 'boolean') invalid();
-    for (const k of ['width', 'height']) if (p[k] !== null) number(p[k], 1, 16384, true);
+    for (const k of ['width', 'height'])
+      if (p[k] !== null) number(p[k], 1, MEDIA_MAX_DIMENSION, true);
     number(p.rotation, -360, 360);
     if (!/^[0-9]{1,6}:[0-9]{1,6}$/.test(string(p.sampleAspectRatio, 20))) invalid();
     for (const k of ['videoCodec', 'audioCodec'])

@@ -84,6 +84,7 @@ export class ScriptImportStore {
           kind,
           summary,
         );
+        await db.recordContentEdit(client, ownerId, projectId);
         if (parsed.kind === 'upload') {
           const saved = await this.workspace.save(client, ownerId, projectId, {
             source: kind,

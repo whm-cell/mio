@@ -2,10 +2,11 @@ import type { AssetTransaction } from './contracts.ts';
 import { createId } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { CanvasError } from '../canvas/contracts.ts';
-import type { CanvasDocument, NodeKind } from '../canvas/contracts.ts';
+import type { CanvasDocument } from '../canvas/contracts.ts';
 import { insertCanvas, insertProject, ownedProject } from '../canvas/project-store.ts';
 import { holdCanvasResultAssets } from '../canvas/result-holders.ts';
-import type { ProjectSnapshot } from './contracts.ts';
+import { freezeDisplay, type DisplaySource } from './canvas-display.ts';
+import type { CanvasDisplayMeta, DisplayNames, ProjectSnapshot } from './contracts.ts';
 
 interface Canvas {
   id: string;
@@ -33,10 +34,7 @@ interface Output extends Reference {
   transcript: string | null;
 }
 
-interface Node {
-  canvas_id: string;
-  node_id: string;
-  node_type: NodeKind;
+interface Node extends DisplaySource {
   outputs: Output[];
 }
 
@@ -57,6 +55,27 @@ async function readContents(client: AssetTransaction, ownerId: string, canvasIds
   // Preserve the entire selected batch (including sparse output indexes), never execution history.
   const { rows: nodes } = await client.query<Node>(
     `SELECT n.canvas_id,n.node_id,n.node_type,
+        jsonb_strip_nulls(jsonb_build_object(
+          'prompt', CASE n.node_type WHEN 'audio' THEN COALESCE(
+            e.prepared#>'{request,text}',
+            (SELECT to_jsonb(string_agg(seg.val->>'text', '' ORDER BY seg.idx))
+             FROM jsonb_array_elements(e.prepared#>'{request,segments}') WITH ORDINALITY AS seg(val,idx))
+          )
+            WHEN 'text' THEN e.prepared->'prompt' ELSE e.prepared->'displayPrompt' END,
+          'modelRef',COALESCE(e.prepared#>'{routeTarget,modelRef}', e.prepared#>'{request,modelRef}',
+            e.prepared#>'{binding,modelRef}',e.prepared->'modelRef'),
+          'scene',e.prepared#>'{routeTarget,sceneKey}',
+          'ratio',COALESCE(e.prepared#>'{parameters,aspect_ratio}',e.prepared#>'{request,parameters,ratio}'),
+          'resolution',COALESCE(e.prepared#>'{parameters,size}',e.prepared#>'{request,parameters,resolution}'),
+          'quality',e.prepared#>'{parameters,quality}',
+          'mode',e.prepared#>'{request,parameters,mode}',
+          'duration',e.prepared#>'{request,parameters,durationSeconds}',
+          'voiceJob',h.business_task_id,
+          'voiceName',h.source_snapshot#>'{voiceSnapshot,name}',
+          'voiceRef',e.prepared#>'{request,voiceRef}',
+          'speed',e.prepared#>'{request,parameters,speed}',
+          'pitch',e.prepared#>'{request,parameters,pitch}'
+        )) AS display,
         COALESCE(jsonb_agg(jsonb_build_object(
           'selected',r.id=n.current_result_id,'output_index',r.output_index,
           'text_body',r.text_body,'transcript',r.transcript,'material_id',r.material_id,
@@ -65,13 +84,17 @@ async function readContents(client: AssetTransaction, ownerId: string, canvasIds
       FROM mio_canvas_nodes n
       LEFT JOIN mio_canvas_results selected ON selected.owner_id=n.owner_id AND selected.canvas_id=n.canvas_id
         AND selected.node_id=n.node_id AND selected.id=n.current_result_id
+      LEFT JOIN mio_canvas_executions e ON e.id=selected.batch_id AND e.owner_id=n.owner_id
+        AND e.canvas_id=n.canvas_id AND e.node_id=n.node_id
+      LEFT JOIN mio_asset_history h ON h.owner_id=n.owner_id AND h.producer_kind='audio'
+        AND h.business_task_id=e.downstream_id::text AND h.output_index=selected.output_index
       LEFT JOIN mio_canvas_result_batches b ON b.id=selected.batch_id
       LEFT JOIN mio_canvas_results r ON r.owner_id=n.owner_id AND r.canvas_id=n.canvas_id
         AND r.node_id=n.node_id AND r.batch_id=b.id
       LEFT JOIN mio_canvas_granted_assets g ON g.owner_id=r.owner_id AND g.canvas_id=r.canvas_id
         AND g.asset_id=r.granted_asset_id
       WHERE n.owner_id=$1 AND n.canvas_id=ANY($2::uuid[]) AND NOT n.removed
-      GROUP BY n.owner_id,n.canvas_id,n.node_id,b.list_order ORDER BY b.list_order`,
+      GROUP BY n.owner_id,n.canvas_id,n.node_id,b.list_order,e.id,h.id ORDER BY b.list_order`,
     args,
   );
   return { inputs, nodes };
@@ -216,6 +239,7 @@ export async function snapshotCanvas(
   client: AssetTransaction,
   ownerId: string,
   projectId: string,
+  names: DisplayNames = {},
 ): Promise<ProjectSnapshot> {
   const { name } = await ownedProject(client, ownerId, projectId);
   const { rows } = await client.query<Canvas>(
@@ -228,6 +252,7 @@ export async function snapshotCanvas(
     ownerId,
     rows.map(({ id }) => id),
   );
+  const display = await freezeDisplay(ownerId, rows, nodes, names);
   const { assets, materials } = await resolveReferences(client, ownerId, [
     ...inputs,
     ...nodes.flatMap((node) => node.outputs),
@@ -240,14 +265,17 @@ export async function snapshotCanvas(
     async restore(target, owner, ids) {
       const project = await insertProject(target, owner, name);
       const canvases = new Map<string, string>();
+      const canvasDisplayMeta: CanvasDisplayMeta = {};
       for (const row of rows) {
         const document = copyMedia(row.document, materials, ids) as CanvasDocument;
         const { canvasId } = await insertCanvas(target, owner, project, row.title, document);
         canvases.set(row.id, canvasId);
+        const meta = display[row.id];
+        if (meta) canvasDisplayMeta[canvasId] = meta;
       }
       await restoreNodes(target, owner, canvases, nodes, materials, ids);
       await restoreInputs(target, owner, canvases, inputs, materials, ids);
-      return project;
+      return { projectId: project, canvasDisplayMeta };
     },
   };
 }

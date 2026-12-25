@@ -135,7 +135,7 @@ export class ProjectStore {
   async list(ownerId: string, input: ProjectQuery) {
     const result = await this.db.pool.query<ProjectRow & { lastActivityAt: string }>(
       `WITH candidates AS (
-        SELECT ${projectColumns} FROM mio_drama_projects
+        SELECT * FROM mio_drama_projects
         WHERE owner_id=$1 AND status=$2 AND (name ILIKE $3 ESCAPE '\\' OR description ILIKE $3 ESCAPE '\\')
           AND ($4::uuid IS NULL OR id<$4) ORDER BY id DESC LIMIT ($5::int + 1)
       ), page AS (
@@ -145,11 +145,11 @@ export class ProjectStore {
         FROM page JOIN mio_asset_history h ON h.project_id=page.id
         WHERE h.owner_id=$1 AND h.state='active' GROUP BY h.project_id
       ), tasks AS (
-        SELECT t.project_id,MAX(t.created_at) AS created_at
+        SELECT t.project_id,MAX(t.created_at) AS task_at
         FROM page JOIN mio_drama_tasks t ON t.project_id=page.id
         WHERE t.owner_id=$1 AND t.state='succeeded' GROUP BY t.project_id
       )
-      SELECT p.*,to_char(GREATEST(p."updatedAt",h.completed_at,t.created_at) AT TIME ZONE 'UTC',
+      SELECT ${projectColumns},to_char(GREATEST(p.updated_at,p.content_edited_at,h.completed_at,t.task_at) AT TIME ZONE 'UTC',
         'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "lastActivityAt"
       FROM candidates p
       LEFT JOIN history h ON h.project_id=p.id

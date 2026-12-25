@@ -213,6 +213,7 @@ export class ShotMediaStore {
             durationSeconds: null,
           });
           await handoffAssetBootstrap(client, ownerId, [candidate.assetId]);
+          await db.recordContentEdit(client, ownerId, shot.projectId);
           return { ...candidate, revision: await this.storyboard.touchShot(client, shot) };
         },
       ),
@@ -229,6 +230,7 @@ export class ShotMediaStore {
       );
       if (!deleted.rowCount) throw new DramaError(HTTP_STATUS.NOT_FOUND, 'SHOT_AUDIO_NOT_FOUND');
       await syncShotAudio(client, ownerId, shot);
+      await this.storyboard.db.recordContentEdit(client, ownerId, shot.projectId);
       return { id: clipId, deleted: true, revision: await this.storyboard.touchShot(client, shot) };
     });
   }

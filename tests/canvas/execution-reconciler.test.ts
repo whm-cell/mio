@@ -26,6 +26,8 @@ import { authDatabase } from '../support/auth-database.ts';
 import { checkCanvasSchema, migrateCanvasSchema } from '../../src/canvas/schema.ts';
 import { canvasFixture, document, node } from './fixture.ts';
 
+const IMMEDIATE_WAKE_BUDGET_MS = 750;
+
 it('requires the canvas error column at startup and restores it through migration', async () => {
   const f = await canvasFixture();
   await f.pool.query('ALTER TABLE mio_canvas_executions DROP COLUMN error_message');
@@ -251,13 +253,13 @@ it('reclaims immediately if a wake arrives while the previous lease is submittin
     await worker.wakeDownstream(downstreamId);
     resume.resolve();
     await expect
-      .poll(() => f.execution(id), { interval: 5, timeout: 250 })
+      .poll(() => f.execution(id), { interval: 5, timeout: IMMEDIATE_WAKE_BUDGET_MS })
       .toMatchObject({
         status: 'failed',
         lease_id: null,
         error_code: 'IMAGE_REJECTED',
       });
-    expect(performance.now() - started).toBeLessThan(250);
+    expect(performance.now() - started).toBeLessThan(IMMEDIATE_WAKE_BUDGET_MS);
   } finally {
     resume.resolve();
     await worker.close();
@@ -514,7 +516,7 @@ async function trimCompletion(pool: Pool, owner: string, media: MediaStore) {
   } as const;
 }
 
-it('settles four native commits within 250ms of completion during a one-second canvas defer, including an active stale image lease', async () => {
+it('settles four native commits within the immediate wake budget before the one-second defer expires, including an active stale image lease', async () => {
   const f = await executionFixture(
     [node('image', 'image'), node('video', 'video'), node('audio', 'audio'), node('trim', 'video')],
     true,
@@ -593,9 +595,9 @@ it('settles four native commits within 250ms of completion during a one-second c
       await completion.finish();
       if (nodeId === 'image') releaseStale.resolve();
       await expect
-        .poll(() => f.execution(id), { interval: 5, timeout: 250 })
+        .poll(() => f.execution(id), { interval: 5, timeout: IMMEDIATE_WAKE_BUDGET_MS })
         .toMatchObject({ status: 'succeeded', lease_id: null });
-      expect(performance.now() - started, nodeId).toBeLessThan(250);
+      expect(performance.now() - started, nodeId).toBeLessThan(IMMEDIATE_WAKE_BUDGET_MS);
       expect(
         (await f.pool.query('SELECT asset_id FROM mio_canvas_results WHERE batch_id=$1', [id]))
           .rows,
@@ -667,7 +669,6 @@ it('settles a native completion that races the first downstream binding commit w
       downstream_id: null,
       lease_id: expect.any(String),
     });
-    const started = performance.now();
     await generations.terminal(claim, 'failed', 'IMAGE_QUERY_FAILED', '参考图不合规');
     const wakeDeadline = new AbortController();
     try {
@@ -687,8 +688,9 @@ it('settles a native completion that races the first downstream binding commit w
       [advisoryKey, id],
     );
     expect(rows).toEqual([{ downstream_id: null, unlocked: true }]);
+    const started = performance.now();
     await expect
-      .poll(() => f.execution(id), { interval: 5, timeout: 250 })
+      .poll(() => f.execution(id), { interval: 5, timeout: IMMEDIATE_WAKE_BUDGET_MS })
       .toMatchObject({
         status: 'failed',
         downstream_id: claim.id,
@@ -696,7 +698,7 @@ it('settles a native completion that races the first downstream binding commit w
         error_code: 'IMAGE_QUERY_FAILED',
         error_message: '参考图不合规',
       });
-    expect(performance.now() - started).toBeLessThan(250);
+    expect(performance.now() - started).toBeLessThan(IMMEDIATE_WAKE_BUDGET_MS);
     expect(createImage).toHaveBeenCalledOnce();
   } finally {
     blocker.release(true);

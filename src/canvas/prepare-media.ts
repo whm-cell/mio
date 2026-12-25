@@ -1,3 +1,4 @@
+import type { MediaBusinessContext } from '../compute/media/model.ts';
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { rejectInlineEmotions } from '../audio/workbench.ts';
@@ -8,7 +9,8 @@ import type {
 } from '../generations/video/business.ts';
 import type { VideoRequestParameters } from '../generations/video/contracts.ts';
 import { CanvasError, invalidBody, requireProcessableCanvasMedia } from './contracts.ts';
-import type { UsedInput } from './contracts.ts';
+import { clipRenderRequest } from './clip-composition.ts';
+import type { CanvasRecord, ClipProject, UsedInput } from './contracts.ts';
 import { topLevelInputPositionId } from './document.ts';
 import type {
   FrozenSource,
@@ -19,13 +21,18 @@ import type {
 } from './execution-contracts.ts';
 import { readGrantedAssets } from './granted-assets.ts';
 import { parseMediaEditRequest } from './media-input.ts';
-import { canvasGenerationHistory, canvasMediaPrompts } from './prepare-execution.ts';
+import {
+  canvasGenerationHistory,
+  canvasMediaPrompts,
+  executionSnapshotTooLarge,
+  executionTextSQL,
+} from './prepare-execution.ts';
 import type { CanvasRow } from './rows.ts';
 
 function joinedText(authored: unknown, sources: readonly FrozenSource[]): string {
   return [
     ...(typeof authored === 'string' && authored.trim() ? [authored] : []),
-    ...sources.flatMap(({ text }) => (text === null ? [] : [text])),
+    ...sources.flatMap(({ text }) => (text?.trim() ? [text] : [])),
   ].join('\n\n');
 }
 
@@ -216,13 +223,17 @@ export async function prepareMedia(
   owner: string,
   canvas: CanvasRow,
   executionId: string,
-  input: Exclude<MediaExecutionInput, { operation: 'video.generate' }>,
+  input: Exclude<MediaExecutionInput, { operation: 'video.generate' | 'clip.render' }>,
   sources: readonly FrozenSource[],
   usedInputs: readonly UsedInput[],
 ): Promise<PreparedMediaExecution> {
   if (input.operation === 'audio.generate') {
-    const { voiceRef, text, parameters } = input.parameters;
-    const transcript = joinedText(text, sources);
+    const { voiceRef, text, segments, parameters } = input.parameters;
+    const joined = joinedText(text, sources);
+    const speech = segments
+      ? { segments: joined ? [...segments, { text: joined }] : segments }
+      : { text: joined };
+    const transcript = speech.segments ? speech.segments.map((part) => part.text).join('') : joined;
     rejectInlineEmotions(transcript);
     if (!transcript.trim())
       throw new CanvasError(HTTP_STATUS.BAD_REQUEST, 'BODY_INVALID', undefined, {
@@ -237,7 +248,7 @@ export async function prepareMedia(
         modelRef: input.modelRef,
         voiceRef,
         mode: 'standard',
-        text: transcript,
+        ...speech,
         ...(parameters === undefined ? {} : { parameters }),
       },
     };
@@ -295,21 +306,7 @@ async function prepareMediaEdit(
   return {
     operation: input.operation,
     inputAssetIds: [assetId],
-    business: {
-      context: { projectId: canvas.project_id, contextType: 'canvas', contextId: canvas.id },
-      output: frame ? { role: 'frame', name: 'frame-0.jpg' } : { role: 'primary' },
-      sourceLabel: frame ? '画布视频抽帧' : '画布视频裁剪',
-      sourceSnapshot: {
-        canvasTitle: canvas.title,
-        context: { type: 'canvas', id: canvas.id },
-        projectId: canvas.project_id,
-        nodeId: input.nodeId,
-        targetNodeId,
-        operation: input.operation,
-        usedInputs,
-        parameters,
-      },
-    },
+    business: mediaHistory(canvas, input, usedInputs, parameters),
     destination: {
       nodeId: targetNodeId,
       nodeType,
@@ -335,4 +332,151 @@ async function prepareMediaEdit(
           },
     ),
   };
+}
+
+function mediaHistory(
+  canvas: CanvasRow,
+  input: Extract<MediaExecutionInput, { operation: MediaEditOperation | 'clip.render' }>,
+  usedInputs: readonly UsedInput[],
+  parameters: Readonly<Record<string, unknown>>,
+): MediaBusinessContext {
+  const frame = input.operation === 'video.extract_frame';
+  return {
+    context: { projectId: canvas.project_id, contextType: 'canvas', contextId: canvas.id },
+    output: frame ? { role: 'frame', name: 'frame-0.jpg' } : { role: 'primary' },
+    sourceLabel: frame
+      ? '画布视频抽帧'
+      : input.operation === 'clip.render'
+        ? '画布剪辑'
+        : '画布视频裁剪',
+    sourceSnapshot: {
+      canvasTitle: canvas.title,
+      context: { type: 'canvas', id: canvas.id },
+      projectId: canvas.project_id,
+      nodeId: input.nodeId,
+      targetNodeId: input.parameters.targetNodeId,
+      operation: input.operation,
+      usedInputs,
+      parameters,
+    },
+  };
+}
+
+// Match ClipProject.js over UTF-16 code units, including surrogate pairs.
+function textVersion(text: unknown) {
+  if (typeof text !== 'string' || !text) return null;
+  let hash = 0xcbf29ce484222325n;
+  for (let i = 0; i < text.length; i++)
+    hash = BigInt.asUintN(64, (hash ^ BigInt(text.charCodeAt(i))) * 0x100000001b3n);
+  return hash.toString(16).padStart(16, '0');
+}
+
+async function clipBindings(
+  client: PoolClient,
+  owner: string,
+  canvasId: string,
+  clip: ClipProject,
+  records: ReadonlyMap<string, CanvasRecord>,
+) {
+  const usedInputs: UsedInput[] = [];
+  const assets = new Map<string, string>();
+  // Let the compiler report COMPOSITION_MEDIA_REQUIRED without loading any stale caption sources.
+  if (clip.segments.every((segment) => segment.type === 'subtitle')) return { assets, usedInputs };
+  const referenced = new Set(clip.segments.map(({ sourceId }) => sourceId));
+  const sources = clip.sources.filter(({ sourceId }) => referenced.has(sourceId));
+  const ids = sources.map(({ sourceId }) => sourceId);
+  // A current result shadows the whole top-level slot, even for grants and certified materials.
+  const { rows } = await client.query<{
+    node_id: string;
+    node_type: string;
+    current_result_id: string | null;
+    output_version: number;
+    text: string | null;
+    oversized: boolean;
+    asset_id: string | null;
+    granted: boolean;
+    certified: boolean;
+  }>(
+    `SELECT n.node_id, n.node_type, n.current_result_id, n.output_version, ${executionTextSQL(true)},
+      COALESCE(r.asset_id,i.asset_id) AS asset_id,
+      COALESCE(r.granted_asset_id,i.granted_asset_id) IS NOT NULL AS granted,
+      COALESCE(r.material_id,i.material_id) IS NOT NULL AS certified
+    FROM unnest($3::text[], $4::text[]) WITH ORDINALITY s(id,position_id,ord)
+    JOIN mio_canvas_nodes n ON n.owner_id=$1 AND n.canvas_id=$2 AND n.node_id=s.id AND NOT n.removed
+    LEFT JOIN mio_canvas_results r ON r.owner_id=n.owner_id AND r.canvas_id=n.canvas_id
+      AND r.node_id=n.node_id AND r.id=n.current_result_id
+    LEFT JOIN mio_canvas_inputs i ON n.current_result_id IS NULL AND i.owner_id=n.owner_id
+      AND i.canvas_id=n.canvas_id AND i.node_id=n.node_id AND i.position_id=s.position_id
+    ORDER BY s.ord`,
+    [owner, canvasId, ids, ids.map(topLevelInputPositionId)],
+  );
+  if (rows.length !== sources.length) throw new Error('CLIP_SOURCE_NOT_RESOLVED');
+  for (const [index, row] of rows.entries()) {
+    const { sourceId, key } = sources[index]!;
+    requireProcessableCanvasMedia(row.granted);
+    if (row.certified) materialUnsupported();
+    if (row.oversized) executionSnapshotTooLarge();
+    const current =
+      row.node_type === 'text'
+        ? textVersion(
+            row.current_result_id === null ? records.get(sourceId)!.props.content : row.text,
+          )
+        : row.asset_id;
+    if (key !== current) throw new CanvasError(HTTP_STATUS.CONFLICT, 'UPSTREAM_RESULT_CHANGED');
+    if (row.asset_id !== null) assets.set(sourceId, row.asset_id);
+    if (row.current_result_id !== null)
+      usedInputs.push({
+        nodeId: sourceId,
+        resultId: row.current_result_id,
+        outputVersion: row.output_version,
+      });
+  }
+  return { assets, usedInputs };
+}
+
+export async function prepareClip(
+  client: PoolClient,
+  owner: string,
+  canvas: CanvasRow,
+  executionId: string,
+  input: Extract<MediaExecutionInput, { operation: 'clip.render' }>,
+) {
+  const { targetNodeId } = input.parameters;
+  // The owner and canvas are already locked and the saved revision was checked in executionTarget.
+  const { records: layouts, occupied } = (
+    await client.query<{ records: CanvasRecord[]; occupied: boolean }>(
+      `SELECT document->'records' AS records,
+      EXISTS(SELECT FROM mio_canvas_nodes WHERE owner_id=$1 AND canvas_id=$2 AND node_id=$3)
+      OR EXISTS(SELECT FROM mio_canvas_executions WHERE owner_id=$1 AND canvas_id=$2
+        AND result_node_id=$3 AND (status IN ('queued','running') OR can_recover)) AS occupied
+    FROM mio_canvases WHERE owner_id=$1 AND id=$2`,
+      [owner, canvas.id, targetNodeId],
+    )
+  ).rows[0]!;
+  const records = new Map(layouts.map((record) => [record.id, record]));
+  if (occupied || records.has(targetNodeId))
+    throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_NODE_EXISTS');
+  const source = records.get(input.nodeId)!;
+  const clip = source.props.clip as ClipProject;
+  // Store a root-relative position so later deletion of the source or its group is immaterial.
+  let { x, y } = source;
+  let parent = source.props.parentId;
+  while (parent !== undefined) {
+    const group = records.get(parent as string)!;
+    x += group.x;
+    y += group.y;
+    parent = group.props.parentId;
+  }
+  // A sum of finite offsets can overflow. JSON would silently turn it into a null coordinate.
+  if (!Number.isFinite(x) || !Number.isFinite(y)) invalidBody();
+  const { assets, usedInputs } = await clipBindings(client, owner, canvas.id, clip, records);
+  const request = clipRenderRequest(clip, assets, executionId);
+  const prepared: PreparedMediaExecution = {
+    operation: input.operation,
+    business: mediaHistory(canvas, input, usedInputs, { baseRevision: canvas.revision }),
+    request,
+    inputAssetIds: request.inputs.map(({ assetId }) => assetId),
+    destination: { nodeId: targetNodeId, nodeType: 'video', position: { x: x + 360, y } },
+  };
+  return { prepared, usedInputs };
 }

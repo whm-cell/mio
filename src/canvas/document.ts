@@ -1,3 +1,9 @@
+import {
+  MEDIA_MAX_ITEMS,
+  MEDIA_MAX_INPUTS,
+  compositionDimensions,
+  isCompositionRatio,
+} from '@mio/compute-contracts';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { invalidBody } from './contracts.ts';
@@ -49,7 +55,13 @@ function finite(value: unknown): value is number {
 }
 
 function nodeKind(value: unknown): value is NodeKind {
-  return value === 'text' || value === 'image' || value === 'video' || value === 'audio';
+  return (
+    value === 'text' ||
+    value === 'image' ||
+    value === 'video' ||
+    value === 'audio' ||
+    value === 'clip'
+  );
 }
 
 export function isStorableText(value: unknown): value is string {
@@ -117,7 +129,8 @@ function scanProps(
       typeof id !== 'string' ||
       !isUuidV4(id) ||
       record.type === 'canvasGroup' ||
-      record.props.nodeType === 'text'
+      record.props.nodeType === 'text' ||
+      record.props.nodeType === 'clip'
     )
       invalidBody();
     inputs.push({
@@ -129,6 +142,8 @@ function scanProps(
   }
   // Named positions have the same order before and after PostgreSQL canonicalizes JSON objects.
   for (const key of Object.keys(value).sort()) {
+    // The closed project schema checks its own fields. Its source keys are versions, never input positions.
+    if (path.depth === 0 && record.props.nodeType === 'clip' && key === 'clip') continue;
     const child = value[key];
     if (key === 'assetId' || key === 'materialId') continue;
     if (!urlFreeText(key) || forbiddenProp.test(key) || mediaIdKey.test(key)) invalidBody();
@@ -177,8 +192,12 @@ function unsignedInt(value: unknown): value is number {
 }
 
 function allowsConnection(from: NodeKind, to: NodeKind): boolean {
+  if (from === 'clip') return false;
   return (
-    from === 'text' || to === 'video' || (to === 'image' && (from === 'image' || from === 'video'))
+    to === 'clip' ||
+    from === 'text' ||
+    to === 'video' ||
+    (to === 'image' && (from === 'image' || from === 'video'))
   );
 }
 
@@ -229,6 +248,252 @@ export const sourceFields = {
   audioSourceIds: 'audio',
 } as const;
 
+function inRange(value: unknown, min: number, max: number): value is number {
+  return finite(value) && value >= min && value <= max;
+}
+
+function checkStyle(value: unknown) {
+  const colors = ['color', 'outlineColor', 'background'];
+  const percentages = ['textOpacity', 'outlineOpacity', 'backgroundOpacity', 'x', 'y'];
+  if (
+    !object(value) ||
+    !allowedFields(value, [
+      ...colors,
+      ...percentages,
+      'fontFamily',
+      'fontSize',
+      'outline',
+      'outlineOn',
+      'backgroundOn',
+      'align',
+    ])
+  )
+    invalidBody();
+  for (const field of colors) {
+    const color = value[field];
+    if (color !== undefined && (typeof color !== 'string' || !/^#[\da-f]{6}$/i.test(color)))
+      invalidBody();
+  }
+  for (const field of percentages)
+    if (value[field] !== undefined && !inRange(value[field], 0, 100)) invalidBody();
+  if (
+    (value.fontFamily !== undefined &&
+      (!urlFreeText(value.fontFamily) || value.fontFamily.length > 128)) ||
+    (value.fontSize !== undefined && !inRange(value.fontSize, 8, 240)) ||
+    (value.outline !== undefined && !inRange(value.outline, 0, 12)) ||
+    (value.backgroundOn !== undefined && typeof value.backgroundOn !== 'boolean') ||
+    (value.outlineOn !== undefined && typeof value.outlineOn !== 'boolean') ||
+    (value.align !== undefined &&
+      value.align !== 'left' &&
+      value.align !== 'center' &&
+      value.align !== 'right')
+  )
+    invalidBody();
+}
+
+function checkTransform(value: unknown) {
+  if (!object(value) || (value.version !== undefined && value.version !== 1)) invalidBody();
+  if (value.mode === 'cover' || value.mode === 'legacy_contain') {
+    if (!allowedFields(value, ['version', 'mode'])) invalidBody();
+  } else if (
+    value.mode !== 'manual' ||
+    !allowedFields(value, ['version', 'mode', 'center_x', 'center_y', 'width', 'height']) ||
+    !inRange(value.center_x, 0, 1) ||
+    !inRange(value.center_y, 0, 1) ||
+    !inRange(value.width, 0, 1) ||
+    !inRange(value.height, 0, 1) ||
+    !value.width ||
+    !value.height
+  )
+    invalidBody();
+}
+
+function checkTracks(clip: CanvasProps) {
+  const { trackSettings, mainTracks, resolution, aspectRatio } = clip;
+  if (
+    resolution !== undefined &&
+    resolution !== '720p' &&
+    resolution !== '1080p' &&
+    resolution !== '4k'
+  )
+    invalidBody();
+  if (aspectRatio !== undefined) {
+    if (!isCompositionRatio(aspectRatio)) invalidBody();
+    try {
+      compositionDimensions(resolution ?? '1080p', aspectRatio);
+    } catch (error) {
+      if (error instanceof Error && error.message === 'MEDIA_INPUT_INVALID') invalidBody();
+      throw error;
+    }
+  }
+  if (mainTracks !== undefined) {
+    if (!object(mainTracks) || !allowedFields(mainTracks, ['V', 'A', 'S'])) invalidBody();
+    for (const [lane, track] of Object.entries(mainTracks))
+      if (
+        track !== null &&
+        (typeof track !== 'string' || !/^[VAS][1-6]$/.test(track) || track[0] !== lane)
+      )
+        invalidBody();
+  }
+  if (trackSettings === undefined) return;
+  if (!object(trackSettings)) invalidBody();
+  for (const [track, settings] of Object.entries(trackSettings)) {
+    if (
+      !/^[VAS][1-6]$/.test(track) ||
+      !object(settings) ||
+      !allowedFields(settings, ['volume', 'hidden', 'locked', 'isMain', 'excludeGaps'])
+    )
+      invalidBody();
+    for (const [field, value] of Object.entries(settings))
+      if (field === 'volume' ? !inRange(value, 0, 2) : typeof value !== 'boolean') invalidBody();
+  }
+}
+
+const segmentFields = [
+  'id',
+  'sourceId',
+  'type',
+  'track',
+  'start',
+  'duration',
+  'offset',
+  'hidden',
+  'muted',
+];
+
+function checkSegment(
+  segment: unknown,
+  keys: ReadonlyMap<string, string | null>,
+  nodes: ReadonlyMap<string, NodeKind>,
+  ids: Set<string>,
+  media: Set<string>,
+) {
+  if (
+    !object(segment) ||
+    !isNodeId(segment.id) ||
+    !urlFreeText(segment.id) ||
+    ids.has(segment.id) ||
+    !inRange(segment.start, 0, 3600) ||
+    !inRange(segment.duration, 0.001, 3600) ||
+    segment.start + segment.duration > 3600 ||
+    (segment.offset !== undefined && !inRange(segment.offset, 0, 3600)) ||
+    (segment.hidden !== undefined && typeof segment.hidden !== 'boolean') ||
+    (segment.muted !== undefined && typeof segment.muted !== 'boolean') ||
+    typeof segment.track !== 'string' ||
+    !/^[VAS][1-6]$/.test(segment.track)
+  )
+    invalidBody();
+  ids.add(segment.id);
+  const { sourceId, type, track } = segment;
+  if (type === 'subtitle') {
+    if (
+      !allowedFields(segment, [...segmentFields, 'text', 'style']) ||
+      track[0] !== 'S' ||
+      !isStorableText(segment.text) ||
+      segment.text.length > 4096 ||
+      !segment.text.trim() ||
+      (sourceId !== null &&
+        (!isNodeId(sourceId) || !keys.get(sourceId) || nodes.get(sourceId) !== 'text'))
+    )
+      invalidBody();
+    if (segment.style !== undefined) checkStyle(segment.style);
+    return;
+  }
+  if (!isNodeId(sourceId) || (type !== 'image' && type !== 'video' && type !== 'audio'))
+    invalidBody();
+  const key = keys.get(sourceId);
+  const sourceType = nodes.get(sourceId);
+  if (
+    !key ||
+    (sourceType !== type && !(sourceType === 'video' && type === 'audio')) ||
+    track[0] !== (type === 'audio' ? 'A' : 'V') ||
+    !allowedFields(segment, [
+      ...segmentFields,
+      'speed',
+      'volume',
+      'visualTransform',
+      'hasAudio',
+      'useSourceEnd',
+    ]) ||
+    (segment.speed !== undefined && !inRange(segment.speed, 0.5, 4)) ||
+    (segment.volume !== undefined && !inRange(segment.volume, 0, 2)) ||
+    (segment.hasAudio !== undefined &&
+      (type !== 'video' || typeof segment.hasAudio !== 'boolean')) ||
+    (segment.useSourceEnd !== undefined &&
+      (type !== 'audio' || typeof segment.useSourceEnd !== 'boolean'))
+  )
+    invalidBody();
+  if (segment.visualTransform !== undefined) {
+    if (type === 'audio') invalidBody();
+    checkTransform(segment.visualTransform);
+  }
+  media.add(key);
+}
+
+function checkClip(
+  props: CanvasProps,
+  edges: ReadonlyMap<string, BusinessBinding> | undefined,
+  nodes: ReadonlyMap<string, NodeKind>,
+) {
+  const { clip, referenceInputs = [] } = props;
+  if (
+    !object(clip) ||
+    !allowedFields(clip, [
+      'sources',
+      'segments',
+      'mainTracks',
+      'trackSettings',
+      'aspectRatio',
+      'resolution',
+    ]) ||
+    !Array.isArray(clip.sources) ||
+    !Array.isArray(clip.segments) ||
+    clip.segments.length > MEDIA_MAX_ITEMS ||
+    !Array.isArray(referenceInputs) ||
+    referenceInputs.length !== clip.sources.length ||
+    referenceInputs.length !== (edges?.size ?? 0) ||
+    Object.keys(sourceFields).some(
+      (field) => field !== 'referenceInputs' && Object.hasOwn(props, field),
+    )
+  )
+    invalidBody();
+  checkTracks(clip);
+  const slots = new Set<number>();
+  const keys = new Map<string, string | null>();
+  for (const [index, input] of referenceInputs.entries()) {
+    const source: unknown = clip.sources[index];
+    if (
+      !object(input) ||
+      !allowedFields(input, ['sourceId', 'slot', 'manual']) ||
+      !isNodeId(input.sourceId) ||
+      keys.has(input.sourceId) ||
+      !unsignedInt(input.slot) ||
+      slots.has(input.slot) ||
+      (input.manual !== undefined && typeof input.manual !== 'boolean') ||
+      !object(source) ||
+      !allowedFields(source, ['sourceId', 'key']) ||
+      source.sourceId !== input.sourceId
+    )
+      invalidBody();
+    const edge = edges?.get(input.sourceId);
+    const key = source.key;
+    if (
+      !edge?.enabled ||
+      edge.order !== index ||
+      (key !== null &&
+        (typeof key !== 'string' ||
+          (nodes.get(input.sourceId) === 'text' ? !/^[0-9a-f]{16}$/.test(key) : !isUuidV4(key))))
+    )
+      invalidBody();
+    slots.add(input.slot);
+    keys.set(input.sourceId, key);
+  }
+  const ids = new Set<string>();
+  const media = new Set<string>();
+  for (const segment of clip.segments) checkSegment(segment, keys, nodes, ids, media);
+  if (media.size > MEDIA_MAX_INPUTS) invalidBody();
+}
+
 function checkSlots(
   record: CanvasRecord,
   edges: ReadonlyMap<string, BusinessBinding> | undefined,
@@ -240,6 +505,10 @@ function checkSlots(
     return;
   }
   const { props } = record;
+  if (props.nodeType === 'clip') {
+    checkClip(props, edges, nodes);
+    return;
+  }
   const sources = new Set<string>();
   let provided = false;
   for (const [field, type] of Object.entries(sourceFields)) {

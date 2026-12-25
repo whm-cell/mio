@@ -6,6 +6,7 @@ export const MEDIA_MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
 export const MEDIA_MAX_FILES = 4096;
 export const MEDIA_MAX_INPUTS = 64;
 export const MEDIA_MAX_ITEMS = 256;
+export const MEDIA_MAX_DIMENSION = 16384;
 export const MEDIA_STREAM_RANGE_DRIFT_SECONDS = 0.35;
 export const MEDIA_ENCODE_QUEUE = 'mio.compute.media.encode';
 export const MEDIA_PROBE_QUEUE = 'mio.compute.media.probe';
@@ -65,6 +66,7 @@ export interface TimelineItem {
   text?: string;
   style?: SubtitleStyle;
 }
+export type CompositionRatio = `${number}:${number}`;
 export interface MediaParameters {
   'media.probe': { sourceRanges?: true };
   'video.reference_prepare': Record<string, never>;
@@ -92,7 +94,7 @@ export interface MediaParameters {
   'subtitle.burn': { cues: SubtitleCue[]; style?: SubtitleStyle };
   'composition.render': {
     resolution: '720p' | '1080p' | '4k';
-    aspectRatio?: '16:9' | '9:16' | '1:1' | 'auto';
+    aspectRatio?: CompositionRatio | 'auto';
     fps?: number;
     durationSeconds: number;
     tracks: TimelineTrack[];

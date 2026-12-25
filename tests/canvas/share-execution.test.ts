@@ -81,6 +81,8 @@ it('rejects granted media consumption before admission and keeps recipient-owned
           createForBusiness: provider,
           getForBusiness: provider,
           recoverForBusiness: provider,
+          findForBusiness: provider,
+          findSucceededWaveform: provider,
         },
       },
     },
@@ -136,6 +138,12 @@ it('rejects granted media consumption before admission and keeps recipient-owned
   await expect.poll(async () => (await operation()).status, { timeout: 6000 }).toBe('succeeded');
   const { canvasId } = (await operation()).result;
   const recipient = 'canvases/' + canvasId;
+  const waveform = await bob(recipient + '/media-waveforms', 'POST', {
+    requestId: randomUUID(),
+    assetId: videoId,
+  });
+  expect(waveform.status).toBe(404);
+  expect(await waveform.json()).toMatchObject({ error: { code: 'ASSET_NOT_FOUND' } });
   const draft = await (await bob(recipient)).json();
   expect(draft.document.records[0]).toMatchObject({ id: 'item-1', props: { assetId: directId } });
   const binds = [

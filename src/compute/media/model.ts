@@ -147,6 +147,6 @@ export function mediaCommand(job: MediaJobRow): MediaCommand {
     inputs: job.inputs,
   } as MediaCommand;
 }
-export function mediaTerminal(job: MediaJobRow): boolean {
+export function mediaTerminal(job: Pick<MediaJobRow, 'state'>): boolean {
   return ['succeeded', 'failed', 'cancelled'].includes(job.state);
 }

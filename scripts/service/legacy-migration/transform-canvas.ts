@@ -99,6 +99,7 @@ function selection(
   evidence: TransformEvidence,
   expected?: Node['nodeType'],
 ) {
+  if (expected === 'clip') return invalid(row.id, 'CANVAS_ATTACHMENT_POSITION_INVALID');
   if (input.asset !== null) {
     if (expected === 'text') return invalid(row.id, 'CANVAS_TEXT_MEDIA_CONFLICT');
     const asset = media.resolve(row.ownerId, input.asset, expected ?? ['image', 'video', 'audio']);

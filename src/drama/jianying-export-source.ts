@@ -1,8 +1,8 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
-import { loadDramaProjectMedia } from '../asset-library/project-files.ts';
+import { loadProjectMedia } from '../asset-library/project-files.ts';
 import { AssetLibraryError } from '../asset-library/contracts.ts';
-import { compositionDraft } from './composition-model.ts';
+import { compositionTimeline } from '../compute/media/composition.ts';
 import type { JianyingExportInput } from './composition-contracts.ts';
 import type { CompositionStore } from './composition-store.ts';
 import { DramaError } from './contracts.ts';
@@ -45,7 +45,12 @@ async function media(
 ) {
   if (!assetIds.length) throw new DramaError(HTTP_STATUS.CONFLICT, 'JIANYING_MEDIA_REQUIRED');
   try {
-    const sources = await loadDramaProjectMedia(client, ownerId, projectId, assetIds);
+    const sources = await loadProjectMedia(
+      client,
+      ownerId,
+      { type: 'drama_project', id: projectId },
+      assetIds,
+    );
     return sources.map((asset) => ({ ...asset, width: null, height: null, durationSeconds: null }));
   } catch (error) {
     if (error instanceof AssetLibraryError && error.code === 'ASSET_NOT_FOUND')
@@ -67,7 +72,8 @@ export async function compositionExportSource(
     throw new DramaError(HTTP_STATUS.NOT_FOUND, 'COMPOSITION_NOT_FOUND');
   await compositions.db.project(client, ownerId, row.projectId, true);
   if (baseRevision !== undefined) checkRevision(row.revision, baseRevision);
-  const draft = compositionDraft(row.draft);
+  const { name, resolution, aspectRatio } = row.draft;
+  const draft = { name, resolution, aspectRatio, ...compositionTimeline(row.draft) };
   const ids = new Set(draft.items.flatMap(({ assetId }) => (assetId ? [assetId] : [])));
   const assets = await media(client, ownerId, row.projectId, [...ids]);
   return {

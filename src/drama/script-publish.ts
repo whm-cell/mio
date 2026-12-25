@@ -88,6 +88,7 @@ export function publishStructure(
         status=CASE WHEN mio_drama_episodes.status='draft' THEN 'scripted' ELSE mio_drama_episodes.status END,revision=mio_drama_episodes.revision+1`,
         [ownerId, projectId, JSON.stringify(published)],
       );
+      await db.recordContentEdit(client, ownerId, projectId);
       return store.save(client, ownerId, projectId, {
         text: workspace.text,
         stage: 'published',

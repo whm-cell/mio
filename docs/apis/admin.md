@@ -1199,6 +1199,8 @@ A 启动时读取一次配置。本实例保存事务提交后立即更新调度
 
 副作用：记录 `home_example.publish` 请求审计。后台在事务外复制文件到系统账号，每个任务最多同时复制 8 个对象。画布素材库输入和授权输入需有可复制的来源文件。封面只取图片或静态帧，取不到时为 null。失败保留原槽位。成功时在单事务中切换副本、递增版本并登记旧副本回收。作者随后归档、删除、改稿或注销均不影响冻结内容。
 
+发布漫剧时，每集只复制一条已成功且完成时间非空的成片。先限定来源项目仍存在的分集和作者名下已就绪、有原件且未进入回收的视频，再按完成时间、渲染 ID 倒序取首条。原件随项目复制到系统账号。槽位 `drama_films` 记录冻结分集 ID、系统资产 ID 和 UTC 完成时间，旧副本退役时随项目释放 `film/<冻结分集 ID>` 持有。部署前执行 `pnpm assets:migrate --apply`。已有槽位默认为空数组，重新发布后才包含成片。
+
 ## GET /api/v1/admin/home-examples/jobs/{jobId}
 
 身份：管理员 Cookie 会话。
@@ -1244,13 +1246,16 @@ A 启动时读取一次配置。本实例保存事务提交后立即更新调度
 成功：200 `{slot,revision,title,data,media}`。一次请求在同一可重复读的只读事务中读取当前发布版本及其系统冻结副本。源项目归档、删除或改稿不影响预览。
 
 - `canvas` 的 `data` 为 `{defaultCanvasId,canvases:[{id,title,document,nodeStates}]}`。仅显示未归档画布，按 `COALESCE(sort_order,list_order)` 排序。默认取第一张的 ID，空列表取 null。
-- `document` 为 `{schemaVersion:1,engine:"xyflow",engineVersion,viewport,records,businessBindings}`。记录仅保留公开 ID、类型、坐标、分组和尺寸、节点类型及没有选中结果时可见的直接输入 `assetId`。连线重映射端点，保留角色、顺序和启用状态。`nodeStates` 每项为 `{nodeId,currentResultId,outputs}`，只含未删除节点的当前选中批次。输出为 `{resultId,index,text}` 或 `{resultId,index,assetId,transcript?}`，保留原输出序号。沿用画布分享规则，选中结果不可见时 `currentResultId` 为 null，`outputs` 为空数组，不为该批次的其他输出签名。隐藏提示词、参数、原始结果记录、认证素材和历史批次。
-- `drama` 的 `data` 为 `{script:{text},episodes,subjects,shots}`。没有剧本工作区时 `text` 为空串。分集按集号、ID 排序，返回 `{id,episodeNumber,title,summary,text}`。主体返回 `{id,kind,name,description,attributes,episodeIds,imageId}`，仅引用主图，展示属性剔除内部引用、提示词与凭据字段。
+- `document` 为 `{schemaVersion:1,engine:"xyflow",engineVersion,viewport,records,businessBindings}`。布局记录保留公开 ID、类型、坐标、分组和尺寸、节点类型及没有选中结果时可见的直接输入 `assetId`。连线重映射端点，保留角色、顺序和启用状态。`nodeStates` 每项为 `{nodeId,currentResultId,outputs}`，只含未删除节点的当前选中批次。输出为 `{resultId,index,text}` 或 `{resultId,index,assetId,transcript?}`，保留原输出序号。沿用画布分享规则，选中结果不可见时 `currentResultId` 为 null，`outputs` 为空数组，不为该批次的其他输出签名。隐藏原始结果记录、认证素材和历史批次。
+- 官方画布示例可在节点 `props` 中展示纯文本 `prompt`、友好名称 `modelName` 与 `params`。图片允许 `ratio,resolution,quality`，视频允许 `generationMode,ratio,resolution,duration`（数字 -1 表示自适应），音频允许 `voiceName,speed,pitch`。台词仍可取当前输出 `transcript`。缺值省略，不返回私有模型引用、音色引用或 HTML。
+- 发布时从选中批次对应的执行读取展示词和参数，缺少展示词时按节点提示词和纯文本快照回退，名称按作者可用的模型与音色解析，优先录制时的音色名。元数据按冻结画布和原节点 ID 写入槽位 `canvas_display_meta`，不写入画布文档，不参与领用或普通分享。旧槽位可展示冻结文档已有提示词和视频模式，重新发布后取得完整参数。部署前执行 `pnpm assets:migrate --apply`。
+- `drama` 的 `data` 为 `{script:{text},episodes,subjects,shots,films}`。没有剧本工作区时 `text` 为空串。分集按集号、ID 排序，返回 `{id,episodeNumber,title,summary,text}`。主体返回 `{id,kind,name,description,attributes,episodeIds,imageId}`，仅引用主图，展示属性剔除内部引用、提示词与凭据字段。
+- `films` 按公开分集顺序返回 `{episodeId,mediaId,completedAt}` 数组。每集最多一条，`episodeId` 使用公开分集 ID，`mediaId` 指向 `media` 中的视频，`completedAt` 为 UTC ISO 8601 字符串。只读取当前槽位的冻结成片，忽略缺失或失效的条目，无成片时返回 `[]`。
 - 仅显示当前故事板，按分集和镜头顺序返回 `{id,episodeId,order,shotNumber,description,framing,cameraMotion,angle,composition,lighting,ambientSound,durationSeconds,subjectIds,dialogues,imageId,videoId}`。`order` 取 `sort_order`。每句台词为 `{speaker,text,subjectId,audioId}`，无关联主体时 `subjectId` 为 null。仅引用最终图、最终视频和台词已冻结的配音。隐藏其他候选、主体参考素材、音色绑定、生成表单、提示词、提取数据、上传源文件、剪辑和内部任务。
 
 实体使用预览内序号，例如 `canvas-1`、`ep-1`、`sub-1`、`shot-1`。画布内记录、连线和结果分别从 `item-1`、`edge-1`、`res-1` 编号。镜头中的主体提及同步改写为 `@[sub-1]` 等。展示文本中的 UUID 字面量、来源作者 ID 和系统账号标识替换为 `…`，含这些标识的属性名连同属性值一起省略。不公开作者、来源项目、冻结项目或业务表主键。
 
-`media` 按引用去重，每项为 `{id,type,url,thumbnailUrl,posterUrl,expiresIn:600}`，类型为 `image`、`video` 或 `audio`。各处的 `assetId`、`imageId`、`videoId`、`audioId` 与 `media[].id` 使用同一预览 UUID，符合 UUID v4 格式。同槽同版本重新请求可续签且引用稳定，版本变化时须整体替换。仅签名 URL 的对象路径可含冻结资产 UUID，客户端将 URL 作为整体使用。
+`media` 按引用去重，每项为 `{id,type,url,thumbnailUrl,posterUrl,expiresIn:600}`，类型为 `image`、`video` 或 `audio`。各处的 `assetId`、`imageId`、`videoId`、`audioId`、`mediaId` 与 `media[].id` 使用同一预览 UUID，符合 UUID v4 格式。同槽同版本重新请求可续签且引用稳定，版本变化时须整体替换。仅签名 URL 的对象路径可含冻结资产 UUID，客户端将 URL 作为整体使用。
 
 仅为系统冻结副本中已就绪、有原件且未进入回收的媒体签名。图片可带缩略图，视频优先用静态海报，其次用静态缩略图，不用预览视频作封面。衍生图缺失时对应 URL 为 null。单项媒体不可用时保留节点、主体和镜头，省略失效画布引用或输出，漫剧媒体引用置 null。
 
@@ -1268,7 +1273,7 @@ A 启动时读取一次配置。本实例保存事务提交后立即更新调度
 
 错误：未配置时返回 404 `HOME_EXAMPLE_NOT_CONFIGURED`。
 
-副作用：创建独立项目，归档或删除后可重新领用。画布按授权共享素材。漫剧复制素材和自定义画风。官方音色匹配领用者自己的供应商记录，未匹配和私有音色清空可重新合成的绑定，保留已有的配音成品。
+副作用：创建独立项目，归档或删除后可重新领用。画布按授权共享素材。漫剧复制素材和自定义画风，不复制或继承官方预览成片。官方音色匹配领用者自己的供应商记录，未匹配和私有音色清空可重新合成的绑定，保留已有的配音成品。
 
 ## GET /api/v1/home-examples/claims/{jobId}
 

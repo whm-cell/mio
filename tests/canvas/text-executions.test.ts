@@ -773,9 +773,14 @@ it('reconciles another instance cancelling while the durable running acknowledge
   const worker = startCanvasTextExecutions(a.store, text.ports);
   try {
     await marked.promise;
-    const cancel = await b.request(path + '/' + accepted.executionId + '/cancel', 'POST', {
-      requestId: randomUUID(),
-    });
+    const cancel = await b.rawRequest(
+      path + '/' + accepted.executionId + '/cancel',
+      'POST',
+      {
+        requestId: randomUUID(),
+      },
+      { editor: a.editor },
+    );
     expect(cancel.status).toBe(202);
     resume.resolve();
     const view = async () => (await b.request(path + '/' + accepted.executionId)).json();
@@ -855,7 +860,12 @@ it.each(['user', 'shutdown'] as const)(
       })
     ).json();
     const cancel = () =>
-      b.request(path + '/' + accepted.executionId + '/cancel', 'POST', { requestId: randomUUID() });
+      b.rawRequest(
+        path + '/' + accepted.executionId + '/cancel',
+        'POST',
+        { requestId: randomUUID() },
+        { editor: a.editor },
+      );
     const worker = startCanvasTextExecutions(a.store, text.ports);
     try {
       await expect.poll(() => text.transport.mock.calls.length).toBe(1);
@@ -977,9 +987,14 @@ it('linearizes the final runtime handoff with cross-instance cancellation and re
   const worker = startCanvasTextExecutions(a.store, ports);
   try {
     await atGate.promise;
-    const pending = b.request(path + '/' + accepted.executionId + '/cancel', 'POST', {
-      requestId: randomUUID(),
-    });
+    const pending = b.rawRequest(
+      path + '/' + accepted.executionId + '/cancel',
+      'POST',
+      {
+        requestId: randomUUID(),
+      },
+      { editor: a.editor },
+    );
     await expect
       .poll(
         async () =>
@@ -1004,9 +1019,14 @@ it('linearizes the final runtime handoff with cross-instance cancellation and re
       modelObservation: observation,
       outputs: [{ index: 0, text: '已实际完成' }],
     });
-    const late = await b.request(path + '/' + accepted.executionId + '/cancel', 'POST', {
-      requestId: randomUUID(),
-    });
+    const late = await b.rawRequest(
+      path + '/' + accepted.executionId + '/cancel',
+      'POST',
+      {
+        requestId: randomUUID(),
+      },
+      { editor: a.editor },
+    );
     expect(await late.json()).toMatchObject({ status: 'succeeded', canCancel: false });
     expect(executeTextPrompt).toHaveBeenCalledOnce();
   } finally {

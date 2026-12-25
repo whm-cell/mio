@@ -32,6 +32,7 @@ const audioTail = join(root, 'audio-tail.mp4');
 const secondTail = join(root, 'second-tail.mp4');
 const longTail = join(root, 'long-tail.mp4');
 const portrait = join(root, 'portrait.mp4');
+const fiveByFour = join(root, 'five-by-four.mp4');
 const blue = join(root, 'blue.mp4');
 const image = join(root, 'image.png');
 const cut = join(root, 'cut.mp4');
@@ -99,6 +100,7 @@ beforeAll(() => {
     shortOriginalAudio,
   );
   ffmpeg('-f', 'lavfi', '-i', 'color=c=red:s=90x160:r=25:d=0.2', '-c:v', 'libx264', portrait);
+  ffmpeg('-f', 'lavfi', '-i', 'color=c=red:s=200x160:r=25:d=0.2', '-c:v', 'libx264', fiveByFour);
   ffmpeg('-f', 'lavfi', '-i', 'color=c=yellow:s=160x90', '-frames:v', '1', '-c:v', 'png', image);
   ffmpeg(
     '-f',
@@ -350,7 +352,15 @@ describe('M4 real media through the process, journal, and file adapters', () => 
     ['9:16', '720p', red, 720, 1280],
     ['1:1', '1080p', red, 1080, 1080],
     ['16:9', '4k', portrait, 3840, 2160],
+    ['4:3', '720p', red, 960, 720],
+    ['3:4', '720p', red, 720, 960],
+    ['3:2', '1080p', red, 1620, 1080],
+    ['2:3', '1080p', red, 1080, 1620],
+    ['21:9', '720p', red, 1680, 720],
+    ['5:4', '720p', red, 900, 720],
+    ['13:17', '720p', red, 720, 942],
     ['auto', '720p', portrait, 720, 1280],
+    ['auto', '1080p', fiveByFour, 1350, 1080],
     [undefined, '720p', portrait, 720, 1280],
   ] as const)(
     'renders %s at %s using the expected output dimensions',
@@ -390,7 +400,7 @@ describe('M4 real media through the process, journal, and file adapters', () => 
       expect(videoPacketTimes(path)).toHaveLength(3);
       if (ratio === 'auto' || ratio === undefined) {
         expect(slice).toContain(
-          'scale=720:1280,setsar=1,tpad=stop_mode=clone:stop=-1,fps=30:start_time=0:round=up',
+          `scale=${width}:${height},setsar=1,tpad=stop_mode=clone:stop=-1,fps=30:start_time=0:round=up`,
         );
         expect(slice).not.toMatch(/,pad=|,crop=|color=/);
       } else {
@@ -409,6 +419,28 @@ describe('M4 real media through the process, journal, and file adapters', () => 
     },
     30000,
   );
+
+  it('rejects an oversized auto canvas after probing and before encoding', async () => {
+    const source = join(root, 'panorama.png');
+    ffmpeg('-f', 'lavfi', '-i', 'color=c=blue:s=320x10', '-frames:v', '1', source);
+    const fixture = renderFixture(
+      root,
+      journal,
+      'composition.render',
+      {
+        resolution: '720p',
+        aspectRatio: 'auto',
+        durationSeconds: 0.1,
+        tracks: [{ kind: 'video', index: 0 }],
+        items: [{ ...visual(0, 0, 0, 0.1), kind: 'image' }],
+      },
+      [source],
+    );
+    await expect(renderComposition(fixture.command, fixture.context())).rejects.toMatchObject({
+      code: 'INPUT_INVALID',
+    });
+    expect(fixture.steps.map((step) => step.id)).toEqual(['probe-input-0']);
+  });
 
   it('crops the centre of a portrait cover in YUV, removing both outer red bands', async () => {
     const source = join(root, 'cover-bands.mp4');

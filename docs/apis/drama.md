@@ -45,7 +45,7 @@
 
 成功：200 `{items:(Project & {lastActivityAt:string})[],nextCursor:string|null}`，本人项目按 UUID 降序。q 对名称和描述做大小写不敏感的字面子串搜索（`%` 和 `_` 不作为通配符）。游标绑定 owner、q 和 status。
 
-仅列表返回 `lastActivityAt`（ISO 8601 UTC 字符串）。读取时取本人该项目的 `updatedAt`、活跃资产历史（`state=active`，含成片渲染）的最近完成时间和成功任务（`state=succeeded`）的最近创建时间三者中的最大值。`updatedAt` 仍表示项目自身的更新时间。活动时间不参与排序或游标计算。
+仅列表返回 `lastActivityAt`（ISO 8601 UTC 字符串）。读取时取本人该项目的 `updatedAt`、最近手动内容保存时间（剧本、分集、主体、分镜及合成编辑）、活跃资产历史（`state=active`，含成片渲染）的最近完成时间和成功任务（`state=succeeded`）的最近创建时间中的最大值。手动内容保存与业务写入在同一事务记时，不改变项目版本或项目自身的更新时间。重复请求回放、未实际写入的操作及失败事务不记时。历史项目无需回填。`updatedAt` 仍表示项目自身的更新时间。活动时间不参与排序或游标计算。
 
 错误：无效或不匹配游标 400 QUERY_INVALID；其余见共同约定。
 
@@ -575,7 +575,7 @@ GET Task 的 scriptProgress 可能包含 completedEpisodeNumbers、failedEpisode
 
 ### D3 主体、提示词与图片任务
 
-`Subject={id,projectId,kind,name,description,attributes,displayPrompt,generationMode,voiceRef,materialId,revision,primaryCandidateId}`。kind 为 `character | scene | prop`；name 非空、最多 100 字，同项目同 kind/name 唯一；description/displayPrompt 默认空、各最多 3000 字。attributes 为最多 32 项的字符串字典，键非空且最多 50 字、值最多 1000 字。generationMode 默认为 single，可选 three_view。voiceRef/materialId 默认 null，仅 character 可绑定；绑定分别通过本人可用音色和本人 active 素材查询，绝不触发配音或认证请求。服务端 artStyle/constraint 不在公共 Subject、Task.output、Candidate 或 U1 历史中出现。
+`Subject={id,projectId,kind,name,description,attributes,displayPrompt,generationMode,voiceRef,materialId,revision,primaryCandidateId,primaryAssetId}`。列表、详情、创建、修改和复制均返回 `primaryAssetId: string | null`，取定稿候选的资产 ID，未定稿（含新建）为 null。复制时定稿候选 ID 更新，资产 ID 沿用原值。此字段与参考图接口的主参考独立。kind 为 `character | scene | prop`；name 非空、最多 100 字，同项目同 kind/name 唯一；description/displayPrompt 默认空、各最多 3000 字。attributes 为最多 32 项的字符串字典，键非空且最多 50 字、值最多 1000 字。generationMode 默认为 single，可选 three_view。voiceRef/materialId 默认 null，仅 character 可绑定；绑定分别通过本人可用音色和本人 active 素材查询，绝不触发配音或认证请求。服务端 artStyle/constraint 不在公共 Subject、Task.output、Candidate 或 U1 历史中出现。
 
 `Candidate={id,subjectId,assetId,source,displayPrompt,taskId,outputIndex,createdAt,generation}`；source 为 generated/edited/project_upload/library_selected。参考图独立成表，不自动变成候选或定稿。所有媒体仅存 assetId、不存 URL。主体写入修改 revision，媒体与引用写入同事务；候选移除不删除历史，删除主图候选仅清空主图。删除主体释放主体媒体位置并把已有上下文历史标为 sourceDeleted，迟到成功结果不重新创建主体或候选。
 
@@ -662,7 +662,7 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 错误：404 SUBJECT_NOT_FOUND；409 REVISION_CONFLICT/PROJECT_ARCHIVED；其余见共同约定。
 
-副作用：删除主体、候选、参考及分集出现关系，释放对应当前业务引用；关联 U1 历史标 sourceDeleted，不回收历史、不影响别的主体/项目；在途已发生成只观察原请求。
+副作用：在同一事务内，先将本项目所有分集当前及可恢复版本的分镜文本（含导演信息、创作表单提示和对白）中该主体的 `@[UUID]` 替换为删除时的名称，不加 `@`，UUID 匹配忽略大小写。同步移除对应的 `subjectIds` 项和对白 `subjectId`，其余主体、手工参考、来源行、镜头候选、音频绑定与历史生成快照保留。仅变更的镜头和受影响的分镜集各递增一次 revision。随后删除主体、主体候选、参考及分集出现关系，释放对应当前业务引用。关联 U1 历史标 sourceDeleted，不回收历史，不影响其他项目。在途已发生成只观察原请求。
 
 ## POST /api/v1/drama-subjects/{subjectId}/copies
 

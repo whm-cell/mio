@@ -889,6 +889,8 @@ it('rejects edit edges that form cycles or exceed the save limit without changin
       createForBusiness: create,
       getForBusiness: vi.fn<Port['getForBusiness']>(),
       recoverForBusiness: vi.fn<Port['recoverForBusiness']>(),
+      findForBusiness: vi.fn<Port['findForBusiness']>(),
+      findSucceededWaveform: vi.fn<Port['findSucceededWaveform']>(),
     },
   };
   const api = await serveCanvas(

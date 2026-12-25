@@ -30,12 +30,13 @@ export function replyToPreflight(
   response: ServerResponse,
   methods: readonly string[],
   reject: RejectRequest,
+  extraHeaders: readonly string[] = [],
 ): void {
   if (!request.headers.origin) return reject(HTTP_STATUS.FORBIDDEN, 'ORIGIN_REQUIRED');
   response
     .writeHead(HTTP_STATUS.NO_CONTENT, {
       'access-control-allow-methods': advertisedMethods(methods),
-      'access-control-allow-headers': 'Content-Type',
+      'access-control-allow-headers': ['Content-Type', ...extraHeaders].join(', '),
     })
     .end();
 }

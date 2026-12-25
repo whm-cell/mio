@@ -249,7 +249,7 @@ function createSubject(ownerId: string, projectId: string, storeForTest = store)
   });
 }
 
-it('reports a removed required reference during storyboard rework preparation', async () => {
+it.each(['subject removal', 'shot edit', 'set switch'])('rejects rework on %s', async (kind) => {
   const { actor, ownerId, project, episode } = await scene();
   const subject = await createSubject(ownerId, project.id);
   const shot = await store.storyboardEditor.create(ownerId, episode.id, {
@@ -289,11 +289,34 @@ it('reports a removed required reference during storyboard rework preparation', 
   );
   try {
     await Promise.race([gate.entered, admission]);
-    await store.subjects.remove(ownerId, subject.id, subject.revision);
+    if (kind === 'shot edit') {
+      await store.storyboardEditor.patch(ownerId, shot.id, {
+        requestId: randomUUID(),
+        baseRevision: shot.revision,
+        fields: { composition: '三分法构图' },
+      });
+    } else {
+      if (kind === 'set switch') {
+        const setId = randomUUID();
+        await pool.query(
+          `INSERT INTO mio_drama_storyboard_sets(id,owner_id,project_id,episode_id,version,is_current)
+           VALUES($1,$2,$3,$4,2,false)`,
+          [setId, ownerId, project.id, episode.id],
+        );
+        await store.storyboardEditor.restore(ownerId, episode.id, setId, {
+          requestId: randomUUID(),
+          baseSetRevision: shot.setRevision,
+        });
+      }
+      await store.subjects.remove(ownerId, subject.id, subject.revision);
+    }
     gate.resume();
     await expect(admission).rejects.toMatchObject({
       status: 409,
-      code: 'STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST',
+      code:
+        kind === 'subject removal'
+          ? 'STORYBOARD_REWORK_SUBJECT_REFERENCE_LOST'
+          : 'REVISION_CONFLICT',
     });
   } finally {
     gate.resume();

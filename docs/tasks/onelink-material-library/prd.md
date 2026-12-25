@@ -162,7 +162,7 @@ POST /api/v1/assets/{assetId}/complete
 
 ### 7.1 回调地址
 
-[变更索引](changes/index.md) · [真人认证公网入口在线配置与开发代理](changes/material-auth-settings/change.md)
+[变更索引](changes/index.md) · [真人认证公网入口在线配置与开发代理](changes/material-auth-settings/change.md) · [本地素材文件隧道](changes/material-file-tunnel/change.md)
 
 管理员在全局配置设置受控的 HTTPS origin，保存后用于新建认证会话。无管理记录时才采用部署值 `MIO_MATERIALS_PUBLIC_BASE_URL`，不从请求 Host 或客户端 `returnUrl` 推导。旧会话沿用创建时的域名。
 

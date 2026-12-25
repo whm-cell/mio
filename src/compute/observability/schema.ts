@@ -1,5 +1,10 @@
 import type { Pool } from 'pg';
 
+const samplesInboxForeignKeysSQL = `
+  SELECT conname FROM pg_constraint
+  WHERE conrelid='mio_compute_worker_samples'::regclass
+    AND confrelid='mio_compute_worker_inbox'::regclass AND contype='f'`;
+
 export const workerObservabilitySchemaSQL = `
 CREATE TABLE IF NOT EXISTS mio_compute_worker_instances (
   instance_id text PRIMARY KEY,
@@ -123,11 +128,7 @@ DO $$
 DECLARE
   fk_name name;
 BEGIN
-  FOR fk_name IN
-    SELECT conname FROM pg_constraint
-    WHERE conrelid='mio_compute_worker_samples'::regclass
-      AND confrelid='mio_compute_worker_inbox'::regclass AND contype='f'
-  LOOP
+  FOR fk_name IN ${samplesInboxForeignKeysSQL} LOOP
     EXECUTE format('ALTER TABLE mio_compute_worker_samples DROP CONSTRAINT %I', fk_name);
   END LOOP;
 END
@@ -154,4 +155,7 @@ export async function checkWorkerObservabilitySchema(database: Pick<Pool, 'query
     SELECT command_id, instance_id, revision, command, lease_id, lease_until, sent_at, created_at
       FROM mio_compute_worker_control_outbox LIMIT 0;
   `);
+  const foreignKeys = await database.query(samplesInboxForeignKeysSQL);
+  if (foreignKeys.rowCount)
+    throw new Error('WORKER_OBSERVABILITY_SCHEMA: samples inbox foreign key must be removed');
 }

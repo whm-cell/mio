@@ -425,7 +425,11 @@ it('migrates the actual historical schema and drains bounded backlog without los
     await old.query(`ALTER TABLE mio_compute_worker_samples ADD CONSTRAINT "legacy inbox FK"
       FOREIGN KEY(message_id) REFERENCES mio_compute_worker_inbox(message_id);
       CREATE INDEX mio_compute_worker_samples_time ON mio_compute_worker_samples(sample_at DESC)`);
+    await expect(checkWorkerObservabilitySchema(old)).rejects.toThrow(
+      'WORKER_OBSERVABILITY_SCHEMA: samples inbox foreign key must be removed',
+    );
     await old.query(workerObservabilitySchemaSQL);
+    await expect(checkWorkerObservabilitySchema(old)).resolves.toBeUndefined();
     await old.query(workerObservabilitySchemaSQL);
     expect(
       (

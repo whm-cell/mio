@@ -60,7 +60,7 @@ function mediaEditPlan(
       parameters:
         'position' in target
           ? { mode: 'first_last', maxFrames: last ? 2 : 1 }
-          : { mode: 'timestamps', timestamps: [target.timestampSeconds], maxFrames: 1 },
+          : { mode: 'single', timestamp: target.timestampSeconds },
     },
     output: { role: 'frame', name: last ? 'frame-1.jpg' : 'frame-0.jpg' },
     target,

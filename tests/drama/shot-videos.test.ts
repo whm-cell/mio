@@ -182,7 +182,8 @@ async function workerSuccess(command: MediaCommand, fileCount?: number) {
   const prefix = mediaObjectPrefix(command.jobId, command.attemptId);
   const files: MediaManifest['files'] = [];
   if (command.operation === 'frames.extract') {
-    const count = fileCount ?? command.parameters.maxFrames ?? 2;
+    const count =
+      fileCount ?? (command.parameters.mode === 'single' ? 1 : (command.parameters.maxFrames ?? 2));
     for (let index = 0; index < count; index++) {
       const name = `frame-${index}.jpg`;
       const jpeg = await sharp({
@@ -373,7 +374,7 @@ it('extracts the selected timestamp, head and tail, switches the export to the f
   ).toBe(404);
   expect((await call(shotPath(next.id) + '/frames/' + admitted.jobId)).status).toBe(404);
   const timestamp = await nextMedia('frames.extract', originalId, commandOffset);
-  expect(timestamp.parameters).toEqual({ mode: 'timestamps', timestamps: [0], maxFrames: 1 });
+  expect(timestamp.parameters).toEqual({ mode: 'single', timestamp: 0 });
   expect(await json(await call('/compute/media/' + timestamp.jobId), 404)).toMatchObject({
     error: { code: 'JOB_NOT_FOUND' },
   });

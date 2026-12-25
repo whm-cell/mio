@@ -563,10 +563,13 @@ async function verifyMediaExecutions(legacy: boolean) {
     expectedTargetOutputVersion: 0,
   });
   if (legacy) {
-    // Before the canvas context was frozen, these rows admitted public compute jobs.
+    // Public jobs predate the business context and used a timestamps array for frames.
     const restored = await f.pool.query(
-      "UPDATE mio_canvas_executions SET prepared=prepared-'business' WHERE id=ANY($1::uuid[]) AND status='queued'",
-      [[frame.executionId, trim.executionId]],
+      `UPDATE mio_canvas_executions SET prepared=CASE WHEN id=$1
+         THEN jsonb_set(prepared-'business', '{request,parameters}', '{"mode":"timestamps","timestamps":[0]}')
+         ELSE prepared-'business' END
+       WHERE id IN ($1,$2) AND status='queued'`,
+      [frame.executionId, trim.executionId],
     );
     expect(restored.rowCount).toBe(2);
   }
@@ -577,7 +580,7 @@ async function verifyMediaExecutions(legacy: boolean) {
   const trimCommand = published.find(({ operation }) => operation === 'video.trim')!;
   expect(frameCommand).toMatchObject({
     inputs: [{ assetId: originAsset }],
-    parameters: { mode: 'timestamps', timestamps: [0] },
+    parameters: legacy ? { mode: 'timestamps', timestamps: [0] } : { mode: 'single', timestamp: 0 },
   });
   expect(trimCommand).toMatchObject({
     inputs: [{ assetId: originAsset }],

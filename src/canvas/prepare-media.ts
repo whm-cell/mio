@@ -319,7 +319,7 @@ async function prepareMediaEdit(
             requestId: executionId,
             operation: 'frames.extract',
             inputs: [{ assetId }],
-            parameters: { mode: 'timestamps', timestamps: [input.parameters.timestampSeconds] },
+            parameters: { mode: 'single', timestamp: input.parameters.timestampSeconds },
           }
         : {
             requestId: executionId,

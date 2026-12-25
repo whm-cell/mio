@@ -1282,7 +1282,9 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 错误：400 BODY_INVALID、404 CANDIDATE_NOT_FOUND/SHOT_NOT_FOUND、409 REVISION_CONFLICT、503 COMPUTE_UNAVAILABLE。源时长以媒体 Worker 探测为准，超出源窗口的任务返回 failed 和 INPUT_INVALID。
 
-副作用：抽帧与视频裁剪受理后，修改镜头或并发新增候选不阻止出站和追加。仅项目归档、镜头删除或原分镜集不再是当前版本时发生版本冲突（`conflicted / REVISION_CONFLICT`）。新增候选推进镜头与分镜的 revision。原生媒体服务复用 frames.extract 首尾或指定时间模式。成功时只将选定图片登记为该镜的候选并在同一镜头上下文登记一条 displayPrompt 为 null 的历史。返回的 assetId 可显式 PATCH 到下一镜 creationForm 的首尾帧或参考槽，已有镜头草稿和定稿位照常由各自写入口管理。
+按 `timestampSeconds` 选帧时，分镜与工作台、画布统一使用 `frames.extract` 的 `mode="single"`，提取该时刻正在显示的画面。输出 JPEG 宽度取源显示宽与 1920 像素的较小值。按 `position` 取首尾帧时仍使用 `first_last`，与批量抽帧一样默认宽 640 像素。
+
+副作用：抽帧与视频裁剪受理后，修改镜头或并发新增候选不阻止出站和追加。仅项目归档、镜头删除或原分镜集不再是当前版本时发生版本冲突（`conflicted / REVISION_CONFLICT`）。新增候选推进镜头与分镜的 revision。成功时只将选定图片登记为该镜的候选并在同一镜头上下文登记一条 displayPrompt 为 null 的历史。返回的 assetId 可显式 PATCH 到下一镜 creationForm 的首尾帧或参考槽，已有镜头草稿和定稿位照常由各自写入口管理。
 
 ## GET /api/v1/drama-shots/{shotId}/frames/{jobId}
 

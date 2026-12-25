@@ -3642,8 +3642,10 @@ describe('workbench video editing scenes', () => {
       expect(done).toMatchObject({
         state: status === 503 ? 'unknown' : 'failed',
         error: { code: status === 503 ? 'VIDEO_SUBMISSION_UNKNOWN' : 'VIDEO_REJECTED' },
+        recovery: { available: false },
         outputs: [],
       });
+      expect((await f.recover(id)).status).toBe(409);
       expect(
         (
           await f.pool.query(
@@ -4012,11 +4014,47 @@ describe('workbench video editing scenes', () => {
         )
       ).rows;
     const before = await children();
-    expect(before).toHaveLength(2);
+    expect(before).toHaveLength(1);
+    const posts = () => f.upstream.mock.calls.filter(([, init]) => init?.method === 'POST');
+    expect(posts()).toHaveLength(1);
+    const {
+      rows: [{ chunks }],
+    } = await f.pool.query(
+      "SELECT checkpoint#>'{subtitlePipeline,chunks}' AS chunks FROM mio_video_executions WHERE job_id=$1",
+      [id],
+    );
+    expect(chunks).toMatchObject([
+      {
+        state: 'failed',
+        errorCode: 'VIDEO_MATERIALIZATION_FAILED',
+        childJobId: before[0].id,
+        childRequestId: before[0].request_id,
+        sliceAssetId: expect.any(String),
+      },
+      { state: 'pending', sliceAssetId: expect.any(String) },
+    ]);
+    const heldInputs = async () =>
+      (
+        await f.pool.query(
+          "SELECT asset_id FROM mio_asset_holders WHERE holder_type='video_input' AND holder_id=$1",
+          [id],
+        )
+      ).rows.map((row) => row.asset_id);
+    await new StorageAccounting(f.pool, () => defaultStoragePolicy).reconcileOwner(actor.userId);
+    expect(await heldInputs()).toEqual(
+      expect.arrayContaining([t.assetId, chunks[0].sliceAssetId, chunks[1].sliceAssetId]),
+    );
+    const gc = createMediaAssetGc(new AccountDomainStore(f.pool), f.objects, [], false);
+    expect(await gc.inspect(actor.userId, chunks[1].sliceAssetId)).toBeNull();
+
     expect((await f.recover(id)).status).toBe(202);
     expect(await runSubtitle(t, id)).toMatchObject({ state: 'completed' });
-    expect(await children()).toEqual(before);
-    expect(f.upstream.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(2);
+    const after = await children();
+    expect(after).toHaveLength(2);
+    expect(after).toContainEqual(before[0]);
+    expect(posts()).toHaveLength(2);
+    expect(t.commands.filter((c) => c.operation === 'video.slice')).toHaveLength(2);
+    expect(await heldInputs()).toEqual([]);
   }, 30_000);
 
   it('cleans subtitle children before their parent across account deletion batches', async () => {

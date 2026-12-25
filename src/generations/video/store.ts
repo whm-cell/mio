@@ -66,7 +66,13 @@ export function canRecoverResult(
     !checkpoint?.cleaned &&
     ((state === 'failed' &&
       checkpoint?.subtitlePipeline !== undefined &&
-      checkpoint.subtitlePipeline.chunks.some((chunk) => chunk.state === 'staged_verified')) ||
+      checkpoint.subtitlePipeline.chunks.some(
+        (chunk) =>
+          chunk.state === 'staged_verified' ||
+          (chunk.state === 'failed' &&
+            chunk.errorCode === 'VIDEO_MATERIALIZATION_FAILED' &&
+            Boolean(chunk.childJobId && chunk.sliceAssetId)),
+      )) ||
       ((state === 'materialization_failed' || state === 'partial') &&
         Array.isArray(checkpoint?.videos) &&
         checkpoint.videos.length <= 16 &&

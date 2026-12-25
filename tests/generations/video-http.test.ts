@@ -3333,7 +3333,7 @@ describe('workbench video editing scenes', () => {
     output: MediaProbe,
     remux: 'success' | 'failure' = 'success',
     models = sceneKey === uhd ? [seedance, fallback] : [happyHorse],
-    cuts?: readonly number[] | 'reconcile',
+    cuts?: readonly number[] | 'reconcile' | 'missing',
   ) {
     const f = await assetHttpFixture({ providerModelIds: models, workbenchPath: sceneKey === hd });
     onTestFinished(f.close);
@@ -3790,6 +3790,34 @@ describe('workbench video editing scenes', () => {
     expect(
       (await t.f.pool.query('SELECT job_id,attempt_id,action FROM mio_media_controls')).rows,
     ).toEqual([{ job_id: scenes[0]!.jobId, attempt_id: scenes[0]!.attemptId, action: 'recover' }]);
+  }, 30_000);
+
+  it('fails a subtitle job with a persistently missing scene list without any generation POST', async () => {
+    const source = measuredVideo(24, 854, 480, true);
+    const t = await setup(subtitles, source, source, 'success', [happyHorse], 'missing');
+    const { id } = await (await t.f.postRequest(t.body)).json();
+    expect(await runSubtitle(t, id)).toMatchObject({
+      state: 'failed',
+      outputs: [],
+      error: { code: 'VIDEO_UPSCALE_SOURCE_INVALID' },
+      recovery: { available: false },
+    });
+    expect(t.f.upstream).not.toHaveBeenCalled();
+    expect(t.commands.map((c) => c.operation)).toEqual(['media.probe', 'scenes.detect']);
+    expect(
+      (
+        await t.f.pool.query(
+          "SELECT state,error_code FROM mio_media_jobs WHERE operation='scenes.detect'",
+        )
+      ).rows,
+    ).toEqual([{ state: 'failed', error_code: 'MEDIA_MANIFEST_MISMATCH' }]);
+    expect(
+      (
+        await t.f.pool.query(
+          "SELECT holder_id FROM mio_asset_holders WHERE holder_type IN ('video_input','media:input')",
+        )
+      ).rows,
+    ).toEqual([]);
   }, 30_000);
 
   it('drives 65 subtitle chunks through two leaf batches and a stream-copy root', async () => {

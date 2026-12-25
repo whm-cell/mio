@@ -371,7 +371,12 @@ export async function finishUpscale(
     operation: 'media.probe',
     requestId: outputProbeId,
     inputs: [output],
-    parameters: { sourceRanges: true },
+    parameters: {
+      sourceRanges: true,
+      ...(row.command.request.sceneKey === 'video.subtitle_remove'
+        ? { subtitleRemoval: true }
+        : {}),
+    },
   });
   if (probe === null) return null;
   const plan =

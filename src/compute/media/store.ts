@@ -899,10 +899,31 @@ async function acceptMedia(
          WHERE id=$1 AND NOT COALESCE(payload->'_verificationErrors','[]'::jsonb) @> to_jsonb(ARRAY[$2::text])`,
         [verificationId, verificationError],
       );
-      await client.query(
-        "UPDATE mio_media_jobs SET state='reconciling',error_code=$2,updated_at=now() WHERE id=$1",
-        [job.id, verificationError],
+      // Reject a definitively invalid private result only when verification of
+      // the original, settled attempt fails again on recovery. Storage outages,
+      // competing manifests and unknown worker outcomes stay in reconciliation.
+      const invalidSubtitleResult =
+        job.business_context !== null &&
+        ('subtitleRemoval' in job.parameters || 'subtitleParentId' in job.business_context) &&
+        job.state === 'reconciling' &&
+        !inserted.rowCount &&
+        verificationId === result.messageId &&
+        ['MEDIA_MANIFEST_INVALID', 'MEDIA_MANIFEST_MISMATCH', 'MEDIA_FILE_MISMATCH'].includes(
+          verificationError,
+        );
+      const {
+        rows: [updated],
+      } = await client.query<{ state: MediaJobRow['state'] }>(
+        `UPDATE mio_media_jobs j SET state=CASE WHEN $3 AND EXISTS(
+           SELECT 1 FROM mio_media_controls c WHERE c.job_id=j.id
+             AND c.attempt_id=j.attempt_id AND c.action='recover'
+         ) THEN 'failed' ELSE 'reconciling' END,error_code=$2,updated_at=now() WHERE j.id=$1 RETURNING state`,
+        [job.id, verificationError, invalidSubtitleResult],
       );
+      if (updated!.state === 'failed')
+        await replaceAssetHolders(client, job.owner_id, [
+          { type: 'media:input', id: job.id, assetIds: [] },
+        ]);
       return true;
     }
     if (

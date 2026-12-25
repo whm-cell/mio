@@ -29,7 +29,7 @@ export async function subtitleWorker(
   original: string,
   source: MediaProbe,
   final: MediaProbe,
-  cuts: readonly number[] | 'reconcile',
+  cuts: readonly number[] | 'reconcile' | 'missing',
 ) {
   await fixture.pool.query(computeSchemaSQL);
   const commands: MediaCommand[] = [];
@@ -59,7 +59,7 @@ export async function subtitleWorker(
     };
     if (operation === 'scenes.detect') {
       if (cuts === 'reconcile') missing = prefix + 'manifest.json';
-      manifest.data.scenes = cuts === 'reconcile' ? [12] : [...cuts];
+      if (cuts !== 'missing') manifest.data.scenes = cuts === 'reconcile' ? [12] : [...cuts];
     } else if (operation === 'media.probe') {
       const input = command.inputs[0]!;
       if (input.assetId === original) manifest.data.probe = source;

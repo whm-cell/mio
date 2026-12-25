@@ -23,7 +23,7 @@ export class MaterialUpstreamError extends MaterialError {
   }
 }
 const groupId = /^group-[0-9]{14}-[a-zA-Z0-9]{5}$/;
-const assetId = /^asset-[0-9]{14}-[a-zA-Z0-9]{5}$/;
+const assetId = /^asset-[0-9]{14}-(?:[a-zA-Z0-9]{5}|[a-zA-Z0-9]{9})$/;
 export function isOnelinkMaterialAssetId(value: unknown): value is string {
   return typeof value === 'string' && assetId.test(value);
 }

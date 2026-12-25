@@ -966,3 +966,68 @@ it('paginates all 592 published voices and applies the selected model and facets
     expect(seen.size).toBe(total);
   }
 });
+
+it('matches voice age aliases without using description text as age', async () => {
+  const f = await fixture();
+  await f.seed([]);
+  const voices = [
+    ['Spanish_SincereTeen', 'Sincere Teen', '男', '儿童', '青年男声，适合青少年冒险'],
+    ['child-en', 'English Child', 'male', 'child', 'child voice'],
+    ['child-label', '幼年音色', '男', '幼年', '幼年音色'],
+    [
+      'Spanish_HumorousElder',
+      'Humorous Elder',
+      '男',
+      '老年',
+      '适合卡通动画、搞笑广播剧或儿童有声书等场景',
+    ],
+    [
+      'English_expressive_narrator',
+      '活力旁白',
+      '男',
+      '青年',
+      '非常适合用于冒险小说演播、儿童读物旁白或趣味科普视频等场景',
+    ],
+    ['Portuguese_Comedian', 'Comedian', '男', 'young', '儿童绘本和趣味广告类项目的理想选择'],
+    ['custom-age', '自定义年龄', '男', '壮年', '自定义档'],
+  ] as const;
+  const { rows } = await pool.query<{ id: string }>(
+    `INSERT INTO mio_official_voices(upstream_id,name,published,language,gender,age,description)
+     SELECT x.id,x.name,true,'西班牙语',x.gender,x.age,x.description
+     FROM jsonb_to_recordset($1::jsonb) x(id text,name text,gender text,age text,description text)
+     RETURNING id`,
+    [
+      JSON.stringify(
+        voices.map(([id, name, gender, age, description]) => ({
+          id,
+          name,
+          gender,
+          age,
+          description,
+        })),
+      ),
+    ],
+  );
+  await linkOfficialVoices(pool, { voiceIds: rows.map((row) => row.id) });
+
+  const childIds = async (query: string) =>
+    (await f.list(query)).items.map((item) => item.name).sort();
+  expect(await childIds('gender=男&age=幼年')).toEqual(['Sincere Teen', '幼年音色']);
+  expect(await childIds('age=儿童')).toEqual(['English Child', 'Sincere Teen', '幼年音色']);
+  expect(await childIds('age=child')).toEqual(['English Child', 'Sincere Teen', '幼年音色']);
+  expect((await f.list('age=幼年')).items.map((item) => item.age).sort()).toEqual([
+    'child',
+    '儿童',
+    '幼年',
+  ]);
+  expect((await f.list('age=壮年')).items).toMatchObject([{ name: '自定义年龄', age: '壮年' }]);
+  expect((await f.list('age=老年')).total).toBe(1);
+  expect((await f.list('search=儿童')).total).toBeGreaterThan(1);
+
+  const page = await f.list('source=system');
+  expect(page.filterOptions?.ages).toEqual(
+    expect.arrayContaining(['幼年', '壮年', '青年', '老年']),
+  );
+  expect(page.filterOptions?.ages).toHaveLength(4);
+  expect(page.items.find((item) => item.name === 'Sincere Teen')).toMatchObject({ age: '儿童' });
+});

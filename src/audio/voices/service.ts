@@ -4,6 +4,7 @@ import { isUuidV4 } from '@mio/foundation/identifiers';
 import { VoiceError, VOICE_SOURCES } from './contracts.ts';
 import type { VoiceFilters, VoiceRow } from './contracts.ts';
 import type { VoiceStore } from './store.ts';
+import { canonicalizeVoiceAgeOptions } from './age.ts';
 
 export function voiceView(row: VoiceRow, generationEnabled: boolean) {
   return {
@@ -152,7 +153,12 @@ export function createVoiceService(
         return {
           catalog: result.catalog,
           ...(!selected.before && result.filterOptions
-            ? { filterOptions: result.filterOptions }
+            ? {
+                filterOptions: {
+                  ...result.filterOptions,
+                  ages: canonicalizeVoiceAgeOptions(result.filterOptions.ages),
+                },
+              }
             : {}),
           total: result.total,
           items: rows.map((row) => voiceView(row, generationEnabled)),

@@ -301,6 +301,59 @@ it('encodes fixed image registration and returns only the validated remote ident
   ]);
 });
 
+it.each([
+  ['asset-20261120000000-abcde', true],
+  ['asset-20261225163041-075c4m9ff', true],
+  ['asset-20261225163041-075c4m9f', false],
+  ['asset-20261225163041-075c4m9ff0', false],
+  ['asset-20261225163041-075c4m9f!', false],
+] as const)('accepts only 5- or 9-character material ID suffixes: %s', async (id, accepted) => {
+  const upstream = createMaterialUpstream(async () => envelope('CreateAsset', { Id: id }));
+  const pending = upstream.createMaterial(
+    key,
+    group,
+    'https://private.example/raw?signature=secret',
+    'image',
+    'Image',
+    signal(),
+  );
+  if (accepted) await expect(pending).resolves.toMatchObject({ id });
+  else await expect(pending).rejects.toMatchObject({ code: 'UPSTREAM_RESPONSE_INVALID' });
+});
+
+it('lists and reads materials whose upstream ID uses the current 9-character suffix', async () => {
+  const current = 'asset-20261225163041-075c4m9ff';
+  const listed = createMaterialUpstream(async () =>
+    envelope('ListAssets', {
+      Items: [
+        {
+          Id: current,
+          GroupId: group,
+          AssetType: 'Image',
+          Status: 'Active',
+          Name: 'Current',
+        },
+      ],
+      PageNumber: 1,
+      PageSize: 100,
+      TotalCount: 1,
+    }),
+  );
+  expect(await listed.listMaterials(key, group, 1, signal())).toMatchObject({
+    items: [{ id: current, status: 'Active' }],
+  });
+  const read = createMaterialUpstream(async () =>
+    envelope('GetAsset', {
+      Id: current,
+      GroupId: group,
+      AssetType: 'Image',
+      Status: 'Active',
+      Name: 'Current',
+    }),
+  );
+  expect(await read.getMaterial(key, current, group, signal())).toMatchObject({ id: current });
+});
+
 it.each(['h5-host', 'h5-path', 'callback-target', 'missing-token', 'result-shape', 'group-type'])(
   'keeps auth protocol failclosed on %s',
   async (kind) => {

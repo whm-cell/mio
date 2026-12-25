@@ -324,10 +324,11 @@ export function liveImageParameters(selectedScenario: Scenario, referenceAssetId
       operation: 'edit',
       imageAssetIds: [referenceAssetId],
       n: 1,
-      size: '1024x1024',
+      size: '2K',
+      aspect_ratio: '1:1',
     };
   }
-  return { prompt, n: 1, size: '1024x1024' };
+  return { prompt, n: 1, size: '2K', aspect_ratio: '16:9' };
 }
 export function assertFrozenScenario(
   command: GenerationRequest,

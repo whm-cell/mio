@@ -52,7 +52,7 @@
   - **独立前端构建与联调验证**：`mio-admin-web` 零硬编码模板并通过 `pnpm build`；本地 `mio_dev` 完成显式迁移与 `pnpm monitor:init:dev` 后，经真实浏览器验证记住账号密码、模型导入/CRUD、动态模板管理及 RabbitMQ/Redis 实时监控看板。
   - **交付门禁**：完成源码 `quality-review` 与 `norms-review`，待用户审阅确认后按协议执行交付。
 
-平台默认的五类管理配置按[五类平台默认模型变更](changes/admin-five-platform-model-defaults/change.md)推进。
+平台默认的五类管理配置按[五类平台默认模型变更](changes/admin-five-platform-model-defaults/change.md)推进。官方音色展示资料与实际音色对齐按[轻量变更索引](changes/index.md)中的[目录资料校正](changes/official-voice-catalog-align/change.md)推进。
 
 ### 3.2 Unit 2：`admin-global-settings`（全局配置热生效与手机验证码策略）
 

@@ -434,13 +434,11 @@ it('validates explicit image route paramSpec, edit/mask/outpaint gates, and deri
   expect(deriveImageCapabilityMetadata(gptRouteConfig.paramSpec)).toEqual({
     modes: ['generate', 'edit'],
     references: { maxImages: 16 },
-    mask: { format: 'png' },
   });
   expect(validated.capabilityMetadata).toEqual({
     image: {
       modes: ['generate', 'edit'],
       references: { maxImages: 16 },
-      mask: { format: 'png' },
     },
   });
 
@@ -1013,17 +1011,20 @@ it('accepts only integral async image route budgets between 1 and 200', () => {
 });
 
 it.each([
-  ['gpt-image-2', '1024x1024'],
+  ['gpt-image-2', '2K'],
   ['doubao-seedream-4.5', '2K'],
   ['image-vidu-q2', '1080p'],
   ['image-kling-v3', '2K'],
 ])('rejects an imported default outside the declared sizes for %s', (modelId, defaultSize) => {
   const fixture = findFixtureRoute(modelId, 'image.generate');
-  const route = {
-    ...fixture,
-    paramSpec: { ...fixture.paramSpec, allowedSizes: [defaultSize] },
-    requestDefaults: { ...fixture.requestDefaults, defaultSize },
-  };
+  const hasMatrix = Boolean(fixture.paramSpec?.resolutionSizeMap);
+  const route = hasMatrix
+    ? { ...fixture, requestDefaults: { ...fixture.requestDefaults, defaultSize } }
+    : {
+        ...fixture,
+        paramSpec: { ...fixture.paramSpec, allowedSizes: [defaultSize] },
+        requestDefaults: { ...fixture.requestDefaults, defaultSize },
+      };
   expect(validateRouteImportPayload([route])[0]?.requestDefaults.defaultSize).toBe(defaultSize);
   expect(() =>
     validateRouteImportPayload([
@@ -1034,17 +1035,17 @@ it.each([
 
 it('keeps valid custom defaults outside a non-matrix size list and preserves defaults without a list', () => {
   const fixture = findFixtureRoute('gpt-image-2', 'image.generate');
-  const requestDefaults = { ...fixture.requestDefaults, defaultSize: '1280x1280' };
+  const requestDefaults = { ...fixture.requestDefaults, defaultSize: '3K' };
   expect(validateModelRouteEntry({ ...fixture, requestDefaults }).requestDefaults).toEqual(
     requestDefaults,
   );
   expect(
     deriveImageParameterView({ ...findFixtureImageRouteConfig('gpt-image-2'), requestDefaults }),
-  ).toMatchObject({ defaultSize: '1280x1280' });
+  ).toMatchObject({ defaultSize: '3K' });
   expect(() =>
     validateModelRouteEntry({
       ...fixture,
-      requestDefaults: { ...requestDefaults, defaultSize: '1281x1280' },
+      requestDefaults: { ...requestDefaults, defaultSize: '5K' },
     }),
   ).toThrow('ROUTE_INVALID');
   const seedream = findFixtureRoute('doubao-seedream-4.5', 'image.generate');

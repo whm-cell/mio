@@ -65,6 +65,7 @@
       "src/materials/auth-schema.ts",
       "src/compute/schema.ts",
       "src/generations/image/contracts.ts",
+      "src/generations/image/gpt-image-2-matrix.ts",
       "src/generations/schema.ts",
       "src/integrations/rabbitmq.ts",
       "contracts/compute/dist/index.d.ts",

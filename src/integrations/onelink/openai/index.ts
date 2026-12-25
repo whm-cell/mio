@@ -1,4 +1,7 @@
-import { resolveImageWireSize } from '../../../generations/image/contracts.ts';
+import {
+  resolveImageWireSize,
+  type ResolvedImageWireSize,
+} from '../../../generations/image/contracts.ts';
 import type {
   ImageInput,
   ImageProviderKind,
@@ -36,6 +39,18 @@ const OPENAI_IMAGE_OPTIONAL_FIELDS = [
   'output_compression',
   'user',
 ] as const;
+
+function wireOpenAiOptionalValue(
+  key: (typeof OPENAI_IMAGE_OPTIONAL_FIELDS)[number],
+  route: ImageRouteConfig,
+  input: ImageInput,
+  wire: ResolvedImageWireSize,
+): string | number | undefined {
+  if (key === 'size') return wire.size;
+  if (key === 'quality' && input.quality === undefined && route.paramSpec.resolutionSizeMap)
+    return 'max';
+  return input[key];
+}
 
 async function buildOpenAiEditFormData(
   route: ImageRouteConfig,
@@ -77,7 +92,7 @@ async function buildOpenAiEditFormData(
   }
   const wire = resolveImageWireSize(route, input);
   for (const key of OPENAI_IMAGE_OPTIONAL_FIELDS) {
-    const value = key === 'size' ? wire.size : input[key];
+    const value = wireOpenAiOptionalValue(key, route, input, wire);
     if (value !== undefined) form.set(key, String(value));
   }
   return form;
@@ -120,7 +135,7 @@ export async function submitOpenAiImage(
       const wire = resolveImageWireSize(route, input);
       const payload: Record<string, string | number> = { model: input.model, prompt: input.prompt };
       for (const key of OPENAI_IMAGE_OPTIONAL_FIELDS) {
-        const value = key === 'size' ? wire.size : input[key];
+        const value = wireOpenAiOptionalValue(key, route, input, wire);
         if (value !== undefined) payload[key] = value;
       }
       if (wire.sendAspectRatio && input.aspect_ratio !== undefined) {

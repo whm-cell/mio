@@ -10,6 +10,10 @@ import {
   KLING_EXPAND_SUBMIT_PATH,
 } from '../generations/image/contracts.ts';
 import {
+  GPT_IMAGE_2_ASPECT_RATIOS,
+  GPT_IMAGE_2_RESOLUTION_MAP,
+} from '../generations/image/gpt-image-2-matrix.ts';
+import {
   checkProviderOperations,
   providerOperationCheck,
   upgradeProviderOperationSQL,
@@ -81,50 +85,7 @@ const SEEDREAM_5_PRO_RESOLUTION_MAP = {
   },
 } as const;
 
-const GPT_IMAGE_2_RESOLUTION_MAP = {
-  '1K': {
-    '1:1': '1024x1024',
-    '4:3': '1152x864',
-    '3:4': '864x1152',
-    '16:9': '1280x720',
-    '9:16': '720x1280',
-    '3:2': '1248x832',
-    '2:3': '832x1248',
-    '21:9': '1568x672',
-  },
-  '2K': {
-    '1:1': '2048x2048',
-    '4:3': '2048x1536',
-    '3:4': '1536x2048',
-    '16:9': '2560x1440',
-    '9:16': '1440x2560',
-    '3:2': '2496x1664',
-    '2:3': '1664x2496',
-    '21:9': '3136x1344',
-  },
-  '3K': {
-    '1:1': '2560x2560',
-    '4:3': '3072x2304',
-    '3:4': '2304x3072',
-    '16:9': '3072x1728',
-    '9:16': '1728x3072',
-    '3:2': '3072x2048',
-    '2:3': '2048x3072',
-    '21:9': '3072x1312',
-  },
-  '4K': {
-    '1:1': '2880x2880',
-    '4:3': '3200x2400',
-    '3:4': '2400x3200',
-    '16:9': '3840x2160',
-    '9:16': '2160x3840',
-    '3:2': '3456x2304',
-    '2:3': '2304x3456',
-    '21:9': '3840x1648',
-  },
-} as const;
-
-const COMMON_IMAGE_RATIOS = ['1:1', '4:3', '3:4', '16:9', '9:16', '3:2', '2:3', '21:9'] as const;
+const COMMON_IMAGE_RATIOS = GPT_IMAGE_2_ASPECT_RATIOS;
 
 const klingOmniReferenceLimit = 10;
 const klingOmniDescription = `适用于 Kling Omni 专属端点，支持 1K/2K 分辨率和最多 ${klingOmniReferenceLimit} 张有序参考图（image_list）`;

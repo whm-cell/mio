@@ -715,7 +715,7 @@
 
 图片模板的可视化表单提供分辨率档位 × 比例矩阵或直传白名单、默认尺寸、输出张数上限和参考图张数上限。打开已有模板时保留已存声明。编辑时，从矩阵或直传白名单移除默认尺寸即同步清空该值。输出张数上限接受 1 到 16 的整数。设为 2 张及以上时启用 `allowExplicitN`，设为 1 张时保留原设置，原值缺省时启用。模板摘要展示声明的 `maxN`。OpenAI 路由在参考图上限大于 0 时声明生成和编辑，并填写编辑路径。其他驱动声明生成。异步配置保留查询模板、最大轮询次数和最长等待时间。固定输出格式在 `outputSpec.fixedOutputFormat` 设置，驱动默认值由路由配置保存。
 
-`pnpm admin:migrate --apply` 以 `route_templates_image_resolution_matrix_v2` 更新 `updated_by='system-seed'` 的图片模板，并以 `route_templates_image_protocol_cleanup_v1` 清理 `seedream-5`、`seedream-5-pro`、`openai-images` 系统种子模板中不再参与设定的 `sequentialImageGeneration`、`stream` 与 `responseFormat` 键。OpenAI 系列系统模板提供 1K、2K、3K、4K 四档与 8 种画幅。仅在旧矩阵迁移键尚未登记时补种 `seedream-5-pro`，使用 `ON CONFLICT DO NOTHING`。已修改的模板按管理员保存的内容保留。已完成相应种子迁移的模板删除后仍保持删除，已发布的业务路由由管理员单独维护。
+`pnpm admin:migrate --apply` 以 `route_templates_image_resolution_matrix_v2` 更新 `updated_by='system-seed'` 的图片模板，并以 `route_templates_image_protocol_cleanup_v1` 清理 `seedream-5`、`seedream-5-pro`、`openai-images` 系统种子模板中不再参与设定的 `sequentialImageGeneration`、`stream` 与 `responseFormat` 键。OpenAI 系列系统模板提供 1K、2K、3K、4K 四档与 8 种画幅；配置了 `resolutionSizeMap` 的路由在出站时若未携带 `quality`，驱动默认发送 `quality=max`（工作台新请求仍不接受质量参数）。仅在旧矩阵迁移键尚未登记时补种 `seedream-5-pro`，使用 `ON CONFLICT DO NOTHING`。已修改的模板按管理员保存的内容保留。已完成相应种子迁移的模板删除后仍保持删除，已发布的业务路由由管理员单独维护；Image-2 族各 `raw_model_id` 须按同一 `openai-images` 矩阵分别发布或 `pnpm providers:route` 导入。
 
 `kling-omni` 系统模板以 `image_list` 接收最多 10 张参考图，输出上限仍为 1 张。迁移键 `kling_omni_multi_reference_v1` 仅对已有的 `system-seed` 生图模板执行一次更新。原参考格式为 `image_list` 且上限仍为 1 时，将 `paramSpec.maxReferenceImages` 调整为 10 并同步说明。保留管理员修改，不补建已删除模板。已发布的 `image-kling-v3-omni` 路由需在管理台单独确认和调整参考图上限。
 

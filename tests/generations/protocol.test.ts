@@ -2933,6 +2933,7 @@ it('resolves resolutionSizeMap tiers to wire pixels for OpenAI/Volcengine and lo
     model: 'gpt-image-2',
     prompt: 'poster',
     size: '2560x1440',
+    quality: 'max',
   });
 
   const ref = {
@@ -2963,6 +2964,7 @@ it('resolves resolutionSizeMap tiers to wire pixels for OpenAI/Volcengine and lo
     model: 'gpt-image-2',
     prompt: 'edit portrait',
     size: '2160x3840',
+    quality: 'max',
   });
   expect(openaiBodies[1]!.body).not.toHaveProperty('aspect_ratio');
 

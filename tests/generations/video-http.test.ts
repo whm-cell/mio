@@ -3602,6 +3602,132 @@ describe('workbench video editing scenes', () => {
     throw new Error('subtitle pipeline did not settle');
   }
 
+  it.each([400, 503])(
+    'drains the sibling slice without another POST after child HTTP %i',
+    async (status) => {
+      const source = measuredVideo(24, 854, 480, false);
+      const t = await setup(subtitles, source, source, 'success', [happyHorse], []);
+      const { f } = t;
+      f.upstream.mockResolvedValueOnce(Response.json({ error: 'rejected' }, { status }));
+      const { id } = await t.submit();
+      for (let step = 0; step < 12; step++) {
+        await t.advance(id);
+        if (
+          (await f.pool.query('SELECT id FROM mio_video_jobs WHERE parent_job_id=$1', [id]))
+            .rowCount
+        )
+          break;
+      }
+      const child = await f.runNext();
+      expect(child.parent_job_id).toBe(id);
+      if (status === 503) {
+        await f.pool.query('UPDATE mio_video_executions SET async_deadline=now() WHERE job_id=$1', [
+          child.id,
+        ]);
+      }
+      const done = await runSubtitle(t, id);
+      expect(f.upstream.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+      expect(
+        (await f.pool.query('SELECT id FROM mio_video_jobs WHERE parent_job_id=$1', [id])).rows,
+      ).toEqual([{ id: child.id }]);
+      expect(t.commands.filter((c) => c.operation === 'video.slice')).toHaveLength(2);
+      const { rows } = await f.pool.query(
+        "SELECT checkpoint#>'{subtitlePipeline,chunks}' AS chunks FROM mio_video_executions WHERE job_id=$1",
+        [id],
+      );
+      expect(rows[0].chunks).toMatchObject([
+        { state: 'failed', childJobId: child.id },
+        { state: 'pending', sliceAssetId: expect.any(String) },
+      ]);
+      expect(done).toMatchObject({
+        state: status === 503 ? 'unknown' : 'failed',
+        error: { code: status === 503 ? 'VIDEO_SUBMISSION_UNKNOWN' : 'VIDEO_REJECTED' },
+        outputs: [],
+      });
+      expect(
+        (
+          await f.pool.query(
+            "SELECT asset_id FROM mio_asset_holders WHERE holder_type='video_input' AND holder_id=$1",
+            [id],
+          )
+        ).rows,
+      ).toEqual([]);
+    },
+  );
+
+  it('retains a late slice for HTTP recovery without submitting it after a sibling failure', async () => {
+    const source = measuredVideo(36, 854, 480, false);
+    const t = await setup(subtitles, source, source, 'success', [happyHorse], []);
+    const { f } = t;
+    // Delay visibility of slice 1 until slice 0 has been verified and slice 2 dispatched.
+    const media = f.transports.media!;
+    const find = media.findForBusiness;
+    const slices = () => t.commands.filter((c) => c.operation === 'video.slice');
+    let delayedLastSlice = false;
+    vi.spyOn(media, 'findForBusiness').mockImplementation(async (...args) => {
+      const job = await find(...args);
+      if (job && job.jobId === slices()[1]?.jobId && slices().length < 3)
+        return { ...job, status: 'running', outputs: [] };
+      if (job && job.jobId === slices()[2]?.jobId && !delayedLastSlice) {
+        delayedLastSlice = true;
+        return { ...job, status: 'running', outputs: [] };
+      }
+      return job;
+    });
+    const upstream = f.upstream.getMockImplementation()!;
+    const posts: string[] = [];
+    f.upstream.mockImplementation(async (url, init) => {
+      if (init?.method === 'POST') {
+        posts.push(JSON.parse(String(init.body)).input.media[0].url);
+        if (posts.length === 2) return Response.json({ error: 'rejected' }, { status: 400 });
+      }
+      return upstream(url, init);
+    });
+    const { id } = await (await f.postRequest(t.body)).json();
+    expect(await runSubtitle(t, id)).toMatchObject({
+      state: 'failed',
+      recovery: { available: true },
+    });
+    expect(posts).toHaveLength(2);
+    expect(delayedLastSlice).toBe(true);
+    const chunks = async () =>
+      (
+        await f.pool.query(
+          "SELECT checkpoint#>'{subtitlePipeline,chunks}' AS chunks FROM mio_video_executions WHERE job_id=$1",
+          [id],
+        )
+      ).rows[0].chunks;
+    const before = await chunks();
+    expect(before).toMatchObject([
+      { state: 'staged_verified' },
+      { state: 'failed' },
+      { state: 'pending', sliceAssetId: expect.any(String) },
+    ]);
+    expect(before[2]).not.toHaveProperty('childJobId');
+    expect(
+      (
+        await f.pool.query(
+          "SELECT asset_id FROM mio_asset_holders WHERE holder_type='video_input' AND holder_id=$1 AND asset_id=$2",
+          [id, before[2].sliceAssetId],
+        )
+      ).rowCount,
+    ).toBe(1);
+    expect((await f.recover(id)).status).toBe(202);
+    expect(await runSubtitle(t, id)).toMatchObject({ state: 'completed' });
+    expect((await chunks())[2]).toMatchObject({
+      state: 'staged_verified',
+      sliceAssetId: before[2].sliceAssetId,
+      childRequestId: before[2].childRequestId,
+    });
+    expect(slices()).toHaveLength(3);
+    expect(posts).toEqual([
+      expect.stringContaining(slices()[0]!.jobId),
+      expect.stringContaining(slices()[1]!.jobId),
+      posts[1],
+      expect.stringContaining(slices()[2]!.jobId),
+    ]);
+  }, 30_000);
+
   it('resumes only the failed subtitle slice via HTTP and publishes one verified history and card', async () => {
     const source = measuredVideo(25, 854, 480, true);
     source.sourceRanges!.video = { start: 0.5, end: 24.5 };
@@ -4061,6 +4187,101 @@ describe('workbench video editing scenes', () => {
     expect(await t.read(id)).toMatchObject({ state: 'rejected', stage: 'done' });
     expect(t.f.upstream).not.toHaveBeenCalled();
   });
+
+  it.each([subtitles, uhd] as const)(
+    'keeps the silent %s trim under media:result until publication',
+    async (scene) => {
+      const t = await setup(
+        scene,
+        measuredVideo(4.5, 854, 480, false),
+        measuredVideo(4.71, 1920, 1078, false),
+      );
+      const { id } = await t.submit();
+      const { pool } = t.f;
+      for (let step = 0; step < 4; step++) {
+        await t.advance(id);
+        if (
+          (await pool.query("SELECT id FROM mio_media_jobs WHERE operation='video.trim'")).rowCount
+        )
+          break;
+      }
+      const held = await vi.waitFor(async () => {
+        const { rows } = await pool.query(
+          `SELECT j.business_context,h.asset_id FROM mio_media_jobs j
+           JOIN mio_asset_holders h ON h.holder_id=j.id::text AND h.holder_type='media:result'
+           WHERE j.operation='video.trim' AND j.state='succeeded'`,
+        );
+        expect(rows).toHaveLength(1);
+        return rows[0];
+      });
+      expect(held.business_context).toEqual({
+        publish: false,
+        output: { role: 'primary' },
+        ...(scene === subtitles ? { settleInvalidManifest: true } : {}),
+      });
+      expect(await t.advance(id)).toMatchObject({
+        state: 'completed',
+        outputs: [{ assetId: held.asset_id }],
+      });
+      expect(
+        (await pool.query("SELECT 1 FROM mio_asset_holders WHERE holder_type='media:result'"))
+          .rowCount,
+      ).toBe(0);
+    },
+  );
+
+  it('settles a corrupt silent subtitle trim manifest after one recheck of the original result', async () => {
+    const t = await setup(
+      subtitles,
+      measuredVideo(4.5, 854, 480, false),
+      measuredVideo(4.71, 854, 480, false),
+    );
+    const { f } = t;
+    const head = f.objects.head.getMockImplementation()!;
+    let checks = 0;
+    f.objects.head.mockImplementation(async (key, signal) => {
+      const meta = await head(key, signal);
+      const trim = t.commands.find((c) => c.operation === 'video.trim');
+      if (trim && key.endsWith(trim.attemptId + '/manifest.json')) {
+        checks++;
+        return { ...meta, sha256: '0'.repeat(64) };
+      }
+      return meta;
+    });
+    const { id } = await t.submit();
+    const done = await runSubtitle(t, id, 12);
+    expect(done).toMatchObject({
+      state: 'failed',
+      outputs: [],
+      error: { code: 'VIDEO_UPSCALE_POSTPROCESS_FAILED' },
+    });
+    expect(checks).toBe(2);
+    const trims = t.commands.filter((c) => c.operation === 'video.trim');
+    expect(trims).toHaveLength(1);
+    expect(
+      (
+        await f.pool.query(
+          'SELECT state,error_code,business_context FROM mio_media_jobs WHERE id=$1',
+          [trims[0]!.jobId],
+        )
+      ).rows,
+    ).toEqual([
+      {
+        state: 'failed',
+        error_code: 'MEDIA_MANIFEST_MISMATCH',
+        business_context: {
+          publish: false,
+          output: { role: 'primary' },
+          settleInvalidManifest: true,
+        },
+      },
+    ]);
+    expect(
+      (await f.pool.query('SELECT job_id,attempt_id,action FROM mio_media_controls')).rows,
+    ).toEqual([{ job_id: trims[0]!.jobId, attempt_id: trims[0]!.attemptId, action: 'recover' }]);
+    expect(await t.history()).toEqual([]);
+    expect(f.upstream.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+  }, 30_000);
 
   it('rejects invalid subtitle MP4 before staging without public output placeholders', async () => {
     const t = await setup(subtitles, sourceVideo, resultVideo);

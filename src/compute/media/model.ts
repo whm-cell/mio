@@ -50,6 +50,7 @@ export type MediaBusinessContext =
       readonly context?: never;
       readonly publish: false;
       readonly subtitleParentId?: string;
+      readonly settleInvalidManifest?: true;
       readonly output: { readonly role: 'primary' };
     };
 

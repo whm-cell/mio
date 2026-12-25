@@ -328,7 +328,7 @@ export async function resultMedia(
   media: UpscaleMedia,
   userId: string,
   request: MediaBusinessRequest,
-  subtitleParentId?: string,
+  subtitle?: { subtitleParentId: string } | { settleInvalidManifest: true },
 ) {
   const actor = { userId };
   let job = await media.findForBusiness(actor, request.requestId);
@@ -343,7 +343,7 @@ export async function resultMedia(
             : {
                 output: { role: 'primary' },
                 publish: false,
-                ...(subtitleParentId ? { subtitleParentId } : {}),
+                ...subtitle,
               },
         )
       ).job;
@@ -366,6 +366,7 @@ export async function finishUpscale(
   staged: VideoMaterializedOutput,
 ) {
   const { outputProbeId, postprocessId, source } = row.command.upscale!;
+  const subtitleRemoval = row.command.request.sceneKey === 'video.subtitle_remove';
   const output = { assetId: staged.assetId };
   const probe = await resultMedia(media, row.owner_id, {
     operation: 'media.probe',
@@ -373,9 +374,7 @@ export async function finishUpscale(
     inputs: [output],
     parameters: {
       sourceRanges: true,
-      ...(row.command.request.sceneKey === 'video.subtitle_remove'
-        ? { subtitleRemoval: true }
-        : {}),
+      ...(subtitleRemoval ? { subtitleRemoval: true } : {}),
     },
   });
   if (probe === null) return null;
@@ -397,9 +396,7 @@ export async function finishUpscale(
           inputs: [output, { assetId: row.command.inputSnapshot[0]!.assetId }],
           parameters: {
             sourceDurationSeconds: durationSeconds,
-            ...(row.command.request.sceneKey === 'video.subtitle_remove'
-              ? { subtitleRemoval: true }
-              : {}),
+            ...(subtitleRemoval ? { subtitleRemoval: true } : {}),
           },
         }
       : {
@@ -408,6 +405,9 @@ export async function finishUpscale(
           inputs: [output],
           parameters: { startSeconds: 0, endSeconds: durationSeconds },
         },
+    subtitleRemoval && plan.operation === 'video.trim'
+      ? { settleInvalidManifest: true }
+      : undefined,
   );
   if (processed === null) return null;
   const file = processed !== 'failed' && processed.outputs[0];

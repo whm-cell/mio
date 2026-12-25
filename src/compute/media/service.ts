@@ -256,6 +256,8 @@ export function createMediaService(
           if (
             (request.operation === 'media.probe' && request.parameters.sourceRanges) ||
             (request.operation === 'frames.extract' && request.parameters.mode === 'single') ||
+            request.operation === 'video.slice' ||
+            request.operation === 'video.concat' ||
             request.operation === 'audio.trim' ||
             request.operation === 'audio.speed'
           )

@@ -904,7 +904,10 @@ async function acceptMedia(
       // competing manifests and unknown worker outcomes stay in reconciliation.
       const invalidSubtitleResult =
         job.business_context !== null &&
-        ('subtitleRemoval' in job.parameters || 'subtitleParentId' in job.business_context) &&
+        ('subtitleRemoval' in job.parameters ||
+          'subtitleParentId' in job.business_context ||
+          ('settleInvalidManifest' in job.business_context &&
+            job.business_context.settleInvalidManifest)) &&
         job.state === 'reconciling' &&
         !inserted.rowCount &&
         verificationId === result.messageId &&

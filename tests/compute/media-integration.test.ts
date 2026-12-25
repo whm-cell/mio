@@ -501,6 +501,29 @@ it('publishes core and render operations through real HTTP, PostgreSQL, RabbitMQ
           1,
         ],
       ];
+      // Private operations must not reveal asset existence or read any object metadata.
+      const lookup = vi.spyOn(MediaStore.prototype, 'inputs');
+      const head = vi.spyOn(objects.app, 'head');
+      try {
+        for (const [operation, ids, parameters] of cases) {
+          if (operation !== 'video.slice' && operation !== 'video.concat') continue;
+          for (const assets of [ids.map(() => randomUUID()), ids]) {
+            const denied = await call('', {
+              operation,
+              parameters,
+              requestId: randomUUID(),
+              inputs: assets.map((assetId) => ({ assetId })),
+            });
+            expect(denied.status, operation).toBe(400);
+            expect(await denied.json()).toMatchObject({ error: { code: 'MEDIA_INPUT_INVALID' } });
+          }
+        }
+        expect(lookup).not.toHaveBeenCalled();
+        expect(head).not.toHaveBeenCalled();
+      } finally {
+        lookup.mockRestore();
+        head.mockRestore();
+      }
       const operations = cases.map(([operation]) => operation);
       expect(operations.slice(0, MEDIA_CORE_OPERATIONS.length)).toEqual(MEDIA_CORE_OPERATIONS);
       expect(operations).toEqual(

@@ -84,7 +84,7 @@ async function processChunks(
             fps: source.fps,
           },
         },
-        row.id,
+        { subtitleParentId: row.id },
       );
       if (slice === null) continue;
       if (slice === 'failed') {
@@ -96,6 +96,11 @@ async function processChunks(
         return store.saveSubtitle(row, pipeline);
       }
       assetId = slice.outputs[0]!.assetId;
+    }
+    // Let in-flight slices register their holders before the failed parent settles.
+    if (failed) {
+      chunks[chunk.index] = { ...chunk, state: 'pending', sliceAssetId: assetId };
+      return store.saveSubtitle(row, pipeline);
     }
     const child: SubtitleChunk = {
       ...chunk,
@@ -166,7 +171,7 @@ async function concatenate(
       inputs: inputs.slice(offset, end).map((assetId) => ({ assetId })),
       parameters,
     },
-    row.id,
+    { subtitleParentId: row.id },
   );
   if (batch === null) return store.release(row);
   if (batch === 'failed') {
@@ -243,7 +248,7 @@ export async function advanceSubtitlePipeline(
           inputs: [{ assetId: pipeline.video.assetId }, original],
           parameters: { sourceDurationSeconds: source.durationSeconds, subtitleRemoval: true },
         },
-        row.id,
+        { subtitleParentId: row.id },
       );
       if (remux === null) return store.release(row);
       if (remux === 'failed') {

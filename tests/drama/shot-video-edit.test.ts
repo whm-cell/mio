@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { MEDIA_PROFILE, MEDIA_VERSION, mediaObjectPrefix } from '@mio/compute-contracts';
 import type { MediaCommand, MediaProbe } from '@mio/compute-contracts';
-import { afterAll, beforeAll, expect, it, onTestFinished, vi } from 'vitest';
+import { beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import {
   customVideoAdmission,
   customVideoCapabilities,
@@ -19,10 +19,12 @@ import { dramaFixture } from './fixture.ts';
 import { nativeShotVideoFixture } from './shot-video-generation-fixture.ts';
 
 let f: Awaited<ReturnType<typeof dramaFixture>>;
-beforeAll(async () => {
+// Each scenario gets fresh accounts and a separate media command queue. Close
+// the app after the native video port and bindings registered by stage().
+beforeEach(async () => {
   f = await dramaFixture({ imports: true, media: true });
+  onTestFinished(f.close);
 }, 45_000);
-afterAll(async () => f?.close());
 
 type EditTask = {
   id: string;
@@ -40,7 +42,7 @@ async function json<T>(response: Response, code = 200) {
 }
 
 async function stage(options: Parameters<typeof nativeShotVideoFixture>[1] = {}) {
-  const native = await nativeShotVideoFixture(f, { ...options, integrated: true });
+  const native = await nativeShotVideoFixture(f, { owner: f.owner, ...options, integrated: true });
   onTestFinished(native.close);
   const sceneKey =
     native.rawModelId === 'happyhorse-1.0-video-edit'

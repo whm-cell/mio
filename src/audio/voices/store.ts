@@ -6,6 +6,7 @@ import { AUDIO_ROUTES } from '../../providers/onelink/audio.ts';
 import { VOICE_DRIVER, VOICE_OPERATION, VOICE_PATH } from '../../providers/onelink/voices.ts';
 import type { AudioAdmission } from '../contracts.ts';
 import type { VoiceFilterOptions, VoiceFilters, VoiceRow } from './contracts.ts';
+import { voiceAgeFilterMatch } from './age.ts';
 
 /** Narrow access to the existing provider-owned pool/transaction, without a second pool or pg adapter. */
 type VoiceQuery = <Row extends object>(sql: string, values?: unknown[]) => Promise<{ rows: Row[] }>;
@@ -122,6 +123,7 @@ export function createVoiceStore(query: VoiceQuery, whitelist = false) {
     async list(owner: string, filters: VoiceFilters) {
       const { search, source, favorite, limit, before } = filters;
       const escaped = search.replace(/[\\%_]/g, '\\$&');
+      const ageMatch = voiceAgeFilterMatch(filters.age);
       // Page and freshness come from one MVCC statement; no window of cross-credential readiness.
       const readPage = () =>
         query<{
@@ -146,7 +148,10 @@ export function createVoiceStore(query: VoiceQuery, whitelist = false) {
               OR EXISTS(SELECT 1 FROM jsonb_array_elements_text(v.descriptions) d WHERE d ILIKE '%'||$2||'%'))
               AND ($4::boolean IS NULL OR v.favorite=$4)
               AND ($9::text IS NULL OR v.language=$9) AND ($10::text IS NULL OR v.accent=$10)
-              AND ($11::text IS NULL OR v.gender=$11) AND ($12::text IS NULL OR v.age=$12)
+              AND ($11::text IS NULL OR v.gender=$11)
+              AND ($12::text[] IS NULL OR v.age = ANY($12::text[])
+                OR (cardinality($13::text[]) > 0 AND v.age IS NOT NULL
+                  AND lower(v.age) = ANY($13::text[])))
           )
           SELECT jsonb_build_object('status',CASE WHEN count(*)>0 THEN 'connected' ELSE 'empty' END,
             'errorCode',NULL,'succeededAt',max(modified),'current',count(*)>0,'stale',false) AS catalog,
@@ -179,7 +184,8 @@ export function createVoiceStore(query: VoiceQuery, whitelist = false) {
             filters.language ?? null,
             filters.accent ?? null,
             filters.gender ?? null,
-            filters.age ?? null,
+            ageMatch.values,
+            ageMatch.lowered ?? [],
           ],
         );
       let row = (await readPage()).rows[0];

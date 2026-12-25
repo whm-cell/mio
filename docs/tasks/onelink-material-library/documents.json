@@ -10,6 +10,16 @@
       "identity": "docs/tasks/onelink-material-library/changes/material-auth-settings/change.md",
       "kind": "change",
       "path": "docs/tasks/onelink-material-library/changes/material-auth-settings/change.md"
+    },
+    {
+      "identity": "docs/tasks/onelink-material-library/changes/asset-id-suffix-compat/change.md",
+      "kind": "change",
+      "path": "docs/tasks/onelink-material-library/changes/asset-id-suffix-compat/change.md"
+    },
+    {
+      "identity": "docs/tasks/onelink-material-library/changes/material-file-tunnel/change.md",
+      "kind": "change",
+      "path": "docs/tasks/onelink-material-library/changes/material-file-tunnel/change.md"
     }
   ]
 }

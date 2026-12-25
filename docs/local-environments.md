@@ -189,6 +189,8 @@ MQ 显式探针 `node tests/environment/local-brokers-live.ts --restart-local-br
 
 手机验收时由操作者自行将一条 HTTPS 隧道（如 cpolar 的 HTTP 隧道）指向上述代理，关闭流量检查、请求日志和重放。只转发该端口，不公开应用或管理端，不启动其他隧道。把分配的 HTTPS 域名填入后台，不带路径；无须给本地 HTTP 服务另配证书。公网地址需指回创建会话的实例或共享会话库的服务。保存不探测公网连通性，需本人在手机端完成扫码回跳验证。临时域名失效或归还前关闭新建并停用隧道，避免把新会话导向失控地址。
 
+素材文件如需经公网只读拉取，由操作者另行启动[素材文件代理](../scripts/service/material-file-proxy.ts)：`node scripts/service/material-file-proxy.ts` 仅监听 `127.0.0.1:18081`，只接受 `GET /f?key&exp&sig`。对象键限于 `mio/raw`、`mio/derived`、`mio/thumbnails` 下的安全路径，HMAC 有效期最多 600 秒。密钥优先读 `MIO_MATERIAL_FILE_HMAC_SECRET`，否则使用忽略目录中的 `.runtime/dev/material-file-hmac.secret`。`node scripts/service/material-file-proxy.ts mint <https://origin> <cos-key>` 签发短时地址。该代理不随 `start:dev` 自动启动，不改变素材登记使用的 COS 签名，也不暴露登录、管理端或完整 API。
+
 ### Worker 观测与调限
 
 新版 A 开始消费遥测前先执行 `pnpm compute:migrate --apply`，确认没有锁超时。旧库即使已有 `inbox.kind` 列，未解除样本对 inbox 的外键仍会阻止心跳落库。再用部署拓扑入口预置 `MIO_COMPUTE_WORKER_INSTANCE_IDS` 中的准确实例。只要配置了该实例清单，A 即使未启用管理后台也会持续消费并保存这些实例的遥测以防队列积压。需要查询与在线动态调限时，A 启用管理后台 `MIO_ADMIN_ENABLED=true`（并按需配置 `MIO_ADMIN_ALLOWED_ORIGINS`），开放 `/api/v1/admin/compute/*` 纯 JSON 接口，统一复用超级管理员会话 Cookie（`mio.admin_session`）与精确 `Origin`，由独立同级前端工程 `mio-admin-web`（「计算 Worker」菜单）访问。PG 按接收时间保留样本 6 小时，执行摘要和事件保留 30 天，调限审计和已投递控制消息保留 90 天。仍待投递的控制及必要审计保留到可安全清理。隔离回归使用本机专属 PG schema 和 RabbitMQ 临时 vhost。更多见[管理后台 HTTP](apis/admin.md)。

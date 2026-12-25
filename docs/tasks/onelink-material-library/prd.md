@@ -62,7 +62,7 @@
 
 **Pre-C1 受控协议与 COS 拉取实证（已完成，脱敏原件见 `.runtime/dev/materials-pre-c1-probe/report.json`）**：按[常驻环境](../../local-environments.md#自动化回归与人工数据)口径，使用常驻 `mio_dev` 既有加密 OneLink 凭据（只读 `SELECT`）与私有测试 COS 执行了 14 次有界出站调用（0 次付费模型生成、0 短信、0 真人扫码；探针远端素材、远端组与 2 个合成 PNG COS 对象均已清理），已实证收口 `D-01`–`D-04`：
 
-- **出站信封与可用 Action（`D-01`）**：固定端点为 `POST https://api.onelinkai.cloud/volc/openapi?Action=<Action>&Version=2024-01-01`（`Authorization: Bearer <apiKey>`），统一响应 `{ ResponseMetadata: { RequestId, Action, Version, Service: "ark", Region: "cn-beijing", Error?: { Code, Message, Data? } }, Result?: { ... } }`。实证可用：`CreateAssetGroup`（`GroupType: "AIGC"`，真人组枚举实证为 `"LivenessFace"`，ID 格式 `group-<14digits>-<5alnum>`）、`GetAssetGroup`、`UpdateAssetGroup`（支持同步远端重命名）、`DeleteAssetGroup`（Pre-C1 实测先清空素材再删组；现行显式级联见第 11 节）、`CreateAsset`（ID 格式 `asset-<14digits>-<5alnum>`）、`GetAsset`（精确首字母大写状态如 `"Active"`；不存在返回 HTTP 404 + `Error.Code === "ResourceNotFound"`）、`ListAssets`（**必须传非空复数 `Filter: { GroupIds: [upstreamGroupId] }`**，单数 `GroupId` 会被静默忽略并全池扫描超时）、`DeleteAsset` 与 `CreateVisualValidateSession`（无域名白名单阻断，直接返回 `{ BytedToken, CallbackURL, H5Link }`，无到期时间字段，OneLink 经 `/volc/callback?redirect_url=...&supplier=...` 浏览器 **GET** 重定向回跳且无 HMAC 签名头）。`GetVisualValidateResult` 因零真人扫码约束留待 Unit 3 真机实测核对返回字段。
+- **出站信封与可用 Action（`D-01`）**：固定端点为 `POST https://api.onelinkai.cloud/volc/openapi?Action=<Action>&Version=2024-01-01`（`Authorization: Bearer <apiKey>`），统一响应 `{ ResponseMetadata: { RequestId, Action, Version, Service: "ark", Region: "cn-beijing", Error?: { Code, Message, Data? } }, Result?: { ... } }`。实证可用：`CreateAssetGroup`（`GroupType: "AIGC"`，真人组枚举实证为 `"LivenessFace"`，ID 格式 `group-<14digits>-<5alnum>`）、`GetAssetGroup`、`UpdateAssetGroup`（支持同步远端重命名）、`DeleteAssetGroup`（Pre-C1 实测先清空素材再删组；现行显式级联见第 11 节）、`CreateAsset`（ID 格式兼容 `asset-<14digits>-<5alnum>` 与当前上游返回的 `asset-<14digits>-<9alnum>`）、`GetAsset`（精确首字母大写状态如 `"Active"`；不存在返回 HTTP 404 + `Error.Code === "ResourceNotFound"`）、`ListAssets`（**必须传非空复数 `Filter: { GroupIds: [upstreamGroupId] }`**，单数 `GroupId` 会被静默忽略并全池扫描超时）、`DeleteAsset` 与 `CreateVisualValidateSession`（无域名白名单阻断，直接返回 `{ BytedToken, CallbackURL, H5Link }`，无到期时间字段，OneLink 经 `/volc/callback?redirect_url=...&supplier=...` 浏览器 **GET** 重定向回跳且无 HMAC 签名头）。`GetVisualValidateResult` 因零真人扫码约束留待 Unit 3 真机实测核对返回字段。
 - **图片边界与 COS 签名拉取（`D-02 / D-03`）**：实测 `512x512` PNG 经 600 秒无 `attachment` 私有 COS `GET` 签名 URL 在 `CreateAsset` 内同步拉取（~2.4s）并约 1 秒转为 `"Active"`；`200x200` PNG 同步返回 HTTP 400 `InvalidParameter.WidthTooSmall`（`"Width must be between 300px and 6000px."`）。据此冻结本地准入（JPEG/PNG/WEBP、`<= 20 MiB`、`300 <= width, height <= 6000` 含端点、宽高比 `0.4 <= width / height <= 2.5`）与 600 秒无 `attachment` 专用 COS GET 签名有效期（STS 临时凭据附注见第 5.2 节）。旧前后端矛盾校验不再沿用。
 - **共享上游池多租户隔离发现（`D-04`）**：实测 OneLinkAI `/volc/openapi` 后端复用共享火山方舟账号池，响应不含按 OneLink Key 隔离的 `AccountId`，且 `ListAssetGroups` 返回了池内其他租户的 761 个组（含 42 个 `LivenessFace`）。因此确立铁律：运行时严禁调用 `ListAssetGroups` 做全账号枚举或自动导入，本地 PG `mio_material_groups` 为组归属唯一权威，非空上游组/素材 ID 全局唯一，`upstream_scope` 固定为逻辑值 `'onelink-volc-ark'`，换 Key 后经单资源 `GetAssetGroup`/`GetAsset` 核验可访问性并区分 403 与 404。旧实现把凭据指纹直接作为资源主键的做法同样禁止沿用。
 - **本地视频目录线索（`D-07`）**：只读核对 `mio_dev` 目录已发现 `doubao-seedance-2.0`、`doubao-seedance-2-0-fast`、`doubao-seedance-2-5-260628` 等 Seedance 模型，但 `mio_provider_model_routes` 视频路由数仍为 0，Unit 4 继续等待视频路由落地。
@@ -162,7 +162,7 @@ POST /api/v1/assets/{assetId}/complete
 
 ### 7.1 回调地址
 
-[变更索引](changes/index.md) · [真人认证公网入口在线配置与开发代理](changes/material-auth-settings/change.md)
+[变更索引](changes/index.md) · [真人认证公网入口在线配置与开发代理](changes/material-auth-settings/change.md) · [本地素材文件隧道](changes/material-file-tunnel/change.md)
 
 管理员在全局配置设置受控的 HTTPS origin，保存后用于新建认证会话。无管理记录时才采用部署值 `MIO_MATERIALS_PUBLIC_BASE_URL`，不从请求 Host 或客户端 `returnUrl` 推导。旧会话沿用创建时的域名。
 
@@ -273,10 +273,12 @@ Pre-C1（`D-01`–`D-04`）已实证收口；下表核心唯一性与隔离约�
 
 ## 10. 上游适配、同步、轮换与视频联动
 
+[变更索引](changes/index.md) · [素材 ID 后缀兼容](changes/asset-id-suffix-compat/change.md)
+
 **固定出站协议与已实证 Action（`D-01` 已冻结）**：出站统一固定为 `POST https://api.onelinkai.cloud/volc/openapi?Action=<Action>&Version=2024-01-01`，认证头 `Authorization: Bearer <apiKey>`；顶层响应信封 `{ ResponseMetadata: { RequestId, Action, Version, Service: "ark", Region: "cn-beijing", Error?: { Code, Message, Data? } }, Result?: { ... } }`。经 Pre-C1 实证冻结以下 Action 与参数契约（`UpdateAsset` 未实测亦非首期必需，不假定存在；`GetVisualValidateResult({ BytedToken })` 留待 Unit 3 真机扫码实测核对返回字段）：
 
 - **组操作**：`CreateAssetGroup({ Name, Description?, GroupType: "AIGC" }) -> { Id }`（格式 `group-<14digits>-<5alnum>`；真人组枚举实证为 `"LivenessFace"`，仅通过真人认证产生）、`GetAssetGroup({ Id })`、`UpdateAssetGroup({ Id, Name?, Description? }) -> { Id }`（支持同步远端重命名，故 `PATCH /groups/{id}` 直接同步改远端名再落本地库）、`DeleteAssetGroup({ Id }) -> { Id } | {}`（删除指定组及其全部远端成员，空回执须另做精确查询）。[OneLink 素材组删除](https://docs.onelinkai.cloud/451001190e0)。
-- **素材操作**：`CreateAsset({ GroupId, URL, AssetType: "Image", Name? }) -> { Id }`（格式 `asset-<14digits>-<5alnum>`）、`GetAsset({ Id })`（精确首字母大写状态如 `"Active"`；不存在返回 HTTP 404 + `Error.Code === "ResourceNotFound"`，可与 403 明确区分）、`DeleteAsset({ Id }) -> {}`。
+- **素材操作**：`CreateAsset({ GroupId, URL, AssetType: "Image", Name? }) -> { Id }`（格式兼容 `asset-<14digits>-<5alnum>` 与当前上游返回的 `asset-<14digits>-<9alnum>`）、`GetAsset({ Id })`（精确首字母大写状态如 `"Active"`；不存在返回 HTTP 404 + `Error.Code === "ResourceNotFound"`，可与 403 明确区分）、`DeleteAsset({ Id }) -> {}`。
 - **组内素材列表（`ListAssets` 重大避坑硬约束）**：实测传单数 `Filter: { GroupId }` 会被上游静默忽略并全池扫描导致 `>15s` 超时！运行时必须强制传非空复数数组 **`Filter: { GroupIds: [upstreamGroupId] }`**，配合 1 基 `PageNumber`/`PageSize`（同步接口本地 `cursor` 编码该页码），出站超时预算设为 **`>= 20s`**，且服务端必须逐条二次校验返回项 **`Item.GroupId === group.upstream_group_id`**，丢弃/拒绝任何越界项。
 - **真人认证会话**：`CreateVisualValidateSession({ CallbackURL }) -> { BytedToken, CallbackURL, H5Link }`（无域名白名单阻断，无到期时间字段，由 Mio 本地自管保守 TTL 如 20 分钟；OneLink 经 `/volc/callback?redirect_url=...&supplier=...` 浏览器 GET 回跳且无 HMAC 签名头）。
 

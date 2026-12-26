@@ -5,7 +5,7 @@ import { MaterialError } from './contracts.ts';
 export const MATERIAL_MAX_BYTES = MAX_MATERIAL_SOURCE_BYTES;
 export const MATERIAL_MAX_PIXELS = 36_000_000;
 
-/** Caller owns the single registration slot before retaining bytes; this adds no waiting queue. */
+/** The caller holds an image slot from before the source read until native work settles. */
 export async function decodeMaterialImage(
   bytes: Uint8Array,
   contentType: string,

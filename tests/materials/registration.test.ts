@@ -306,65 +306,71 @@ it('fails video registration on a conditional read conflict or mismatched HEAD l
   expect(f.transport).toHaveBeenCalledTimes(calls);
 });
 
-it('admits one registration before source reads, rejecting parallel requests without allocating or queueing source bytes', async () => {
+it('bounds full image reads without queueing and admits video while all image slots are occupied', async () => {
   const f = await fixture(),
     group = await f.create(),
-    asset = await f.asset();
+    image = await f.asset();
+  const video = await f.asset(videoPrefix('mp4'), f.actor.userId, 'ready', 'video/mp4');
   const entered = Promise.withResolvers<void>(),
     release = Promise.withResolvers<void>();
   f.gate(async () => {
-    entered.resolve();
+    if (f.read.mock.calls.length === 3) entered.resolve();
     await release.promise;
   });
-  const first = f.service.register(f.actor, group.groupId, randomUUID(), asset.id);
-  await entered.promise;
-  const rejected = Array.from({ length: 10 }, () => {
-    try {
-      return f.service.register(f.actor, group.groupId, randomUUID(), asset.id);
-    } catch (error) {
-      return Promise.reject(error);
-    }
-  });
-  for (const action of rejected)
-    await expect(action).rejects.toMatchObject({ code: 'MATERIAL_BUSY' });
-  expect(f.source).toHaveBeenCalledTimes(1);
-  expect(f.read).toHaveBeenCalledTimes(1);
-  release.resolve();
-  expect((await first).operation.state).toBe('succeeded');
+  const register = (id: string) => f.service.register(f.actor, group.groupId, randomUUID(), id);
+  const images = Promise.all([register(image.id), register(image.id), register(image.id)]);
+  try {
+    await entered.promise;
+    await expect(register(image.id)).rejects.toMatchObject({ status: 409, code: 'MATERIAL_BUSY' });
+    expect(f.head).toHaveBeenCalledTimes(3);
+    expect(f.read).toHaveBeenCalledTimes(3);
+    expect(await register(video.id)).toMatchObject({ material: { assetType: 'video' } });
+    expect(f.readPrefix).toHaveBeenCalledTimes(1);
+    await expect(register(image.id)).rejects.toMatchObject({ code: 'MATERIAL_BUSY' });
+  } finally {
+    release.resolve();
+  }
+  expect((await images).map((r) => r.operation.state)).toEqual([
+    'succeeded',
+    'succeeded',
+    'succeeded',
+  ]);
+  expect(f.read).toHaveBeenCalledTimes(3);
 });
 
-it('releases the registration slot only after failed native decode settles and allows the next registration', async () => {
+it('holds image slots until failed native decodes settle and releases every slot', async () => {
   const f = await fixture(),
     group = await f.create(),
     asset = await f.asset();
   const entered = Promise.withResolvers<void>(),
     native = Promise.withResolvers<Buffer>();
-  const raw = vi.spyOn(sharp.prototype, 'raw').mockImplementationOnce(function () {
+  let decoding = 0;
+  const raw = vi.spyOn(sharp.prototype, 'raw').mockImplementation(function () {
     this.toBuffer = (async () => {
-      entered.resolve();
+      if (++decoding === 3) entered.resolve();
       return native.promise;
     }) as typeof this.toBuffer;
     return this;
   });
+  const register = () => f.service.register(f.actor, group.groupId, randomUUID(), asset.id);
+  const failures = Promise.all(
+    [register(), register(), register()].map((action) =>
+      expect(action).rejects.toMatchObject({ code: 'MATERIAL_IMAGE_INVALID' }),
+    ),
+  );
   try {
-    const first = f.service.register(f.actor, group.groupId, randomUUID(), asset.id);
-    const failure = expect(first).rejects.toMatchObject({ code: 'MATERIAL_IMAGE_INVALID' });
     await entered.promise;
-    await expect(
-      f.service.register(f.actor, group.groupId, randomUUID(), asset.id),
-    ).rejects.toMatchObject({ code: 'MATERIAL_BUSY' });
-    native.reject(new Error('fixture native timeout'));
-    await failure;
-    expect(
-      f.transport.mock.calls.filter(([url]) => String(url).includes('Action=CreateAsset&')),
-    ).toHaveLength(0);
-    expect(
-      (await f.service.register(f.actor, group.groupId, randomUUID(), asset.id)).operation.state,
-    ).toBe('succeeded');
+    await expect(register()).rejects.toMatchObject({ code: 'MATERIAL_BUSY' });
   } finally {
-    native.reject(new Error('fixture released'));
+    native.reject(new Error('fixture native timeout'));
+    await failures;
     raw.mockRestore();
   }
+  expect(
+    f.transport.mock.calls.filter(([url]) => String(url).includes('Action=CreateAsset&')),
+  ).toHaveLength(0);
+  const results = await Promise.all([register(), register(), register()]);
+  expect(results.every((r) => r.operation.state === 'succeeded')).toBe(true);
 });
 
 it.each(['other-asset', 'not-ready', 'other-group', 'corrupt', 'mime-mismatch', 'too-large'])(
@@ -631,41 +637,100 @@ it('freezes the original raw ETag across verification and signing instead of usi
   ).toHaveLength(0);
 });
 
-it('returns a persisted duplicate operation during another in-flight registration while rejecting unrelated new work before source read', async () => {
+it.each(['real', 'aigc'])(
+  'allows concurrent %s registrations and polls while replaying a pending request only once',
+  async (type) => {
+    const f = await fixture(),
+      group = await f.create(),
+      asset = await f.asset();
+    if (type === 'real') {
+      await f.pool.query(
+        "UPDATE mio_material_groups SET group_type='real',auth_status='verified' WHERE id=$1",
+        [group.groupId],
+      );
+    }
+    f.add(group.upstreamId, 101, 'Processing');
+    f.add(group.upstreamId, 102, 'Processing');
+    await f.service.sync(f.actor, group.groupId);
+    const [one, two] = await f.store.materials(f.actor.userId, group.groupId, 10);
+    const request = randomUUID();
+    const creating = Promise.withResolvers<void>(),
+      polling = Promise.withResolvers<void>(),
+      release = Promise.withResolvers<void>();
+    f.override(async (action, body) => {
+      if (action === 'CreateAsset' && body.Name === 'First') {
+        creating.resolve();
+        await release.promise;
+      }
+      if (action === 'GetAsset' && body.Id === one!.upstream_asset_id) {
+        polling.resolve();
+        await release.promise;
+      }
+      return;
+    });
+    const first = f.service.register(f.actor, group.groupId, request, asset.id, 'First');
+    const refresh = f.service.refresh(f.actor, one!.id);
+    try {
+      await Promise.all([creating.promise, polling.promise]);
+      expect(await f.store.ownedGroup(f.actor.userId, group.groupId)).toMatchObject({
+        sync_lease_id: null,
+        sync_lease_until: null,
+      });
+      const replay = await f.service.register(f.actor, group.groupId, request, asset.id, 'First');
+      expect(replay.operation.state).toBe('creating');
+      expect(f.source).toHaveBeenCalledTimes(1);
+      await expect(f.service.refresh(f.actor, one!.id)).rejects.toMatchObject({
+        status: 429,
+        code: 'MATERIAL_QUERY_LIMITED',
+      });
+      expect(await f.service.refresh(f.actor, two!.id)).toMatchObject({ state: 'processing' });
+      const other = await f.asset();
+      expect(
+        await f.service.register(f.actor, group.groupId, randomUUID(), other.id),
+      ).toMatchObject({ operation: { state: 'succeeded' } });
+      expect(
+        f.transport.mock.calls.filter(([url]) => String(url).includes('Action=CreateAsset&')),
+      ).toHaveLength(2);
+      await expect(f.service.sync(f.actor, group.groupId)).rejects.toMatchObject({
+        code: 'MATERIAL_BUSY',
+      });
+      const pending = await f.store.operation(f.actor.userId, replay.operation.operationId);
+      expect(pending.request_id).toBe(request);
+    } finally {
+      release.resolve();
+    }
+    expect((await first).operation.state).toBe('succeeded');
+    expect((await refresh).state).toBe('processing');
+  },
+);
+
+it('frees every image slot before waiting for CreateAsset', async () => {
   const f = await fixture(),
     group = await f.create(),
-    asset = await f.asset();
-  const request = randomUUID();
+    image = await f.asset();
   const entered = Promise.withResolvers<void>(),
     release = Promise.withResolvers<void>();
-  f.override(async (action) => {
-    if (action === 'CreateAsset') {
-      entered.resolve();
+  let outstanding = 0;
+  f.override(async (action, body) => {
+    if (action === 'CreateAsset' && body.Name === 'Held') {
+      if (++outstanding === 3) entered.resolve();
       await release.promise;
     }
     return;
   });
-  const first = f.service.register(f.actor, group.groupId, request, asset.id);
-  await entered.promise;
-  const op = (
-    await f.pool.query(
-      "SELECT id FROM mio_material_operations WHERE owner_id=$1 AND kind='register_material' AND request_id=$2",
-      [f.actor.userId, request],
-    )
-  ).rows[0];
-  const count = f.source.mock.calls.length;
-  expect(await f.service.register(f.actor, group.groupId, request, asset.id)).toMatchObject({
-    operation: { operationId: op.id, state: 'creating' },
-  });
-  await expect(
-    f.service.register(f.actor, group.groupId, randomUUID(), asset.id),
-  ).rejects.toMatchObject({ code: 'MATERIAL_BUSY' });
-  expect(f.source).toHaveBeenCalledTimes(count);
-  release.resolve();
-  expect((await first).operation.state).toBe('succeeded');
+  const register = (name: string) =>
+    f.service.register(f.actor, group.groupId, randomUUID(), image.id, name);
+  const held = Promise.all([register('Held'), register('Held'), register('Held')]);
+  try {
+    await entered.promise;
+    expect((await register('Independent')).operation.state).toBe('succeeded');
+  } finally {
+    release.resolve();
+  }
+  expect((await held).every((r) => r.operation.state === 'succeeded')).toBe(true);
 });
 
-it('checks same-request operation inside the group lock before busy/revision admission across service instances', async () => {
+it('checks same-request operation inside the group lock before admission across service instances', async () => {
   const f = await fixture(),
     group = await f.create(),
     asset = await f.asset();
@@ -767,10 +832,7 @@ it('does not erase a registering entity locally or publish a late remote ID afte
     "UPDATE mio_material_operations SET lease_until=clock_timestamp()-interval '1 second' WHERE target_material_id=$1",
     [row.id],
   );
-  await f.pool.query(
-    "UPDATE mio_material_groups SET sync_lease_until=clock_timestamp()-interval '1 second' WHERE id=$1",
-    [group.groupId],
-  );
+  expect((await f.store.ownedGroup(f.actor.userId, group.groupId)).sync_lease_id).toBeNull();
   release.resolve();
   const result = await pending;
   expect(result.operation.state).toBe('unknown');
@@ -782,6 +844,102 @@ it('does not erase a registering entity locally or publish a late remote ID afte
   expect(
     f.transport.mock.calls.filter(([url]) => String(url).includes('Action=CreateAsset&')),
   ).toHaveLength(1);
+});
+
+it.each(['creating', 'unknown', 'succeeded'])(
+  'rechecks a registration that became %s during ListAssets before importing its page',
+  async (state) => {
+    const f = await fixture(),
+      group = await f.create(),
+      asset = await f.asset();
+    f.add(group.upstreamId, 99, 'Processing');
+    await f.service.sync(f.actor, group.groupId);
+    const [existing] = await f.store.materials(f.actor.userId, group.groupId, 10);
+    const listing = Promise.withResolvers<void>(),
+      returnPage = Promise.withResolvers<void>();
+    const creating = Promise.withResolvers<void>(),
+      returnId = Promise.withResolvers<void>();
+    f.override(async (action) => {
+      if (action === 'ListAssets') {
+        listing.resolve();
+        await returnPage.promise;
+      }
+      if (action === 'CreateAsset') {
+        const Id = f.add(group.upstreamId, 100, 'Processing');
+        creating.resolve();
+        if (state === 'creating') await returnId.promise;
+        if (state === 'unknown') throw new Error('LOST_ID');
+        return envelope(action, { Id });
+      }
+      return;
+    });
+    const sync = f.service.sync(f.actor, group.groupId);
+    await listing.promise;
+    const lease = (await f.store.ownedGroup(f.actor.userId, group.groupId)).sync_lease_id;
+    expect(lease).toBeTruthy();
+    const requestId = randomUUID();
+    const register = f.service.register(f.actor, group.groupId, requestId, asset.id);
+    try {
+      if (state === 'creating') await creating.promise;
+      else expect((await register).operation.state).toBe(state);
+      expect((await f.service.refresh(f.actor, existing!.id)).state).toBe('processing');
+      expect((await f.store.ownedGroup(f.actor.userId, group.groupId)).sync_lease_id).toBe(lease);
+      returnPage.resolve();
+      if (state === 'succeeded') expect((await sync).syncedCount).toBe(2);
+      else {
+        await expect(sync).rejects.toMatchObject({ code: 'MATERIAL_BUSY' });
+        expect(await f.store.ownedGroup(f.actor.userId, group.groupId)).toMatchObject({
+          last_sync_status: 'failed',
+          last_sync_error_code: 'MATERIAL_BUSY',
+          sync_lease_id: null,
+        });
+      }
+      const rows = await f.store.materials(f.actor.userId, group.groupId, 10);
+      expect(rows).toHaveLength(2);
+      expect(rows.find((row) => row.id !== existing!.id)).toMatchObject({
+        source_asset_id: asset.id,
+        state:
+          state === 'succeeded' ? 'processing' : state === 'creating' ? 'registering' : 'unknown',
+      });
+    } finally {
+      returnPage.resolve();
+      returnId.resolve();
+      await Promise.allSettled([register, sync]);
+    }
+    if (state === 'unknown') {
+      const another = await f.asset();
+      f.override(undefined);
+      expect(
+        (await f.service.register(f.actor, group.groupId, randomUUID(), another.id)).operation
+          .state,
+      ).toBe('succeeded');
+      await expect(f.service.sync(f.actor, group.groupId)).rejects.toMatchObject({
+        code: 'MATERIAL_BUSY',
+      });
+      expect(
+        (await f.service.register(f.actor, group.groupId, requestId, asset.id)).operation.state,
+      ).toBe('unknown');
+      expect(
+        f.transport.mock.calls.filter(([url]) => String(url).includes('Action=CreateAsset&')),
+      ).toHaveLength(2);
+    } else expect((await register).operation.state).toBe('succeeded');
+  },
+);
+
+it('blocks registration for an unresolved group operation even if the group is still ready', async () => {
+  const f = await fixture(),
+    group = await f.create(),
+    asset = await f.asset();
+  await f.pool.query(
+    "UPDATE mio_material_operations SET state='unknown' WHERE target_group_id=$1 AND target_material_id IS NULL",
+    [group.groupId],
+  );
+  await expect(
+    f.service.register(f.actor, group.groupId, randomUUID(), asset.id),
+  ).rejects.toMatchObject({ code: 'MATERIAL_BUSY' });
+  expect(
+    f.transport.mock.calls.filter(([url]) => String(url).includes('Action=CreateAsset&')),
+  ).toHaveLength(0);
 });
 
 it('blocks sync from importing an unknown pending registration as a second remote-only material', async () => {

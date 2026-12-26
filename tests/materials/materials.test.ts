@@ -484,6 +484,57 @@ it('claims revision before remote rename and refuses stale revision without remo
   });
 });
 
+it.each(['sync', 'removal', 'group deleting', 'newer refresh'])(
+  'discards a late refresh after %s without taking or releasing a group lease',
+  async (change) => {
+    const f = await fixture(),
+      group = await f.create();
+    const remote = f.add(group.upstreamId, 1, 'Processing');
+    await f.service.sync(f.actor, group.groupId);
+    const [row] = await f.store.materials(f.actor.userId, group.groupId, 10);
+    const reading = Promise.withResolvers<void>(),
+      release = Promise.withResolvers<void>();
+    f.override(async (action) => {
+      if (action !== 'GetAsset') return;
+      const item = { ...f.items.get(remote)! };
+      reading.resolve();
+      await release.promise;
+      return envelope(action, item);
+    });
+    const late = f.service.refresh(f.actor, row!.id);
+    try {
+      await reading.promise;
+      f.override(undefined);
+      f.items.get(remote)!.Status = 'Active';
+      if (change === 'sync') await f.service.sync(f.actor, group.groupId);
+      if (change === 'removal')
+        await f.service.remove(f.actor, 'material', row!.id, randomUUID(), row!.revision, 'local');
+      if (change === 'group deleting')
+        await f.pool.query("UPDATE mio_material_groups SET state='deleting' WHERE id=$1", [
+          group.groupId,
+        ]);
+      if (change === 'newer refresh') {
+        await f.pool.query(
+          "UPDATE mio_materials SET next_query_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+          [row!.id],
+        );
+        expect((await f.service.refresh(f.actor, row!.id)).state).toBe('active');
+      }
+    } finally {
+      release.resolve();
+    }
+    await expect(late).rejects.toMatchObject({ code: 'MATERIAL_OPERATION_SUPERSEDED' });
+    const saved = await f.pool.query('SELECT state, revision FROM mio_materials WHERE id=$1', [
+      row!.id,
+    ]);
+    expect(saved.rows[0]).toEqual({
+      state:
+        change === 'removal' ? 'deleted' : change === 'group deleting' ? 'processing' : 'active',
+      revision: row!.revision + (change === 'group deleting' ? 0 : 1),
+    });
+  },
+);
+
 it('preserves a real sync failure summary through successful and failed rename and refresh attempts', async () => {
   const f = await fixture();
   const group = await f.create();

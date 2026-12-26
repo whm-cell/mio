@@ -262,10 +262,17 @@ export class MaterialStore {
         if (previous.input_hash !== inputHash) throw conflict('IDEMPOTENCY_CONFLICT');
         return { operation: previous, fresh: false };
       }
-      this.assertMutable(current, group.revision);
+      this.assertMutable(current);
+      if (current.upstream_group_id !== group.upstream_group_id)
+        throw conflict('MATERIAL_OPERATION_SUPERSEDED');
       if (current.group_type === 'real' && current.auth_status !== 'verified')
         throw conflict('MATERIAL_GROUP_NOT_READY');
-      await this.assertIdle(client, owner, current);
+      const groupOperation = await client.query(
+        `SELECT 1 FROM mio_material_operations WHERE owner_id=$1 AND target_group_id=$2
+         AND target_material_id IS NULL AND state IN ('creating','deleting','unknown') LIMIT 1`,
+        [owner, current.id],
+      );
+      if (groupOperation.rowCount) throw conflict('MATERIAL_BUSY');
       await lockAssetBinding(client, owner, [assetId]).catch((error: unknown) => {
         if (error instanceof HttpError)
           throw new MaterialError(
@@ -326,7 +333,6 @@ export class MaterialStore {
         ],
       );
       await handoffAssetBootstrap(client, owner, [assetId]);
-      await this.claimGroupLease(client, owner, current.id, lease, 75);
       return {
         operation: (
           await client.query<OperationRow>(
@@ -347,12 +353,12 @@ export class MaterialStore {
   ): Promise<void> {
     await withMaterialTransaction(this.pool, async (client) => {
       await lockAssetOwner(client, owner);
-      await this.group(client, owner, op.target_group_id!, true);
-      const group = await client.query(
-        "SELECT 1 FROM mio_material_groups WHERE owner_id=$1 AND id=$2 AND state='ready' AND sync_lease_id=$3 AND sync_lease_until>clock_timestamp() AND upstream_group_id=$4",
-        [owner, op.target_group_id, op.lease_id, op.protocol_snapshot.upstreamGroupId],
-      );
-      if (!group.rowCount) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
+      const group = await this.group(client, owner, op.target_group_id!, true);
+      if (
+        group.state !== 'ready' ||
+        group.upstream_group_id !== op.protocol_snapshot.upstreamGroupId
+      )
+        throw conflict('MATERIAL_OPERATION_SUPERSEDED');
       const claim = await client.query(
         "SELECT 1 FROM mio_material_operations WHERE owner_id=$1 AND id=$2 AND lease_id=$3 AND state='creating' AND input_hash=$4 AND lease_until>clock_timestamp() FOR UPDATE",
         [owner, op.id, op.lease_id, op.input_hash],
@@ -368,11 +374,6 @@ export class MaterialStore {
         [owner, op.id, op.lease_id, op.input_hash, requestId],
       );
       if (closed.rowCount !== 1) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
-      const released = await client.query(
-        'UPDATE mio_material_groups SET sync_lease_id=NULL,sync_lease_until=NULL WHERE owner_id=$1 AND id=$2 AND sync_lease_id=$3 AND sync_lease_until>clock_timestamp()',
-        [owner, op.target_group_id, op.lease_id],
-      );
-      if (released.rowCount !== 1) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
     });
   }
 
@@ -500,11 +501,6 @@ export class MaterialStore {
             row.protocol_snapshot.previousState === 'unknown' ? null : errorMessage,
           ],
         );
-      if (row.kind === 'register_material')
-        await client.query(
-          'UPDATE mio_material_groups SET sync_lease_id=NULL,sync_lease_until=NULL WHERE owner_id=$1 AND id=$2 AND sync_lease_id=$3',
-          [owner, row.target_group_id, operation.lease_id],
-        );
       else if (row.target_group_id)
         await client.query(
           "UPDATE mio_material_groups SET state=$3,revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state IN ('creating','deleting')",
@@ -543,6 +539,14 @@ export class MaterialStore {
     if (claim.rowCount !== 1) throw conflict('MATERIAL_BUSY');
   }
 
+  private async assertNoPendingRegistration(client: PoolClient, owner: string, id: string) {
+    const registration = await client.query(
+      "SELECT 1 FROM mio_material_operations WHERE owner_id=$1 AND target_group_id=$2 AND kind='register_material' AND state IN ('creating','unknown') LIMIT 1",
+      [owner, id],
+    );
+    if (registration.rowCount) throw conflict('MATERIAL_BUSY');
+  }
+
   async claimGroup(
     owner: string,
     id: string,
@@ -552,11 +556,7 @@ export class MaterialStore {
     return withMaterialTransaction(this.pool, async (client) => {
       const row = await this.group(client, owner, id, true);
       this.assertMutable(row, revision);
-      const registration = await client.query(
-        "SELECT 1 FROM mio_material_operations WHERE owner_id=$1 AND target_group_id=$2 AND kind='register_material' AND state IN ('creating','unknown') LIMIT 1",
-        [owner, id],
-      );
-      if (registration.rowCount) throw conflict('MATERIAL_BUSY');
+      await this.assertNoPendingRegistration(client, owner, id);
       const lease = createId();
       await this.claimGroupLease(client, owner, id, lease, 60, cursor);
       return { group: row, lease };
@@ -603,6 +603,8 @@ export class MaterialStore {
       );
       if (!current.rowCount) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
 
+      // A registration can start during ListAssets. Recheck under the same group lock as beginRegister.
+      await this.assertNoPendingRegistration(client, owner, group.id);
       const page = items.map((item) => {
         if (item.groupId !== group.upstream_group_id) throw conflict('UPSTREAM_RESPONSE_INVALID');
         const observation = observedMaterialStatus(item.status);
@@ -888,38 +890,27 @@ export class MaterialStore {
     });
   }
 
-  async claimRefresh(
-    owner: string,
-    id: string,
-    groupId: string,
-    lease: string,
-  ): Promise<MaterialRow> {
+  async claimRefresh(owner: string, id: string, groupId: string): Promise<MaterialRow> {
     return withMaterialTransaction(this.pool, async (client) => {
-      await this.group(client, owner, groupId, true);
-      const group = await client.query(
-        "SELECT 1 FROM mio_material_groups WHERE owner_id=$1 AND id=$2 AND state='ready' AND sync_lease_id=$3 AND sync_lease_until>clock_timestamp()",
-        [owner, groupId, lease],
-      );
-      if (!group.rowCount) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
       const row = await this.material(client, owner, id, true);
-      if (row.group_id !== groupId || ['deleted', 'deleting', 'registering'].includes(row.state))
+      if (
+        row.group_id !== groupId ||
+        !row.upstream_asset_id ||
+        ['deleted', 'deleting', 'registering'].includes(row.state)
+      )
         throw conflict('MATERIAL_BUSY');
       const pending = await client.query(
         "SELECT 1 FROM mio_material_operations WHERE owner_id=$1 AND target_material_id=$2 AND state IN ('creating','deleting','unknown') LIMIT 1",
         [owner, id],
       );
       if (pending.rowCount) throw conflict('MATERIAL_BUSY');
-      const limited = await client.query(
-        'SELECT 1 FROM mio_materials WHERE owner_id=$1 AND id=$2 AND next_query_at>now()',
+      const claimed = await client.query(
+        `UPDATE mio_materials SET next_query_at=clock_timestamp()+interval '4 seconds'
+         WHERE owner_id=$1 AND id=$2 AND (next_query_at IS NULL OR next_query_at<=clock_timestamp())`,
         [owner, id],
       );
-      if (limited.rowCount) throw new MaterialError(429, 'MATERIAL_QUERY_LIMITED');
-      return (
-        await client.query<MaterialRow>(
-          "UPDATE mio_materials SET next_query_at=now()+interval '4 seconds' WHERE owner_id=$1 AND id=$2 RETURNING *",
-          [owner, id],
-        )
-      ).rows[0]!;
+      if (!claimed.rowCount) throw new MaterialError(429, 'MATERIAL_QUERY_LIMITED');
+      return row;
     });
   }
 
@@ -927,30 +918,17 @@ export class MaterialStore {
     owner: string,
     material: MaterialRow,
     group: GroupRow,
-    lease: string,
     item: UpstreamMaterial | null,
   ): Promise<MaterialRow> {
     return withMaterialTransaction(this.pool, async (client) => {
       await lockAssetOwner(client, owner);
       const current = await this.group(client, owner, group.id, true);
-      const valid = await client.query(
-        "SELECT 1 FROM mio_material_groups WHERE owner_id=$1 AND id=$2 AND state='ready' AND sync_lease_id=$3 AND sync_lease_until>clock_timestamp()",
-        [owner, group.id, lease],
-      );
-      if (!valid.rowCount || current.upstream_group_id !== group.upstream_group_id)
+      if (current.state !== 'ready' || current.upstream_group_id !== group.upstream_group_id)
         throw conflict('MATERIAL_OPERATION_SUPERSEDED');
-      const row = await this.material(client, owner, material.id, true);
       if (
-        row.revision !== material.revision ||
-        ['deleted', 'deleting', 'registering'].includes(row.state)
+        item &&
+        (item.id !== material.upstream_asset_id || item.groupId !== group.upstream_group_id)
       )
-        throw conflict('MATERIAL_OPERATION_SUPERSEDED');
-      const pending = await client.query(
-        "SELECT 1 FROM mio_material_operations WHERE owner_id=$1 AND target_material_id=$2 AND state IN ('creating','deleting','unknown') LIMIT 1",
-        [owner, material.id],
-      );
-      if (pending.rowCount) throw conflict('MATERIAL_BUSY');
-      if (item && (item.id !== row.upstream_asset_id || item.groupId !== group.upstream_group_id))
         throw conflict('UPSTREAM_RESPONSE_INVALID');
       const observation = item
         ? observedMaterialStatus(item.status)
@@ -958,23 +936,24 @@ export class MaterialStore {
       const saved = (
         await client.query<MaterialRow>(
           `UPDATE mio_materials SET state=$3,name=$4,upstream_status=$5,error_code=$6,error_message=NULL,asset_type=$7,last_synced_at=now(),revision=revision+1,
-        deleted_at=CASE WHEN $3='deleted' THEN now() ELSE deleted_at END,updated_at=now() WHERE owner_id=$1 AND id=$2 RETURNING *`,
+        deleted_at=CASE WHEN $3='deleted' THEN now() ELSE deleted_at END,updated_at=now()
+        WHERE owner_id=$1 AND id=$2 AND group_id=$8 AND revision=$9 AND upstream_asset_id=$10
+          AND state NOT IN ('deleted','deleting','registering') RETURNING *`,
           [
             owner,
-            row.id,
+            material.id,
             observation.state,
-            item?.name ?? row.name,
+            item?.name ?? material.name,
             item?.status ?? null,
             observation.errorCode,
-            item?.assetType ?? row.asset_type,
+            item?.assetType ?? material.asset_type,
+            group.id,
+            material.revision,
+            material.upstream_asset_id,
           ],
         )
-      ).rows[0]!;
-      const released = await client.query(
-        "UPDATE mio_material_groups SET sync_lease_id=NULL,sync_lease_until=NULL WHERE owner_id=$1 AND id=$2 AND sync_lease_id=$3 AND sync_lease_until>clock_timestamp() AND state='ready'",
-        [owner, group.id, lease],
-      );
-      if (released.rowCount !== 1) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
+      ).rows[0];
+      if (!saved) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
       return saved;
     });
   }

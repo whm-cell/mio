@@ -24,6 +24,7 @@ import type { AccountCredentialSnapshot } from '../providers/contracts.ts';
 import { verifyVideoMaterials } from './video-references.ts';
 
 type Credentials = Pick<ProviderService, 'snapshotAccount' | 'openAccountSnapshot'>;
+const MAX_CONCURRENT_IMAGES = 3;
 const hash = (value: unknown) => sha256Utf8(JSON.stringify(value));
 const unavailable = () =>
   new MaterialError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'MATERIAL_UNAVAILABLE');
@@ -120,7 +121,7 @@ export function createMaterialService(
   beforeClose?: () => Promise<void>,
 ) {
   let stopping = false;
-  let registering = false;
+  let activeImages = 0;
   let closing: Promise<void> | undefined;
   const stop = new AbortController();
   const active = new Set<Promise<unknown>>();
@@ -324,63 +325,68 @@ export function createMaterialService(
         const old = await store.previous(owner, 'register_material', requestId, inputHash);
         if (old) return operationResult(owner, old);
         if (!assets) throw new MaterialError(409, 'MATERIAL_REGISTRATION_UNAVAILABLE');
-        if (registering) throw new MaterialError(409, 'MATERIAL_BUSY');
-        registering = true;
+        const group = await store.ownedGroup(owner, groupId);
+        if (
+          group.state !== 'ready' ||
+          (group.group_type === 'real' && group.auth_status !== 'verified')
+        )
+          throw new MaterialError(409, 'MATERIAL_GROUP_NOT_READY');
+        const snapshot = await credentials.snapshotAccount(owner);
+        let frozen: MaterialSourceSnapshot;
+        let imageSlot = false;
         try {
-          const group = await store.ownedGroup(owner, groupId);
-          if (
-            group.state !== 'ready' ||
-            (group.group_type === 'real' && group.auth_status !== 'verified')
-          )
-            throw new MaterialError(409, 'MATERIAL_GROUP_NOT_READY');
-          const snapshot = await credentials.snapshotAccount(owner);
-          const source = await assets.readMaterialSource(owner, assetId, stop.signal);
-          const frozen = await registrationSource(source, stop.signal);
-          const key = credentials.openAccountSnapshot(owner, snapshot);
-          await upstream.getGroup(key, group.upstream_group_id!, stop.signal);
-          const url = await assets.materialUrl(owner, source, stop.signal);
-          stop.signal.throwIfAborted();
-          const { operation: op, fresh } = await store.beginRegister(
-            owner,
-            requestId,
-            inputHash,
-            group,
-            assetId,
-            name,
-            frozen,
-            snapshot,
-          );
-          if (!fresh) return operationResult(owner, op);
-          let remote: Awaited<ReturnType<MaterialUpstream['createMaterial']>> | undefined;
-          let attempted = false,
-            returned = false;
-          try {
-            stop.signal.throwIfAborted();
-            attempted = true;
-            remote = await upstream.createMaterial(
-              key,
-              group.upstream_group_id!,
-              url,
-              frozen.assetType,
-              name,
-              stop.signal,
-            );
-            returned = true;
-            stop.signal.throwIfAborted();
-            await store.finishRegister(owner, op, remote.id, remote.requestId);
-          } catch (error) {
-            await settleFailure(owner, op, error, returned, attempted, remote);
-          }
-          const result = await operationResult(owner, op);
-          return {
-            ...result,
-            ...(result.operation.state === 'succeeded'
-              ? { material: materialView(await store.ownedMaterial(owner, op.target_material_id!)) }
-              : {}),
-          };
+          const source = await assets.readMaterialSource(owner, assetId, stop.signal, () => {
+            if (activeImages >= MAX_CONCURRENT_IMAGES)
+              throw new MaterialError(409, 'MATERIAL_BUSY');
+            activeImages++;
+            imageSlot = true;
+          });
+          frozen = await registrationSource(source, stop.signal);
         } finally {
-          registering = false;
+          if (imageSlot) activeImages--;
         }
+        const key = credentials.openAccountSnapshot(owner, snapshot);
+        await upstream.getGroup(key, group.upstream_group_id!, stop.signal);
+        const url = await assets.materialUrl(owner, { assetId, ...frozen }, stop.signal);
+        stop.signal.throwIfAborted();
+        const { operation: op, fresh } = await store.beginRegister(
+          owner,
+          requestId,
+          inputHash,
+          group,
+          assetId,
+          name,
+          frozen,
+          snapshot,
+        );
+        if (!fresh) return operationResult(owner, op);
+        let remote: Awaited<ReturnType<MaterialUpstream['createMaterial']>> | undefined;
+        let attempted = false,
+          returned = false;
+        try {
+          stop.signal.throwIfAborted();
+          attempted = true;
+          remote = await upstream.createMaterial(
+            key,
+            group.upstream_group_id!,
+            url,
+            frozen.assetType,
+            name,
+            stop.signal,
+          );
+          returned = true;
+          stop.signal.throwIfAborted();
+          await store.finishRegister(owner, op, remote.id, remote.requestId);
+        } catch (error) {
+          await settleFailure(owner, op, error, returned, attempted, remote);
+        }
+        const result = await operationResult(owner, op);
+        return {
+          ...result,
+          ...(result.operation.state === 'succeeded'
+            ? { material: materialView(await store.ownedMaterial(owner, op.target_material_id!)) }
+            : {}),
+        };
       });
     },
     rename(actor: MaterialPrincipal, id: string, revision: number, name: string) {
@@ -437,39 +443,35 @@ export function createMaterialService(
     refresh(actor: MaterialPrincipal, id: string) {
       return admit(async () => {
         const owner = actor.userId;
-        let material = await store.ownedMaterial(owner, id);
-        const owned = await store.ownedGroup(owner, material.group_id);
-        if (!material.upstream_asset_id || ['deleting', 'registering'].includes(material.state))
+        const owned = await store.ownedMaterial(owner, id);
+        const group = await store.ownedGroup(owner, owned.group_id);
+        if (!owned.upstream_asset_id || ['deleting', 'registering'].includes(owned.state))
           throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_BUSY');
+        if (group.state !== 'ready' || !group.upstream_group_id)
+          throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_GROUP_NOT_READY');
         const snapshot = await credentials.snapshotAccount(owner);
-        const { group, lease } = await store.claimGroup(owner, owned.id, owned.revision);
+        const material = await store.claimRefresh(owner, id, group.id);
+        stop.signal.throwIfAborted();
+        const key = credentials.openAccountSnapshot(owner, snapshot);
+        await upstream.getGroup(key, group.upstream_group_id, stop.signal);
+        let item;
         try {
-          material = await store.claimRefresh(owner, id, group.id, lease);
-          stop.signal.throwIfAborted();
-          const key = credentials.openAccountSnapshot(owner, snapshot);
-          await upstream.getGroup(key, group.upstream_group_id!, stop.signal);
-          let item;
-          try {
-            item = await upstream.getMaterial(
-              key,
-              material.upstream_asset_id!,
-              group.upstream_group_id!,
-              stop.signal,
-            );
-          } catch (error) {
-            if (
-              !(error instanceof MaterialUpstreamError) ||
-              error.code !== 'UPSTREAM_RESOURCE_NOT_FOUND'
-            )
-              throw error;
-            item = null;
-          }
-          stop.signal.throwIfAborted();
-          return materialView(await store.applyRefresh(owner, material, group, lease, item));
+          item = await upstream.getMaterial(
+            key,
+            material.upstream_asset_id!,
+            group.upstream_group_id,
+            stop.signal,
+          );
         } catch (error) {
-          await store.releaseGroup(owner, group.id, lease).catch(() => {});
-          throw error;
+          if (
+            !(error instanceof MaterialUpstreamError) ||
+            error.code !== 'UPSTREAM_RESOURCE_NOT_FOUND'
+          )
+            throw error;
+          item = null;
         }
+        stop.signal.throwIfAborted();
+        return materialView(await store.applyRefresh(owner, material, group, item));
       });
     },
     resolveVideoMaterials(

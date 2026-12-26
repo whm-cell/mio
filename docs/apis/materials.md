@@ -82,9 +82,9 @@ Seedance `full` 模式可以按[视频生成 HTTP 契约](compute.md#post-apiv1g
 
 成功：200 `{group:GroupView,syncedCount,nextCursor:string|null}`，每次最多 100 项；摘要直接包含最近同步状态。
 
-错误：越组响应或非法信封 503 UPSTREAM_RESPONSE_INVALID；ID 与他人/其他组冲突 409 UPSTREAM_RESOURCE_COLLISION；租约过期/替代 409 MATERIAL_OPERATION_SUPERSEDED；其余见共同约定。
+错误：组租约被占用，或认领、提交时组内仍有创建中或结果未知的素材登记，返回 409 MATERIAL_BUSY。越组响应或非法信封 503 UPSTREAM_RESPONSE_INVALID；ID 与他人/其他组冲突 409 UPSTREAM_RESOURCE_COLLISION；租约过期/替代 409 MATERIAL_OPERATION_SUPERSEDED；其余见共同约定。
 
-副作用：组租约内事务外核验 GetAssetGroup 并调用一页 ListAssets，强制非空 `Filter.GroupIds:[id]`、PageNumber/PageSize、每调用 20 秒及响应 2 MiB 上限。每项 GroupId 二次核验，`AssetType: "Image"` 或 `"Video"` 保存为对应真实类型。实体批量写入与摘要在同一事务重验租约后提交。单页缺失不删除，本地墓碑及登记或删除未收束的素材不被覆盖，包括操作结果仍 unknown 的素材。组同步负责组同步摘要、时间及游标，后续组操作接手租约时只收束先前已过期的同步。无异步 operationId。
+副作用：组租约内事务外核验 GetAssetGroup 并调用一页 ListAssets，强制非空 `Filter.GroupIds:[id]`、PageNumber/PageSize、每调用 20 秒及响应 2 MiB 上限。每项 GroupId 二次核验，`AssetType: "Image"` 或 `"Video"` 保存为对应真实类型。申请组租约和提交该页时都在组行锁下检查同组 register_material 操作。若有 creating 或 unknown，整页不导入，防止把刚在上游创建、尚未绑定本地 ID 的素材重复导入。提交时同一事务重验租约并写入素材与同步摘要。单页缺失不删除，本地墓碑及登记或删除未收束的素材不被覆盖，包括操作结果仍 unknown 的素材。组同步负责组同步摘要、时间及游标，后续组操作接手租约时只收束先前已过期的同步。无异步 operationId。
 
 ## POST /api/v1/materials/groups/{id}/materials
 
@@ -94,11 +94,11 @@ Seedance `full` 模式可以按[视频生成 HTTP 契约](compute.md#post-apiv1g
 
 成功：201 `{material:MaterialView,operation:OperationView}`；CreateAsset 返回仅表示登记成功，素材先 processing，之后按 pollAfterMs 刷新。已有操作读回 `{operation}`，未确认成功为 202；同 owner/requestId 同输入不重复创建，异输入 409 IDEMPOTENCY_CONFLICT。
 
-错误：读取前已有登记占槽 409 MATERIAL_BUSY，不排队、不读取第二份原件；未配置资产读取 409 MATERIAL_REGISTRATION_UNAVAILABLE；原件不存在/非本人或非 ready 为 404 ASSET_NOT_FOUND；单文件超限/类型非法 400 ASSET_INPUT_INVALID，图片内容损坏、尺寸比或像素预算非法为 400 MATERIAL_IMAGE_INVALID，视频容器签名不符为 400 MATERIAL_VIDEO_INVALID；ETag/长度变化 409 ASSET_SOURCE_CHANGED/ASSET_SIZE_MISMATCH；其余同共同约定。PNG 按当前解码器主图核验；带 APNG 扩展仍作为普通 PNG 提交完整原件，不新增专门支持、拒绝或静态化，不承诺所有动画帧已验证；最终审核由上游处理。
+错误：本实例图片读取与解码已达 3 个并发，或存在针对整组的在途或未知操作时，返回 409 MATERIAL_BUSY。图片满额时在读取原件前直接拒绝，不排队、不自动重试；未配置资产读取 409 MATERIAL_REGISTRATION_UNAVAILABLE；原件不存在/非本人或非 ready 为 404 ASSET_NOT_FOUND；单文件超限/类型非法 400 ASSET_INPUT_INVALID，图片内容损坏、尺寸比或像素预算非法为 400 MATERIAL_IMAGE_INVALID，视频容器签名不符为 400 MATERIAL_VIDEO_INVALID；ETag/长度变化 409 ASSET_SOURCE_CHANGED/ASSET_SIZE_MISMATCH；其余同共同约定。PNG 按当前解码器主图核验；带 APNG 扩展仍作为普通 PNG 提交完整原件，不新增专门支持、拒绝或静态化，不承诺所有动画帧已验证；最终审核由上游处理。
 
-副作用：先按 owner/requestId/input 查询既有操作。新登记同步占用单服务槽，覆盖读取、核验、出站和提交。签名前复核本人 ready 和 raw HEAD，签发固定 raw 的 600 秒 GET，无 attachment，保留 STS 编码。短事务保存素材 registering、受控原件摘要与原操作意图，再发一次 CreateAsset，按组与操作租约提交结果。签名 URL 不持久化。已知 ID 的提交失败按原操作做精确 GetAsset 与组核验恢复，无 ID 时保留 unknown 供人工核对。
+副作用：先按 owner/requestId/input 查询既有操作。仅图片从开始读取前到解码结束占用并发名额，视频前缀读取、组查询、签名、CreateAsset 与提交均不占用。签名前复核本人 ready 和 raw HEAD，签发固定 raw 的 600 秒 GET，无 attachment，保留 STS 编码。短事务锁定本人组，复核 ready、上游组身份和真人认证，检查 target_material_id IS NULL 的组级 creating、deleting、unknown 操作。登记不占用组同步租约，也不被其他素材的操作阻塞。保存素材 registering、受控原件摘要与原操作意图后，每笔新操作独立发一次 CreateAsset，可并行出站。按原操作租约和组身份提交结果。签名 URL 不持久化。已知 ID 的提交失败按原操作做精确 GetAsset 与组核验恢复，无 ID 时保留 unknown 供人工核对。
 
-图片单原件最多 20 MiB。冻结 rawKey 和 raw ETag，经 If-Match 条件全量读取并核对实际长度与 SHA-256，使用纯 sharp 真实解码校验每帧宽高 300–6000、宽高比 0.4–2.5、可解码多页累计最多 36M 像素。单解码通过原生输出管线执行 15 秒处理预算，在原生调用前后检查服务取消，待本次原生工作收束后释放登记槽。WebP 使用 frame pageHeight。图片发送 `CreateAsset(AssetType: "Image")`，超时为 20 秒。
+图片单原件最多 20 MiB。冻结 rawKey 和 raw ETag，经 If-Match 条件全量读取并核对实际长度与 SHA-256，使用纯 sharp 真实解码校验每帧宽高 300–6000、宽高比 0.4–2.5、可解码多页累计最多 36M 像素。单解码通过原生输出管线执行 15 秒处理预算，在原生调用前后检查服务取消，待本次原生工作收束后释放图片名额。WebP 使用 frame pageHeight。图片发送 `CreateAsset(AssetType: "Image")`，超时为 20 秒。
 
 视频单原件最多 50 MiB。HEAD 核对实际长度和 raw ETag，使用 If-Match 和范围读取至多 1 KiB，比对 MP4 或 MOV 容器签名。时长、像素和编码由上游验证。视频发送 `CreateAsset(AssetType: "Video")`，超时为 60 秒，组与素材查询仍为 20 秒。上游同步 HTTP 400 收束为操作 failed，错误为 UPSTREAM_REJECTED，保留本地资产与 COS 原件。通用资产上限为 1 GiB，视觉输入上限为 10 MiB。
 
@@ -134,9 +134,9 @@ Seedance `full` 模式可以按[视频生成 HTTP 契约](compute.md#post-apiv1g
 
 成功：200 MaterialView。单项刷新、组同步和已知远端 ID 的登记恢复保留实际 `assetType` 并按同一状态规则投影。`Active` 为 active，`Processing`/`Pending` 为 processing，`Rejected` 为 rejected，`Failed` 为 failed 并附固定 `UPSTREAM_MATERIAL_FAILED`。其他状态为 unknown。历史 `unknown` 记录若保留确定的 `Failed` 观察且无本地操作错误，读回显示 failed。仅精确 GetAsset 404/ResourceNotFound 且 GetAssetGroup 权限核验成功后可返回 deleted。
 
-错误：已有查询在途 409 MATERIAL_BUSY；持久冷却内 429 MATERIAL_QUERY_LIMITED/Retry-After:4；403 保留本地资源与 provider 状态；其余见共同约定。
+错误：目标素材正在登记、删除或自身操作未收束时返回 409 MATERIAL_BUSY，迟到结果返回 409 MATERIAL_OPERATION_SUPERSEDED；持久冷却内 429 MATERIAL_QUERY_LIMITED/Retry-After:4；403 保留本地资源与 provider 状态；其余见共同约定。
 
-副作用：组租约去重，素材 next_query_at 在出站前持久设置 4 秒冷却，失败与重启不清除；只查询当前已知组/素材，每个请求至多各一次 Get，不创建远端资源。按组租约及素材 revision 同事务提交状态，迟到响应不复活墓碑。
+副作用：刷新不占用组同步租约。按单条素材在出站前原子更新 next_query_at，持久冷却 4 秒，失败与重启不清除。同组不同素材可同时刷新，也可与登记和组同步并行。只查询当前已知组和素材，每个请求至多各一次 Get。提交事务内重验本人组仍为 ready 且上游组身份一致，按素材身份和原 revision 条件更新，迟到结果不能覆盖新版本或复活墓碑。
 
 ## POST /api/v1/materials/items/{id}/delete
 

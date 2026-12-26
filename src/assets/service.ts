@@ -352,7 +352,12 @@ export function createAssetService(
         return source;
       });
     },
-    readMaterialSource(ownerId: string, id: string, signal: AbortSignal): Promise<MaterialSource> {
+    readMaterialSource(
+      ownerId: string,
+      id: string,
+      signal: AbortSignal,
+      beforeImageRead: () => void,
+    ): Promise<MaterialSource> {
       return admit(async () => {
         const combined = sourceSignal(signal);
         combined.throwIfAborted();
@@ -364,8 +369,10 @@ export function createAssetService(
           contentType === 'image/jpeg' ||
           contentType === 'image/png' ||
           contentType === 'image/webp'
-        )
+        ) {
+          beforeImageRead();
           return readOwnedImage(row, MAX_MATERIAL_SOURCE_BYTES, undefined, combined);
+        }
         if (contentType !== 'video/mp4' && contentType !== 'video/quicktime')
           throw new AssetError(HTTP_STATUS.BAD_REQUEST, 'ASSET_INPUT_INVALID');
         const size = sourceSize(row, MAX_MATERIAL_VIDEO_SOURCE_BYTES);

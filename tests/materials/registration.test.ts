@@ -704,6 +704,75 @@ it.each(['real', 'aigc'])(
   },
 );
 
+it('completes a second owner upload on the same service while the first CreateAsset is pending', async () => {
+  const f = await fixture();
+  const a = f.actor,
+    b = { userId: randomUUID(), sessionId: 'other' };
+  await f.provider.save(b, 0, 'synthetic-material-other-key');
+  const groupA = (await f.service.createGroup(a, randomUUID(), 'First')).group!;
+  const groupB = (await f.service.createGroup(b, randomUUID(), 'Second')).group!;
+  await f.pool.query(
+    "UPDATE mio_material_groups SET group_type='real',auth_status='verified' WHERE owner_id=$1 AND id=$2",
+    [a.userId, groupA.groupId],
+  );
+  const imageA = await f.asset(undefined, a.userId),
+    imageB = await f.asset(undefined, b.userId);
+  const remoteA = (await f.store.ownedGroup(a.userId, groupA.groupId)).upstream_group_id;
+  const entered = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  f.override(async (action, body) => {
+    if (action === 'CreateAsset' && body.GroupId === remoteA) {
+      entered.resolve();
+      await release.promise;
+    }
+    return;
+  });
+  // Even identical request IDs belong to separate owner namespaces.
+  const request = randomUUID();
+  const first = f.service.register(a, groupA.groupId, request, imageA.id);
+  let second;
+  try {
+    await entered.promise;
+    second = await f.service.register(b, groupB.groupId, request, imageB.id);
+    expect(second.operation.state).toBe('succeeded');
+    expect(await f.store.materials(a.userId, groupA.groupId, 10)).toMatchObject([
+      { state: 'registering', source_asset_id: imageA.id, upstream_asset_id: null },
+    ]);
+  } finally {
+    release.resolve();
+  }
+  const result = await first;
+  expect(result.operation.state).toBe('succeeded');
+  expect(result.operation.operationId).not.toBe(second.operation.operationId);
+  for (const [owner, other, group, image, saved] of [
+    [a, b, groupA, imageA, result],
+    [b, a, groupB, imageB, second],
+  ] as const) {
+    const id = saved.material!.materialId;
+    const row = await f.store.ownedMaterial(owner.userId, id);
+    expect(row).toMatchObject({
+      owner_id: owner.userId,
+      group_id: group.groupId,
+      source_asset_id: image.id,
+      state: 'processing',
+    });
+    expect(f.items.get(row.upstream_asset_id!)!.GroupId).toBe(
+      (await f.store.ownedGroup(owner.userId, group.groupId)).upstream_group_id,
+    );
+    await expect(f.service.material(other, id)).rejects.toMatchObject({
+      status: 404,
+      code: 'MATERIAL_NOT_FOUND',
+    });
+    await expect(f.service.operation(other, saved.operation.operationId)).rejects.toMatchObject({
+      status: 404,
+      code: 'MATERIAL_NOT_FOUND',
+    });
+  }
+  expect(
+    f.transport.mock.calls.filter(([url]) => String(url).includes('Action=CreateAsset&')),
+  ).toHaveLength(2);
+});
+
 it('frees every image slot before waiting for CreateAsset', async () => {
   const f = await fixture(),
     group = await f.create(),

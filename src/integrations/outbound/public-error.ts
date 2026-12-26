@@ -62,7 +62,7 @@ export function sanitizePublicMessage(
     !text ||
     secrets.some((secret) => secret && (raw.includes(secret) || text.includes(secret))) ||
     /bearer\s+|<!doctype|<html\b/i.test(text) ||
-    /(?:asset|group)-\d{14}-[a-z0-9]{5}/i.test(text) ||
+    /(?:asset|group)-[0-9][a-z0-9_-]{7,}/i.test(text) ||
     /[?&](?:[\w-]+-)?(?:sign(?:ature)?|token)=/i.test(text) ||
     /data:[^;]+;base64,/i.test(text)
   )

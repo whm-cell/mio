@@ -138,6 +138,20 @@ describe('bounded OneLink video protocol', () => {
     expect(fetcher).not.toHaveBeenCalled();
   });
 
+  it('preserves all nine suffix characters in a certified Seedance asset URI', async () => {
+    const fetcher = transport({ id: 'ark-certified-9' }, {});
+    const selected = { ...route('volcengine-ark-videos', ['full']), vendor: 'volcengine' };
+    const protocol = createVideoProtocol(selected, 'doubao-seedance-2-0', fetcher);
+    await protocol.submit({ mode: 'full', prompt: 'Photo' }, refs, key, signal, [
+      { index: 0, materialId: first, upstreamAssetId: 'asset-20261226060718-02gvpufdh' },
+    ]);
+    expect(body(fetcher).content).toContainEqual({
+      type: 'image_url',
+      image_url: { url: 'asset://asset-20261226060718-02gvpufdh' },
+      role: 'reference_image',
+    });
+  });
+
   it('shares certified and ordinary counts by actual type and rejects any over-limit slot before POST', async () => {
     const media: VideoRequestParameters = {
       mode: 'full',

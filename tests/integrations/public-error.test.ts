@@ -77,6 +77,9 @@ it.each([
   '<html lang=en>',
   'asset-12345678901234-xy123',
   'GROUP-12345678901234-AZZ89',
+  'invalid asset-20261226060718-02gvpufdh',
+  'GROUP-20261226060718-02GVPUFDH not found',
+  'invalid asset-1x_7-different-length',
   '?X-Amz-Signature=v',
   '&token=0',
   '?sign=v',
@@ -84,6 +87,13 @@ it.each([
 ])('drops unsafe or empty diagnostic %#', (value) => {
   expect(sanitizePublicMessage(value, secrets)).toBeUndefined();
 });
+
+it.each(['asset-management busy', 'group-permission denied'])(
+  'preserves ordinary diagnostics: %s',
+  (message) => {
+    expect(sanitizePublicMessage(message, secrets)).toBe(message);
+  },
+);
 
 it('uses the first nonblank field and never falls through after a sensitive match', () => {
   const value = {

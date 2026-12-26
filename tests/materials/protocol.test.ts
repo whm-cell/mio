@@ -9,6 +9,85 @@ const group = 'group-20261120000000-abcde';
 const asset = 'asset-20261120000000-abcde';
 const signal = () => new AbortController().signal;
 
+it.each(['20261226060718-02gvpufdh', 'Z_9-', 'a'.repeat(128)])(
+  'preserves opaque IDs across group creation, registration, listing, lookup and auth #%#',
+  async (suffix) => {
+    const Id = `asset-${suffix}`;
+    const GroupId = `group-${suffix}`;
+    const item = { Id, GroupId, AssetType: 'Image', Name: 'Photo', Status: 'Active' };
+    const transport = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(envelope('CreateAssetGroup', { Id: GroupId }))
+      .mockResolvedValueOnce(envelope('CreateAsset', { Id }))
+      .mockResolvedValueOnce(
+        envelope('ListAssets', { Items: [item], PageNumber: 1, PageSize: 100, TotalCount: 1 }),
+      )
+      .mockResolvedValueOnce(envelope('GetAsset', item))
+      .mockResolvedValueOnce(envelope('GetVisualValidateResult', { GroupId }));
+    const upstream = createMaterialUpstream(transport);
+    await expect(upstream.createGroup(key, 'Album', signal())).resolves.toMatchObject({
+      id: GroupId,
+    });
+    await expect(
+      upstream.createMaterial(
+        key,
+        GroupId,
+        'https://private.example/raw',
+        'image',
+        'Photo',
+        signal(),
+      ),
+    ).resolves.toMatchObject({ id: Id });
+    const expected = {
+      id: Id,
+      groupId: GroupId,
+      assetType: 'image',
+      name: 'Photo',
+      status: 'Active',
+    };
+    await expect(upstream.listMaterials(key, GroupId, 1, signal())).resolves.toEqual({
+      items: [expected],
+      hasMore: false,
+    });
+    await expect(upstream.getMaterial(key, Id, GroupId, signal())).resolves.toEqual(expected);
+    await expect(
+      createMaterialAuthUpstream(transport).result(key, token, signal()),
+    ).resolves.toMatchObject({
+      groupId: GroupId,
+    });
+  },
+);
+
+it.each([
+  ...[
+    'a/bc',
+    'a?bc',
+    'a#bc',
+    'a:bc',
+    'a.bc',
+    'a bc',
+    'a\u0000bc',
+    'abcd\n',
+    '_abc',
+    '-abc',
+    'abc',
+    'a'.repeat(129),
+  ].map((suffix) => [`asset-${suffix}`, `group-${suffix}`] as const),
+  [group, asset] as const,
+])('rejects unsafe, unbounded or swapped asset and group IDs #%#', async (badAsset, badGroup) => {
+  const upstream = createMaterialUpstream(
+    vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(envelope('CreateAsset', { Id: badAsset }))
+      .mockResolvedValueOnce(envelope('CreateAssetGroup', { Id: badGroup })),
+  );
+  const invalid = { code: 'UPSTREAM_RESPONSE_INVALID' };
+  await expect(
+    upstream.createMaterial(key, group, 'https://private.example/raw', 'image', 'Photo', signal()),
+  ).rejects.toMatchObject(invalid);
+  await expect(upstream.createGroup(key, 'Album', signal())).rejects.toMatchObject(invalid);
+});
+
 it('uses the exact fixed endpoint, plural nonempty group filter, one-based page and bounded page size', async () => {
   const transport = vi.fn(async () =>
     envelope('ListAssets', { Items: [], PageNumber: 2, PageSize: 100, TotalCount: 100 }),

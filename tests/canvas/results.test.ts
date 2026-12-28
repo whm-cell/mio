@@ -1,12 +1,20 @@
-import { randomUUID } from 'node:crypto';
-import { expect, it } from 'vitest';
-import { handoffAssetBootstrap, lockAssetOwner } from '../../src/asset-library/references.ts';
+import { createHash, randomUUID } from 'node:crypto';
+import { expect, it, onTestFinished } from 'vitest';
+import {
+  handoffAssetBootstrap,
+  lockAssetOwner,
+  replaceBusinessAssetReference,
+} from '../../src/asset-library/references.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { checkUploadCanvas } from '../../src/canvas/media-bindings.ts';
 import { StorageAccounting } from '../../src/assets/storage-store.ts';
 import { defaultStoragePolicy } from '../../src/assets/storage.ts';
 import { PersonalLibraryStore } from '../../src/personal-library/store.ts';
-import { canvasFixture, document, node } from './fixture.ts';
+import { migrateCanvasSchema } from '../../src/canvas/schema.ts';
+import { uploadSamples, uploadsFixture } from '../asset-library/uploads-fixture.ts';
+import { withAudioWorkbench } from '../creation-sessions/audio-workbench.ts';
+import { dramaFixture } from '../drama/fixture.ts';
+import { canvasFixture, document, node, serveCanvas } from './fixture.ts';
 
 it('retains precise result and slot references across source deletion, archives, and node replacement', async () => {
   const f = await canvasFixture();
@@ -744,4 +752,380 @@ it('takes the account lock before checking the project at issue and the canvas a
   );
   expect(ready?.state).toBe('ready');
   expect(await accounting.usage(f.ownerId)).toMatchObject({ usedBytes: 42, objectCount: 1 });
+});
+
+type CanvasApi = Awaited<ReturnType<typeof serveCanvas>>;
+
+async function sibling(api: CanvasApi, projectId: string, cookie = 'alice') {
+  const response = await api.request(
+    'canvases',
+    'POST',
+    { requestId: randomUUID(), projectId, title: 'B' },
+    cookie,
+  );
+  expect(response.status).toBe(201);
+  return 'canvases/' + (await response.json()).canvasId;
+}
+
+function saveNodes(
+  api: CanvasApi,
+  path: string,
+  records: Parameters<typeof document>[0],
+  baseRevision = 0,
+  cookie = 'alice',
+) {
+  return api.request(
+    path,
+    'PATCH',
+    { requestId: randomUUID(), baseRevision, document: document(records) },
+    cookie,
+  );
+}
+
+async function registerAudio(api: CanvasApi, path: string, assetId: string, transcript: string) {
+  const results = path + '/nodes/voice/results';
+  const response = await api.request(results, 'POST', {
+    requestId: randomUUID(),
+    expectedOutputVersion: 0,
+    assetId,
+  });
+  expect(response.status, await response.clone().text()).toBe(201);
+  expect(await response.json()).toMatchObject({ currentResult: { assetId, transcript } });
+  expect(await (await api.request(results)).json()).toMatchObject({
+    outputVersion: 1,
+    batches: [{ outputs: [{ assetId, transcript }] }],
+  });
+}
+
+it('adopts scoped HTTP uploads for all three media types and keeps B playable after clearing A', async () => {
+  const f = await dramaFixture({ imports: true, media: true, materials: true });
+  onTestFinished(f.close);
+  await migrateCanvasSchema(f.database.url);
+  await f.reload();
+  const token = randomUUID();
+  const request = async (path: string, body?: object, method?: string, status = 200) => {
+    const response = await f.api('/api/v1/' + path, body, f.owner.cookie, method, {
+      'X-Canvas-Editor': token,
+    });
+    expect(response.status, await response.clone().text()).toBe(status);
+    return response.json();
+  };
+  const { projectId, firstCanvasId: a } = await request(
+    'canvas-projects',
+    { requestId: randomUUID(), name: '复制' },
+    'POST',
+    201,
+  );
+  const { canvasId: b } = await request(
+    'canvases',
+    { projectId, requestId: randomUUID(), title: 'B' },
+    'POST',
+    201,
+  );
+  const records = [];
+  const ids: string[] = [];
+  for (const { filename, contentType, bytes } of (await uploadSamples()).slice(2)) {
+    const type = contentType.split('/')[0] as 'image' | 'video' | 'audio';
+    const { assetId, uploadUrl } = await request(
+      'assets/uploads',
+      { filename, contentType, size: bytes.length, canvasId: a },
+      'POST',
+      201,
+    );
+    f.stored.set(new URL(uploadUrl).pathname.slice(1), {
+      bytes,
+      contentType,
+      etag: randomUUID(),
+      sha256: createHash('sha256').update(bytes).digest('hex'),
+    });
+    expect(await request('assets/' + assetId + '/complete', {})).toMatchObject({
+      assetId,
+      status: 'ready',
+    });
+    ids.push(assetId);
+    records.push(node(type, type, { assetId, prompt: '不能当作台词' }));
+  }
+  const leases = async () =>
+    (
+      await f.pool.query(
+        "SELECT 1 FROM mio_asset_holders WHERE holder_type='upload_lease' AND holder_id=$1 AND asset_id=ANY($2::uuid[])",
+        [a, ids],
+      )
+    ).rowCount;
+  expect(await leases()).toBe(3);
+  for (const id of [a, b]) {
+    const path = 'canvases/' + id;
+    await request(path + '/edit-lease', { action: 'acquire', token });
+    await request(
+      path,
+      { requestId: randomUUID(), baseRevision: 0, document: document(records) },
+      'PATCH',
+    );
+    expect(await leases()).toBe(0);
+    for (const record of records) {
+      const assetId = record.props.assetId;
+      const results = path + '/nodes/' + record.id + '/results';
+      const added = await request(
+        results,
+        { requestId: randomUUID(), expectedOutputVersion: 0, assetId },
+        'POST',
+        201,
+      );
+      expect(added.currentResult).toMatchObject({ assetId });
+      expect(added.currentResult).not.toHaveProperty('transcript');
+    }
+  }
+  await request(
+    'canvases/' + a,
+    { requestId: randomUUID(), baseRevision: 1, document: document() },
+    'PATCH',
+  );
+  const { assets } = await request('assets/resolve', { canvasId: b, assetIds: ids });
+  expect(assets).toMatchObject(ids.map((assetId) => ({ assetId, available: true })));
+  const voice = await request('canvases/' + b + '/nodes/audio/results');
+  expect(voice.batches[0].outputs[0]).not.toHaveProperty('transcript');
+});
+
+it('copies a generated non-upload audio result after its history is recycled and the draft changes', async () => {
+  await withAudioWorkbench(async (f) => {
+    const api = await serveCanvas(
+      f.database.url,
+      f.actor,
+      f.otherId,
+      false,
+      f,
+      undefined,
+      undefined,
+      undefined,
+      { ports: { audio: f.audio } },
+    );
+    const { projectId, firstCanvasId } = await api.project();
+    const a = 'canvases/' + firstCanvasId;
+    const b = await sibling(api, projectId);
+    expect((await saveNodes(api, a, [node('voice', 'audio', { prompt: '你好' })])).status).toBe(
+      200,
+    );
+    const { modelRef, voiceRef } = f.audioInput;
+    const execution = await api.request(a + '/executions', 'POST', {
+      requestId: randomUUID(),
+      baseRevision: 1,
+      nodeId: 'voice',
+      operation: 'audio.generate',
+      modelRef,
+      expectedOutputVersion: 0,
+      parameters: { voiceRef, text: '你好', parameters: { format: 'mp3' } },
+    });
+    expect(execution.status).toBe(202);
+    const { executionId } = await execution.json();
+    await expect
+      .poll(
+        async () => {
+          await f.deliver();
+          return (await api.request(a + '/executions/' + executionId)).json();
+        },
+        { timeout: 12000 },
+      )
+      .toMatchObject({ status: 'succeeded', outputs: [{ transcript: '你好' }] });
+    const {
+      items: [{ historyId, assetId }],
+    } = await (await api.request(a + '/generation-history?mediaType=audio')).json();
+    expect(
+      (
+        await f.pool.query(
+          'SELECT 1 FROM mio_assets WHERE id=$1 AND staging_key=raw_key AND expires_at<=created_at',
+          [assetId],
+        )
+      ).rowCount,
+    ).toBe(1);
+    expect(
+      (
+        await f.libraryCall('/api/v1/asset-history/deletions', {
+          requestId: randomUUID(),
+          historyIds: [historyId],
+        })
+      ).status,
+    ).toBe(200);
+    const edited = [node('voice', 'audio', { assetId, prompt: '再见' })];
+    expect((await saveNodes(api, a, edited, 1)).status).toBe(200);
+    expect((await saveNodes(api, b, edited)).status).toBe(200);
+    await registerAudio(api, b, assetId, '你好');
+    expect((await saveNodes(api, a, [], 2)).status).toBe(200);
+    expect(await (await api.request(b + '/nodes/voice/results')).json()).toMatchObject({
+      batches: [{ outputs: [{ assetId, transcript: '你好' }] }],
+    });
+  });
+}, 90_000);
+
+it.each(['history', 'personal'])(
+  'inherits first manual audio from active %s, then registers on a sibling without a prior asset slot',
+  async (source) => {
+    const f = await uploadsFixture();
+    const api = await serveCanvas(f.database.url, f.actor, f.otherId, true, f);
+    const { projectId, firstCanvasId } = await api.project();
+    const a = 'canvases/' + firstCanvasId;
+    const b = await sibling(api, projectId);
+    const assetId = await f.asset(f.ownerId, 'audio/mpeg');
+    const transcript = '真实台词 ' + source;
+    const { historyId } = await f.history({
+      assetId,
+      producerKind: 'audio',
+      mediaType: 'audio',
+      displayPrompt: '旧草稿',
+      transcript,
+      width: null,
+      height: null,
+      sourceSnapshot: { kind: 'tts' },
+    });
+    const recycle = () =>
+      f.call('/api/v1/asset-history/deletions', {
+        requestId: randomUUID(),
+        historyIds: [historyId],
+      });
+    if (source === 'personal') {
+      const item = await f.personalCall('/saves', {
+        requestId: randomUUID(),
+        targetFolderId: null,
+        sources: [{ kind: 'generation_history', historyId }],
+      });
+      expect(item.ok, await item.clone().text()).toBe(true);
+      expect((await recycle()).status).toBe(200);
+    }
+    await f.transaction((client) => handoffAssetBootstrap(client, f.ownerId, [assetId]));
+    for (const path of [a, b])
+      expect(
+        (await saveNodes(api, path, [node('voice', 'audio', { prompt: '再见' })])).status,
+      ).toBe(200);
+    await registerAudio(api, a, assetId, transcript);
+    if (source === 'history') expect((await recycle()).status).toBe(200);
+    expect(
+      (await saveNodes(api, a, [node('voice', 'audio', { prompt: '另一个草稿' })], 1)).status,
+    ).toBe(200);
+    await registerAudio(api, b, assetId, transcript);
+    expect(await (await api.request(a + '/nodes/voice/results')).json()).toMatchObject({
+      batches: [{ outputs: [{ transcript }] }],
+    });
+  },
+);
+
+it('rejects temporary, foreign, other-project, GC and archived references and cannot process a sibling input', async () => {
+  const f = await canvasFixture();
+  const { projectId, firstCanvasId } = await f.project();
+  const a = 'canvases/' + firstCanvasId;
+  const b = await sibling(f, projectId);
+  const store = new AssetStore(f.pool, false, checkUploadCanvas);
+  const upload = async () => {
+    const id = randomUUID();
+    const lease = randomUUID();
+    const ticket = await store.create(
+      id,
+      f.ownerId,
+      'picture.png',
+      'image/png',
+      128,
+      firstCanvasId,
+    );
+    await store.claim(id, f.ownerId, 'etag', lease);
+    expect(await store.commit(id, f.ownerId, lease, ticket.staging_key!)).not.toBeNull();
+    return id;
+  };
+  const assetId = await upload();
+  const temporary = await f.asset();
+  await f.transaction((client) =>
+    replaceBusinessAssetReference(client, f.ownerId, {
+      context: { type: 'canvas', id: firstCanvasId },
+      positionId: 'voice/task/' + randomUUID(),
+      assetIds: [temporary],
+    }),
+  );
+  await f.transaction((client) => handoffAssetBootstrap(client, f.ownerId, [temporary]));
+  const records = [node('photo', 'image', { assetId })];
+  const denied = async (response: Response) => {
+    expect(response.status, await response.clone().text()).toBe(404);
+    expect(await response.json()).toMatchObject({ error: { code: 'ASSET_NOT_FOUND' } });
+  };
+  await denied(await saveNodes(f, b, records));
+  await denied(await saveNodes(f, b, [node('photo', 'image', { assetId: temporary })]));
+  const gc = await upload();
+  expect((await saveNodes(f, a, [...records, node('gc', 'image', { assetId: gc })])).status).toBe(
+    200,
+  );
+  expect((await saveNodes(f, b, [node('wrong', 'audio', { assetId })])).status).toBe(400);
+  await denied(await saveNodes(f, 'canvases/' + (await f.project()).firstCanvasId, records));
+  await denied(
+    await saveNodes(
+      f,
+      'canvases/' + (await f.project('他人', 'bob')).firstCanvasId,
+      records,
+      0,
+      'bob',
+    ),
+  );
+  await f.pool.query(
+    "INSERT INTO mio_asset_gc_objects(object_key,owner_id,state) SELECT raw_key,owner_id,'pending' FROM mio_assets WHERE id=$1",
+    [gc],
+  );
+  await denied(await saveNodes(f, b, [node('photo', 'image', { assetId: gc })]));
+  expect((await saveNodes(f, b, [node('photo', 'image')])).status).toBe(200);
+  await denied(
+    await f.request(b + '/executions', 'POST', {
+      requestId: randomUUID(),
+      nodeId: 'photo',
+      baseRevision: 1,
+      expectedOutputVersion: 0,
+      operation: 'image.transform',
+      parameters: { sourceAssetId: assetId, assetId: await f.asset() },
+    }),
+  );
+  expect((await f.request(a, 'DELETE', { requestId: randomUUID() })).status).toBe(200);
+  await denied(await saveNodes(f, b, records, 1));
+  await denied(
+    await f.request(b + '/nodes/photo/results', 'POST', {
+      requestId: randomUUID(),
+      expectedOutputVersion: 0,
+      assetId,
+    }),
+  );
+});
+
+it('limits granted audio to its imported canvas without reading the other owner’s transcript', async () => {
+  const f = await canvasFixture();
+  const a = 'canvases/' + (await f.project()).firstCanvasId;
+  const assetId = await f.asset(f.ownerId, 'audio/mpeg');
+  await f.history({ assetId, mediaType: 'audio', producerKind: 'audio', transcript: '仅授权画布' });
+  expect((await saveNodes(f, a, [node('voice', 'audio', { assetId })])).status).toBe(200);
+  await registerAudio(f, a, assetId, '仅授权画布');
+  const { token } = await (
+    await f.request(a + '/share', 'PUT', { requestId: randomUUID(), enabled: true })
+  ).json();
+  const { operationId } = await (
+    await f.request(
+      'canvas-shares/' + token + '/imports',
+      'POST',
+      { requestId: randomUUID() },
+      'bob',
+    )
+  ).json();
+  const operation = async () =>
+    (await f.request('canvas-operations/' + operationId, 'GET', undefined, 'bob')).json();
+  await expect.poll(async () => (await operation()).status).toBe('succeeded');
+  const { canvasId, projectId } = (await operation()).result;
+  const imported = await (await f.request('canvases/' + canvasId, 'GET', undefined, 'bob')).json();
+  const append = (path: string, expectedOutputVersion: number, nodeId = 'voice') =>
+    f.request(
+      path + '/nodes/' + nodeId + '/results',
+      'POST',
+      { requestId: randomUUID(), expectedOutputVersion, assetId },
+      'bob',
+    );
+  const local = await append('canvases/' + canvasId, 1, imported.nodeStates[0].nodeId);
+  expect(local.status, await local.clone().text()).toBe(201);
+  const { currentResult } = await local.json();
+  expect(currentResult.assetId).toBe(assetId);
+  expect(currentResult).not.toHaveProperty('transcript');
+  const siblingPath = await sibling(f, projectId, 'bob');
+  expect(
+    (await saveNodes(f, siblingPath, [node('voice', 'audio', { assetId })], 0, 'bob')).status,
+  ).toBe(404);
+  expect((await saveNodes(f, siblingPath, [node('voice', 'audio')], 0, 'bob')).status).toBe(200);
+  expect((await append(siblingPath, 0)).status).toBe(404);
 });

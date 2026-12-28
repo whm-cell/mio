@@ -2,7 +2,11 @@ import { AssetError } from '../assets/contracts.ts';
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { MediaType } from '../asset-library/contracts.ts';
-import { businessHolderType, ordinaryUploadSQL } from '../asset-library/references.ts';
+import {
+  businessHolderType,
+  ordinaryUploadSQL,
+  savedPositionSQL,
+} from '../asset-library/references.ts';
 import { readGrantedAssets } from './granted-assets.ts';
 import { CanvasError, invalidBody, requireProcessableCanvasMedia } from './contracts.ts';
 import type { MediaSelection } from './contracts.ts';
@@ -91,13 +95,25 @@ export async function authorizeCanvasMedia(
       WHERE (a.direct_upload AND a.bootstrap
         OR EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=a.owner_id AND h.asset_id=a.id
           AND h.holder_type=$3)
+        OR ($5::boolean AND EXISTS(
+          SELECT 1 FROM mio_canvases dst
+          JOIN mio_canvases src ON src.owner_id=dst.owner_id AND src.project_id=dst.project_id
+          JOIN mio_asset_holders h ON h.owner_id=src.owner_id AND h.holder_type='canvas:'||src.id::text
+          WHERE dst.owner_id=a.owner_id AND dst.id=$4::text::uuid AND dst.archived_at IS NULL
+            AND src.archived_at IS NULL AND h.asset_id=a.id AND ${savedPositionSQL}))
         OR EXISTS(SELECT 1 FROM mio_asset_history h WHERE h.owner_id=a.owner_id AND h.asset_id=a.id AND h.state='active')
         OR EXISTS(SELECT 1 FROM mio_personal_items p JOIN mio_asset_holders h
           ON h.owner_id=p.owner_id AND h.asset_id=p.asset_id AND h.holder_type='personal_item' AND h.holder_id=p.id::text
           WHERE p.owner_id=a.owner_id AND p.asset_id=a.id AND p.state='active'))
         AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
           AND gc.state IN ('pending','deleting','deleted'))`,
-            [owner, assetIds, businessHolderType({ type: 'canvas', id: canvasId }), canvasId],
+            [
+              owner,
+              assetIds,
+              businessHolderType({ type: 'canvas', id: canvasId }),
+              canvasId,
+              usage === 'save',
+            ],
           )
         ).rows;
   const materials =

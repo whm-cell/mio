@@ -139,8 +139,22 @@ export async function appendManualResult(
   ).rows[0]!.created_at.toISOString();
   const result = (
     await client.query<Omit<ResultRow, 'used_inputs'>>(
-      `INSERT INTO mio_canvas_results(id,owner_id,canvas_id,node_id,batch_id,output_index,text_body,asset_id,material_id,granted_asset_id)
-        VALUES($1,$2,$3,$4,$5,0,$6,$7,$8,$9)
+      `INSERT INTO mio_canvas_results(id,owner_id,canvas_id,node_id,batch_id,output_index,text_body,asset_id,material_id,granted_asset_id,transcript)
+        VALUES($1,$2,$3,$4,$5,0,$6,$7,$8,$9,
+          CASE WHEN $10::boolean AND ($7::uuid IS NOT NULL OR $9::uuid IS NOT NULL) THEN COALESCE(
+            (SELECT r.transcript FROM mio_canvas_results r
+              JOIN mio_canvases src ON src.owner_id=r.owner_id AND src.id=r.canvas_id
+              JOIN mio_canvases dst ON dst.owner_id=src.owner_id AND dst.project_id=src.project_id
+              WHERE r.owner_id=$2 AND dst.id=$3 AND dst.archived_at IS NULL AND src.archived_at IS NULL
+                AND (r.asset_id=$7 OR (r.canvas_id=$3 AND r.granted_asset_id=$9))
+                AND r.transcript IS NOT NULL ORDER BY r.id LIMIT 1),
+            (SELECT transcript FROM mio_asset_history
+              WHERE owner_id=$2 AND asset_id=$7 AND state='active' AND transcript IS NOT NULL
+              ORDER BY completed_at DESC NULLS LAST,history_seq DESC LIMIT 1),
+            (SELECT transcript FROM mio_personal_items
+              WHERE owner_id=$2 AND asset_id=$7 AND state='active' AND transcript IS NOT NULL
+              ORDER BY id DESC LIMIT 1)
+          ) END)
         RETURNING id,output_index,text_body,COALESCE(asset_id,granted_asset_id) AS asset_id,material_id,transcript`,
       [
         resultId,
@@ -152,6 +166,7 @@ export async function appendManualResult(
         'text' in value || grantedAssetId !== null ? null : (value.assetId ?? null),
         'text' in value ? null : (value.materialId ?? null),
         grantedAssetId,
+        node.node_type === 'audio',
       ],
     )
   ).rows[0]!;

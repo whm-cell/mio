@@ -855,6 +855,18 @@ function candidateEdit(body: Record<string, unknown>): CandidateEditInput {
   ]);
   const common = { ...revisionInput(body), candidateId: uuid(body.candidateId) };
   if (mode === 'uploaded') return { ...common, mode, assetId: uuid(body.assetId) };
+  if (body.operation === 'erase') {
+    if (Object.hasOwn(body, 'modelRef') || Object.hasOwn(body, 'instruction')) invalid();
+    const parameters = object(body.parameters);
+    keys(parameters, ['maskAssetId']);
+    return {
+      ...common,
+      mode,
+      operation: body.operation,
+      routeTarget: { kind: 'scene', sceneKey: 'image.inpaint' },
+      parameters: { maskAssetId: uuid(parameters.maskAssetId) },
+    };
+  }
   const model = {
     ...common,
     mode,

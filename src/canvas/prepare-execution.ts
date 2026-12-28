@@ -143,10 +143,11 @@ export function canvasGenerationHistory(
 
 export function isExplicitMaskedImageEdit(input: ExecutionInput): boolean {
   return (
-    input.operation === 'image.edit' &&
-    input.parameters.maskAssetId !== undefined &&
-    (input.parameters.imageAssetId !== undefined ||
-      (input.parameters.imageAssetIds?.length ?? 0) > 0)
+    input.operation === 'image.erase' ||
+    (input.operation === 'image.edit' &&
+      input.parameters.maskAssetId !== undefined &&
+      (input.parameters.imageAssetId !== undefined ||
+        (input.parameters.imageAssetIds?.length ?? 0) > 0))
   );
 }
 
@@ -160,7 +161,8 @@ export async function prepareImage(
 ): Promise<Extract<PreparedExecution, { routeTarget: ImageRouteTarget }>> {
   if (sources.some((source) => source.materialId !== null))
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_IMAGE_REFERENCE_UNSUPPORTED');
-  const operation = input.operation === 'image.edit' ? 'edit' : 'generate';
+  const erase = input.operation === 'image.erase';
+  const operation = erase || input.operation === 'image.edit' ? 'edit' : 'generate';
   const { imageAssetId, imageAssetIds, maskAssetId, prompt, ...options } = input.parameters;
   const dedicatedScene =
     input.operation === 'image.smart_upscale' || input.operation === 'image.outpaint';
@@ -210,7 +212,7 @@ export async function prepareImage(
           ...explicit,
         ]),
       ];
-  if (!prompt?.trim() && !sources.some((source) => source.text?.trim()))
+  if (!erase && !prompt?.trim() && !sources.some((source) => source.text?.trim()))
     invalidBody('请填写图片提示词或连接包含文本的上游节点');
   const inputAssetIds = maskAssetId === undefined ? references : [...references, maskAssetId];
   return {
@@ -220,6 +222,7 @@ export async function prepareImage(
     parameters: {
       ...options,
       ...(dedicatedScene ? {} : { operation }),
+      ...(erase ? { maskMode: 'erase' } : {}),
       ...(references.length === 0 ? {} : { imageAssetIds: references }),
       ...(maskAssetId === undefined ? {} : { maskAssetId }),
     },

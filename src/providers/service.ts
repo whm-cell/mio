@@ -48,6 +48,7 @@ import {
 } from './catalog.ts';
 import { resolveChatRoute, validateRouteImportPayload } from './onelink/router.ts';
 import type {
+  ResolvedChatRoute,
   ResolvedImageRoute,
   ResolvedVideoRoute,
   ValidatedModelRoute,
@@ -91,6 +92,57 @@ export async function assertSceneRouteAvailable(
 ) {
   const state = await providers?.resolveSceneRouteCandidates?.({ userId: ownerId }, sceneKey);
   if (!state?.ok) throw sceneRouteError(state?.code ?? 'PROVIDER_NOT_CONFIGURED');
+}
+
+function openChatAccount(ownerId: string, row: ProviderSceneAccountRow, config: ProviderConfig) {
+  return {
+    providerConfigId: row.id,
+    credentialVersion: row.credential_version,
+    providerRevision: row.revision,
+    catalogVersion: row.catalog_version,
+    apiKey: decryptCredential(
+      row,
+      { ownerId, providerId: row.id, credentialVersion: row.credential_version },
+      config,
+    ),
+  };
+}
+
+function chatSnapshot(
+  account: ReturnType<typeof openChatAccount>,
+  modelId: string,
+  modelKey: string,
+  adaptation: ResolvedChatRoute,
+): ChatRuntimeSnapshot {
+  const { cacheRetention, reasoning, streamIdleTimeoutMs, allowedInputImageTypes } =
+    adaptation.capabilityMetadata;
+  const frozenReasoning =
+    reasoning?.supported && reasoning.efforts
+      ? Object.freeze({ ...reasoning, efforts: Object.freeze([...reasoning.efforts]) })
+      : reasoning && Object.freeze({ ...reasoning });
+  return Object.freeze({
+    ...account,
+    modelId,
+    modelKey,
+    modelRef: modelReference(modelKey),
+    protocol: adaptation.profile,
+    adaptationVersion: adaptation.declarationVersion,
+    vendor: adaptation.vendor,
+    operation: 'chat',
+    profile: adaptation.profile,
+    submitPath: adaptation.submitPath,
+    maxOutputTokens: adaptation.maxOutputTokens,
+    capabilityVersion: `onelink-text:${adaptation.declarationVersion}`,
+    inputModalities: Object.freeze([...adaptation.inputModalities]),
+    ...(allowedInputImageTypes && {
+      allowedInputImageTypes: Object.freeze([...allowedInputImageTypes]),
+    }),
+    imageBudget: Object.freeze({ ...adaptation.imageBudget }),
+    ...(adaptation.contextWindow ? { contextWindow: adaptation.contextWindow } : {}),
+    ...(cacheRetention !== undefined ? { cacheRetention } : {}),
+    ...(frozenReasoning !== undefined ? { reasoning: frozenReasoning } : {}),
+    ...(streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs } : {}),
+  });
 }
 
 function imageAccountSnapshot(row: ProviderSceneAccountRow) {
@@ -141,6 +193,7 @@ type SceneState =
   | {
       resolution: Extract<PlatformSceneRouteResolution, { ok: true }>;
       snapshot: () => SceneImageAdmissionSnapshot;
+      snapshotChat: () => readonly ChatRuntimeSnapshot[];
       snapshotVideo: () => readonly VideoAdmissionSnapshot[];
     }
   | { resolution: { readonly ok: false; readonly code: 'SCENE_NOT_FOUND' } }
@@ -385,6 +438,15 @@ export function createProviderService(
           },
         ),
       }),
+      snapshotChat: () => {
+        const account = openChatAccount(actor.userId, provider!, config);
+        return Object.freeze(
+          ready.map(({ model, declaration }) => {
+            if (declaration?.operation !== 'chat') throw sceneRouteError('SCENE_NOT_FOUND');
+            return chatSnapshot(account, model.raw_model_id, model.model_key, declaration);
+          }),
+        );
+      },
       snapshotVideo: () => {
         const account = videoAccountSnapshot(provider!);
         return ready.map(({ model, declaration }) => {
@@ -484,6 +546,14 @@ export function createProviderService(
     ): Promise<SceneImageAdmissionSnapshot> {
       const state = await readScene(actor, sceneKey, 'image.generate');
       if ('snapshot' in state) return state.snapshot();
+      throw sceneRouteError(state.resolution.code);
+    },
+    async snapshotSceneChat(
+      actor: Pick<ProviderPrincipal, 'userId'>,
+      sceneKey: string,
+    ): Promise<readonly ChatRuntimeSnapshot[]> {
+      const state = await readScene(actor, sceneKey, 'chat');
+      if ('snapshotChat' in state) return state.snapshotChat();
       throw sceneRouteError(state.resolution.code);
     },
     async snapshotSceneVideo(
@@ -629,41 +699,12 @@ export function createProviderService(
         adaptation.capabilityMetadata.maxOutputTokens === undefined
       )
         throw new ProviderError(HTTP_STATUS.CONFLICT, 'MODEL_MAX_OUTPUT_TOKENS_REQUIRED');
-      const apiKey = decryptCredential(
-        row,
-        { ownerId: actor.userId, providerId: row.id, credentialVersion: row.credential_version },
-        config,
+      return chatSnapshot(
+        openChatAccount(actor.userId, row, config),
+        selection.modelId,
+        selection.modelKey!,
+        adaptation,
       );
-      const { cacheRetention, reasoning, streamIdleTimeoutMs, allowedInputImageTypes } =
-        adaptation.capabilityMetadata;
-      const frozenReasoning =
-        reasoning?.supported && reasoning.efforts
-          ? Object.freeze({ ...reasoning, efforts: Object.freeze([...reasoning.efforts]) })
-          : reasoning && Object.freeze({ ...reasoning });
-      return Object.freeze({
-        ...selection,
-        modelKey: selection.modelKey!,
-        providerRevision: row.revision,
-        credentialVersion: row.credential_version,
-        catalogVersion: row.catalog_version,
-        adaptationVersion: adaptation.declarationVersion,
-        vendor: adaptation.vendor,
-        operation: 'chat',
-        profile: adaptation.profile,
-        submitPath: adaptation.submitPath,
-        maxOutputTokens: adaptation.maxOutputTokens,
-        capabilityVersion: `onelink-text:${adaptation.declarationVersion}`,
-        inputModalities: Object.freeze([...adaptation.inputModalities]),
-        ...(allowedInputImageTypes && {
-          allowedInputImageTypes: Object.freeze([...allowedInputImageTypes]),
-        }),
-        imageBudget: Object.freeze({ ...adaptation.imageBudget }),
-        ...(adaptation.contextWindow ? { contextWindow: adaptation.contextWindow } : {}),
-        ...(cacheRetention !== undefined ? { cacheRetention } : {}),
-        ...(frozenReasoning !== undefined ? { reasoning: frozenReasoning } : {}),
-        ...(streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs } : {}),
-        apiKey,
-      });
     },
     async recordVerification(
       actor: Pick<ProviderPrincipal, 'userId'>,

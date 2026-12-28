@@ -37,6 +37,9 @@ export interface FrozenImageSceneRouting {
   readonly candidateIndex: number;
   readonly candidates: readonly FrozenSceneCandidate[];
   readonly requestedAspectRatio?: string;
+  /** Jobs admitted before erasure support use the original inpaint path. */
+  readonly maskMode?: 'inpaint' | 'erase';
+  readonly resolvedErasePrompt?: string;
   /** Present when an internal instruction replaces the user's text. */
   readonly editPrompt?: string;
 }

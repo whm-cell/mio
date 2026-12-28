@@ -46,8 +46,16 @@ export interface InpaintContext {
   readonly width: number;
   readonly height: number;
   readonly hasAlpha: boolean;
+  readonly isErase: boolean;
   readonly source: Buffer;
   readonly editable: Buffer;
+}
+
+function maskRadius(width: number, height: number) {
+  return Math.max(
+    MASK_FEATHER_MIN_RADIUS,
+    Math.min(MASK_FEATHER_MAX_RADIUS, Math.round(Math.min(width, height) * MASK_FEATHER_RATIO)),
+  );
 }
 
 export async function prepareInpaint(
@@ -55,6 +63,7 @@ export async function prepareInpaint(
   maskBytes: Uint8Array,
   prompt: string,
   fullSizeMask = false,
+  maskMode: 'inpaint' | 'erase' = 'inpaint',
 ) {
   const { data: source, info } = await sharp(sourceBytes, { limitInputPixels: MAX_IMAGE_PIXELS })
     .autoOrient()
@@ -66,10 +75,14 @@ export async function prepareInpaint(
   const mask = sharp(maskBytes, { limitInputPixels: MAX_IMAGE_PIXELS }).ensureAlpha();
   if (fullSizeMask) mask.autoOrient();
   else mask.resize(width, height, { kernel: 'nearest', fit: 'fill' });
-  const editable = await mask.extractChannel('alpha').raw().toBuffer();
-  for (let i = 0; i < editable.length; i++)
-    editable[i] = editable[i]! < MASK_EDITABLE_ALPHA_THRESHOLD ? 255 : 0;
-  if (!editable.includes(255)) return null;
+  const selection = await mask.extractChannel('alpha').raw().toBuffer();
+  for (let i = 0; i < selection.length; i++)
+    selection[i] = selection[i]! < MASK_EDITABLE_ALPHA_THRESHOLD ? 255 : 0;
+  if (!selection.includes(255)) return null;
+  const isErase = maskMode === 'erase';
+  const editable = isErase
+    ? boxMask(selection, width, height, maskRadius(width, height), 'dilate')
+    : selection;
 
   // Transparent white and opaque black agree for both alpha and luminance readers.
   const rgba = Buffer.allocUnsafe(editable.length * 4);
@@ -79,15 +92,17 @@ export async function prepareInpaint(
     .png()
     .toBuffer();
   return {
-    context: { width, height, hasAlpha, source, editable },
+    context: { width, height, hasAlpha, isErase, source, editable },
     maskPng,
-    prompt: `${prompt}\n\n严格仅在蒙版透明区域内执行上述修改，使修改内容在尺寸、透视、光影与材质上和原图自然协调；蒙版外的所有区域（包括画面的其他人物、视角与背景）必须与原图保持完全一致，不得改动。`,
+    prompt: isErase
+      ? prompt
+      : `${prompt}\n\n严格仅在蒙版透明区域内执行上述修改，使修改内容在尺寸、透视、光影与材质上和原图自然协调；蒙版外的所有区域（包括画面的其他人物、视角与背景）必须与原图保持完全一致，不得改动。`,
   };
 }
 
 // Erosion needs one zero to clear a pixel, dilation needs one 255 to set it.
 // Slide across each row, then each column, counting only in-image samples.
-function boxMask(
+export function boxMask(
   input: Buffer,
   width: number,
   height: number,
@@ -115,10 +130,7 @@ function boxMask(
 }
 
 export async function inpaintWeights({ width, height, editable }: InpaintContext) {
-  const radius = Math.max(
-    MASK_FEATHER_MIN_RADIUS,
-    Math.min(MASK_FEATHER_MAX_RADIUS, Math.round(Math.min(width, height) * MASK_FEATHER_RATIO)),
-  );
+  const radius = maskRadius(width, height);
   const weight = await sharp(editable, { raw: { width, height, channels: 1 } })
     .blur(radius)
     .greyscale()
@@ -134,8 +146,24 @@ export async function inpaintWeights({ width, height, editable }: InpaintContext
   return weight;
 }
 
+// The gateway can return an intermediate layer with a transparent copy of the
+// mask. Compare the two regions in display coordinates, allowing resized edges.
+function echoesMask(edited: Buffer, editable: Buffer, exact: boolean) {
+  let intersection = 0;
+  let union = 0;
+  for (let i = 0; i < editable.length; i++) {
+    const alpha = edited[i * 4 + 3]!;
+    // A normal RGBA repaint can legitimately contain translucent pixels.
+    if (exact && alpha !== (editable[i] ? 0 : 255)) return false;
+    const transparent = alpha < MASK_EDITABLE_ALPHA_THRESHOLD;
+    if (transparent && editable[i]) intersection++;
+    if (transparent || editable[i]) union++;
+  }
+  return intersection >= union * 0.9;
+}
+
 export async function compositeInpaint(
-  { width, height, hasAlpha, source }: InpaintContext,
+  { width, height, hasAlpha, source, editable, isErase }: InpaintContext,
   weight: Buffer,
   bytes: Buffer,
 ) {
@@ -144,16 +172,20 @@ export async function compositeInpaint(
     .toColourspace('srgb')
     .resize(width, height, { fit: 'fill', kernel: 'lanczos3' });
   const channels = hasAlpha ? 4 : 3;
-  const edited = await (hasAlpha ? image.ensureAlpha() : image.removeAlpha()).raw().toBuffer();
+  if (hasAlpha) image.ensureAlpha();
+  const { data: edited, info } = await image.raw().toBuffer({ resolveWithObject: true });
+  if (info.channels === 4 && echoesMask(edited, editable, hasAlpha && !isErase)) return;
   for (let i = 0; i < weight.length; i++) {
     const w = weight[i]!;
     if (w === 255) continue;
     for (let c = 0; c < channels; c++) {
-      const offset = i * channels + c;
-      const original = source[offset]!;
+      const offset = i * info.channels + c;
+      const original = source[i * channels + c]!;
       edited[offset] =
         w === 0 ? original : Math.round((w * edited[offset]! + (255 - w) * original) / 255);
     }
   }
-  return sharp(edited, { raw: { width, height, channels } }).png().toBuffer();
+  const result = sharp(edited, { raw: { width, height, channels: info.channels } });
+  if (!hasAlpha) result.removeAlpha();
+  return result.png().toBuffer();
 }

@@ -19,6 +19,7 @@ import {
 } from '../../src/drama/subject-extraction.ts';
 import { compileSubjectPrompt } from '../../src/drama/subject-compiler.ts';
 import { imagePromptWithinBudget } from '../../src/generations/image/contracts.ts';
+import * as ImageRunner from '../../src/generations/image/runner.ts';
 import { createProviderService } from '../../src/providers/service.ts';
 import { SubjectImageRunner } from '../../src/drama/subject-image-runner.ts';
 import { DramaTaskRunner } from '../../src/drama/task-runner.ts';
@@ -3432,6 +3433,126 @@ it('admits masked subject edits through the platform scene and replays the accep
     expect(f.imageTransport).toHaveBeenCalledTimes(sends + 1);
   } finally {
     await f.pool.query("DELETE FROM mio_provider_scene_bindings WHERE scene_key='image.inpaint'");
+  }
+}, 15000);
+
+it('erases a subject candidate without accepting an instruction or exposing the visual instruction', async () => {
+  const p = await project();
+  const s = await subject(p.id);
+  const endpoint = path(s.id) + '/candidate-edits';
+  const modelRef = await f.imageModel();
+  const sourcePng = await sharp(Buffer.from([1, 2, 3, 0, 4, 5, 6, 255]), {
+    raw: { width: 2, height: 1, channels: 4 },
+  })
+    .png()
+    .toBuffer();
+  f.imageTransport.mockResolvedValueOnce(
+    Response.json({ data: [{ b64_json: sourcePng.toString('base64') }] }),
+  );
+  const generated = await json<Task>(
+    await call(path(s.id) + '/generations', {
+      requestId: randomUUID(),
+      baseRevision: s.revision,
+      modelRef,
+    }),
+    202,
+  );
+  expect(await task(p.id, generated.id)).toMatchObject({ state: 'succeeded' });
+  const candidates = async () =>
+    (await json<{ items: CandidateRow[] }>(await call(path(s.id) + '/candidates'))).items;
+  const source = (await candidates())[0]!;
+  const parameters = { maskAssetId: source.assetId };
+  const request = {
+    requestId: randomUUID(),
+    baseRevision: (await get(s.id)).revision,
+    candidateId: source.id,
+    mode: 'model',
+    operation: 'erase',
+    parameters,
+  };
+  for (const change of [
+    { modelRef },
+    { modelRef: null },
+    { instruction: '' },
+    { parameters: {} },
+    { parameters: { ...parameters, maskMode: 'erase' } },
+    { operation: undefined },
+  ])
+    expect(await json(await call(endpoint, { ...request, ...change }), 400)).toMatchObject({
+      error: { code: 'BODY_INVALID' },
+    });
+  const provider = vi.mocked(createProviderService).mock.results.at(-1)!.value as ReturnType<
+    typeof createProviderService
+  >;
+  const sends = f.imageTransport.mock.calls.length;
+  await bindImageSceneFixture(f.pool, provider, 'image.inpaint', [
+    { ...findFixtureRoute('gpt-image-2', 'image.generate'), rawModelId: 'subject-erase-image' },
+  ]);
+  // The drama fixture replaces the image transports. Keep its protocol stubs and the plugin runtime.
+  const create = ImageRunner.createGenerationRunner;
+  const inject = vi
+    .spyOn(ImageRunner, 'createGenerationRunner')
+    .mockImplementation((store, files, objects, providers, stop, decode, transports) =>
+      create(store, files, objects, providers, stop, decode, {
+        ...transports,
+        prompts: f.ctx.mioPromptRuntime,
+      }),
+    );
+  try {
+    expect(await json(await call(endpoint, request), 409)).toMatchObject({
+      error: { code: 'SCENE_NOT_ENABLED', message: expect.stringContaining('视觉理解') },
+    });
+    expect(
+      (
+        await f.pool.query('SELECT id FROM mio_drama_tasks WHERE request_id=$1', [
+          request.requestId,
+        ])
+      ).rows,
+    ).toEqual([]);
+    await bindImageSceneFixture(f.pool, provider, 'chat.vision_understand', [
+      {
+        ...makeChatRouteFixture('subject-erase-vision', 'openai'),
+        capabilityMetadata: {
+          inputModalities: ['text', 'image'],
+          allowedInputImageTypes: ['image/jpeg'],
+          maxOutputTokens: 1024,
+        },
+      },
+    ]);
+    const instruction = '移除右边的帽子，保留左边一顶。';
+    f.respond(JSON.stringify({ ambiguous: false, edit_instruction: instruction }));
+    const accepted = await json<Task>(await call(endpoint, request), 202);
+    expect(accepted).toMatchObject({
+      action: 'subject_edit',
+      sceneKey: 'image.inpaint',
+      modelRef: null,
+    });
+    const finished = await task(p.id, accepted.id);
+    expect(finished).toMatchObject({ state: 'succeeded' });
+    expect(JSON.stringify(finished)).not.toContain(instruction);
+    const edited = (await candidates()).find((row) => row.taskId === accepted.id);
+    expect(edited).toMatchObject({ source: 'edited', displayPrompt: null });
+    const { rows } = await f.pool.query('SELECT input FROM mio_drama_tasks WHERE id=$1', [
+      accepted.id,
+    ]);
+    expect(rows[0].input[0]).toMatchObject({
+      parameters: {
+        operation: 'edit',
+        imageAssetId: source.assetId,
+        maskAssetId: source.assetId,
+        maskMode: 'erase',
+      },
+      history: { displayPrompt: null },
+    });
+    const form = f.imageTransport.mock.calls.at(-1)![1]?.body as FormData;
+    expect(form.get('prompt')).toBe(instruction);
+    expect(form.has('input_fidelity')).toBe(false);
+    expect(f.imageTransport).toHaveBeenCalledTimes(sends + 1);
+  } finally {
+    inject.mockRestore();
+    await f.pool.query(
+      "DELETE FROM mio_provider_scene_bindings WHERE scene_key IN ('image.inpaint','chat.vision_understand')",
+    );
   }
 }, 15000);
 

@@ -7,11 +7,15 @@ import { createHash, randomUUID } from 'node:crypto';
 import sharp from 'sharp';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { startCanvasExecutions } from '../../src/canvas/execution-worker.ts';
+import { createPromptRuntime } from '../../src/prompts/runner.ts';
+import type { PromptRuntime } from '../../src/prompts/runner.ts';
+import type { PromptModelCaller } from '../../src/prompts/contracts.ts';
 import { sha256Utf8 } from '@mio/foundation/hash';
 import { canonicalMedia } from '../../src/compute/media/model.ts';
 import {
   bindImageSceneFixture,
   findFixtureRoute,
+  makeChatRouteFixture,
   makeKlingExpandRoute,
 } from '../providers/fixtures/onelink-routes-fixture.ts';
 import { generationFixture } from '../generations/fixture.ts';
@@ -911,7 +915,7 @@ async function canvasMask() {
     .toBuffer();
 }
 
-async function maskedEditFixture() {
+async function maskedEditFixture(prompts?: PromptRuntime) {
   const f = await generationFixture();
   onTestFinished(f.close);
   const otherId = randomUUID();
@@ -924,7 +928,7 @@ async function maskedEditFixture() {
     otherId,
     false,
     undefined,
-    await f.start(),
+    await f.start(prompts && { transport: f.transport, prompts }),
     f.objects,
     undefined,
     undefined,
@@ -948,8 +952,8 @@ async function maskedEditFixture() {
   return { f, api, otherId, original, pixels, target, mask, linked, slot };
 }
 
-async function linkedEditFixture(withPendingImage: boolean) {
-  const fixture = await maskedEditFixture();
+async function linkedEditFixture(withPendingImage: boolean, prompts?: PromptRuntime) {
+  const fixture = await maskedEditFixture(prompts);
   const { api, slot, linked } = fixture;
   const path = 'canvases/' + (await api.project()).firstCanvasId;
   const saved = await api.request(path, 'PATCH', {
@@ -985,6 +989,112 @@ async function linkedEditFixture(withPendingImage: boolean) {
   }
   return { ...fixture, path, results };
 }
+
+it('erases only the explicit source and forwards vision failures without a paid image submission', async () => {
+  const instruction = '移除画面中间的路牌，保留左侧的人。';
+  const vision = vi.fn<PromptModelCaller>(async ({ observe }) => {
+    const observation = { status: 200, finish: 'stop' };
+    await observe(observation);
+    return {
+      status: 'succeeded',
+      text: JSON.stringify({ ambiguous: false, edit_instruction: instruction }),
+      observation,
+    };
+  });
+  const prompts = createPromptRuntime({ callModel: vision, recordVerification: async () => {} });
+  onTestFinished(() => prompts.close());
+  const { f, api, path, original, target, mask } = await linkedEditFixture(true, prompts);
+  const parameters = { imageAssetId: target.assetId, maskAssetId: mask.assetId };
+  const body = {
+    operation: 'image.erase',
+    nodeId: 'edit',
+    baseRevision: 1,
+    expectedOutputVersion: 0,
+    parameters,
+  };
+  const send = (change: object = {}) =>
+    api.request(path + '/executions', 'POST', { ...body, requestId: randomUUID(), ...change });
+  for (const change of [
+    { modelRef: f.modelRef },
+    { modelRef: null },
+    { parameters: { ...parameters, prompt: '' } },
+    { parameters: { ...parameters, maskMode: 'erase' } },
+    { parameters: { ...parameters, n: 1 } },
+    { parameters: { ...parameters, maskAssetId: 'bad' } },
+    { parameters: { imageAssetId: target.assetId } },
+    { parameters: { imageAssetIds: [target.assetId], maskAssetId: mask.assetId } },
+  ]) {
+    const response = await send(change);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
+  }
+  const start = async () => {
+    const response = await send();
+    expect(response.status, await response.clone().text()).toBe(202);
+    const view = await response.json();
+    expect(view).toMatchObject({ operation: 'image.erase', displayPrompt: null, usedInputs: [] });
+    return view.executionId as string;
+  };
+  const read = async (id: string) => (await api.request(path + '/executions/' + id)).json();
+  const unavailable = await start();
+  await expect
+    .poll(() => read(unavailable), { timeout: 7000 })
+    .toMatchObject({
+      status: 'failed',
+      errorCode: 'SCENE_NOT_ENABLED',
+      errorMessage: expect.stringContaining('视觉理解'),
+    });
+  expect(
+    (await f.pool.query('SELECT id FROM mio_image_jobs WHERE request_id=$1', [unavailable])).rows,
+  ).toEqual([]);
+  expect(vision).not.toHaveBeenCalled();
+  expect(f.transport).not.toHaveBeenCalled();
+  await bindImageSceneFixture(f.pool, f.provider, 'chat.vision_understand', [
+    {
+      ...makeChatRouteFixture('canvas-vision', 'openai'),
+      capabilityMetadata: {
+        inputModalities: ['text', 'image'],
+        allowedInputImageTypes: ['image/jpeg'],
+        maxOutputTokens: 1024,
+      },
+    },
+  ]);
+  const id = await start();
+  const { rows } = await f.pool.query('SELECT prepared FROM mio_canvas_executions WHERE id=$1', [
+    id,
+  ]);
+  expect(rows[0].prepared).toMatchObject({
+    routeTarget: { kind: 'scene', sceneKey: 'image.inpaint' },
+    sources: [],
+    selectedSlots: [],
+    displayPrompt: null,
+    history: { displayPrompt: null },
+    inputAssetIds: [target.assetId, mask.assetId],
+  });
+  expect(rows[0].prepared.parameters).toEqual({
+    operation: 'edit',
+    maskMode: 'erase',
+    imageAssetIds: [target.assetId],
+    maskAssetId: mask.assetId,
+  });
+  await expect
+    .poll(() => read(id), { timeout: 7000 })
+    .toMatchObject({
+      status: 'succeeded',
+      errorCode: null,
+      errorMessage: null,
+      displayPrompt: null,
+      usedInputs: [],
+      outputs: [{ index: 0 }],
+    });
+  expect(JSON.stringify(await read(id))).not.toContain(instruction);
+  expect(vision).toHaveBeenCalledOnce();
+  expect(f.transport).toHaveBeenCalledOnce();
+  const form = f.transport.mock.calls[0]![1]!.body as FormData;
+  expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(original);
+  expect(form.get('prompt')).toBe(instruction);
+  expect(form.has('input_fidelity')).toBe(false);
+}, 15000);
 
 it.each(['imageAssetId', 'imageAssetIds'])(
   'isolates masked edits with %s from linked images, text and saved references',

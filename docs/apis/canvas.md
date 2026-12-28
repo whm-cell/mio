@@ -403,6 +403,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 图片生成和编辑默认在事务中读取同一修订下启用的直接上游连线，按绑定的 `order` 和文档次序冻结上游选中的结果。缺少所需的上游结果时拒绝受理。切换本节点的历史结果会改变下游连线读到的内容，不会自动给本节点下次执行添加参考图。顶层 `props.assetId` 仅供没有正式结果的节点展示。
 
 - `image.generate` 只使用启用的直接上游连线和请求中显式提供的 `parameters.imageAssetId` 或 `parameters.imageAssetIds` 作为参考图来源，不读取本节点保存的媒体槽。
+- `image.erase` 只读取请求指定的原图和蒙版，跳过上游图片、文本连线和本节点参考槽。执行和结果批次的 `usedInputs` 均为 `[]`。
 - `image.edit` 同时传入 `maskAssetId` 和显式源图（`imageAssetId` 或非空 `imageAssetIds`）时，只使用指定的源图、蒙版和请求中的非空 `prompt`。不读取启用的直接上游连线（图片和文本）或本节点保存的独立参考槽。执行和结果批次的 `usedInputs` 均为 `[]`。
 - `image.edit` 未显式指定源图（包括 `imageAssetIds: []`）或未传蒙版时，依次合并启用的直接上游连线、本节点按槽顺序保存的非顶层嵌套独立槽和请求显式指定的参考图。读取独立槽时排除整个顶层位置，包括 `props.assetId` 和 `props.materialId`。蒙版由 `maskAssetId` 单独指定。
 
@@ -420,7 +421,8 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 - `text.generate` 在文本节点执行单轮无会话文本请求。省略 `modelRef` 时按[聊天默认规则](providers.md#get-apiv1providersonelinkmodels)选择模型。参数只接受可选 `prompt`。
 - `image.generate` 以已选文本及请求提示词生成图片，按路由能力接受参考图。
-- `image.edit` 使用参考图编辑。传 `maskAssetId` 引用本人 PNG 蒙版时，使用[平台局部涂抹重绘](../providers.md#局部涂抹重绘)，须省略 `modelRef`，传 null 同样返回 400 `BODY_INVALID`。
+- `image.erase` 用消除笔编辑，`parameters` 仅接受 `{imageAssetId,maskAssetId}`，分别为本人原图和 PNG 蒙版的 UUIDv4。传入 `modelRef`（含 null）、`prompt`、`imageAssetIds`、`maskMode` 或其他额外字段返回 400 `BODY_INVALID`。执行视图和历史的 `displayPrompt` 均为 `null`。
+- `image.edit` 使用参考图编辑。蒙版重绘的 `n` 最多为 8，超限时图片准入以 `IMAGE_INPUT_INVALID` 拒绝，不提交生图。传 `maskAssetId` 引用本人 PNG 蒙版时，使用[平台局部涂抹重绘](../providers.md#局部涂抹重绘)，须省略 `modelRef`，传 null 同样返回 400 `BODY_INVALID`。
   - 同时传入 `maskAssetId` 和显式源图（`imageAssetId` 或非空 `imageAssetIds`）时，只使用指定的源图、蒙版和请求中的 `prompt`，不读取启用的直接上游连线（图片和文本）或本节点保存的独立参考槽。此时省略 `prompt` 或只传空白返回 400 `BODY_INVALID`，执行和结果批次的 `usedInputs` 均为 `[]`。
   - 未显式指定源图或未传蒙版时，沿用[图片节点执行](#图片节点执行)的合并规则。
 - `image.outpaint` 提交 `parameters: {imageAssetId,geometry,prompt}`。`imageAssetId` 指定唯一的本人原图，图像连线与独立槽省略。`geometry` 含 `left,top,right,bottom` 四个非负安全整数，单位为像素，至少一边大于零。`prompt` 必须非空并符合图片提示词长度限制。传入 `modelRef`（含 null）或其他参数返回 400 `BODY_INVALID`。[扩图](../providers.md#扩图)
@@ -439,6 +441,8 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 错误：非法字段、结构或同步可识别的参数错误返回 400。资源、引用或账号权限不匹配沿用本域 404。版本冲突、归档或缺少本次执行所需的上游结果返回 409。所需原生服务未配置时返回 503。含认证素材的视频在受理前同步核对路由和模式，能力版本过期时返回 409 `VIDEO_CAPABILITIES_STALE`。已受理后的路由、模型能力或运行错误通过执行状态、`errorCode` 和 `errorMessage` 查询。
 
 蒙版编辑、智能超清和扩图在写入新执行前检查场景。本人账号未配置返回 404 `PROVIDER_NOT_CONFIGURED`。账号禁用、凭据被拒、场景未启用或无合格模型分别返回 409 `PROVIDER_DISABLED`、`PROVIDER_AUTH_REJECTED`、`SCENE_NOT_ENABLED`、`SCENE_MODEL_UNAVAILABLE`。已受理请求继续按同一 `requestId` 重放。
+
+消除笔在创建画布执行前检查 `image.inpaint`。返回 202 后，图片服务在写入图片任务前检查 OneLink 的 `chat.vision_understand`。视觉场景未启用、无合格模型或仅有自定义供应商时，画布执行转为 `failed`，通过 `errorCode` 和 `errorMessage` 返回原因，不创建图片任务。视觉理解无法识别目标时返回 `IMAGE_INPUT_INVALID`，提示完整涂抹后重试。两种情况都不提交生图。
 
 副作用：原子保存输入快照和执行意图。图片、配音、视频和媒体计算以画布执行 ID 幂等受理原生任务。浏览器变换以 COS 条件读取核对已确认原件的 PNG 文件头、尺寸和文件头校验码，再在短事务核对同一原件及版本，写入一批结果和一条编辑历史。结果可用时持有媒体，目标输出版本未变时更新当前结果。
 

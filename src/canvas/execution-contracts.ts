@@ -19,6 +19,7 @@ import type { CanvasResult, NodeKind, UsedInput } from './contracts.ts';
 export const remoteImageOperations = [
   'image.generate',
   'image.edit',
+  'image.erase',
   'image.outpaint',
   'image.smart_upscale',
 ] as const;
@@ -55,7 +56,10 @@ export interface ExecutionRequestIdentity {
   readonly baseRevision: number;
   readonly expectedOutputVersion: number;
 }
-export type CanvasImageParameters = Omit<ImageRequestParameters, 'prompt' | 'operation'> & {
+export type CanvasImageParameters = Omit<
+  ImageRequestParameters,
+  'prompt' | 'operation' | 'maskMode'
+> & {
   readonly prompt?: string;
 };
 export interface MediaEditTargetInput {

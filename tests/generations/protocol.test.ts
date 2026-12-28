@@ -967,6 +967,12 @@ describe('Routed vendor image protocols', () => {
     );
     expect(read).not.toHaveBeenCalled();
     expect(transport).not.toHaveBeenCalled();
+    await expect(protocol.submit({ ...parameters, n: 9 }, key)).resolves.toMatchObject({
+      state: 'rejected',
+      code: 'IMAGE_INPUT_INVALID',
+    });
+    expect(read).not.toHaveBeenCalled();
+    expect(transport).not.toHaveBeenCalled();
     const result = await protocol.submit(
       { ...parameters, aspect_ratio: '3:2', size: '1536x1024', input_fidelity: 'high' },
       key,
@@ -1554,6 +1560,36 @@ describe('Routed vendor image protocols', () => {
       expect(transport).toHaveBeenCalledOnce();
     },
   );
+
+  it.each([
+    [true, 0, 'unknown'],
+    [true, 1, 'returned'],
+    [true, 3, 'returned'],
+    [true, 8, 'returned'],
+    [true, 9, 'unknown'],
+    [false, 2, 'unknown'],
+  ] as const)('bounds edit responses with mask=%s and %i items', async (masked, count, state) => {
+    const bytes = encodedContentImage('png');
+    const image = {
+      assetId: 'source',
+      key: 'fixture',
+      etag: 'etag',
+      sizeBytes: bytes.length,
+      contentType: 'image/png' as const,
+    };
+    const data = Array.from({ length: count }, () => ({ b64_json: bytes.toString('base64') }));
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ data }));
+    const result = await createRoutedImageProtocol(
+      GPT_ROUTE,
+      'edit',
+      transport,
+      async () => bytes,
+    ).submit({ ...input, operation: 'edit', n: 1, image, ...(masked ? { mask: image } : {}) }, key);
+    expect(result.state).toBe(state);
+    if (result.state === 'returned') expect(result.images).toHaveLength(count);
+    else expect(result).toMatchObject({ code: 'IMAGE_SUBMISSION_UNKNOWN' });
+    expect(transport).toHaveBeenCalledOnce();
+  });
 
   it('keeps an over-count response unknown without resubmission', async () => {
     const transport = vi

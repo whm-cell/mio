@@ -25,6 +25,7 @@ import type { ShotFields, ShotRow } from '../../src/drama/storyboard-contracts.t
 import {
   bindImageSceneFixture,
   findFixtureRoute,
+  makeChatRouteFixture,
   makeKlingExpandRoute,
 } from '../providers/fixtures/onelink-routes-fixture.ts';
 import { makeAudioRouteFixture } from '../providers/fixtures/onelink-audio-route.ts';
@@ -1438,6 +1439,120 @@ it('outpaints and repaints the selected shot candidate through the respective pl
     await f.pool.query("DELETE FROM mio_provider_scene_bindings WHERE scene_key='image.inpaint'");
   }
 }, 15000);
+
+it('freezes the selected shot and mask for erase and rechecks vision before native admission', async () => {
+  const session = f.owner;
+  const owner = session.userId;
+  const p = await project(owner);
+  const s = await storyboard(owner, p.id, [fields(1)]);
+  const shot = s.shots[0]!;
+  const png = (background: string) =>
+    sharp({ create: { width: 16, height: 9, channels: 4, background } })
+      .png()
+      .toBuffer();
+  const assetId = await f.uploadOriginal('source.png', 'image/png', await png('#3258ad'), session);
+  const maskAssetId = await f.uploadOriginal(
+    'mask.png',
+    'image/png',
+    await png('#00000000'),
+    session,
+  );
+  const candidate = await s.editor.addCandidate(owner, shot.id, {
+    requestId: randomUUID(),
+    baseRevision: shot.revision,
+    assetId,
+    mediaType: 'image',
+    source: 'library_selected',
+  });
+  await f.imageModel(owner);
+  const service = vi.mocked(Providers.createProviderService).mock.results.at(-1)!
+    .value as ReturnType<typeof Providers.createProviderService>;
+  const input = {
+    requestId: randomUUID(),
+    baseRevision: candidate.revision,
+    candidateId: candidate.id,
+    mode: 'model',
+    operation: 'erase',
+    parameters: { maskAssetId },
+  };
+  const call = (change: object = {}) =>
+    f.api(
+      `/api/v1/drama-shots/${shot.id}/candidate-edits`,
+      { ...input, ...change },
+      session.cookie,
+    );
+  const sends = f.imageTransport.mock.calls.length;
+  for (const change of [
+    { modelRef: null },
+    { instruction: '自己改写' },
+    { parameters: {} },
+    { parameters: { maskAssetId, n: 1 } },
+    { parameters: { maskAssetId: 'bad' } },
+  ]) {
+    const response = await call(change);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
+  }
+  await bindImageSceneFixture(f.pool, service, 'image.inpaint', [
+    { ...findFixtureRoute('gpt-image-2', 'image.generate'), rawModelId: 'shot-erase-image' },
+  ]);
+  try {
+    const disabled = await call();
+    expect(disabled.status).toBe(409);
+    expect(await disabled.json()).toMatchObject({
+      error: { code: 'SCENE_NOT_ENABLED', message: expect.stringContaining('视觉理解') },
+    });
+    expect(
+      (await f.pool.query('SELECT id FROM mio_drama_tasks WHERE request_id=$1', [input.requestId]))
+        .rows,
+    ).toEqual([]);
+    await bindImageSceneFixture(f.pool, service, 'chat.vision_understand', [
+      {
+        ...makeChatRouteFixture('shot-erase-vision', 'openai'),
+        capabilityMetadata: {
+          inputModalities: ['text', 'image'],
+          allowedInputImageTypes: ['image/jpeg'],
+          maxOutputTokens: 1024,
+        },
+      },
+    ]);
+    const response = await call();
+    expect(response.status, await response.clone().text()).toBe(202);
+    const accepted = await response.json();
+    expect(accepted).toMatchObject({ sceneKey: 'image.inpaint', modelRef: null });
+    expect(accepted).not.toHaveProperty('input');
+    const target = (await task(accepted.id)).input.targets[0]!;
+    if (target.kind !== 'image') throw new Error('Expected an image target');
+    expect(target).toMatchObject({
+      parameters: { operation: 'edit', imageAssetId: assetId, maskAssetId, maskMode: 'erase' },
+      history: { displayPrompt: null },
+    });
+    await f.pool.query(
+      "UPDATE mio_provider_scene_bindings SET enabled=false WHERE scene_key='chat.vision_understand'",
+    );
+    expect(await (await call()).json()).toEqual(accepted);
+    await round.call(new ShotMediaRunner(s.media, () => f.images));
+    expect(await task(accepted.id)).toMatchObject({
+      state: 'failed',
+      output: [
+        {
+          jobId: null,
+          errorCode: 'SCENE_NOT_ENABLED',
+          errorMessage: expect.stringContaining('视觉理解'),
+        },
+      ],
+    });
+    expect(
+      (await f.pool.query('SELECT id FROM mio_image_jobs WHERE request_id=$1', [target.requestId]))
+        .rows,
+    ).toEqual([]);
+    expect(f.imageTransport).toHaveBeenCalledTimes(sends);
+  } finally {
+    await f.pool.query(
+      "DELETE FROM mio_provider_scene_bindings WHERE scene_key IN ('image.inpaint','chat.vision_understand')",
+    );
+  }
+});
 
 it('upscales a shot candidate through the native runner with no explicit edit operation', async () => {
   const session = await f.register();

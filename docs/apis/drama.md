@@ -832,9 +832,11 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 身份：active 项目所有者。
 
-输入：公共 `{requestId,baseRevision,candidateId,mode}`。mode=uploaded 时另传 assetId（已完成 COS 直传的本人图片）；mode=model 时传 `{instruction,parameters?}` 和普通选模所需的 `modelRef`。instruction 非空且最多 8000 字。
+输入：`{requestId,baseRevision,candidateId,mode}`。上传模式 `mode="uploaded"` 另传 `assetId`（已完成 COS 直传的本人图片）。模型编辑 `mode="model"` 除消除笔外均需传非空且最多 8000 字的 `instruction`，按操作提供 `parameters` 和普通选模所需的 `modelRef`。
 
-图片 model 默认使用 edit。省略 `operation` 且传 `parameters.maskAssetId` 时使用[平台局部涂抹重绘](../providers.md#局部涂抹重绘)，蒙版须为本人 PNG 资产，`modelRef` 须省略，传 null 同样返回 400 `BODY_INVALID`。普通无蒙版编辑须传 `modelRef`。
+图片 model 默认使用 edit。蒙版重绘的 `parameters.n` 最多为 8，超限时图片准入以 `IMAGE_INPUT_INVALID` 拒绝，不提交生图。省略 `operation` 且传 `parameters.maskAssetId` 时使用[平台局部涂抹重绘](../providers.md#局部涂抹重绘)，蒙版须为本人 PNG 资产，`modelRef` 须省略，传 null 同样返回 400 `BODY_INVALID`。普通无蒙版编辑须传 `modelRef`。
+
+消除笔使用 `mode="model"` 和 `operation="erase"`。仅提交 `parameters: {maskAssetId}`，以本主体的 `candidateId` 图片为原图，蒙版为本人 PNG 资产。传入 `instruction`、`modelRef`（含 null）或额外参数返回 400 `BODY_INVALID`。写入任务前检查 OneLink 的 `chat.vision_understand` 和 `image.inpaint`，仅有自定义供应商返回 409 `SCENE_CUSTOM_PROVIDER_UNSUPPORTED`。任务返回 `sceneKey="image.inpaint"`、`modelRef=null`，候选和历史的 `displayPrompt` 均为 `null`。图片服务准入时再次检查视觉场景，无法识别目标时任务项以 `IMAGE_INPUT_INVALID` 提示完整涂抹后重试，不提交生图。
 
 成功：uploaded 为 201 `{...Candidate,revision}`；model 为 202 Task（action=subject_edit）。
 
@@ -1193,9 +1195,11 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 身份：active 项目当前分镜所有者。
 
-输入：`{requestId,baseRevision,candidateId,mode,...}`。图片 uploaded 提供 `assetId`，图片 model 提供 `instruction,parameters?` 和普通选模所需的 `modelRef`。视频 trim 提供 `startSeconds,endSeconds`。裁剪窗口须有正长度，起点可为 0，通用媒体 Worker 根据原片实际时长进一步校验。
+输入：`{requestId,baseRevision,candidateId,mode,...}`。图片 uploaded 提供 `assetId`，图片 model 除消除笔外提供 `instruction,parameters?` 和普通选模所需的 `modelRef`。视频 trim 提供 `startSeconds,endSeconds`。裁剪窗口须有正长度，起点可为 0，通用媒体 Worker 根据原片实际时长进一步校验。
 
-图片 model 默认使用 edit。省略 `operation` 且传 `parameters.maskAssetId` 时使用[平台局部涂抹重绘](../providers.md#局部涂抹重绘)，蒙版须为本人 PNG 资产，`modelRef` 须省略，传 null 同样返回 400 `BODY_INVALID`。普通无蒙版编辑须传 `modelRef`。场景的同步准入错误、Task 字段和重放沿用[主体候选编辑](#post-apiv1drama-subjectssubjectidcandidate-edits)。
+消除笔提交 `mode="model"`、`operation="erase"` 和 `parameters: {maskAssetId}`，以本镜头的 `candidateId` 图片为唯一原图。禁止传入 `instruction`、`modelRef` 或其他参数。视觉场景预检、目标不明时的错误及历史规则沿用[主体候选编辑](#post-apiv1drama-subjectssubjectidcandidate-edits)。
+
+图片 model 默认使用 edit。蒙版重绘的 `parameters.n` 最多为 8，超限时图片准入以 `IMAGE_INPUT_INVALID` 拒绝，不提交生图。省略 `operation` 且传 `parameters.maskAssetId` 时使用[平台局部涂抹重绘](../providers.md#局部涂抹重绘)，蒙版须为本人 PNG 资产，`modelRef` 须省略，传 null 同样返回 400 `BODY_INVALID`。普通无蒙版编辑须传 `modelRef`。场景的同步准入错误、Task 字段和重放沿用[主体候选编辑](#post-apiv1drama-subjectssubjectidcandidate-edits)。
 
 图片扩图提交 `mode:"model"`、`operation:"outpaint"`、`instruction` 和 `parameters: {geometry}`。使用本镜头 `candidateId` 所指图片作为唯一原图，`modelRef` 须省略。参数边界、场景预检及重放沿用[主体候选编辑](#post-apiv1drama-subjectssubjectidcandidate-edits)。
 

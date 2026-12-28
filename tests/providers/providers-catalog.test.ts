@@ -114,6 +114,7 @@ it('retains the original 92-entry snapshot only as a migration/test reference', 
     'video.smart_upscale_1080p': { available: false, reason: 'PROVIDER_NOT_CONFIGURED' },
     'video.smart_upscale_4k': { available: false, reason: 'PROVIDER_NOT_CONFIGURED' },
     'video.subtitle_remove': { available: false, reason: 'PROVIDER_NOT_CONFIGURED' },
+    'chat.vision_understand': { available: false, reason: 'PROVIDER_NOT_CONFIGURED' },
   });
 });
 
@@ -720,6 +721,7 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
     'video.smart_upscale_1080p': { available: false, reason: 'SCENE_NOT_ENABLED' },
     'video.smart_upscale_4k': { available: false, reason: 'SCENE_NOT_ENABLED' },
     'video.subtitle_remove': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'chat.vision_understand': { available: false, reason: 'SCENE_NOT_ENABLED' },
   });
   const binding = {
     enabled: true,
@@ -752,6 +754,7 @@ it('validates schema tables, image drivers, and keeps incomplete async routes AD
     'video.smart_upscale_1080p': { available: false, reason: 'SCENE_NOT_ENABLED' },
     'video.smart_upscale_4k': { available: false, reason: 'SCENE_NOT_ENABLED' },
     'video.subtitle_remove': { available: false, reason: 'SCENE_NOT_ENABLED' },
+    'chat.vision_understand': { available: false, reason: 'SCENE_NOT_ENABLED' },
   });
   const primary = binding.models[0]!;
   for (const routes of [

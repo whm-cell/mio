@@ -1,4 +1,7 @@
-import { resolveImageWireSize } from '../../../generations/image/contracts.ts';
+import {
+  IMAGE_MAX_MASKED_RESULTS,
+  resolveImageWireSize,
+} from '../../../generations/image/contracts.ts';
 import type {
   ImageInput,
   ImageProviderKind,
@@ -98,6 +101,10 @@ export async function submitOpenAiImage(
   const observation: ImageObservation = {};
   const observed = () => (Object.keys(observation).length ? { observation } : {});
   const edit = operation === 'edit' || operation === 'outpaint';
+  const maskedEdit = operation === 'edit' && input.mask !== undefined;
+  // A ready job frozen before the response cap may still request more results.
+  if (maskedEdit && (input.n ?? 1) > IMAGE_MAX_MASKED_RESULTS)
+    return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
   const endpoint = target.submitUrl(edit ? route.editPath : route.submitPath);
   if (!endpoint) return { state: 'rejected', code: 'IMAGE_INPUT_INVALID' };
   let headers: HeadersInit;
@@ -142,7 +149,12 @@ export async function submitOpenAiImage(
     extractRequestId(response, apiKey, observation);
     if (!response.ok) return await rejectSyncHttp(response, observation, apiKey, bounded);
     const payload = await readSyncJsonPayload(response);
-    if (!Array.isArray(payload.data) || payload.data.length > (input.n ?? 1))
+    if (
+      !Array.isArray(payload.data) ||
+      (maskedEdit
+        ? payload.data.length < 1 || payload.data.length > IMAGE_MAX_MASKED_RESULTS
+        : payload.data.length > (input.n ?? 1))
+    )
       throw new Error('IMAGE_DATA_INVALID');
     const images: (ImageResult | null)[] = [];
     for (const raw of payload.data) {

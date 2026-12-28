@@ -26,11 +26,14 @@ import type { ShotRow } from './storyboard-contracts.ts';
 import { shotHistoryContext } from './storyboard-references.ts';
 import type { StoryboardStore } from './storyboard-store.ts';
 import { taskColumns, taskView } from './tasks.ts';
-import { preflightBusinessImageRoute } from '../generations/image/admission.ts';
+import {
+  assertEraseVisionAvailable,
+  preflightBusinessImageRoute,
+} from '../generations/image/admission.ts';
 import { assertSceneRouteAvailable } from '../providers/service.ts';
 import type { ProviderService, SceneRouteProvider } from '../providers/service.ts';
 import { dramaImageTaskRoute } from './script-contracts.ts';
-import { candidateEditReplayInput } from './subject-contracts.ts';
+import { candidateEditParameters, candidateEditReplayInput } from './subject-contracts.ts';
 
 export async function syncShotAudio(
   client: PoolClient,
@@ -165,6 +168,7 @@ export class ShotMediaStore {
             sourceSnapshot: { episodeId: shot.episodeId, shotNumber: shot.shotNumber },
           };
           if (input.mode === 'model') {
+            if (input.operation === 'erase') await assertEraseVisionAvailable(providers, ownerId);
             if (input.routeTarget.kind === 'scene')
               await assertSceneRouteAvailable(providers, ownerId, input.routeTarget.sceneKey);
             return this.insert(client, ownerId, project.id, shotId, input, 'shot_image_edit', {
@@ -176,14 +180,7 @@ export class ShotMediaStore {
                   shotId,
                   revision: shot.revision,
                   requestId: createId(),
-                  parameters: {
-                    ...input.parameters,
-                    ...(input.operation === 'smart_upscale' || input.operation === 'outpaint'
-                      ? {}
-                      : { operation: 'edit' }),
-                    prompt: input.instruction,
-                    imageAssetId: source.assetId,
-                  },
+                  parameters: candidateEditParameters(input, source.assetId),
                   history,
                 },
               ],

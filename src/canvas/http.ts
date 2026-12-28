@@ -374,6 +374,16 @@ function executionInput(body: Body): ExecutionInput {
     if (sourceAssetId === assetId) invalidBody();
     return { ...identity, operation: body.operation, parameters: { sourceAssetId, assetId } };
   }
+  if (body.operation === 'image.erase') {
+    const { imageAssetId, maskAssetId, ...other } = parameters;
+    if (Object.hasOwn(body, 'modelRef') || Object.keys(other).length) invalidBody();
+    return {
+      ...identity,
+      operation: body.operation,
+      routeTarget: { kind: 'scene', sceneKey: 'image.inpaint' },
+      parameters: { imageAssetId: uuid(imageAssetId), maskAssetId: uuid(maskAssetId) },
+    };
+  }
   if (body.operation === 'image.smart_upscale') {
     const { imageAssetId, prompt, size, aspectRatio, ...other } = parameters;
     if (

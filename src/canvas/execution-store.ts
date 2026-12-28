@@ -10,6 +10,7 @@ import {
 } from '../asset-library/references.ts';
 import { releaseReservedVideoMaterials } from '../materials/video-references.ts';
 import type { ChatRuntimeSnapshot } from '../providers/contracts.ts';
+import { ERASE_EDIT_INSTRUCTION } from '../generations/image/contracts.ts';
 import { imageRecoverableSQL, queryDeadline } from '../generations/image/recovery.ts';
 import { transaction } from '../generations/transaction.ts';
 import { CanvasError, invalidBody } from './contracts.ts';
@@ -318,7 +319,7 @@ export async function createExecution(
     const { displayPrompt, providerPrompt } = canvasMediaPrompts(image.displayPrompt, sources);
     prepared = {
       ...image,
-      providerPrompt,
+      providerPrompt: image.operation === 'image.erase' ? ERASE_EDIT_INSTRUCTION : providerPrompt,
       history: {
         ...canvasGenerationHistory(
           canvas,

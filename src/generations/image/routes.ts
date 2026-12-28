@@ -3,6 +3,7 @@ import { GEMINI_IMAGE_SUBMIT_PATH, geminiImageLimits } from './gemini.ts';
 
 export const IMAGE_OPERATIONS = ['generate', 'edit', 'outpaint'] as const;
 export const IMAGE_MAX_PROMPT_CHARACTERS = 32_000;
+export const IMAGE_MAX_MASKED_RESULTS = 8;
 export const IMAGE_MAX_QUERIES = 200;
 
 export function imagePromptWithinBudget(prompt: string): boolean {
@@ -19,6 +20,9 @@ export function diagnoseImagePrompt(prompt: unknown): string | null {
 }
 
 export type ImageOperation = (typeof IMAGE_OPERATIONS)[number];
+
+/** Admission placeholder only. Erasure always submits the frozen visual instruction. */
+export const ERASE_EDIT_INSTRUCTION = '自然消除蒙版选区内的内容，根据周围环境补全背景。';
 
 export const IMAGE_GEOMETRY_EDGES = ['left', 'top', 'right', 'bottom'] as const;
 export type ImageGeometryEdge = (typeof IMAGE_GEOMETRY_EDGES)[number];
@@ -46,6 +50,7 @@ export interface ImageRequestParameters {
   imageAssetId?: string;
   imageAssetIds?: string[];
   maskAssetId?: string;
+  maskMode?: 'inpaint' | 'erase';
   geometry?: ImageGeometry;
   n?: number;
   background?: 'transparent' | 'opaque' | 'auto';

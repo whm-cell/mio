@@ -4,6 +4,7 @@ import type { AssetLibraryService } from '../asset-library/service.ts';
 import type { AudioJobService } from '../audio/jobs/service.ts';
 import type { createMediaService } from '../compute/media/service.ts';
 import type { MediaBusinessRequest } from '../compute/media/model.ts';
+import { ERASE_EDIT_INSTRUCTION } from '../generations/image/contracts.ts';
 import type { GenerationService } from '../generations/image/service.ts';
 import type { createVideoGenerationService } from '../generations/video/service.ts';
 import { canRecoverResult } from '../generations/video/store.ts';
@@ -279,7 +280,7 @@ export async function createCreationService(
         const editPrompt = 'prompt' in parameters ? parameters.prompt : '';
         const prompt =
           operation === 'image.erase'
-            ? '自然消除蒙版选区内的内容，根据周围环境补全背景。'
+            ? ERASE_EDIT_INSTRUCTION
             : operation === 'image.upscale'
               ? '放大原图并增强清晰度，保留原始内容。'
               : editPrompt === ''
@@ -295,7 +296,12 @@ export async function createCreationService(
           actor,
           requestId,
           { kind: 'scene', sceneKey },
-          { ...parameters, imageAssetId: sourceAssetId, prompt },
+          {
+            ...parameters,
+            imageAssetId: sourceAssetId,
+            prompt,
+            ...(operation === 'image.erase' ? { maskMode: 'erase' } : {}),
+          },
           { editPrompt },
           store.image(owner, request),
         );

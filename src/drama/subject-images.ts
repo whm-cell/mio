@@ -12,11 +12,14 @@ import { compileSubjectPrompt } from './subject-compiler.ts';
 import { syncDramaReferences } from './references.ts';
 import { markHistorySourceDeleted } from '../asset-library/history.ts';
 import type { GenerationService } from '../generations/image/service.ts';
-import { preflightBusinessImageRoute } from '../generations/image/admission.ts';
+import {
+  assertEraseVisionAvailable,
+  preflightBusinessImageRoute,
+} from '../generations/image/admission.ts';
 import { assertSceneRouteAvailable } from '../providers/service.ts';
 import type { ProviderService, SceneRouteProvider } from '../providers/service.ts';
 import { dramaImageTaskRoute } from './script-contracts.ts';
-import { candidateEditReplayInput } from './subject-contracts.ts';
+import { candidateEditParameters, candidateEditReplayInput } from './subject-contracts.ts';
 import type {
   CandidateRow,
   CandidateEditInput,
@@ -165,6 +168,7 @@ export class SubjectImageStore {
           ).rows[0];
           if (source === undefined)
             throw new DramaError(HTTP_STATUS.NOT_FOUND, 'CANDIDATE_NOT_FOUND');
+          if (input.operation === 'erase') await assertEraseVisionAvailable(providers, ownerId);
           if (input.routeTarget.kind === 'scene')
             await assertSceneRouteAvailable(providers, ownerId, input.routeTarget.sceneKey);
           return this.insert(client, ownerId, project.id, id, input, 'subject_edit', [
@@ -173,14 +177,7 @@ export class SubjectImageStore {
               revision: subject.revision,
               projectRevision: project.revision,
               requestId: createId(),
-              parameters: {
-                ...input.parameters,
-                prompt: input.instruction,
-                ...(input.operation === 'smart_upscale' || input.operation === 'outpaint'
-                  ? {}
-                  : { operation: 'edit' }),
-                imageAssetId: source.assetId,
-              },
+              parameters: candidateEditParameters(input, source.assetId),
               history: {
                 displayPrompt: null,
                 context: { projectId: project.id, contextType: 'drama_subject', contextId: id },

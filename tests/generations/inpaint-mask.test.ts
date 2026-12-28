@@ -357,6 +357,99 @@ it('recovers a composite receipt from base64 and bounded downloads with sparse i
   }
 });
 
+it('uses the very same hard 5px expansion for the edit and feathered composite, without clearing the source', async () => {
+  const width = 802;
+  const height = 768;
+  const original = await sharp({ create: { width, height, channels: 3, background: '#123456' } })
+    .png()
+    .toBuffer();
+  const selection = await maskPng(width, height, (x, y) =>
+    (x >= 25 && x <= 44 && y >= 27 && y <= 40) || (x === 100 && y === 2) ? 0 : 255,
+  );
+  const { context, maskPng: sent } = (await prepareInpaint(
+    original,
+    selection,
+    'placeholder',
+    true,
+    'erase',
+  ))!;
+  const weights = await inpaintWeights(context);
+  const mask = await sharp(sent).raw().toBuffer();
+  const changed = await sharp({ create: { width, height, channels: 3, background: '#ffffff' } })
+    .png()
+    .toBuffer();
+  const output = await sharp(await compositeInpaint(context, weights, changed))
+    .raw()
+    .toBuffer();
+  const expected = Buffer.from(context.source);
+  let mismatches = 0;
+  for (let i = 0; i < weights.length; i++) {
+    const x = i % width,
+      y = Math.floor(i / width);
+    const selected = (x >= 20 && x <= 49 && y >= 22 && y <= 45) || (x >= 95 && x <= 105 && y <= 7);
+    if (mask.readUInt32BE(i * 4) !== (selected ? 0xffffff00 : 0x000000ff)) mismatches++;
+    if (!selected && weights[i] !== 0) mismatches++;
+    if (selected)
+      for (let c = 0; c < 3; c++) {
+        const j = 3 * i + c;
+        expected[j] = Math.round((weights[i]! * 255 + (255 - weights[i]!) * expected[j]!) / 255);
+      }
+  }
+  expect(mismatches).toBe(0);
+  expect(weights[30 * width + 20]).toBeGreaterThan(0);
+  expect(weights[30 * width + 20]).toBeLessThan(255);
+  expect(weights[30 * width + 25]).toBe(255);
+  expect(weights[2 * width + 100]).toBe(255);
+  expect(output.equals(expected)).toBe(true);
+  expect(context.source.equals(await sharp(original).raw().toBuffer())).toBe(true);
+});
+
+it.each([false, true])(
+  'skips mask echoes and stops at the first complete edit with source alpha=%s',
+  async (alpha) => {
+    const download = vi.fn();
+    const { f, edit } = await inpaintFixture(async (url) => {
+      download(url);
+      throw new Error('unexpected download');
+    });
+    const original = alpha ? f.bytes : await sharp(f.bytes).removeAlpha().png().toBuffer();
+    const echo = await maskPng(3, 2, (x) => (x === 1 ? 0 : 255));
+    const edited = await sharp({
+      create: { width: 3, height: 2, channels: 4, background: '#ff0000' },
+    })
+      .png()
+      .toBuffer();
+    const layer = { b64_json: echo.toString('base64') };
+    f.transport
+      .mockResolvedValueOnce(
+        Response.json({
+          data: [
+            layer,
+            { b64_json: edited.toString('base64') },
+            { url: 'https://fixture.invalid/unused' },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(Response.json({ data: [layer, layer] }));
+    const good = await edit(original, echo);
+    await expect.poll(good.view).toMatchObject({ status: 'completed', outputs: [{ index: 0 }] });
+    const saved = vi.mocked(f.objects.putImage!).mock.calls[0]![1];
+    const line = Buffer.from(
+      alpha
+        ? [119, 153, 187, 255, 255, 0, 0, 255, 119, 153, 187, 255]
+        : [119, 153, 187, 255, 0, 0, 119, 153, 187],
+    );
+    expect(await sharp(saved).raw().toBuffer()).toEqual(Buffer.concat([line, line]));
+    const bad = await edit(original, echo);
+    await expect
+      .poll(bad.view)
+      .toMatchObject({ status: 'failed', errorCode: 'IMAGE_OUTPUT_INVALID', outputs: [] });
+    expect(download).not.toHaveBeenCalled();
+    expect(f.transport).toHaveBeenCalledTimes(2);
+    expect(f.objects.putImage).toHaveBeenCalledTimes(2);
+  },
+);
+
 it('reports an unavailable download without publishing any image or resubmitting', async () => {
   const { f, edit } = await inpaintFixture(async (_url, _signal, consume) =>
     consume(new Response(null, { status: 503 })),

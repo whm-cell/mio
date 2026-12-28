@@ -1,4 +1,6 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
+import { AttachmentId, ImageVariantId } from '@deepseek-ai/dsh-attachment';
+import type { AttachmentStore } from '@deepseek-ai/dsh-attachment';
 import {
   BlockAssembler,
   createSystemMessage,
@@ -6,9 +8,15 @@ import {
   ReasoningEffortId,
 } from '@deepseek-ai/dsh-llm';
 import type { FinishReason, RequestMessage } from '@deepseek-ai/dsh-llm';
-import type { ModelFailure } from '../providers/contracts.ts';
+import sharp from 'sharp';
+import { DEFAULT_CHAT_IMAGE_BUDGET, ProviderError } from '../providers/contracts.ts';
+import type { ChatRuntimeSnapshot, ModelFailure } from '../providers/contracts.ts';
 import { effectiveOutputBudget } from '../prompts/budget.ts';
-import type { PromptModelCaller, PromptModelResult } from '../prompts/contracts.ts';
+import type {
+  PromptInlineImage,
+  PromptModelCaller,
+  PromptModelResult,
+} from '../prompts/contracts.ts';
 import { UNTRUSTED_MATERIAL_DECLARATION } from '../prompts/envelope.ts';
 import {
   chatFailureCode,
@@ -27,6 +35,46 @@ const publicFailures: Readonly<Record<string, ModelFailure>> = {
   CONTEXT_OVERFLOW: 'MODEL_CONTEXT_OVERFLOW',
 };
 
+/** Inline bytes are already encoded. Reject an over-budget request before the SDK can offload images. */
+function inlineAttachments(snapshot: ChatRuntimeSnapshot, images: readonly PromptInlineImage[]) {
+  const budget = snapshot.imageBudget ?? DEFAULT_CHAT_IMAGE_BUDGET;
+  if (!snapshot.inputModalities?.includes('image') || images.length > budget.maxRequestImages)
+    throw new ProviderError(HTTP_STATUS.CONFLICT, 'SCENE_MODEL_CAPABILITY_MISMATCH');
+
+  let representedBytes = 0;
+  const blocks = images.map(({ data, mediaType, width, height }, index) => {
+    const bytes = data.byteLength;
+    representedBytes += Math.ceil(bytes / 3) * 4;
+    if (
+      snapshot.allowedInputImageTypes?.includes(mediaType) === false ||
+      width * height > budget.requestImagePixelBudget ||
+      bytes > budget.requestImageMaxBytes ||
+      representedBytes > budget.maxRequestImageBytes
+    )
+      throw new ProviderError(HTTP_STATUS.CONFLICT, 'SCENE_MODEL_CAPABILITY_MISMATCH');
+    return {
+      type: 'image' as const,
+      attachment: { attachmentId: AttachmentId(String(index)), mediaType, bytes, width, height },
+    };
+  });
+  // Pi only calls readImageRequest. The index is scoped to these blocks and this adapter.
+  const store: Pick<AttachmentStore, 'readImageRequest'> = {
+    async readImageRequest(attachment) {
+      const image = images[Number(attachment.attachmentId)]!;
+      return {
+        ...image,
+        attachment,
+        variantId: ImageVariantId(attachment.attachmentId),
+        bytes: attachment.bytes,
+        depth: 'uchar',
+        space: 'srgb',
+        hasAlpha: image.mediaType !== 'image/jpeg' && (await sharp(image.data).metadata()).hasAlpha,
+      };
+    },
+  };
+  return { blocks, store: store as AttachmentStore };
+}
+
 /** One request-owned SDK call. No Agent, session, persistence, tool or credential service. */
 export const callPromptModel: PromptModelCaller = async (request) => {
   const { snapshot, signal, input } = request;
@@ -39,7 +87,13 @@ export const callPromptModel: PromptModelCaller = async (request) => {
   let setupError: unknown;
   try {
     const provider = onelinkRoute(snapshot);
-    const adapter = requestAdapter(snapshot, facts, execution);
+    const inline = input.images?.length ? inlineAttachments(snapshot, input.images) : undefined;
+    const adapter = requestAdapter(
+      snapshot,
+      facts,
+      execution,
+      inline ? () => inline.store : undefined,
+    );
     const call = await adapter.prepareCall(provider, snapshot.modelId, signal);
     if (signal.aborted) return { status: 'cancelled' };
     const systemText = input.system.includes(UNTRUSTED_MATERIAL_DECLARATION)
@@ -57,7 +111,7 @@ export const callPromptModel: PromptModelCaller = async (request) => {
       );
     messages.push(
       createUserMessage({
-        content: [{ type: 'text', text: input.prompt }],
+        content: [{ type: 'text', text: input.prompt }, ...(inline?.blocks ?? [])],
         source: { kind: 'user' },
       }),
     );

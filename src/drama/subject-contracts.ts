@@ -1,3 +1,4 @@
+import { ERASE_EDIT_INSTRUCTION } from '../generations/image/contracts.ts';
 import type { ImageGeometry, ImageRequestParameters } from '../generations/image/contracts.ts';
 import type { ImageBusinessHistory, ImageRouteTarget } from '../generations/image/execution.ts';
 import type { EpisodeRow } from './contracts.ts';
@@ -152,7 +153,7 @@ export interface SubjectTaskRow extends Omit<TaskRow, 'action' | 'input' | 'outp
 }
 export type SubjectImageParameters = Omit<
   ImageRequestParameters,
-  'prompt' | 'operation' | 'imageAssetId' | 'imageAssetIds' | 'geometry'
+  'prompt' | 'operation' | 'imageAssetId' | 'imageAssetIds' | 'geometry' | 'maskMode'
 >;
 export interface SubjectGenerationInput {
   readonly requestId: string;
@@ -173,12 +174,40 @@ export type CandidateEditInput = {
   | { readonly mode: 'uploaded'; readonly assetId: string }
   | {
       readonly mode: 'model';
+      readonly routeTarget: { readonly kind: 'scene'; readonly sceneKey: 'image.inpaint' };
+      readonly operation: 'erase';
+      readonly parameters: { readonly maskAssetId: string };
+    }
+  | {
+      readonly mode: 'model';
       readonly routeTarget: ImageRouteTarget;
       readonly instruction: string;
       readonly operation?: 'outpaint' | 'smart_upscale';
       readonly parameters: SubjectImageParameters & { readonly geometry?: ImageGeometry };
     }
 );
+export function candidateEditParameters(
+  input: Extract<CandidateEditInput, { mode: 'model' }>,
+  imageAssetId: string,
+): ImageRequestParameters {
+  if (input.operation === 'erase')
+    return {
+      operation: 'edit',
+      imageAssetId,
+      maskAssetId: input.parameters.maskAssetId,
+      maskMode: 'erase',
+      prompt: ERASE_EDIT_INSTRUCTION,
+    };
+  return {
+    ...input.parameters,
+    ...(input.operation === 'smart_upscale' || input.operation === 'outpaint'
+      ? {}
+      : { operation: 'edit' }),
+    prompt: input.instruction,
+    imageAssetId,
+  };
+}
+
 /** Retain the replay identity written by the original explicit-model edit entry points. */
 export function candidateEditReplayInput(input: CandidateEditInput) {
   if (input.mode !== 'model' || input.routeTarget.kind !== 'model') return input;

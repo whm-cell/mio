@@ -1073,6 +1073,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               assetResources.objects,
               generationConfig,
               () => providers,
+              prompts ? { prompts } : {},
             ));
         if (canvasStore) canvasExecutions = startCanvasExecutions(canvasStore, acquired);
         const videoStore = store.videoStore();

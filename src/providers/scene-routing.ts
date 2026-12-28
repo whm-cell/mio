@@ -87,6 +87,14 @@ export const DYNAMIC_SCENE_REGISTRY: readonly DynamicSceneDefinition[] = [
     consumerStatus: 'active',
     description: '保留原声的视频去字幕模型与降级链',
   },
+  {
+    sceneKey: 'chat.vision_understand',
+    label: '视觉理解',
+    domain: 'chat',
+    requiredOperation: 'chat',
+    consumerStatus: 'active',
+    description: '消除笔等图片编辑功能的视觉定位与理解模型及降级链',
+  },
 ] as const;
 
 const DYNAMIC_SCENE_BY_KEY = new Map<string, DynamicSceneDefinition>(
@@ -201,8 +209,18 @@ function sceneDeclaration(
   route: PlatformRouteRecord | undefined,
   scene: DynamicSceneDefinition,
   videoRuntime: boolean,
-): ResolvedImageRoute | ResolvedVideoRoute | string | null {
+): PlatformRoute | string | null {
   if (!route) return 'ADAPTER_PENDING';
+  if (scene.sceneKey === 'chat.vision_understand') {
+    const chat = resolveChatRoute(route);
+    if (
+      !chat?.inputModalities.includes('image') ||
+      chat.maxOutputTokens < 512 ||
+      chat.capabilityMetadata.allowedInputImageTypes?.includes('image/jpeg') === false
+    )
+      return 'SCENE_MODEL_CAPABILITY_MISMATCH';
+    return chat;
+  }
   if (!route.enabled) return 'MODEL_ROUTE_DISABLED';
   switch (scene.requiredOperation) {
     case 'chat':
@@ -252,9 +270,12 @@ export function readySceneBindingModels(
   const target = upscaleTarget(scene.sceneKey);
   for (const model of binding.models.toSorted((a, b) => a.priority - b.priority)) {
     const route = model.routes.find((item) => item.operation === scene.requiredOperation);
-    if (!route) continue;
+    if (!route?.enabled) continue;
     const declaration = sceneDeclaration(route, scene, videoRuntime);
-    if (typeof declaration === 'string') continue;
+    if (typeof declaration === 'string') {
+      if (!ready.length && declaration === 'SCENE_MODEL_CAPABILITY_MISMATCH') return declaration;
+      continue;
+    }
     if (
       declaration?.operation === 'video.generate' &&
       (target || scene.sceneKey === 'video.subtitle_remove') &&

@@ -5,6 +5,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import * as NativeExecutor from '@deepseek-ai/dsh-tool-executor-native';
 import WebServer from '@deepseek-ai/dsh-host-webserver';
 import { Pool } from 'pg';
+import sharp from 'sharp';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import * as Mio from '../../src/plugin.ts';
 import * as Auth from '../../src/auth/service.ts';
@@ -132,9 +133,23 @@ it('provides the internal runtime and drains observation and verification before
     const plugin = await f.ctx.plugin(Mio, { tokenEnv: 'MIO_API_TOKEN', allowedOrigins: [] });
     const runtime = f.ctx.mioPromptRuntime;
     expect(runtime).toBeDefined();
+    const base = f.execution('openai-chat');
+    const data = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'red' } })
+      .webp()
+      .toBuffer();
+    const input = {
+      system,
+      prompt: 'describe',
+      images: [{ data, mediaType: 'image/webp', width: 2, height: 2 }],
+    } as const;
+    await expect(runtime.executeTextPrompt({ ...base, input })).rejects.toMatchObject({
+      code: 'SCENE_MODEL_CAPABILITY_MISMATCH',
+    });
+    expect(f.transport).not.toHaveBeenCalled();
     const request = {
-      ...f.execution('openai-chat'),
-      input: { system, prompt: 'text' },
+      ...base,
+      snapshot: { ...base.snapshot, inputModalities: ['text', 'image'] as const },
+      input,
       observe: async () => {
         observationEntered.resolve();
         await resumeObservation.promise;

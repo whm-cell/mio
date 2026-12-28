@@ -41,6 +41,8 @@ revision 在配置/模型展示信息/偏好修改、刷新开始及结束递增
 
 `scenes` 独立于 `category` 筛选。视频智能超清 1080P、4K 和去字幕沿用下文 `GET /api/v1/providers/onelink/models` 的可用状态和错误原因。视频场景只使用 OneLink，忽略自定义卡和图片默认模型。
 
+`chat.vision_understand` 只使用 OneLink，沿用下文的场景状态。本人未配置或已停用 OneLink，且自定义总开关开启并有启用的自定义卡时，聚合目录返回 `{available:false,reason:"SCENE_CUSTOM_PROVIDER_UNSUPPORTED"}`。消除笔需要视觉理解和 `image.inpaint` 两个场景。仅使用局部重绘时无需配置视觉理解。
+
 图片智能超清、局部涂抹重绘和扩图须先启用场景。本人 OneLink 账号就绪，且至少一个主备模型有已启用且合法的 `image.generate` 路由时，场景可用，优先选择 OneLink。OneLink 未满足上述条件且自定义总开关开启时，扩图先选首个启用且能力合格的专用扩图模型，无专用模型才检查当前生效的图片默认；局部涂抹重绘和智能超清仅检查该默认。自定义候选不匹配后台槽位名称，每次只有一个模型，不跨模型降级。可用时返回 `{available:true,resolvedSource}`。OneLink 的 `resolvedSource` 为 `{providerKind:'onelink',providerName:'OneLinkAI'}`，自定义卡为 `{providerKind:'custom',providerName,modelName}`，其中 `modelName` 为选中模型的展示名。智能超清另返回 `supportedSizes`。OneLink 固定返回 `["2K","3K","4K"]`，自定义卡仅返回所选模型支持的档位。
 
 `available:true` 表示已选出来源。提交时逐个判断候选能否传递本次场景参数，全部不支持则返回 409 `IMAGE_OPERATION_UNSUPPORTED`，不发起生成，也不切换供应商。上游 400 或 422 以任务错误 `IMAGE_REJECTED` 返回，不切换模型。
@@ -260,6 +262,8 @@ OpenAI Images 模板默认 `1K`，声明 `generate`、`edit` 和同步 `outpaint
 平台对话默认额外要求路由声明有效的 `contextWindow` 和 `maxOutputTokens`。对话、图片、视频和可见音乐的 `platformModelRef` 使用平台模型的稳定引用。账号从未发现可见的语音平台目标时，使用平台引用，`effective=false`，原因是 `MODEL_CATALOG_NOT_DISCOVERED`。发现记录存在时，语音默认和 `platformModelRef` 使用本人发现条目的引用，与语音目录条目和对应 TTS 执行模型的 `modelRef` 一致。轮换 Key 或上游移除目标后，仍保留该发现引用，按当前资格返回失效原因。
 
 `scenes` 按场景键返回完整注册表的可用状态，独立于 `category` 筛选。本人账号就绪、场景启用且至少一个绑定模型有已启用且合法的 `image.generate` 路由时，局部涂抹重绘 `image.inpaint` 和智能扩图 `image.outpaint` 返回 `{available:true}`。智能超清 `image.smart_upscale` 可用时固定返回 `{available:true,supportedSizes:["2K","3K","4K"]}`，不按路由的 `allowedSizes` 过滤。
+
+视觉理解 `chat.vision_understand` 返回 `{available:true}` 或 `{available:false,reason}`，不暴露隐藏模型标识和降级顺序。按本人账号资格、场景启用状态和绑定优先级依次检查，跳过已停用或缺失的 `chat` 路由。没有候选时返回 `SCENE_MODEL_UNAVAILABLE`。首个已启用路由须支持 JPEG 图片输入且最大输出至少为 512 tokens，否则返回 `SCENE_MODEL_CAPABILITY_MISMATCH`。只保留满足同样能力要求的备选。[视觉理解与消除笔](../providers.md#视觉理解与消除笔)
 
 视频智能超清 `video.smart_upscale_1080p`、`video.smart_upscale_4k` 和去字幕 `video.subtitle_remove` 分别返回 `{available:true}` 或 `{available:false,reason}`。场景视图省略模型标识和绑定顺序，隐藏模型仍可用于场景。模型目录与提交入口共用以下顺序。
 

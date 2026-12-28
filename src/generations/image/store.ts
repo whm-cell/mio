@@ -18,6 +18,7 @@ import {
 import type {
   AccountCredentialSnapshot,
   ImageAdmissionSnapshot,
+  ModelObservation,
 } from '../../providers/contracts.ts';
 import { findDynamicSceneDefinition } from '../../providers/scene-routing.ts';
 import { activateSceneCandidate, imageCandidateAdmission } from './execution.ts';
@@ -427,6 +428,51 @@ export class GenerationStore {
       "UPDATE mio_image_executions SET claim_id=NULL,phase=CASE WHEN phase='querying' THEN 'waiting' ELSE phase END WHERE job_id=$1 AND claim_id=$2",
       [row.id, row.claim_id],
     );
+  }
+
+  /** An empty observation list marks an in-flight attempt, even before a response arrives. */
+  async beginEraseVision(row: GenerationExecution) {
+    const { rowCount } = await this.pool.query(
+      `UPDATE mio_image_jobs SET admitted=admitted || '{"eraseVisionObservations":[]}'::jsonb
+       WHERE id=(SELECT job_id FROM mio_image_executions
+         WHERE job_id=$1 AND claim_id=$2 AND phase='ready' FOR UPDATE)
+         AND NOT (admitted ? 'eraseVisionObservations')`,
+      [row.id, row.claim_id],
+    );
+    if (!rowCount) throw new Error('IMAGE_CLAIM_LOST');
+  }
+
+  async observeEraseVision(
+    row: GenerationExecution,
+    modelId: string,
+    observation: ModelObservation,
+  ) {
+    const { rows } = await this.pool.query<{ admitted: GenerationExecution['admitted'] }>(
+      `UPDATE mio_image_jobs j SET admitted=jsonb_set(admitted,'{eraseVisionObservations}',
+         (admitted->'eraseVisionObservations') || $3::jsonb)
+       WHERE id=(SELECT job_id FROM mio_image_executions
+         WHERE job_id=$1 AND claim_id=$2 AND phase='ready' FOR UPDATE)
+       RETURNING j.admitted`,
+      [row.id, row.claim_id, JSON.stringify([{ modelId, ...observation }])],
+    );
+    if (!rows[0]) throw new Error('IMAGE_CLAIM_LOST');
+    row.admitted = rows[0].admitted;
+  }
+
+  async saveErasePrompt(row: GenerationExecution, prompt: string): Promise<boolean> {
+    const { rowCount } = await this.pool.query(
+      `UPDATE mio_image_jobs SET command=jsonb_set(command,'{sceneRouting,resolvedErasePrompt}',to_jsonb($3::text))
+       WHERE id=(SELECT job_id FROM mio_image_executions
+         WHERE job_id=$1 AND claim_id=$2 AND phase='ready' FOR UPDATE)
+         AND command#>'{sceneRouting,resolvedErasePrompt}' IS NULL`,
+      [row.id, row.claim_id, prompt],
+    );
+    if (!rowCount) return false;
+    row.command = {
+      ...row.command,
+      sceneRouting: { ...row.command.sceneRouting!, resolvedErasePrompt: prompt },
+    };
+    return true;
   }
 
   async submitting(row: GenerationExecution): Promise<boolean> {

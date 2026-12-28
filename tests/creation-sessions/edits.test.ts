@@ -2,10 +2,14 @@ import { withAudioWorkbench } from './audio-workbench.ts';
 import { createCreationService } from '../../src/creation-sessions/service.ts';
 import { randomUUID } from 'node:crypto';
 import sharp from 'sharp';
-import { expect, it, vi } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
+import * as Generation from '../../src/generations/image/service.ts';
+import { createPromptRuntime } from '../../src/prompts/runner.ts';
+import type { PromptModelCaller } from '../../src/prompts/contracts.ts';
 import {
   bindImageSceneFixture,
   findFixtureRoute,
+  makeChatRouteFixture,
 } from '../providers/fixtures/onelink-routes-fixture.ts';
 import { creationFixture } from './fixture.ts';
 
@@ -287,6 +291,25 @@ it('rejects spoofed and inactive sources and closed envelopes before execution',
 });
 
 it('keeps all AI image edits on the original normal session with public prompts, source and mask thumbnails', async () => {
+  const instruction = '移除画面右侧的人，保留左侧一人。';
+  const vision = vi.fn<PromptModelCaller>(async ({ observe }) => {
+    const observation = { status: 200, finish: 'stop' };
+    await observe(observation);
+    return {
+      status: 'succeeded',
+      text: JSON.stringify({ ambiguous: false, edit_instruction: instruction }),
+      observation,
+    };
+  });
+  const prompts = createPromptRuntime({ callModel: vision, recordVerification: async () => {} });
+  onTestFinished(() => prompts.close());
+  const create = Generation.createGenerationService;
+  const inject = vi
+    .spyOn(Generation, 'createGenerationService')
+    .mockImplementationOnce((store, objects, config, provider, transports) =>
+      create(store, objects, config, provider, { ...transports, prompts }),
+    );
+  onTestFinished(() => inject.mockRestore());
   const f = await creationFixture();
   const created = await accepted(
     await f.call('/turns', {
@@ -311,11 +334,37 @@ it('keeps all AI image edits on the original normal session with public prompts,
       .toBuffer(),
   );
   const geometry = { left: 1, right: 0, top: 0, bottom: 0 };
+  const erase = edit(source, 'image.erase', { maskAssetId }, session.id);
+  const unavailable = await f.call('/turns', erase);
+  expect(unavailable.status).toBe(409);
+  expect(await unavailable.json()).toMatchObject({
+    error: { code: 'SCENE_NOT_ENABLED', message: expect.stringContaining('视觉理解') },
+  });
+  expect(
+    (await f.pool.query('SELECT id FROM mio_image_jobs WHERE request_id=$1', [erase.requestId]))
+      .rows,
+  ).toEqual([]);
+  expect(
+    (await f.pool.query('SELECT id FROM mio_creation_turns WHERE request_id=$1', [erase.requestId]))
+      .rows,
+  ).toEqual([]);
+  expect(vision).not.toHaveBeenCalled();
+  expect(f.transport).toHaveBeenCalledTimes(1);
+  await bindImageSceneFixture(f.providerPool, f.provider, 'chat.vision_understand', [
+    {
+      ...makeChatRouteFixture('creation-vision', 'openai'),
+      capabilityMetadata: {
+        inputModalities: ['text', 'image'],
+        allowedInputImageTypes: ['image/jpeg'],
+        maxOutputTokens: 1024,
+      },
+    },
+  ]);
   const edits = [
     ...['2K', '3K', '4K'].map((size) => edit(source, 'image.upscale', { size }, session.id)),
     edit(source, 'image.outpaint', { geometry }, session.id),
     edit(source, 'image.inpaint', { maskAssetId, prompt: '重绘天空' }, session.id),
-    edit(source, 'image.erase', { maskAssetId }, session.id),
+    erase,
   ];
   for (const body of edits) {
     const result = await accepted(await f.call('/turns', body));
@@ -343,6 +392,26 @@ it('keeps all AI image edits on the original normal session with public prompts,
       ).rows,
     ).toEqual([{ context_type: 'workbench', display_prompt: null }]);
     expect(JSON.stringify(done.input)).not.toMatch(/modelRef|自然消除|自然延展|增强清晰度/);
+    if (body.input.operation === 'image.erase') {
+      expect(done.input.parameters).toEqual({ maskAssetId });
+      expect(JSON.stringify(done)).not.toContain(instruction);
+      expect(vision).toHaveBeenCalledOnce();
+      expect(vision.mock.calls[0]![0].input.images).toHaveLength(2);
+      const form = f.transport.mock.calls.at(-1)![1]!.body as FormData;
+      expect(form.get('prompt')).toBe(instruction);
+      expect(form.get('n')).toBe('1');
+      expect(form.has('input_fidelity')).toBe(false);
+      const { rows } = await f.pool.query('SELECT command FROM mio_image_jobs WHERE id=$1', [
+        done.taskId,
+      ]);
+      expect(rows[0].command.sceneRouting).toMatchObject({
+        sceneKey: 'image.inpaint',
+        maskMode: 'erase',
+        editPrompt: '',
+        resolvedErasePrompt: instruction,
+      });
+      expect(rows[0].command.input).not.toHaveProperty('maskMode');
+    } else expect(vision).not.toHaveBeenCalled();
   }
   expect((await (await f.call('/sessions')).json()).total).toBe(1);
 }, 15000);

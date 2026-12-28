@@ -1,10 +1,19 @@
 import { createLogger } from '@mio/foundation/logging';
 import { randomUUID } from 'node:crypto';
 import sharp from 'sharp';
-import { expect, it, vi } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
+import { createPromptRuntime } from '../../src/prompts/runner.ts';
+import type { PromptModelCaller, PromptModelResult } from '../../src/prompts/contracts.ts';
 import { mediaProtocols, mediaTemplateSeeds } from '../../src/admin/media-protocols.ts';
-import { createGenerationAdmission } from '../../src/generations/image/admission.ts';
-import { IMAGE_MAX_MESSAGE_BYTES } from '../../src/generations/image/contracts.ts';
+import {
+  createGenerationAdmission,
+  decodeWorkbenchImageParameters,
+} from '../../src/generations/image/admission.ts';
+import {
+  ERASE_EDIT_INSTRUCTION,
+  IMAGE_MAX_MESSAGE_BYTES,
+} from '../../src/generations/image/contracts.ts';
+import type { ImageRequestParameters } from '../../src/generations/image/contracts.ts';
 import type {
   GenerationRequest,
   ImageBusinessHistory,
@@ -14,6 +23,7 @@ import { validateModelRouteEntry } from '../../src/providers/onelink/router.ts';
 import {
   bindImageSceneFixture,
   findFixtureRoute,
+  makeChatRouteFixture,
 } from '../providers/fixtures/onelink-routes-fixture.ts';
 import { generationFixture } from './fixture.ts';
 
@@ -123,6 +133,374 @@ async function storedJob(f: Awaited<ReturnType<typeof generationFixture>>, id: s
   );
   return rows[0]!;
 }
+
+const visionScene = 'chat.vision_understand';
+
+async function eraseFixture() {
+  const f = await generationFixture();
+  onTestFinished(() => f.close());
+  await configureScene(f);
+  await bindImageSceneFixture(
+    f.pool,
+    f.provider,
+    visionScene,
+    ['vision-primary', 'vision-backup'].map((id) => ({
+      ...makeChatRouteFixture(id, 'openai'),
+      capabilityMetadata: {
+        maxOutputTokens: 1024,
+        inputModalities: ['text', 'image'],
+        allowedInputImageTypes: ['image/jpeg'],
+      },
+    })),
+  );
+  const source = await addMaskedSource(f);
+  const parameters = {
+    prompt: ERASE_EDIT_INSTRUCTION,
+    imageAssetId: source.assetId,
+    maskAssetId: source.assetId,
+    maskMode: 'erase' as const,
+  };
+  const admit = createGenerationAdmission(f.store, f.objects.head, () => f.provider);
+  const vision = vi.fn<PromptModelCaller>();
+  const prompts = createPromptRuntime({
+    callModel: vision,
+    recordVerification: (userId, snapshot, evidence) =>
+      f.provider.recordVerification({ userId }, snapshot, evidence),
+  });
+  onTestFinished(() => prompts.close());
+  const start = () => f.start({ transport: f.transport, prompts });
+  return { f, parameters, admit, vision, start };
+}
+
+it('keeps maskMode internal and rejects unavailable vision before reading an asset or writing a job', async () => {
+  const { f, parameters, admit } = await eraseFixture();
+  const resolve = vi.spyOn(f.provider, 'resolveSceneRouteCandidates');
+  for (const [selection, invalid] of [
+    [target, { ...parameters, maskMode: 'remove' }],
+    [target, { ...parameters, maskMode: null }],
+    [target, { prompt: 'bad', imageAssetId: parameters.imageAssetId, maskMode: 'erase' }],
+    [target, { ...parameters, n: 2 }],
+    [target, { ...parameters, async: true }],
+    [f.modelRef, parameters],
+    [
+      { kind: 'scene', sceneKey: 'image.outpaint' },
+      { ...parameters, maskMode: 'inpaint' },
+    ],
+  ] as const) {
+    await expect(
+      admit(
+        f.actor,
+        randomUUID(),
+        selection,
+        invalid as ImageRequestParameters,
+        undefined,
+        history(),
+      ),
+    ).rejects.toMatchObject({ status: 400, code: 'IMAGE_INPUT_INVALID' });
+  }
+  expect(() =>
+    decodeWorkbenchImageParameters(randomUUID(), f.modelRef, { prompt: 'test', maskMode: 'erase' }),
+  ).toThrow('IMAGE_INPUT_INVALID');
+  expect(resolve).not.toHaveBeenCalled();
+  for (const [code, message] of [
+    ['SCENE_NOT_ENABLED', '管理员'],
+    ['SCENE_MODEL_CAPABILITY_MISMATCH', '管理员'],
+    ['SCENE_MODEL_UNAVAILABLE', '管理员'],
+    ['PROVIDER_NOT_CONFIGURED', '配置 OneLink'],
+    ['PROVIDER_DISABLED', '启用本人的 OneLink'],
+    ['PROVIDER_AUTH_REJECTED', '核对本人的 OneLink 凭据'],
+    ['SCENE_CUSTOM_PROVIDER_UNSUPPORTED', '仅支持 OneLink'],
+  ] as const) {
+    resolve.mockResolvedValueOnce({ ok: false, code });
+    await expect(
+      admit(f.actor, randomUUID(), target, parameters, undefined, history()),
+    ).rejects.toMatchObject({
+      status: code === 'PROVIDER_NOT_CONFIGURED' ? 404 : 409,
+      code,
+      publicMessage: expect.stringContaining(message),
+    });
+    expect(resolve).toHaveBeenLastCalledWith({ userId: f.actor.userId }, visionScene);
+  }
+  expect(f.objects.head).not.toHaveBeenCalled();
+  expect(f.transport).not.toHaveBeenCalled();
+  expect((await f.pool.query('SELECT id FROM mio_image_jobs')).rows).toEqual([]);
+});
+
+it('checks explicit n before charging for vision and caps only masked batches at eight', async () => {
+  const { f, parameters, admit, vision } = await eraseFixture();
+  const repaint = { ...parameters, maskMode: 'inpaint' as const };
+  for (const n of [9, 10]) {
+    await expect(
+      admit(f.actor, randomUUID(), target, { ...repaint, n }, undefined, history()),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: 'IMAGE_INPUT_INVALID',
+      publicMessage: '蒙版重绘每次最多生成 8 张图片',
+    });
+  }
+  expect(f.objects.head).not.toHaveBeenCalled();
+  const batch = await admit(
+    f.actor,
+    randomUUID(),
+    target,
+    { ...repaint, n: 8 },
+    undefined,
+    history(),
+  );
+  expect((await storedJob(f, batch.jobId)).command.input.n).toBe(8);
+  await f.provider.importRoutes([
+    { ...gpt, rawModelId: primary, paramSpec: { ...gpt.paramSpec, allowExplicitN: false } },
+    { ...gpt, rawModelId: backup, paramSpec: { ...gpt.paramSpec, allowExplicitN: false } },
+  ]);
+  await expect(
+    admit(f.actor, randomUUID(), target, parameters, undefined, history()),
+  ).rejects.toMatchObject({ status: 409, code: 'IMAGE_OPERATION_UNSUPPORTED' });
+  expect((await f.pool.query('SELECT id FROM mio_image_jobs')).rows).toEqual([{ id: batch.jobId }]);
+  expect(vision).not.toHaveBeenCalled();
+  expect(f.transport).not.toHaveBeenCalled();
+});
+
+const stopped = { status: 200, finish: 'stop', usage: { inputTokens: 607, outputTokens: 109 } };
+
+it('freezes one visual decision before the first edit and reuses it after an image fallback', async () => {
+  const { f, parameters, vision, start } = await eraseFixture();
+  const width = 1024,
+    height = 512;
+  const source = await sharp({ create: { width, height, channels: 4, background: '#406080' } })
+    .png()
+    .toBuffer();
+  const mask = Buffer.alloc(width * height * 4, 255);
+  for (let y = 150; y < 350; y++) for (let x = 600; x < 800; x++) mask[(y * width + x) * 4 + 3] = 0;
+  const brush = await sharp(mask, { raw: { width, height, channels: 4 } })
+    .png()
+    .toBuffer();
+  const instruction = '移除右侧的龙，保留左侧一只龙。' + '保持背景光影一致。'.repeat(30);
+  vision.mockImplementation(async ({ observe }) => {
+    await observe(stopped);
+    return {
+      status: 'succeeded',
+      observation: stopped,
+      text: JSON.stringify({ ambiguous: false, edit_instruction: '  ' + instruction + '  ' }),
+    };
+  });
+  const forms: FormData[] = [];
+  const saved: GenerationRequest[] = [];
+  f.transport.mockImplementation(async (_url, init) => {
+    const form = init!.body as FormData;
+    forms.push(form);
+    const { rows } = await f.pool.query('SELECT command FROM mio_image_jobs');
+    saved.push(rows[0].command);
+    if (forms.length === 1) return Response.json({}, { status: 429 });
+    const echo = Buffer.from(await (form.get('mask') as File).arrayBuffer());
+    return Response.json({
+      data: [{ b64_json: echo.toString('base64') }, { b64_json: f.bytes.toString('base64') }],
+    });
+  });
+  const service = await start();
+  const { jobId } = await service.createBusinessImage(
+    f.actor,
+    randomUUID(),
+    target,
+    {
+      ...parameters,
+      imageAssetId: (await f.addImageSource(source)).assetId,
+      maskAssetId: (await f.addImageSource(brush)).assetId,
+    },
+    history(),
+  );
+  await expect
+    .poll(() => service.getImage(f.actor, jobId), { timeout: 6000 })
+    .toMatchObject({ status: 'completed', outputs: [{ index: 0 }] });
+  expect(vision).toHaveBeenCalledOnce();
+  const call = vision.mock.calls[0]![0];
+  expect(call).toMatchObject({
+    ownerId: f.actor.userId,
+    purpose: 'structured',
+    maxOutputTokens: 1024,
+    snapshot: { modelId: 'vision-primary' },
+  });
+  for (const term of [
+    '观看者',
+    '保留数量',
+    '严禁',
+    '红橙',
+    '红色',
+    '橙色',
+    '标注',
+    '涂抹',
+    '选区',
+    '蒙版',
+    '图1',
+    '图2',
+  ])
+    expect(call.input.prompt).toContain(term);
+  expect(call.input.images).toHaveLength(2);
+  for (const image of call.input.images!) {
+    expect(image).toMatchObject({ mediaType: 'image/jpeg', width: 896, height: 448 });
+    expect(await sharp(image.data).metadata()).toMatchObject({
+      format: 'jpeg',
+      width: 896,
+      height: 448,
+      chromaSubsampling: '4:4:4',
+    });
+  }
+  const [original, marked] = await Promise.all(
+    call.input.images!.map((image) => sharp(image.data).raw().toBuffer()),
+  );
+  const center = (220 * 896 + 620) * 3;
+  expect(marked![center]! - original![center]!).toBeGreaterThan(60);
+  expect(marked![center + 1]!).toBeLessThan(original![center + 1]!);
+  expect(marked![0]).toBe(original![0]);
+  expect(forms.map((form) => form.get('model'))).toEqual([primary, backup]);
+  for (const [index, form] of forms.entries()) {
+    expect(form.get('prompt')).toBe(instruction);
+    expect(form.get('n')).toBe('1');
+    expect(form.has('input_fidelity')).toBe(false);
+    expect(form.has('maskMode')).toBe(false);
+    expect(Buffer.from(await (form.get('image') as File).arrayBuffer()).equals(source)).toBe(true);
+    const sent = await sharp(Buffer.from(await (form.get('mask') as File).arrayBuffer()))
+      .raw()
+      .toBuffer();
+    expect(sent.readUInt32BE(4 * (200 * width + 596))).toBe(0x000000ff);
+    expect(sent.readUInt32BE(4 * (200 * width + 597))).toBe(0xffffff00);
+    expect(saved[index]?.sceneRouting).toMatchObject({
+      maskMode: 'erase',
+      candidateIndex: index,
+      resolvedErasePrompt: instruction,
+    });
+    expect(saved[index]?.input).not.toHaveProperty('maskMode');
+    expect(saved[index]?.input.n).toBe(1);
+    expect(saved[index]?.input.prompt).toBe(ERASE_EDIT_INSTRUCTION);
+  }
+  const row = await storedJob(f, jobId);
+  expect(row.admitted.eraseVisionObservations).toEqual([{ ...stopped, modelId: 'vision-primary' }]);
+  expect(JSON.stringify(row)).not.toContain('initial-image-key');
+  const { rows } = await f.pool.query(
+    'SELECT display_prompt,source_snapshot FROM mio_asset_history WHERE business_task_id=$1',
+    [jobId],
+  );
+  expect(rows[0].display_prompt).toBeNull();
+  expect(JSON.stringify(rows)).not.toContain(instruction);
+});
+
+it('does not repeat a vision dispatch after restart while its response is still unknown', async () => {
+  const { f, parameters, admit, vision, start } = await eraseFixture();
+  const { jobId } = await admit(f.actor, randomUUID(), target, parameters, undefined, history());
+  const row = (await f.store.claim())!;
+  await f.store.beginEraseVision(row);
+  expect((await storedJob(f, jobId)).admitted.eraseVisionObservations).toEqual([]);
+  await f.stop();
+  const service = await start();
+  await expect
+    .poll(() => service.getImage(f.actor, jobId))
+    .toMatchObject({
+      status: 'failed',
+      errorCode: 'MODEL_STREAM_INTERRUPTED',
+      outputs: [],
+    });
+  expect(vision).not.toHaveBeenCalled();
+  expect(f.transport).not.toHaveBeenCalled();
+});
+
+it('resumes a ready job with the claimed instruction without resolving vision again', async () => {
+  const { f, parameters, admit, vision, start } = await eraseFixture();
+  const { jobId } = await admit(f.actor, randomUUID(), target, parameters, undefined, history());
+  const row = (await f.store.claim())!;
+  expect(await f.store.saveErasePrompt({ ...row, claim_id: randomUUID() }, 'stale')).toBe(false);
+  expect((await storedJob(f, jobId)).command.sceneRouting).not.toHaveProperty(
+    'resolvedErasePrompt',
+  );
+  const instruction = '移除右侧的龙，保留左侧一只龙。';
+  expect(await f.store.saveErasePrompt(row, instruction)).toBe(true);
+  expect(row.command.sceneRouting?.resolvedErasePrompt).toBe(instruction);
+  await f.stop();
+  await f.pool.query('UPDATE mio_provider_scene_bindings SET enabled=false WHERE scene_key=$1', [
+    visionScene,
+  ]);
+  const snapshot = vi.spyOn(f.provider, 'snapshotSceneChat');
+  const service = await start();
+  await expect.poll(() => service.getImage(f.actor, jobId)).toMatchObject({ status: 'completed' });
+  expect(snapshot).not.toHaveBeenCalled();
+  expect(vision).not.toHaveBeenCalled();
+  expect(f.transport).toHaveBeenCalledOnce();
+  expect((f.transport.mock.calls[0]![1]!.body as FormData).get('prompt')).toBe(instruction);
+});
+
+it('uses only explicit vision fallback failures and never submits an edit on ambiguous or invalid responses', async () => {
+  const { f, parameters, vision, start } = await eraseFixture();
+  const service = await start();
+  const response = (text: string): PromptModelResult => ({
+    status: 'succeeded',
+    text,
+    observation: stopped,
+  });
+  const ambiguous = response('{"ambiguous":true}');
+  const attempt = (result: PromptModelResult) =>
+    vision.mockImplementationOnce(async ({ observe }) => {
+      if (result.observation) await observe(result.observation);
+      return result;
+    });
+  const failure = (
+    status: number,
+    error: Extract<PromptModelResult, { status: 'failed' }>['error'],
+  ): PromptModelResult => ({ status: 'failed', error, observation: { status, finish: 'error' } });
+  const submit = async (expected: string) => {
+    const { jobId } = await service.createBusinessImage(
+      f.actor,
+      randomUUID(),
+      target,
+      parameters,
+      history(),
+    );
+    await expect
+      .poll(() => service.getImage(f.actor, jobId))
+      .toMatchObject({
+        status: expected === 'IMAGE_INPUT_INVALID' ? 'rejected' : 'failed',
+        errorCode: expected,
+        ...(expected === 'IMAGE_INPUT_INVALID'
+          ? { errorMessage: '未能识别要消除的目标，请完整涂抹要消除的物体后重试' }
+          : {}),
+        outputs: [],
+      });
+    return vision.mock.calls.map(([req]) => req.snapshot.modelId);
+  };
+  for (const status of [404, 429, 503]) {
+    vision.mockClear();
+    attempt(failure(status, status === 429 ? 'MODEL_RATE_LIMITED' : 'MODEL_UPSTREAM_ERROR'));
+    attempt(ambiguous);
+    expect(await submit('IMAGE_INPUT_INVALID')).toEqual(['vision-primary', 'vision-backup']);
+  }
+  const cases: [PromptModelResult, string][] = [
+    [ambiguous, 'IMAGE_INPUT_INVALID'],
+    [failure(400, 'MODEL_UPSTREAM_ERROR'), 'MODEL_UPSTREAM_ERROR'],
+    [failure(504, 'MODEL_TIMEOUT'), 'MODEL_TIMEOUT'],
+    [failure(401, 'MODEL_AUTH_FAILED'), 'MODEL_AUTH_FAILED'],
+    [{ status: 'unknown', error: 'MODEL_STREAM_INTERRUPTED' }, 'MODEL_STREAM_INTERRUPTED'],
+    [{ status: 'cancelled' }, 'ABORTED'],
+    [
+      { status: 'succeeded', text: '{}', observation: { ...stopped, finish: 'max-tokens' } },
+      'MODEL_OUTPUT_TRUNCATED',
+    ],
+  ];
+  for (const text of [
+    'not json',
+    '[]',
+    '{}',
+    '{"ambiguous":"true"}',
+    '{"ambiguous":false}',
+    '{"ambiguous":false,"edit_instruction":42}',
+    '{"ambiguous":false,"edit_instruction":"    "}',
+    JSON.stringify({ ambiguous: false, edit_instruction: '字'.repeat(1001) }),
+  ])
+    cases.push([response(text), 'MODEL_OUTPUT_INVALID']);
+  for (const [result, expected] of cases) {
+    vision.mockClear();
+    attempt(result);
+    expect(await submit(expected)).toEqual(['vision-primary']);
+  }
+  expect(f.transport).not.toHaveBeenCalled();
+  expect(f.objects.putImage).not.toHaveBeenCalled();
+}, 15000);
 
 it('writes the registered scene label and scene identity for workbench history', async () => {
   const f = await generationFixture();

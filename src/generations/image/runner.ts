@@ -1,5 +1,7 @@
 import { epochMs, monotonicMs } from '@mio/foundation/time';
 import { createLogger } from '@mio/foundation/logging';
+import { HttpError } from '@mio/foundation/errors';
+import type { PromptRuntime } from '../../prompts/runner.ts';
 import { isProviderDispatchPolicyError } from '../../providers/contracts.ts';
 import type {
   CustomProviderEndpoint,
@@ -43,6 +45,7 @@ import type { GenerationStore } from './store.ts';
 import type { GenerationFiles } from './files.ts';
 import { compositeInpaint, inpaintWeights, prepareInpaint } from './mask.ts';
 import type { InpaintContext } from './mask.ts';
+import { ERASE_VISION_SCENE, identifyEraseTarget } from './erase-vision.ts';
 import { materializeAsyncGeneration, materializeGeneration } from './materialize.ts';
 import type { AsyncImageMetrics } from './materialize.ts';
 
@@ -81,11 +84,12 @@ export interface GenerationTransports {
   transport?: typeof fetch;
   asyncTransport?: AsyncImageTransport;
   download?: typeof withPublicHttps;
+  prompts?: Pick<PromptRuntime, 'executeStructuredPrompt'>;
 }
 
 export type ImageExecutionProvider = Pick<
   ProviderService,
-  'openImageSnapshot' | 'recordVerification'
+  'openImageSnapshot' | 'recordVerification' | 'snapshotSceneChat'
 > & {
   resolveImageTaskCredential(
     ownerId: string,
@@ -165,21 +169,30 @@ export function createGenerationRunner(
     let stored;
     try {
       if (inpaint) {
+        const expected = row.command.input.n ?? 1;
         const weight = await inpaintWeights(inpaint);
-        for (const [index, image] of images.entries()) {
-          if (!image) continue;
+        const outputs: (ImageResult | null)[] = [];
+        // Keep sparse receipt indices for ordinary batches. Extra gateway layers
+        // do not consume a slot or force a download after we have enough results.
+        const extra = images.length > expected;
+        for (const image of images) {
+          if (outputs.length === expected) break;
+          if (!image) {
+            if (!extra) outputs.push(null);
+            continue;
+          }
           let bytes;
           try {
             bytes = await readInpaintResult(image);
           } catch (error) {
             if (
-              index === 0 ||
+              outputs.length === 0 ||
               !(error instanceof Error) ||
               error.message !== 'IMAGE_DOWNLOAD_FAILED'
             )
               throw error;
             // Let receive persist the composite prefix and stop at the same failure without another GET.
-            images.splice(index, images.length - index, { download: () => Promise.reject(error) });
+            outputs.push({ download: () => Promise.reject(error) });
             break;
           }
           // Re-encoding must not turn an unsupported upstream container into a valid PNG.
@@ -189,8 +202,14 @@ export function createGenerationRunner(
               matchesImageSignature(bytes, type),
             ) &&
             (await compositeInpaint(inpaint, weight, bytes).catch(() => null));
-          images[index] = png ? { base64: png.toString('base64'), format: 'png' } : null;
+          if (png) outputs.push({ base64: png.toString('base64'), format: 'png' });
+          else if (png !== undefined && !extra) outputs.push(null);
         }
+        if (!outputs.some(Boolean)) {
+          await store.terminal(row, 'failed', 'IMAGE_OUTPUT_INVALID', null);
+          return;
+        }
+        images = outputs;
       }
       stored = await files.receive(
         row.id,
@@ -271,6 +290,61 @@ export function createGenerationRunner(
       return value;
     };
   };
+  const resolveErase = async (
+    row: GenerationExecution,
+    providers: ImageExecutionProvider,
+    context: InpaintContext,
+    signal: AbortSignal,
+  ) => {
+    // An interrupted dispatch without a frozen instruction cannot be replayed safely.
+    if (row.admitted.eraseVisionObservations) {
+      await store.terminal(
+        row,
+        'failed',
+        'MODEL_STREAM_INTERRUPTED',
+        '视觉理解意外中断，未提交生图',
+      );
+      return;
+    }
+    if (!transports.prompts) {
+      await store.terminal(row, 'failed', 'PROMPT_RUNTIME_UNAVAILABLE', '视觉理解服务不可用');
+      return;
+    }
+    let vision;
+    try {
+      const snapshots = await providers.snapshotSceneChat(
+        { userId: row.owner_id },
+        ERASE_VISION_SCENE,
+      );
+      vision = await identifyEraseTarget(context, snapshots, transports.prompts, {
+        ownerId: row.owner_id,
+        evidence: 'image-erase:' + row.id,
+        signal,
+        begin: () => store.beginEraseVision(row),
+        observe: (modelId, observation) => store.observeEraseVision(row, modelId, observation),
+      });
+    } catch (error) {
+      // Do not let the ready-job pump turn a failed dispatch into another VLM call.
+      const code = error instanceof HttpError ? error.code : 'MODEL_STREAM_INTERRUPTED';
+      log.error('IMAGE_ERASE_VISION_FAILED', { jobId: row.id, errorCode: code });
+      await store.terminal(row, 'failed', code, '消除笔视觉理解失败，未提交生图');
+      return;
+    }
+    if (vision.kind === 'ambiguous') {
+      await store.terminal(
+        row,
+        'rejected',
+        'IMAGE_INPUT_INVALID',
+        '未能识别要消除的目标，请完整涂抹要消除的物体后重试',
+      );
+      return;
+    }
+    if (vision.kind === 'failed') {
+      await store.terminal(row, 'failed', vision.code, '消除笔视觉理解失败，未提交生图');
+      return;
+    }
+    if (await store.saveErasePrompt(row, vision.editInstruction)) return vision.editInstruction;
+  };
   const submit = async (row: GenerationExecution, outbound: typeof fetch) => {
     const input = row.command.input;
     // A pre-upgrade frozen command still needs the actual COS read budget.
@@ -319,12 +393,14 @@ export function createGenerationRunner(
     let upstreamInput = input;
     let upstreamReader = reader;
     let inpaint: InpaintContext | undefined;
-    if (row.command.sceneRouting?.sceneKey === 'image.inpaint' && refs.length === 1 && input.mask) {
+    const scene = row.command.sceneRouting;
+    if (scene?.sceneKey === 'image.inpaint' && refs.length === 1 && input.mask) {
       const prepared = await prepareInpaint(
         await reader(refs[0]!, bounded),
         await reader(input.mask, bounded),
         input.prompt,
         row.command.source === 'workbench',
+        scene.maskMode,
       ).catch(() => null);
       if (!prepared) {
         await store.terminal(
@@ -338,7 +414,12 @@ export function createGenerationRunner(
       inpaint = prepared.context;
       // A shared asset can play both roles. Only the mask reference gets the normalized bytes.
       const mask = { ...input.mask };
-      upstreamInput = { ...input, mask, prompt: prepared.prompt, input_fidelity: 'high' };
+      if (inpaint.isErase) {
+        const prompt =
+          scene.resolvedErasePrompt ?? (await resolveErase(row, providers, inpaint, bounded));
+        if (prompt === undefined) return;
+        upstreamInput = { ...input, mask, prompt };
+      } else upstreamInput = { ...input, mask, prompt: prepared.prompt, input_fidelity: 'high' };
       upstreamReader = async (ref, signal) =>
         ref === mask ? prepared.maskPng : reader(ref, signal);
     }
@@ -396,7 +477,6 @@ export function createGenerationRunner(
           errorCode,
         });
       }
-      const scene = row.command.sceneRouting;
       const observed = result.observation;
       const status =
         httpStatus ?? (observed && 'statusCode' in observed ? observed.statusCode : undefined);

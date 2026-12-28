@@ -16,6 +16,10 @@ import { hashAdminPassword } from '../../src/auth/admin-password.ts';
 import { AUTH_BASE_PATH, readAuthConfig } from '../../src/auth/config.ts';
 import { createAuthHandler } from '../../src/auth/http.ts';
 import { createAuthentication } from '../../src/auth/service.ts';
+import { createProviderBridge } from '../../src/custom-providers/bridge/index.ts';
+import { createCustomProviderStore } from '../../src/custom-providers/storage/index.ts';
+import { writeCustomProviderPolicy } from '../../src/custom-providers/storage/policy.ts';
+import { customProviderSchemaSQL } from '../../src/custom-providers/storage/schema.ts';
 import { catalogView } from '../../src/providers/catalog.ts';
 import { readProviderConfig } from '../../src/providers/config.ts';
 import { createProviderHandler } from '../../src/providers/http.ts';
@@ -1172,4 +1176,206 @@ it('saves ready video routes and checks the first ready selection on projection 
       { rawModelId: fallback.rawModelId, status: 'unavailable', reason: 'MODEL_ROUTE_DISABLED' },
     ],
   });
+});
+
+it('binds hidden visual chat candidates without a context window and protects their capabilities', async () => {
+  const key = 'chat.vision_understand';
+  const actor = { userId };
+  await expect(providerService.snapshotSceneChat(actor, key)).rejects.toMatchObject({
+    status: 409,
+    code: 'SCENE_NOT_ENABLED',
+  });
+  const vision = {
+    inputModalities: ['text', 'image'],
+    allowedInputImageTypes: ['image/jpeg'],
+    maxRequestImages: 2,
+  };
+  const route = {
+    rawModelId: 'vision-primary',
+    operation: 'chat',
+    vendor: 'openai',
+    driver: 'openai-chat',
+    classification: 'chat',
+    submitPath: '/v1/chat/completions',
+    sourceKind: 'protocol-reference',
+    source: 'fixture',
+    sourceVersion: 'v1',
+    capabilityMetadata: { ...vision, maxOutputTokens: 512 },
+  };
+  const fallback = { ...route, rawModelId: 'vision-backup', capabilityMetadata: vision };
+  const invalid = [
+    { ...route, rawModelId: 'vision-text', capabilityMetadata: { inputModalities: ['text'] } },
+    {
+      ...route,
+      rawModelId: 'vision-short',
+      capabilityMetadata: { ...vision, maxOutputTokens: 511 },
+    },
+    {
+      ...route,
+      rawModelId: 'vision-png',
+      capabilityMetadata: { ...vision, allowedInputImageTypes: ['image/png'] },
+    },
+  ];
+  const publish = await api('/api/v1/admin/routes', 'POST', {
+    routes: [route, fallback, ...invalid],
+  });
+  expect(publish.status).toBe(200);
+  const hidden = await api('/api/v1/admin/models', 'PATCH', {
+    rawModelId: route.rawModelId,
+    userVisible: false,
+  });
+  expect(hidden.status).toBe(200);
+  const bind = (primaryModelId: string, fallbackModelIds: string[]) =>
+    api('/api/v1/admin/dynamic-models/' + key, 'PUT', {
+      expectedRevision: 0,
+      enabled: true,
+      primaryModelId,
+      fallbackModelIds,
+    });
+  const mismatch = 'SCENE_MODEL_CAPABILITY_MISMATCH';
+  for (const model of invalid) {
+    const rejected = await bind(route.rawModelId, [model.rawModelId]);
+    expect(rejected.status).toBe(409);
+    expect(await rejected.json()).toMatchObject({ error: { code: mismatch } });
+  }
+  const saved = await bind(route.rawModelId, [fallback.rawModelId]);
+  expect(saved.status).toBe(200);
+  expect((await saved.json()).item).toMatchObject({
+    sceneKey: key,
+    label: '视觉理解',
+    domain: 'chat',
+    requiredOperation: 'chat',
+    consumerStatus: 'active',
+    description: '消除笔等图片编辑功能的视觉定位与理解模型及降级链',
+    modelStates: [
+      { rawModelId: route.rawModelId, userVisible: false, status: 'ready' },
+      { rawModelId: fallback.rawModelId, status: 'ready' },
+    ],
+  });
+  const revoked = await api('/api/v1/admin/routes', 'POST', {
+    routes: [{ ...route, capabilityMetadata: { inputModalities: ['text'] } }],
+  });
+  expect(revoked.status).toBe(409);
+  expect(await revoked.json()).toMatchObject({ error: { code: 'SCENE_BINDING_IN_USE' } });
+  const catalog = await providerService.catalog(actor, 'chat');
+  expect(catalog.scenes[key]).toEqual({ available: true });
+  expect(catalog.items.map(({ modelId }) => modelId)).not.toContain(route.rawModelId);
+  const resolution = await providerService.resolveSceneRouteCandidates(actor, key);
+  expect(resolution).toMatchObject({
+    ok: true,
+    candidates: [
+      { rawModelId: route.rawModelId, priority: 0, isFallback: false },
+      { rawModelId: fallback.rawModelId, priority: 1, isFallback: true },
+    ],
+  });
+  expect(JSON.stringify(resolution)).not.toContain('sk-user-scene-key-1234');
+  const snapshots = await providerService.snapshotSceneChat(actor, key);
+  expect(Object.isFrozen(snapshots)).toBe(true);
+  expect(snapshots).toMatchObject([
+    { modelId: route.rawModelId, maxOutputTokens: 512 },
+    { modelId: fallback.rawModelId, maxOutputTokens: 1024 },
+  ]);
+  for (const snapshot of snapshots) {
+    expect(snapshot).toMatchObject({
+      apiKey: 'sk-user-scene-key-1234',
+      operation: 'chat',
+      protocol: 'openai-chat',
+      profile: 'openai-chat',
+      inputModalities: vision.inputModalities,
+      allowedInputImageTypes: vision.allowedInputImageTypes,
+      imageBudget: { maxRequestImages: 2 },
+      credentialVersion: 1,
+      adaptationVersion: 1,
+    });
+    expect(snapshot.contextWindow).toBeUndefined();
+    expect(Object.isFrozen(snapshot)).toBe(true);
+    expect(Object.isFrozen(snapshot.imageBudget)).toBe(true);
+    expect(Object.isFrozen(snapshot.inputModalities)).toBe(true);
+    expect(Object.isFrozen(snapshot.allowedInputImageTypes)).toBe(true);
+  }
+  await expect(providerService.snapshotSceneChat(actor, 'image.inpaint')).rejects.toMatchObject({
+    status: 404,
+    code: 'SCENE_NOT_FOUND',
+  });
+  await expect(providerService.snapshotSceneImage(actor, key)).rejects.toMatchObject({
+    status: 404,
+    code: 'SCENE_NOT_FOUND',
+  });
+
+  // Simulate out-of-band drift which cannot pass the admin mutation guard.
+  await pool.query(
+    "UPDATE mio_provider_model_routes SET capability_metadata='{}' WHERE operation='chat' AND raw_model_id=$1",
+    [route.rawModelId],
+  );
+  expect((await providerService.catalog(actor, 'image')).scenes[key]).toEqual({
+    available: false,
+    reason: mismatch,
+  });
+  await expect(providerService.snapshotSceneChat(actor, key)).rejects.toMatchObject({
+    status: 409,
+    code: mismatch,
+  });
+  await pool.query(
+    "UPDATE mio_provider_model_routes SET enabled=false WHERE operation='chat' AND raw_model_id=$1",
+    [route.rawModelId],
+  );
+  expect(await providerService.snapshotSceneChat(actor, key)).toMatchObject([
+    { modelId: fallback.rawModelId },
+  ]);
+  await pool.query(
+    "UPDATE mio_provider_model_routes SET enabled=false WHERE operation='chat' AND raw_model_id=$1",
+    [fallback.rawModelId],
+  );
+  await expect(providerService.snapshotSceneChat(actor, key)).rejects.toMatchObject({
+    status: 409,
+    code: 'SCENE_MODEL_UNAVAILABLE',
+  });
+});
+
+it('reports custom-only owners as unsupported for visual chat without using a custom route', async () => {
+  const actor = { userId: 'custom-only-owner' };
+  const key = 'chat.vision_understand';
+  await pool.query(customProviderSchemaSQL);
+  const custom = await createCustomProviderStore({
+    databaseURL: database.url,
+    masterKey: randomBytes(32),
+    masterKeyId: 'vision-test',
+  });
+  try {
+    const bridge = createProviderBridge(providerService, providerStore, custom, true, true);
+    const reason = async (expected: string) => {
+      expect(await bridge.resolveSceneRouteCandidates(actor, key)).toEqual({
+        ok: false,
+        code: expected,
+      });
+      expect((await bridge.models(actor, 'image')).scenes[key]).toEqual({
+        available: false,
+        reason: expected,
+      });
+    };
+    await reason('PROVIDER_NOT_CONFIGURED');
+    await writeCustomProviderPolicy(pool, {
+      expectedRevision: 0,
+      enabled: true,
+      updatedBy: 'vision-test',
+    });
+    await reason('PROVIDER_NOT_CONFIGURED');
+    await custom.createProvider(actor.userId, {
+      displayName: 'custom vision',
+      baseUrl: 'https://vision.invalid/v1',
+      apiKey: 'synthetic-custom-key',
+      authMode: 'bearer',
+      defaultProtocol: 'openai-chat',
+    });
+    await reason('SCENE_CUSTOM_PROVIDER_UNSUPPORTED');
+    expect(bridge.snapshotSceneChat).toBe(providerService.snapshotSceneChat);
+    await writeCustomProviderPolicy(pool, {
+      expectedRevision: 1,
+      enabled: false,
+      updatedBy: 'vision-test',
+    });
+    await reason('PROVIDER_NOT_CONFIGURED');
+  } finally {
+    await custom.close();
+  }
 });

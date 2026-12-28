@@ -80,6 +80,7 @@ it('authenticates the owner, requires JSON and exact Origin, and rejects unknown
   for (const input of [
     { ...body, extra: true },
     { ...body, kind: 'image.inpaint' },
+    { ...body, input: { ...body.input, parameters: { prompt: 'test', maskMode: 'erase' } } },
     { ...body, input: { ...body.input, requestId: randomUUID() } },
     { ...body, input: { ...body.input, parameters: { prompt: 'test', aspect_ratio: '1:1' } } },
     { ...body, input: { ...body.input, parameters: { prompt: 'test', n: 0 } } },
@@ -95,6 +96,25 @@ it('authenticates the owner, requires JSON and exact Origin, and rejects unknown
     { ...body, kind: 'audio.generate', input: { ...f.audioInput, parameters: { unknown: 1 } } },
   ])
     await rejected(await f.call('/turns', input), 400);
+  const source = { type: 'generation_history', historyId: randomUUID(), assetId: randomUUID() };
+  const maskAssetId = randomUUID();
+  for (const parameters of [
+    {},
+    { maskAssetId: 'bad' },
+    { maskAssetId, maskMode: 'erase' },
+    { maskAssetId, prompt: '' },
+    { maskAssetId, modelRef: body.input.modelRef },
+  ]) {
+    await rejected(
+      await f.call('/turns', {
+        requestId: randomUUID(),
+        kind: 'media.edit',
+        input: { source, operation: 'image.erase', parameters },
+      }),
+      400,
+      'BODY_INVALID',
+    );
+  }
   await rejected(
     await f.call('/turns', {
       ...body,

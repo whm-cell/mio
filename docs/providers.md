@@ -20,7 +20,7 @@ OneLink 表使用 `mio_provider_` 前缀。`configs` 保存账号归属、凭据
 
 `mio_provider_platform_defaults` 由供应商显式迁移创建。主键 `(provider_type, usage)` 为 OneLink 的 chat、image、video、voice、music 分别保留一个位置。升级扩大用途 CHECK 并保留已有平台默认和个人偏好。精确的 `(provider_type, raw_model_id)` 外键指向平台目录并限制删除。记录包含可空的 `updated_by` 和必填的 `updated_at`。供应商启动只读核对列类型、用途 CHECK 和组合主外键。管理服务关闭时，供应商仍读取同一张表。
 
-`mio_provider_scene_bindings` 与 `mio_provider_scene_binding_models` 由供应商显式迁移创建，启动时只读核对。图片和视频的可用场景及绑定要求见[动态模型注册表](apis/admin.md#get-apiv1admindynamic-models)。绑定保存启停、修订、主模型（`priority=0`）及至多 5 个按优先级排列的备选。明细以 `(scene_key, raw_model_id)` 防止重复绑定，并以 `ON DELETE RESTRICT` 外键指向平台模型。
+`mio_provider_scene_bindings` 与 `mio_provider_scene_binding_models` 由供应商显式迁移创建，启动时只读核对。图片、视频与视觉理解的可用场景及绑定要求见[动态模型注册表](apis/admin.md#get-apiv1admindynamic-models)。绑定保存启停、修订、主模型（`priority=0`）及至多 5 个按优先级排列的备选。明细以 `(scene_key, raw_model_id)` 防止重复绑定，并以 `ON DELETE RESTRICT` 外键指向平台模型。
 
 升级幂等回填平台 UUID 和偏好、实测的 raw ID，删除旧补录开关及旧人工补行的合成元数据，保留这些行的历史 UUID 和用户覆盖。无启用路由的可见模型在迁移中下架。历史 `model_policies` 与匹配启用路由的 `model_adaptations` 继续先回填再退役。新写入模型默认下架；初次由路由导入登记的模型按该批是否有启用路由决定初始可见性。
 
@@ -92,16 +92,27 @@ OneLink 候选命中 `resolutionSizeMap[size][aspect_ratio]` 时保留档位和�
 
 一次扩图冻结一张本人原图、非空提示词和四边像素量。图片服务按场景修订冻结选中候选，仅为声明必需异步的候选启用异步。同步 OpenAI 使用 multipart 编辑请求并发送 `geometry` 四边像素量。可灵驱动在提交前从已校验的原图字节读取宽高，将左右像素除以宽、上下像素除以高得到扩边比例。每边比例须在 `[0,2]`，请求的扩图面积最多为原图的三倍。资产按实际返回的宽高登记。提交降级、续查与重放沿用下文的场景安全边界与冻结顺序。账号及场景不可用时直接返回对应资格错误。[工作台提交](apis/compute.md#post-apiv1computeimages) · [可灵原厂协议](integrations/onelink.md#必须遵守的约束)
 
+## 视觉理解与消除笔
+
+`chat.vision_understand` 复用现有场景绑定，仅支持 OneLink。主备模型可以隐藏，按[动态模型的能力要求](apis/admin.md#put-apiv1admindynamic-modelsscenekey)校验。消除笔在新建图片任务前检查视觉理解场景。未配置 OneLink 返回 404 `PROVIDER_NOT_CONFIGURED`，仅启用自定义服务商返回 409 `SCENE_CUSTOM_PROVIDER_UNSUPPORTED`。场景未启用、无可用模型或能力不符返回对应的 409 和中文提示。上述情况均不写入图片任务，不调用模型。
+
+创作、画布和漫剧的消除笔使用 `image.inpaint`，内部冻结 `maskMode=erase`。蒙版外扩半径按短边的 0.6% 四舍五入，限制在 2 至 12 像素。视觉理解只接收两张保持原比例、最长边不超过 896 像素的 JPEG，依次为转正后的原图和叠加半透明红底及橙黄轮廓的标记图。执行时按绑定顺序读取本人 OneLink 快照，复用无会话结构化调用。仅明确的限流、上游服务错误或模型不存在可切换候选。超时、鉴权失败、取消、结果未知和输出异常均不重发。
+
+- 视觉结果须为 JSON 对象，含布尔值 `ambiguous`。为真时任务以 `rejected`、`IMAGE_INPUT_INVALID` 结束，提示“未能识别要消除的目标，请完整涂抹要消除的物体后重试”。视觉调用失败时任务以 `failed` 和相应的错误码结束。两种情况都不请求生图。
+- 为假时，`edit_instruction` 去除首尾空白后须为 1 至 1000 个字符。提交生图前将指令保存在 `command.sceneRouting.resolvedErasePrompt`，图片模型降级和恢复时复用。准入时排除不支持显式指定张数的图片路由，并为指令预留命令字节预算。生图发送原图、外扩后的硬边蒙版、该指令与 `n=1`，省略 `input_fidelity` 和重绘后缀。业务历史不展示内部指令。
+- [局部涂抹重绘](#局部涂抹重绘)的回图处理同样适用于消除笔。消除笔以外扩后的区域计算合成权重，外扩区外的像素保持原样。
+
 ## 局部涂抹重绘
 
-漫剧主体、镜头候选编辑及画布带 PNG 蒙版的编辑使用 `image.inpaint`。OneLink 仅接受无需强制异步的 `openai-images`，冻结时补齐 `edit`、至少一张参考图和 `allowMaskPng:true`。使用原编辑路径或 `/v1/images/edits`，通过 multipart 发送原图和 PNG 蒙版。方舟、可灵和 Vidu 无蒙版字段，直接跳过。自定义候选为当前生效且能力合格的图片默认模型。
+创作、漫剧主体、镜头候选编辑及画布带 PNG 蒙版的编辑使用 `image.inpaint`。OneLink 仅接受无需强制异步的 `openai-images`，冻结时补齐 `edit`、至少一张参考图和 `allowMaskPng:true`。使用原编辑路径或 `/v1/images/edits`，通过 multipart 发送原图和 PNG 蒙版。方舟、可灵和 Vidu 无蒙版字段，直接跳过。自定义候选为当前生效且能力合格的图片默认模型。
 
-仅当 `image.inpaint` 任务有一张源图和一张蒙版时，执行以下处理。直选模型和多参考图沿用原有传递方式。
+`maskMode=inpaint` 或缺少该字段的历史任务沿用局部重绘。蒙版重绘每次最多请求 8 张，仍受模型自身张数上限约束。超过 8 张时图片准入返回 400 `IMAGE_INPUT_INVALID`，不请求生图。仅当 `image.inpaint` 任务有一张源图和一张蒙版时，执行以下处理。直选模型和多参考图沿用原有传递方式。
 
-- 提交前按 EXIF 转正后的源图尺寸，用最近邻缩放蒙版。Alpha 小于 128 的像素可编辑，其余保留。选区为空、源图或蒙版解码失败、任一图片超过 6400 万像素时，任务以 `rejected` 和 `IMAGE_INPUT_INVALID` 结束，不发起上游 POST。
-- 仅在出站时把可编辑区编码为透明白色、保留区编码为不透明黑色，使用 RGBA PNG 和 [`input_fidelity=high`](integrations/onelink.md#必须遵守的约束)。每个候选从原提示词追加一次仅修改透明区的约束。原始资产、持久化命令和历史回显保持不变。
-- 同步回包逐张转正，用 Lanczos3 对齐到源图尺寸。选区外逐像素保留源图，选区内从边缘向内羽化，半径为短边的 0.6% 四舍五入后限制在 2 至 12 像素。腐蚀所得核心和独立细笔画完全采用成图，其余选区按高斯模糊权重混合。源图带透明通道时同时处理 Alpha。
-- 合成后的无损 PNG 写入本地回执，恢复时直接复用。损坏成图按原索引登记无效，不用原图或未经合成的成图替代。单张成图读取上限为 128 MiB。首张下载失败沿用 `IMAGE_DOWNLOAD_FAILED`，后续下载中断则保留前序结果和未收齐的回执。
+- 按 EXIF 转正后的源图尺寸处理蒙版。创作入口要求转正后尺寸相同，其他入口以最近邻方式缩放蒙版。Alpha 小于 128 的像素可编辑，其余保留。选区为空、源图或蒙版解码失败、任一图片超过 6400 万像素时，任务以 `rejected` 和 `IMAGE_INPUT_INVALID` 结束，不发起上游 POST。
+- 出站和合成均使用原选区，不向外扩。出站时把可编辑区编码为透明白色、保留区编码为不透明黑色，使用 RGBA PNG 和 [`input_fidelity=high`](integrations/onelink.md#必须遵守的约束)。每个候选从原提示词追加一次仅修改透明区的约束。原始资产、持久化命令和历史回显保持不变。
+- 同步回包逐张转正，用 Lanczos3 对齐到源图尺寸。消除笔或源图无透明通道的局部重绘会跳过透明洞与蒙版高度重合的回显图。带透明通道的普通重绘仅跳过 alpha 精确复现硬边蒙版的回显图。超出请求数量的回图按原顺序取前 `n` 张有效成图，`n` 缺省为 1。没有有效成图时任务以 `failed`、`IMAGE_OUTPUT_INVALID` 结束。
+- 选区外逐像素保留源图，选区内从边缘向内羽化，半径为短边的 0.6% 四舍五入后限制在 2 至 12 像素。腐蚀所得核心和独立细笔画完全采用成图，其余选区按高斯模糊权重混合。源图带透明通道时同时处理 Alpha。
+- 合成后的无损 PNG 写入本地回执，恢复时直接复用。正常数量的批次中，损坏成图按原索引登记无效，不用原图或未经合成的成图替代。单张成图读取上限为 128 MiB。首张下载失败沿用 `IMAGE_DOWNLOAD_FAILED`，后续下载中断则保留前序结果和未收齐的回执。
 
 图片任务冻结选中卡片的加密凭据、默认水印、场景绑定修订和有序候选，并按本次输入筛选可执行候选。源图和蒙版引用本人已就绪的资产。蒙版须为 PNG，同一资产兼作两者时只核验一次。显式参数及蒙版原样参与路由校验。选中供应商的候选全部不兼容时返回 `409 IMAGE_OPERATION_UNSUPPORTED`。显式异步提交还须有可执行的异步适配。整份落库命令上限为 160,000 UTF-8 字节，共用一份提示词和资产引用。凭据密文只写入执行表的共享快照，发送时解密。任务重放沿用原场景身份和已冻结候选。
 
@@ -251,7 +262,7 @@ pnpm audio:voices:import --owner-id <id> --model-ref <ref> --voice-id <id> --nam
 
 selectChat 一致读取本人配置、平台目录、适配、偏好，不解密。fresh resolveChat 核对同一逻辑身份并冻结稳定模型键、raw ID、凭据/目录/声明版本及 operation/profile，再解密到请求内存。已有 requestId 先返回原回执，当前资格变化不重发；在途运行不换版本。详情见[对话规范](conversations.md)。
 
-无会话结构化/纯文本业务通过内部 `mioPromptRuntime` 执行。业务方负责核对本人凭据、平台上架和路由准入，使用 `selectChat` / `resolveChat` 返回的冻结快照及 owner，底座不重查或复制凭据；观察回调由业务方持久化，验证证据身份由业务请求显式提供（如 `taskId:requestId`），复用现有 `recordVerification({userId}, snapshot, evidence)` 与版本元组。目录发现、声明、静态协议替身通过都不构成真实模型验证。[DSH 无会话接入](integrations/dsh.md#无会话提示词执行)
+无会话结构化或纯文本业务通过内部 `mioPromptRuntime` 执行。业务方负责核对本人凭据和路由准入。普通对话模型通过 `selectChat` / `resolveChat` 核对上架资格并取得快照，视觉理解通过 `snapshotSceneChat` 取得按优先级排列的冻结快照。内联图片仅保存在单次调用的内存中，派发前按模型声明校验图片格式、数量、总 Base64 字节、单张像素和单张编码字节，超限时整次拒绝。底座沿用传入的快照和 owner，不重查凭据。观察回调由业务方持久化，验证证据身份由业务请求显式提供（如 `taskId:requestId`），复用现有 `recordVerification({userId}, snapshot, evidence)` 与版本元组。目录发现、声明、静态协议替身通过都不构成真实模型验证。[DSH 无会话接入](integrations/dsh.md#无会话提示词执行)
 
 [HTTP/加密测试](../tests/providers/providers.test.ts)、[刷新测试](../tests/providers/providers-refresh.test.ts)、[迁移测试](../tests/providers/providers-migration.test.ts)、[打包 Profile](../tests/providers/providers-profile.test.ts)与[目录参考测试](../tests/providers/providers-catalog.test.ts)各自提供实际观察。普通检查使用隔离 PG 和协议替身，不读取私有 Key 或自动调用供应商；宿主 provider 配置由[测试 setup](../tests/providers-setup.ts)隔离。
 

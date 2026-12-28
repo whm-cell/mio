@@ -1,7 +1,7 @@
 import type { AudioParameters } from '../audio/contracts.ts';
 import type { AudioJobService } from '../audio/jobs/service.ts';
 import type { AudioBusinessHistory, createAudioStore } from '../audio/jobs/store.ts';
-import type { ImageGeometry, ImageRequestParameters } from '../generations/image/contracts.ts';
+import type { ImageRequestParameters } from '../generations/image/contracts.ts';
 import type { ImageBusinessHistory } from '../generations/image/execution.ts';
 import type { DramaImageTaskRoute, TaskRow, RevisionInput } from './script-contracts.ts';
 import type { MediaBusinessContext, MediaBusinessRequest } from '../compute/media/model.ts';
@@ -32,12 +32,7 @@ export interface ShotImageGenerationInput extends GenerationInput {
 export interface ShotAudioGenerationInput extends GenerationInput {
   readonly parameters?: Partial<AudioParameters>;
 }
-export type ShotImageEditInput =
-  | CandidateEditInput
-  | (Extract<CandidateEditInput, { mode: 'model' }> & {
-      readonly operation: 'outpaint';
-      readonly parameters: SubjectImageParameters & { readonly geometry: ImageGeometry };
-    });
+export type ShotImageEditInput = CandidateEditInput;
 
 interface ShotTarget {
   readonly shotId: string;

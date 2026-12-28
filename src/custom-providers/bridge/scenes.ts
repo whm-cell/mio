@@ -27,6 +27,13 @@ import { readCustomCatalog } from './aggregate.ts';
 import { chooseProviderDefault } from './defaults.ts';
 import type { CustomModelGroup } from './defaults.ts';
 
+function chatWithoutOneLink(scene: DynamicSceneDefinition, reason: SceneUnavailableReason) {
+  return (
+    scene.domain === 'chat' &&
+    (reason === 'PROVIDER_NOT_CONFIGURED' || reason === 'PROVIDER_DISABLED')
+  );
+}
+
 function resolveCustomScene(
   scene: DynamicSceneDefinition,
   binding: SceneBindingRecord | undefined,
@@ -116,7 +123,12 @@ export function projectSceneSources(
     const key = scene.sceneKey;
     const platform = platformViews[key]!;
     if (scene.domain !== 'image') {
-      scenes[key] = platform;
+      scenes[key] =
+        !platform.available &&
+        chatWithoutOneLink(scene, platform.reason) &&
+        groups.some(({ provider }) => provider.enabled)
+          ? { available: false, reason: 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED' }
+          : platform;
       continue;
     }
     if (platform.available) {
@@ -166,7 +178,14 @@ export function createSceneRoutes(
     requiredOperation?: ProviderOperation,
   ) => {
     const platform = await onelink.readScene(actor, sceneKey, requiredOperation);
-    if (!('scene' in platform) || platform.scene.domain !== 'image') return platform;
+    if (!('scene' in platform)) return platform;
+    if (
+      chatWithoutOneLink(platform.scene, platform.resolution.code) &&
+      (await custom.policy()).enabled &&
+      (await custom.listProviders(actor.userId)).some((provider) => provider.enabled)
+    )
+      return { resolution: { ok: false, code: 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED' } } as const;
+    if (platform.scene.domain !== 'image') return platform;
     const policy = await custom.policy();
     if (!policy.enabled) return platform;
     const [{ groups, activeDefaults }, state] = await Promise.all([
@@ -189,6 +208,7 @@ export function createSceneRoutes(
     );
   };
   return {
+    snapshotSceneChat: onelink.snapshotSceneChat,
     snapshotSceneVideo: onelink.snapshotSceneVideo,
     async resolveSceneRouteCandidates(
       actor: Pick<ProviderPrincipal, 'userId'>,

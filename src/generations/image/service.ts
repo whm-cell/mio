@@ -5,7 +5,7 @@ import { createLogger } from '@mio/foundation/logging';
 import { epochMs } from '@mio/foundation/time';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import type { ImageAssetRef, ImageRequestParameters } from './contracts.ts';
-import type { ProviderService } from '../../providers/service.ts';
+import type { ProviderService, SceneRouteProvider } from '../../providers/service.ts';
 import { waitForObjectHead } from '../../assets/contracts.ts';
 import type { AssetPrincipal } from '../../assets/contracts.ts';
 import type { GenerationObjects, ImageBusinessHistory, ImageRouteTarget } from './execution.ts';
@@ -29,7 +29,9 @@ export async function createGenerationService(
   objects: GenerationObjects,
   config: GenerationConfig,
   provider: () =>
-    | (Pick<ProviderService, 'snapshotImage' | 'snapshotSceneImage'> & ImageExecutionProvider)
+    | (Pick<ProviderService, 'snapshotImage' | 'snapshotSceneImage'> &
+        SceneRouteProvider &
+        ImageExecutionProvider)
     | undefined,
   transports: GenerationTransports = {},
 ) {

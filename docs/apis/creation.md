@@ -162,7 +162,7 @@
 | `image.upscale`            | `{size}` 取 `2K`、`3K`、`4K`                                                                                                            | image / image         |
 | `image.outpaint`           | `{geometry:{left,right,top,bottom},prompt?}`，非负像素整数，至少一边为正，总面积不超过原图 3 倍。仅扩图可省略或留空文案，内部指令不回显 | image / image         |
 | `image.inpaint`            | `{maskAssetId,prompt}`，非空文案                                                                                                        | image / image         |
-| `image.erase`              | `{maskAssetId}`，服务端生成消除指令。两者均要求本人就绪 PNG 蒙版，校正方向后尺寸一致且有透明度低于 128 的像素                           | image / image         |
+| `image.erase`              | 仅 `{maskAssetId}`，取本人就绪 PNG 蒙版的 UUIDv4。传入提示词、模型、`maskMode` 或其他字段返回 `400 BODY_INVALID`                        | image / image         |
 | `image.crop`、`image.flip` | `{resultAssetId}`，本人已确认的独立直传 PNG，与原图不同且仅可认领一次                                                                   | image / local         |
 | `video.frame_extract`      | `{timestamp}`，单个非负秒数，不超过 3600 且小于实际视频时长。JPEG 宽为源显示宽与 1920 的较小值                                          | image / compute.media |
 | `video.trim`               | `{startSeconds,endSeconds}`，从 0 起，结束晚于开始且不超过 3600 秒，区间不超过 600 秒                                                   | video / compute.media |
@@ -170,6 +170,8 @@
 | `video.subtitle_remove`    | `{region?:{x,y,width,height}}`，归一化正面积矩形须在画面内。优先处理框选区域，框外字幕可能一并清除                                      | video / video         |
 | `audio.trim`               | `{startSeconds,endSeconds}`，0.1 秒步长，非负起点且终点更大                                                                             | audio / compute.media |
 | `audio.speed`              | `{speed,preservePitch?:true}`，0.5 至 3，最多两位小数，不能为 1。两项音频编辑均限 600 秒以内源音频，输出 MP3                            | audio / compute.media |
+
+局部重绘和消除笔共用 `image.inpaint` 场景，均要求本人就绪的 PNG 蒙版，转正后与原图尺寸一致且有透明度低于 128 的像素。局部重绘使用用户文案。消除笔由 OneLink 的 `chat.vision_understand` 场景识别目标，内部指令不进入会话标题、轮次输入或历史。未配置 OneLink 返回 `404 PROVIDER_NOT_CONFIGURED`，仅有自定义供应商返回 `409 SCENE_CUSTOM_PROVIDER_UNSUPPORTED`。视觉场景未启用或无合格模型时返回 409 和场景错误码，不创建轮次或图片任务。受理后无法识别目标时，卡片以 `IMAGE_INPUT_INVALID` 提示完整涂抹后重试，不提交生图。
 
 已知时长越界返回 `400 MEDIA_INPUT_INVALID`。缺少时长时由 Worker 探测原件并拒绝越界任务。图片内容校验失败返回 `400 IMAGE_INPUT_INVALID`，直传来源或对象不符返回 `409 UPLOAD_ORIGIN_REQUIRED` 或 `409 ASSET_SOURCE_CHANGED`。动态场景和超清沿用模型能力及原视频限制。
 

@@ -2,6 +2,8 @@ import { expect, expectTypeOf, it, vi } from 'vitest';
 import {
   assertTemplateVersion,
   extractStrictJson,
+  type PromptInput,
+  type PromptInlineImage,
   type StructuredPromptSpec,
 } from '../../src/prompts/contracts.ts';
 import { formatDataBlock, UNTRUSTED_MATERIAL_DECLARATION } from '../../src/prompts/envelope.ts';
@@ -13,6 +15,16 @@ import type {
   ModelFailure as ConversationFailure,
   ModelObservation as ConversationObservation,
 } from '../../src/conversations/contracts.ts';
+
+it('keeps inline images optional and limited to encoded supported formats', () => {
+  expectTypeOf<PromptInput['images']>().toEqualTypeOf<readonly PromptInlineImage[] | undefined>();
+  expectTypeOf<PromptInlineImage>().toEqualTypeOf<{
+    readonly data: Uint8Array;
+    readonly mediaType: 'image/jpeg' | 'image/png' | 'image/webp';
+    readonly width: number;
+    readonly height: number;
+  }>();
+});
 
 it.each([
   ['null', null],

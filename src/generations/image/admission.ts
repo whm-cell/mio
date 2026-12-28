@@ -10,6 +10,7 @@ import {
   IMAGE_GEOMETRY_INVALID_MESSAGE,
   IMAGE_MASK_UNSUPPORTED_MESSAGE,
   IMAGE_MASK_PNG_REQUIRED_MESSAGE,
+  IMAGE_MAX_MASKED_RESULTS,
   IMAGE_OPERATION_UNSUPPORTED_MESSAGE,
   IMAGE_REFERENCE_UNSUPPORTED_MESSAGE,
   IMAGE_SOURCE_REQUIRED_MESSAGE,
@@ -45,7 +46,8 @@ import { ProviderError } from '../../providers/contracts.ts';
 import { modelReference } from '../../providers/catalog.ts';
 import { deriveImageCapabilityMetadata } from '../../providers/onelink/router.ts';
 import type { ImageAdmissionSnapshot } from '../../providers/contracts.ts';
-import type { ProviderService } from '../../providers/service.ts';
+import { sceneRouteError } from '../../providers/service.ts';
+import type { ProviderService, SceneRouteProvider } from '../../providers/service.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
 import { hasDefaultRouteAsyncTransport } from '../../integrations/onelink/router.ts';
 import {
@@ -67,6 +69,7 @@ import type {
 } from './store.ts';
 import { GenerationError } from '../errors.ts';
 import { diagnoseWorkbenchEdit } from './mask.ts';
+import { ERASE_MAX_INSTRUCTION_CHARACTERS, ERASE_VISION_SCENE } from './erase-vision.ts';
 
 const parameterKinds = {
   prompt: 'string',
@@ -75,6 +78,7 @@ const parameterKinds = {
   imageAssetId: 'string',
   imageAssetIds: 'assetIds',
   maskAssetId: 'string',
+  maskMode: 'string',
   geometry: 'geometry',
   n: 'number',
   background: 'string',
@@ -153,7 +157,13 @@ export function decodeWorkbenchImageParameters(
   target: string | ImageRouteTarget,
   value: unknown,
 ): ImageRequestParameters {
-  if (!value || typeof value !== 'object' || Array.isArray(value) || 'aspect_ratio' in value)
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    'aspect_ratio' in value ||
+    'maskMode' in value
+  )
     inputError();
   const { aspectRatio, ...fields } = value as Record<string, unknown>;
   const parameters = {
@@ -540,12 +550,13 @@ function compileImageInput(
   images: ImageAssetRef[],
   mask: ImageAssetRef | undefined,
 ): ImageInput | string {
-  const { imageAssetId, imageAssetIds, maskAssetId, geometry, ...rest } = parameters;
+  const { imageAssetId, imageAssetIds, maskAssetId, maskMode, geometry, ...rest } = parameters;
   void imageAssetIds;
   void maskAssetId;
   const input: ImageInput = {
     ...rest,
     model: modelId,
+    ...(maskMode === 'erase' ? { n: 1 } : {}),
     ...(operation === 'edit' || operation === 'outpaint'
       ? {
           operation,
@@ -616,10 +627,33 @@ async function inputAsset(
   };
 }
 
+export async function assertEraseVisionAvailable(
+  providers: Partial<SceneRouteProvider> | undefined,
+  ownerId: string,
+) {
+  const resolution = await providers?.resolveSceneRouteCandidates?.(
+    { userId: ownerId },
+    ERASE_VISION_SCENE,
+  );
+  if (resolution?.ok) return;
+  const { status, code } = sceneRouteError(resolution?.code ?? 'PROVIDER_NOT_CONFIGURED');
+  const messages: Record<string, string> = {
+    SCENE_CUSTOM_PROVIDER_UNSUPPORTED: '当前消除笔视觉理解仅支持 OneLink 平台模型',
+    PROVIDER_NOT_CONFIGURED: '请先配置 OneLink 供应商，再使用消除笔',
+    PROVIDER_DISABLED: '请先启用本人的 OneLink 供应商，再使用消除笔',
+    PROVIDER_AUTH_REJECTED: '请先核对本人的 OneLink 凭据，再使用消除笔',
+  };
+  const publicMessage =
+    messages[code] ?? '消除笔暂无可用的视觉理解模型，请联系管理员在管理后台配置';
+  throw new GenerationError(status, code, undefined, { publicMessage });
+}
+
 export function createGenerationAdmission(
   store: GenerationStore,
   head: AssetObjectStore['head'],
-  provider: () => Pick<ProviderService, 'snapshotImage' | 'snapshotSceneImage'> | undefined,
+  provider: () =>
+    | (Pick<ProviderService, 'snapshotImage' | 'snapshotSceneImage'> & SceneRouteProvider)
+    | undefined,
   hasInjectedAsyncTransport = false,
 ) {
   return async (
@@ -664,6 +698,12 @@ export function createGenerationAdmission(
       !edit &&
       persist === undefined &&
       validateRequest(requestId, routeIdentity, intent, workbench && !outpaint, smartUpscale);
+    const mode = intent.maskMode;
+    if (
+      mode !== undefined &&
+      (!inpaint || intent.maskAssetId === undefined || (mode !== 'inpaint' && mode !== 'erase'))
+    )
+      inputError();
     if (smartUpscale && !edit) {
       if (
         ['maskAssetId', 'geometry', 'operation', 'async', 'n'].some((key) =>
@@ -687,13 +727,15 @@ export function createGenerationAdmission(
           ids: [intent.imageAssetId!],
           operation: inpaint ? ('edit' as const) : outpaint ? ('outpaint' as const) : undefined,
         }
-      : smartUpscale || outpaint
+      : smartUpscale || outpaint || mode === 'erase'
         ? references(intent, false, true)
         : undefined;
     if (inpaint && !edit) {
       if (intent.operation !== undefined && intent.operation !== 'edit') inputError();
       if (intent.maskAssetId === undefined) inputError('局部重绘需要提供编辑蒙版');
     }
+    if (mode === 'erase' && (intent.async || (intent.n !== undefined && intent.n !== 1)))
+      inputError();
     tool?.signal.throwIfAborted();
     if (
       replayOnly &&
@@ -737,8 +779,11 @@ export function createGenerationAdmission(
     const previous = await replay();
     if (previous) return previous;
     if (replayOnly) inputError();
+    if (intent.maskAssetId !== undefined && (intent.n ?? 1) > IMAGE_MAX_MASKED_RESULTS)
+      inputError(`蒙版重绘每次最多生成 ${IMAGE_MAX_MASKED_RESULTS} 张图片`);
     try {
       const providers = provider();
+      if (mode === 'erase') await assertEraseVisionAvailable(providers, actor.userId);
       if (!providers)
         throw new GenerationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
       const httpReferences = sceneReferences ?? (tool ? undefined : references(intent, workbench));
@@ -940,6 +985,7 @@ export function createGenerationAdmission(
               sceneKey: target.sceneKey,
               sceneRevision: scene.bindingRevision,
               candidateIndex: 0,
+              ...(mode !== undefined ? { maskMode: mode } : {}),
               candidates: candidates.map(freezeSceneCandidate),
               ...(edit && edit.editPrompt !== active.input.prompt
                 ? { editPrompt: edit.editPrompt }
@@ -972,9 +1018,15 @@ export function createGenerationAdmission(
           .slice(1)
           .map((_, index) => activateSceneCandidate(command, sceneRouting, index + 1)) ?? []),
       ];
+      // Reserve the frozen instruction on every fallback. JSON escapes need at most six bytes per character.
+      const reserve =
+        mode === 'erase'
+          ? Buffer.byteLength(',"resolvedErasePrompt":""') + ERASE_MAX_INSTRUCTION_CHARACTERS * 6
+          : 0;
       if (
         commands.some(
-          (value) => Buffer.byteLength(JSON.stringify(value), 'utf8') > IMAGE_MAX_MESSAGE_BYTES,
+          (value) =>
+            Buffer.byteLength(JSON.stringify(value), 'utf8') + reserve > IMAGE_MAX_MESSAGE_BYTES,
         )
       )
         inputError();

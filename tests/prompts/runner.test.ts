@@ -2,9 +2,11 @@ import { createLogger } from '@mio/foundation/logging';
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import sharp from 'sharp';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { callPromptModel } from '../../src/dsh/prompt-caller.ts';
 import { UNTRUSTED_MATERIAL_DECLARATION } from '../../src/prompts/envelope.ts';
+import { DEFAULT_CHAT_IMAGE_BUDGET } from '../../src/providers/contracts.ts';
 import { protocolResponse, protocolToolResponse } from '../onelink/fixture.ts';
 import { fixture, profiles, system, thinkingResponse, validOutput } from './fixture.ts';
 
@@ -67,7 +69,96 @@ it('emits only fixed diagnostics even if a validator passes arbitrary messages, 
   });
 });
 
+it('blocks unsupported modalities, formats and image budgets before dispatch', async () => {
+  const f = fixture('openai-chat');
+  const data = await sharp({ create: { width: 3, height: 2, channels: 3, background: 'red' } })
+    .jpeg()
+    .toBuffer();
+  const image = { data, mediaType: 'image/jpeg', width: 3, height: 2 } as const;
+  const visual = { ...f.request.snapshot, inputModalities: ['text', 'image'] as const };
+  const budget = DEFAULT_CHAT_IMAGE_BUDGET;
+  for (const snapshot of [
+    f.request.snapshot,
+    { ...visual, allowedInputImageTypes: ['image/png'] },
+    { ...visual, imageBudget: { ...budget, maxRequestImages: 1 } },
+    { ...visual, imageBudget: { ...budget, requestImageMaxBytes: data.byteLength - 1 } },
+    { ...visual, imageBudget: { ...budget, requestImagePixelBudget: 5 } },
+    {
+      ...visual,
+      imageBudget: { ...budget, maxRequestImageBytes: 8 * Math.ceil(data.byteLength / 3) - 1 },
+    },
+  ]) {
+    await expect(
+      f.runtime.executeTextPrompt({
+        ...f.request,
+        snapshot,
+        input: { system, prompt: 'describe both', images: [image, image] },
+      }),
+    ).rejects.toMatchObject({ code: 'SCENE_MODEL_CAPABILITY_MISMATCH' });
+  }
+  expect(f.transport).not.toHaveBeenCalled();
+  expect(f.request.observe).not.toHaveBeenCalled();
+  expect(f.recordVerification).not.toHaveBeenCalled();
+  await f.runtime.close();
+});
+
 describe.each(profiles)('stateless prompt SDK boundary (%s)', (profile) => {
+  it('sends the prompt and both inline images in order, with a single observation and no files', async () => {
+    const f = fixture(profile, (request) => thinkingResponse(request, validOutput, 7));
+    const pixels = sharp({ create: { width: 3, height: 2, channels: 4, background: '#00ff0060' } });
+    const images = [
+      {
+        data: await pixels.clone().jpeg().toBuffer(),
+        mediaType: 'image/jpeg',
+        width: 3,
+        height: 2,
+      },
+      { data: await pixels.clone().png().toBuffer(), mediaType: 'image/png', width: 3, height: 2 },
+    ] as const;
+    const result = await f.runtime.executeStructuredPrompt({
+      ...f.request,
+      snapshot: { ...f.request.snapshot, inputModalities: ['text', 'image'] },
+      spec: {
+        ...f.request.spec,
+        buildInput: (input) => ({ ...f.request.spec.buildInput(input), images }),
+      },
+    });
+    expect(result).toMatchObject({
+      status: 'succeeded',
+      value: { characterId: 'business-character' },
+      observations: [
+        {
+          status: 200,
+          purpose: 'structured',
+          usageStatus: 'reported',
+          usage: { reasoningTokens: 7 },
+        },
+      ],
+    });
+    expect(f.transport).toHaveBeenCalledOnce();
+    expect(f.request.observe).toHaveBeenCalledOnce();
+    const { body } = f.requests[0]!;
+    expect(JSON.stringify(body)).toContain(UNTRUSTED_MATERIAL_DECLARATION);
+    const last = (body.messages as { role: string; content: { type: string }[] }[]).at(-1)!;
+    expect(last.role).toBe('user');
+    expect(last.content[0]).toMatchObject({ type: 'text', text: f.request.input.prompt });
+    expect(last.content.filter((block) => block.type !== 'text')).toMatchObject(
+      images.map(({ data, mediaType }) =>
+        profile === 'openai-chat'
+          ? {
+              type: 'image_url',
+              image_url: { url: 'data:' + mediaType + ';base64,' + data.toString('base64') },
+            }
+          : {
+              type: 'image',
+              source: { type: 'base64', media_type: mediaType, data: data.toString('base64') },
+            },
+      ),
+    );
+    expect(body).not.toHaveProperty('tools');
+    await f.runtime.close();
+  });
+
   it('succeeds once, persists one observation, preserves prefixes, and has no session/tools/files or JSON wire override', async () => {
     const f = fixture(profile);
     const result = await f.runtime.executeStructuredPrompt(f.request);

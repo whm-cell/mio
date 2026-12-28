@@ -5,11 +5,20 @@ import type {
   ModelObservation,
 } from '../providers/contracts.ts';
 
+/** Already encoded by the caller. Bytes live only for this request. */
+export interface PromptInlineImage {
+  readonly data: Uint8Array;
+  readonly mediaType: 'image/jpeg' | 'image/png' | 'image/webp';
+  readonly width: number;
+  readonly height: number;
+}
+
 /** Stable prefixes precede the per-call prompt; builders must preserve their bytes. */
 export interface PromptInput {
   readonly system: string;
   readonly sharedContext?: string;
   readonly prompt: string;
+  readonly images?: readonly PromptInlineImage[];
 }
 
 /** Paths are relative to the value being parsed; consumers can prepend their field path. */

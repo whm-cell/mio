@@ -51,7 +51,14 @@ const spec: StructuredPromptSpec<readonly PromptInlineImage[], EraseTarget> = {
 };
 
 async function previews({ source, width, height, hasAlpha, editable }: InpaintContext) {
-  const channels = hasAlpha ? 4 : 3;
+  const channels = 3;
+  // JPEG cannot carry alpha. Keep the original pixels intact for the final composite.
+  const preview = hasAlpha
+    ? await sharp(source, { raw: { width, height, channels: 4 } })
+        .flatten({ background: '#ffffff' })
+        .raw()
+        .toBuffer()
+    : Buffer.from(source);
   const encode = async (pixels: Buffer): Promise<PromptInlineImage> => {
     const { data, info } = await sharp(pixels, { raw: { width, height, channels } })
       .resize({ width: 896, height: 896, fit: 'inside', withoutEnlargement: true })
@@ -59,18 +66,16 @@ async function previews({ source, width, height, hasAlpha, editable }: InpaintCo
       .toBuffer({ resolveWithObject: true });
     return { data, mediaType: 'image/jpeg', width: info.width, height: info.height };
   };
-  const original = await encode(source);
-  // Paint on a separate buffer. The original is also needed for the final composite.
+  const original = await encode(preview);
   const inner = boxMask(editable, width, height, 2, 'erode');
-  const marked = Buffer.from(source);
   for (let i = 0; i < editable.length; i++) {
     if (!editable[i]) continue;
     const j = i * channels;
-    marked[j] = inner[i] ? Math.round(source[j]! * 0.62 + 255 * 0.38) : 255;
-    marked[j + 1] = inner[i] ? Math.round(source[j + 1]! * 0.62) : 190;
-    marked[j + 2] = inner[i] ? Math.round(source[j + 2]! * 0.62) : 0;
+    preview[j] = inner[i] ? Math.round(preview[j]! * 0.62 + 255 * 0.38) : 255;
+    preview[j + 1] = inner[i] ? Math.round(preview[j + 1]! * 0.62) : 190;
+    preview[j + 2] = inner[i] ? Math.round(preview[j + 2]! * 0.62) : 0;
   }
-  return [original, await encode(marked)];
+  return [original, await encode(preview)];
 }
 
 export async function identifyEraseTarget(

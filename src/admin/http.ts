@@ -69,6 +69,7 @@ const ERROR_MESSAGES: Record<string, string> = {
     'A chat platform default requires an explicit maxOutputTokens value',
   PLATFORM_DEFAULT_IN_USE: 'Clear or change the platform model default before this mutation',
   SCENE_NOT_FOUND: 'Target vertical business scene was not found',
+  SCENE_MODEL_CAPABILITY_MISMATCH: 'Target model does not meet the scene capability requirements',
   SCENE_BINDING_IN_USE:
     'Remove or replace this model in Dynamic Model Configuration before this mutation',
   TEMPLATE_KEY_TAKEN: 'Template key already exists',

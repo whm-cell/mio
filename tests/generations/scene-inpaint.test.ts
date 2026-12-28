@@ -262,6 +262,48 @@ it('checks explicit n before charging for vision and caps only masked batches at
 
 const stopped = { status: 200, finish: 'stop', usage: { inputTokens: 607, outputTokens: 109 } };
 
+it('flattens transparent PNG pixels to white before adding the red fill and orange outline', async () => {
+  const { f, parameters, vision, start } = await eraseFixture();
+  const raw = { width: 64, height: 64, channels: 4 } as const;
+  const source = await sharp({ create: { ...raw, background: '#00000000' } })
+    .png()
+    .toBuffer();
+  const mask = Buffer.alloc(64 * 64 * 4, 255);
+  for (let y = 16; y < 48; y++) mask.fill(0, (y * 64 + 16) * 4, (y * 64 + 48) * 4);
+  const brush = await sharp(mask, { raw }).png().toBuffer();
+  vision.mockImplementationOnce(async ({ observe }) => {
+    await observe(stopped);
+    return { status: 'succeeded', text: '{"ambiguous":true}', observation: stopped };
+  });
+  const service = await start();
+  const { jobId } = await service.createBusinessImage(
+    f.actor,
+    randomUUID(),
+    target,
+    {
+      ...parameters,
+      imageAssetId: (await f.addImageSource(source)).assetId,
+      maskAssetId: (await f.addImageSource(brush)).assetId,
+    },
+    history(),
+  );
+  await expect.poll(() => service.getImage(f.actor, jobId)).toMatchObject({ status: 'rejected' });
+  const images = vision.mock.calls[0]![0].input.images!;
+  const [original, marked] = await Promise.all(
+    images.map(({ data }) => sharp(data).raw().toBuffer()),
+  );
+  const center = (32 * 64 + 32) * 3;
+  const edge = (32 * 64 + 14) * 3;
+  expect([...original!.subarray(center, center + 3)]).toEqual([255, 255, 255]);
+  expect(marked![center]).toBeGreaterThan(240);
+  expect(marked![center + 1]).toBeCloseTo(158, -1);
+  expect(marked![center + 2]).toBeCloseTo(158, -1);
+  expect(marked![edge]).toBeGreaterThan(230);
+  expect(marked![edge + 1]).toBeGreaterThan(165);
+  expect(marked![edge + 2]).toBeLessThan(30);
+  expect([...marked!.subarray(0, 3)]).toEqual([255, 255, 255]);
+});
+
 it('freezes one visual decision before the first edit and reuses it after an image fallback', async () => {
   const { f, parameters, vision, start } = await eraseFixture();
   const width = 1024,

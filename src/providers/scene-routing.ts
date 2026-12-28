@@ -211,17 +211,18 @@ function sceneDeclaration(
   videoRuntime: boolean,
 ): PlatformRoute | string | null {
   if (!route) return 'ADAPTER_PENDING';
+  if (!route.enabled) return 'MODEL_ROUTE_DISABLED';
   if (scene.sceneKey === 'chat.vision_understand') {
     const chat = resolveChatRoute(route);
+    if (!chat) return 'ADAPTER_PENDING';
     if (
-      !chat?.inputModalities.includes('image') ||
+      !chat.inputModalities.includes('image') ||
       chat.maxOutputTokens < 512 ||
       chat.capabilityMetadata.allowedInputImageTypes?.includes('image/jpeg') === false
     )
       return 'SCENE_MODEL_CAPABILITY_MISMATCH';
     return chat;
   }
-  if (!route.enabled) return 'MODEL_ROUTE_DISABLED';
   switch (scene.requiredOperation) {
     case 'chat':
       return platformDefaultDeclarationError(route, 'chat');

@@ -1203,6 +1203,7 @@ it('binds hidden visual chat candidates without a context window and protects th
     capabilityMetadata: { ...vision, maxOutputTokens: 512 },
   };
   const fallback = { ...route, rawModelId: 'vision-backup', capabilityMetadata: vision };
+  const disabled = { ...route, rawModelId: 'vision-disabled', enabled: false };
   const invalid = [
     { ...route, rawModelId: 'vision-text', capabilityMetadata: { inputModalities: ['text'] } },
     {
@@ -1217,7 +1218,7 @@ it('binds hidden visual chat candidates without a context window and protects th
     },
   ];
   const publish = await api('/api/v1/admin/routes', 'POST', {
-    routes: [route, fallback, ...invalid],
+    routes: [route, fallback, disabled, ...invalid],
   });
   expect(publish.status).toBe(200);
   const hidden = await api('/api/v1/admin/models', 'PATCH', {
@@ -1233,10 +1234,18 @@ it('binds hidden visual chat candidates without a context window and protects th
       fallbackModelIds,
     });
   const mismatch = 'SCENE_MODEL_CAPABILITY_MISMATCH';
+  const inactive = await bind(disabled.rawModelId, []);
+  expect(inactive.status).toBe(409);
+  expect(await inactive.json()).toMatchObject({ error: { code: 'MODEL_ROUTE_DISABLED' } });
   for (const model of invalid) {
     const rejected = await bind(route.rawModelId, [model.rawModelId]);
     expect(rejected.status).toBe(409);
-    expect(await rejected.json()).toMatchObject({ error: { code: mismatch } });
+    expect(await rejected.json()).toMatchObject({
+      error: {
+        code: mismatch,
+        message: 'Target model does not meet the scene capability requirements',
+      },
+    });
   }
   const saved = await bind(route.rawModelId, [fallback.rawModelId]);
   expect(saved.status).toBe(200);

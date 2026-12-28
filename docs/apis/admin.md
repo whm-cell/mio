@@ -406,7 +406,7 @@
 
 启用视频场景时，每个主备模型都须有已启用、可解析且运行时就绪的 `video.generate` 路由。两档超清和去字幕均可绑定满足这些条件的平台视频模型。停用场景时允许保留已停用或缺失的路由绑定。管理端的 `ready` 表示路由就绪。[模型目录](providers.md)和提交入口会继续核对视频输入及各场景的能力要求。超清需要支持目标清晰度，去字幕需要能通过 `video_edit` 原生保留音轨。
 
-非法输入返回 400 `ADMIN_INPUT_INVALID`。未知场景返回 404 `SCENE_NOT_FOUND`，模型不存在返回 404 `MODEL_NOT_FOUND`。修订号冲突返回 409 `SETTINGS_CONFLICT`。启用场景时，缺少所需操作的路由返回 409 `ADAPTER_PENDING`。路由已停用时优先返回 409 `MODEL_ROUTE_DISABLED`。已启用的视觉理解、图片或视频路由无法解析，或视频运行时未就绪时，返回 409 `ADAPTER_PENDING`。
+错误：非法输入返回 400 `ADMIN_INPUT_INVALID`。未知场景返回 404 `SCENE_NOT_FOUND`，模型不存在返回 404 `MODEL_NOT_FOUND`。修订号冲突返回 409 `SETTINGS_CONFLICT`。启用场景时，缺少所需操作的路由返回 409 `ADAPTER_PENDING`。路由已停用时优先返回 409 `MODEL_ROUTE_DISABLED`。已启用的视觉理解、图片或视频路由无法解析，或视频运行时未就绪时，返回 409 `ADAPTER_PENDING`。
 
 副作用：在单事务内按 `catalog_models (C 序) → model_routes → scene_bindings` 锁序核验并持久化 `mio_provider_scene_bindings` 与 `mio_provider_scene_binding_models`，同步写入 `dynamic_model.update` 审计日志。
 

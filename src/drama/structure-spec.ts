@@ -1,3 +1,4 @@
+import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { LONG_STRUCTURED_OUTPUT_BUDGET, STRUCTURED_OUTPUT_BUDGET } from '../prompts/budget.ts';
 import { extractStrictJson } from '../prompts/contracts.ts';
 import type {
@@ -7,12 +8,14 @@ import type {
   ValidationIssue,
 } from '../prompts/contracts.ts';
 import { formatDataBlock } from '../prompts/envelope.ts';
+import { DramaError } from './contracts.ts';
 import {
   episodeRegenerateSystem,
   formalEpisodeScriptSystem,
   longScriptDesignSystem,
   longScriptOutlinesSystem,
   scriptPartFactsSystem,
+  scriptEpisodeBatchSystem,
   scriptBlueprintCharacterAuditSystem,
   scriptBlueprintSystem,
   scriptEpisodeContentSystem,
@@ -32,8 +35,9 @@ import {
 } from './structure-spec-blueprint.ts';
 import { MAX_EPISODE_TEXT_BYTES } from './structure-limits.ts';
 import { exactFields, invalidStructure, modelText } from './structure-spec-fields.ts';
-import { parseEpisodeDraft, parseOutlines } from './structure-spec-episode.ts';
+import { parseEpisodeBatch, parseEpisodeDraft, parseOutlines } from './structure-spec-episode.ts';
 import type {
+  EpisodeBatchInput,
   EpisodeDraft,
   EpisodeOutline,
   episodeSubjectNames,
@@ -65,7 +69,10 @@ export interface EpisodeRegenerateInput {
 
 export function structureSharedContext(
   source: ScriptPromptSource,
-  blueprint?: ScriptBlueprint,
+  blueprint?: {
+    readonly scriptDesign: ScriptBlueprint['scriptDesign'];
+    readonly subjects: readonly Pick<StructureSubject, 'kind' | 'name'>[];
+  },
 ): string {
   return [
     formatDataBlock('project', source.project),
@@ -89,6 +96,14 @@ function scriptSpec<TInput, TOutput>(
     buildInput,
     parseAndValidate: parse,
     repair(input, raw, issues) {
+      // A provider can report a clean stop in the middle of a JSON object. Do not ask the
+      // repair turn to reconstruct missing content from an unparseable JSON fragment.
+      if (issues[0]?.code === 'INVALID_JSON' && /^\s*(?:\x60{3}json\s*)?[{[]/u.test(raw))
+        throw new DramaError(
+          HTTP_STATUS.CONFLICT,
+          'MODEL_OUTPUT_INVALID',
+          '模型返回的 JSON 不完整或格式有误。',
+        );
       const subjectIssues = new Map<string, RepairIssue>();
       const repairIssues: RepairIssue[] = [];
       for (const issue of issues) {
@@ -124,23 +139,52 @@ function scriptSpec<TInput, TOutput>(
   };
 }
 
-export const structureBlueprintSpec = scriptSpec<
-  {
-    readonly sharedContext: string;
-    readonly verifiedSubjects?: readonly StructureSubject[];
-  },
-  ScriptBlueprint
->(
+export const structureBlueprintSpec = scriptSpec(
   'drama.script_confirm@v1',
   LONG_STRUCTURED_OUTPUT_BUDGET,
   0.2,
-  ({ sharedContext, verifiedSubjects }) => ({
-    system: verifiedSubjects === undefined ? scriptBlueprintSystem : longScriptDesignSystem,
+  ({ sharedContext }: { readonly sharedContext: string }) => ({
+    system: scriptBlueprintSystem,
     sharedContext,
-    prompt:
-      verifiedSubjects === undefined
-        ? '通读原稿，提取剧本设计和主体库。'
-        : '综合按原始顺序列出的各片段事实，形成完整剧本设计。保留最末片段的转折和结果。',
+    prompt: '通读原稿，提取剧本设计和主体库。',
+  }),
+  (raw) => parseBlueprint(raw),
+);
+
+export const scriptEpisodeBatchSpec = scriptSpec(
+  'drama.script_episode_batch@v1',
+  STRUCTURED_OUTPUT_BUDGET,
+  0.2,
+  ({ project, episodes, firstEpisodeNumber }: EpisodeBatchInput) => ({
+    system: scriptEpisodeBatchSystem,
+    sharedContext: [
+      formatDataBlock('project', project),
+      formatDataBlock(
+        'episodes',
+        JSON.stringify(
+          episodes.map((episode, index) => ({
+            episodeNumber: firstEpisodeNumber + index,
+            ...episode,
+          })),
+        ),
+      ),
+    ].join('\n'),
+    prompt: `仅提取第 ${firstEpisodeNumber} 至 ${firstEpisodeNumber + episodes.length - 1} 集，保留集号，逐集核对人物、场景和道具。`,
+  }),
+  parseEpisodeBatch,
+);
+
+export const scriptDesignSpec = scriptSpec<
+  { readonly sharedContext: string; readonly verifiedSubjects: readonly StructureSubject[] },
+  ScriptBlueprint
+>(
+  'drama.script_design@v1',
+  STRUCTURED_OUTPUT_BUDGET,
+  0.2,
+  ({ sharedContext }) => ({
+    system: longScriptDesignSystem,
+    sharedContext,
+    prompt: '综合按原始顺序列出的各集或片段事实，形成完整剧本设计。保留最后的转折和结果。',
   }),
   (raw, { verifiedSubjects }) => parseBlueprint(raw, verifiedSubjects),
 );

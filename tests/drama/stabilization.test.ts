@@ -11,16 +11,27 @@ import { dramaSchemaSQL } from '../../src/drama/schema.ts';
 import { withDramaTaskLock } from '../../src/drama/media-task-lock.ts';
 import { createDramaService } from '../../src/drama/service.ts';
 import type { DramaPorts } from '../../src/drama/service.ts';
+import type { StructureSubject } from '../../src/drama/script-contracts.ts';
 import { emptyCreationForm, shotDirectorMeta } from '../../src/drama/storyboard-contracts.ts';
-import { MAX_EPISODE_TEXT_BYTES } from '../../src/drama/structure-limits.ts';
+import {
+  MAX_EPISODE_TEXT_BYTES,
+  MAX_STRUCTURE_BYTES,
+  MAX_STRUCTURE_SUBJECT_DESCRIPTION_BYTES,
+} from '../../src/drama/structure-limits.ts';
+import { episodeRegenerateSpec } from '../../src/drama/structure-spec.ts';
 import { DramaStore } from '../../src/drama/store.ts';
+import { remainingScriptPromptTokens } from '../../src/drama/task-plan.ts';
+import { DramaTaskRunner } from '../../src/drama/task-runner.ts';
 import type { DramaConversations } from '../../src/drama/dialogue.ts';
 import type { DramaImages } from '../../src/drama/subject-images.ts';
 import type { DramaProviders } from '../../src/drama/tasks.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
+import { estimateTokens } from '../../src/prompts/budget.ts';
+import type { PromptModelCaller } from '../../src/prompts/contracts.ts';
+import { createPromptRuntime } from '../../src/prompts/runner.ts';
 import type { PromptExecution } from '../../src/prompts/runner.ts';
 import { authDatabase } from '../support/auth-database.ts';
-import { episodeDraft, scriptBlueprint } from './script-plan-fixture.ts';
+import { episodeDraft, episodeOutlines, scriptBlueprint } from './script-plan-fixture.ts';
 
 const modelRef = 'drama-stabilization-fixture';
 const voice = async () => {};
@@ -402,6 +413,183 @@ it('settles only editable structures when a completed split reaches the episode 
   });
   expect(edited.structure.items.map(({ text }) => text)).toEqual([texts[0], '雨停了。']);
 });
+
+it('rejects a merged roster above 8 MiB without trimming subjects or replacing the script', async () => {
+  const { actor, ownerId, project, workspace } = await scene();
+  const names = Array.from({ length: 2 }, (_, batch) =>
+    Array.from({ length: 260 }, (_, i) => '站员' + (batch * 260 + i)),
+  );
+  const text = Array.from(
+    { length: 9 },
+    (_, i) =>
+      '第' +
+      (i + 1) +
+      '集　山门\n' +
+      (i === 0 ? names[0]!.join('、') : i === 8 ? names[1]!.join('、') : '路人进站。'),
+  ).join('\n');
+  const saved = await store.scripts.text(ownerId, project.id, {
+    requestId: randomUUID(),
+    baseRevision: workspace.revision,
+    text,
+  });
+  const { tasks } = store;
+  const provider = providers();
+  const task = await tasks.create(
+    actor,
+    project.id,
+    'script_confirm',
+    null,
+    { requestId: randomUUID(), baseRevision: saved.revision, modelRef },
+    provider,
+  );
+  const description = 'a'.repeat(MAX_STRUCTURE_SUBJECT_DESCRIPTION_BYTES);
+  const outlines = episodeOutlines(9, '山门', []).episodes;
+  const batches = names.map((list, batch) => ({
+    subjects: list.map((name) => ({
+      kind: 'character',
+      name,
+      evidence: name,
+      displayRole: '',
+      description,
+    })),
+    episodes: outlines.slice(batch * 8, batch * 8 + 8),
+  }));
+  expect(
+    batches.every((batch) => Buffer.byteLength(JSON.stringify(batch)) < MAX_STRUCTURE_BYTES),
+  ).toBe(true);
+  expect(names.flat().length * Buffer.byteLength(description)).toBeGreaterThan(MAX_STRUCTURE_BYTES);
+  const callModel = vi.fn<PromptModelCaller>(async ({ input, purpose, observe }) => {
+    const output = input.prompt.includes('第 1 至 8 集')
+      ? batches[0]
+      : input.prompt.includes('第 9 至 9 集')
+        ? batches[1]
+        : { scriptDesign: scriptBlueprint.scriptDesign };
+    const observation = { purpose, finish: 'stop' };
+    await observe(observation);
+    return { status: 'succeeded', text: JSON.stringify(output), observation };
+  });
+  const runtime = createPromptRuntime({ callModel, recordVerification: vi.fn() });
+  onTestFinished(() => runtime.close());
+  await new DramaTaskRunner(tasks, runtime, provider, store.subjectTasks).round();
+  expect(await tasks.get(ownerId, project.id, task.id)).toMatchObject({
+    state: 'failed',
+    errorCode: 'STRUCTURE_OUTPUT_TOO_LARGE',
+    output: null,
+  });
+  expect(await store.scripts.get(ownerId, project.id)).toMatchObject({
+    revision: saved.revision,
+    text,
+  });
+  expect(callModel.mock.calls.every(([request]) => request.purpose === 'structured')).toBe(true);
+});
+
+it.each([
+  ['旅客396', 'succeeded'],
+  ['未登记的旅客', 'failed'],
+] as const)(
+  'regenerates within budget from 400 subjects and checks %s against the full roster',
+  async (name, state) => {
+    const { actor, ownerId, project, workspace } = await scene();
+    const detail = '山城暴雨封路，列车停驶。'.repeat(100);
+    const referenced: StructureSubject[] = [
+      {
+        kind: 'character',
+        name: '阿青',
+        displayRole: '主角',
+        description: '侦探追查线索。' + detail,
+      },
+      { kind: 'scene', name: '旧车站', displayRole: '', description: '候车厅灯光昏暗。' + detail },
+      { kind: 'prop', name: '铜戒', displayRole: '', description: '戒指内侧刻着日期。' + detail },
+    ];
+    const subjects = [
+      ...referenced,
+      ...Array.from({ length: 397 }, (_, index) => ({
+        kind: 'character' as const,
+        name: index === 0 ? '旧车站' : '旅客' + index,
+        displayRole: '配角',
+        description: '本集之外的人物资料' + index + detail,
+      })),
+    ];
+    expect(subjects).toHaveLength(400);
+    const fullRosterTokens = estimateTokens(JSON.stringify(subjects));
+    const other = {
+      ...episodeDraft(1, '候车', ['旅客396']),
+      itemId: randomUUID(),
+      summary: '候车',
+    };
+    const target = {
+      ...episodeDraft(2),
+      scenes: ['旧车站'],
+      props: ['铜戒'],
+      itemId: randomUUID(),
+      summary: '找到铜戒',
+    };
+    const { tasks } = store;
+    const saved = await tasks.workspace.db.write(ownerId, (client) =>
+      tasks.workspace.save(client, ownerId, project.id, {
+        text: workspace.text,
+        stage: 'structured',
+        source: 'confirm',
+        structure: {
+          schema: 'mio.drama.structure.v1',
+          ...scriptBlueprint,
+          subjects,
+          items: [other, target],
+        },
+      }),
+    );
+    const provider = providers();
+    const task = await tasks.create(
+      actor,
+      project.id,
+      'episode_regenerate',
+      target.itemId,
+      { requestId: randomUUID(), baseRevision: saved.revision, modelRef },
+      provider,
+    );
+    const draft = episodeDraft(2, '重写', [name]);
+    const callModel = vi.fn<PromptModelCaller>(async ({ purpose, observe }) => {
+      const observation = { purpose, finish: 'stop' };
+      await observe(observation);
+      return { status: 'succeeded', text: JSON.stringify(draft), observation };
+    });
+    const runtime = createPromptRuntime({ callModel, recordVerification: vi.fn() });
+    onTestFinished(() => runtime.close());
+    await new DramaTaskRunner(tasks, runtime, provider, store.subjectTasks).round();
+    const result = await tasks.get(ownerId, project.id, task.id);
+    expect(result.state).toBe(state);
+    expect(callModel.mock.calls.map(([request]) => request.purpose)).toEqual(
+      state === 'succeeded' ? ['structured'] : ['structured', 'structured-repair'],
+    );
+    for (const [{ input, snapshot }] of callModel.mock.calls) {
+      expect(fullRosterTokens).toBeGreaterThan(snapshot.contextWindow!);
+      expect(estimateTokens(input.prompt)).toBeLessThanOrEqual(
+        remainingScriptPromptTokens(snapshot, input, episodeRegenerateSpec),
+      );
+      for (const subject of referenced) expect(input.sharedContext).toContain(subject.description);
+      expect(input.sharedContext).toContain('"displayRole":"主角"');
+      expect(input.sharedContext).not.toContain('"displayRole":"配角"');
+      expect(JSON.stringify(input)).not.toContain('本集之外的人物资料');
+    }
+    const current = await store.scripts.get(ownerId, project.id);
+    expect(current.structure?.data?.subjects).toEqual(subjects);
+    expect(current.structure?.data?.items[0]).toEqual(other);
+    if (state === 'succeeded') {
+      expect(current.revision).toBe(saved.revision + 1);
+      expect(current.structure?.data?.items[1]).toMatchObject({ ...draft, itemId: target.itemId });
+    } else {
+      expect(result.errorCode).toBe('MODEL_OUTPUT_INVALID');
+      expect(result.observations).toMatchObject(
+        ['structured', 'structured-repair'].map((purpose) => ({
+          purpose,
+          validationIssues: [{ path: ['characters', 0], code: 'STRUCTURE_SUBJECT_UNKNOWN' }],
+        })),
+      );
+      expect(current.revision).toBe(saved.revision);
+      expect(current.structure?.data?.items[1]).toEqual(target);
+    }
+  },
+);
 
 it('adopts without pinning the owner lock and replays before checking a newer revision', async () => {
   const { actor, ownerId, project, workspace } = await scene();

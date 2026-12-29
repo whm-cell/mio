@@ -1,6 +1,12 @@
 import { extractStrictJson } from '../prompts/contracts.ts';
 import type { ParseResult, ValidationIssue } from '../prompts/contracts.ts';
-import { MAX_DRAMA_EPISODES } from './script-contracts.ts';
+import {
+  MAX_DRAMA_EPISODES,
+  MAX_SCRIPT_BATCH_EPISODES,
+  MAX_STRUCTURE_SUBJECT_NAME_BYTES,
+} from './script-contracts.ts';
+import { plainEpisodeTitle } from './script-dialogue-turn.ts';
+import { parseSubjects } from './structure-spec-blueprint.ts';
 import type { StructureItem, StructureSubject } from './script-contracts.ts';
 import { MAX_EPISODE_TEXT_BYTES, MAX_STRUCTURE_BYTES } from './structure-limits.ts';
 import { invalidStructure, modelText, structureIssues } from './structure-spec-fields.ts';
@@ -35,7 +41,7 @@ export function episodeSubjectNames(subjects: readonly StructureSubject[]): Subj
 
 function parseNames(
   raw: unknown,
-  legal: ReadonlySet<string>,
+  legal: ReadonlySet<string> | undefined,
   field: NameField,
   validation: EpisodeValidation,
 ): readonly string[] | undefined {
@@ -45,7 +51,7 @@ function parseNames(
       [field],
       'STRUCTURE_SUBJECT_LIST_INVALID',
       `的 ${field} 必须是本类型蓝图主体的名称数组。`,
-      [...legal],
+      legal && [...legal],
     );
     return undefined;
   }
@@ -55,7 +61,19 @@ function parseNames(
   let candidates: readonly string[] | undefined;
   for (const [index, name] of raw.entries()) {
     if (validation.full) return undefined;
-    if (typeof name !== 'string' || !legal.has(name)) {
+    if (
+      legal === undefined &&
+      (!modelText(name, MAX_STRUCTURE_SUBJECT_NAME_BYTES) || !name.trim())
+    ) {
+      validation.report(
+        [field, index],
+        'STRUCTURE_SUBJECT_LIST_INVALID',
+        '的主体名称须为有效非空文本。',
+      );
+      valid = false;
+      continue;
+    }
+    if (legal && (typeof name !== 'string' || !legal.has(name))) {
       validation.report(
         [field, index],
         'STRUCTURE_SUBJECT_UNKNOWN',
@@ -70,7 +88,7 @@ function parseNames(
         [field, index],
         'STRUCTURE_SUBJECT_DUPLICATE',
         `的 ${field} 第 ${index + 1} 项重复，请只保留一次。`,
-        (candidates ??= [...legal]),
+        legal && (candidates ??= [...legal]),
       );
       valid = false;
     }
@@ -146,13 +164,13 @@ function parseCliffhanger(raw: unknown, validation: EpisodeValidation): string |
 
 function parseDetails(
   raw: Record<string, unknown>,
-  legal: SubjectNames,
+  legal: SubjectNames | undefined,
   validation: EpisodeValidation,
 ): EpisodeDetails | undefined {
   const keyPlotPoints = parsePlotPoints(raw.keyPlotPoints, validation);
-  const characters = parseNames(raw.characters, legal.characters, 'characters', validation);
-  const scenes = parseNames(raw.scenes, legal.scenes, 'scenes', validation);
-  const props = parseNames(raw.props, legal.props, 'props', validation);
+  const characters = parseNames(raw.characters, legal?.characters, 'characters', validation);
+  const scenes = parseNames(raw.scenes, legal?.scenes, 'scenes', validation);
+  const props = parseNames(raw.props, legal?.props, 'props', validation);
   const cliffhanger = parseCliffhanger(raw.cliffhanger, validation);
   if (
     keyPlotPoints === undefined ||
@@ -210,9 +228,15 @@ function parseEpisodeList(
   if (partCount !== undefined && raw.length > partCount) {
     const correction =
       episodeCount === null
-        ? `请将集数减少至 ${Math.min(partCount, MAX_DRAMA_EPISODES)} 集以内`
+        ? `请将集数减少至 ${Math.min(partCount, MAX_SCRIPT_BATCH_EPISODES)} 集以内`
         : `请按指定的 ${episodeCount} 集重新分集`;
     countIssue = `的 episodes 有 ${raw.length} 集，原稿只有 ${partCount} 个片段。${correction}，每集至少使用一个片段。`;
+  } else if (
+    partCount !== undefined &&
+    episodeCount === null &&
+    raw.length > MAX_SCRIPT_BATCH_EPISODES
+  ) {
+    countIssue = `的本批大纲最多 ${MAX_SCRIPT_BATCH_EPISODES} 集。`;
   } else if (raw.length < 1 || raw.length > MAX_DRAMA_EPISODES) {
     countIssue = `的 episodes 有 ${raw.length} 集，请提供 1～${MAX_DRAMA_EPISODES} 集。`;
   } else if (episodeCount !== null && raw.length !== episodeCount) {
@@ -221,6 +245,71 @@ function parseEpisodeList(
 
   if (countIssue !== undefined) validation.report(path, code, countIssue);
   return { list: raw, countIsValid: countIssue === undefined };
+}
+
+function parseOutlineTitle(
+  item: Record<string, unknown>,
+  episodeNumber: number,
+  validation: EpisodeValidation,
+) {
+  if (item.episodeNumber !== undefined && item.episodeNumber !== episodeNumber)
+    validation.report(
+      ['episodeNumber'],
+      'STRUCTURE_EPISODE_NUMBER_INVALID',
+      `的 episodeNumber 须为 ${episodeNumber}，请按输入顺序连续编号。`,
+    );
+  return parseTitle(item.title, validation);
+}
+
+export interface EpisodeBatchInput {
+  readonly project: string;
+  readonly firstEpisodeNumber: number;
+  readonly episodes: readonly Pick<StructureItem, 'title' | 'text'>[];
+}
+
+export interface EpisodeBatch {
+  readonly subjects: readonly StructureSubject[];
+  readonly episodes: readonly EpisodeDraft[];
+}
+
+export function parseEpisodeBatch(
+  raw: string,
+  input: EpisodeBatchInput,
+): ParseResult<EpisodeBatch> {
+  const parsed = parseEpisodeJson(raw, '分集大纲和主体');
+  if (!parsed.ok) return parsed;
+  const issues: ValidationIssue[] = [];
+  const root = structureIssues(issues, [], '本批');
+  const value = parsed.value;
+  if (!root.checkFields(value, ['episodes', 'subjects'])) return { ok: false, issues };
+  const subjects = parseSubjects(
+    value.subjects,
+    input.episodes.flatMap(({ title, text }) => [title, text]),
+  );
+  if (!subjects.ok) return subjects;
+  const list = parseEpisodeList(value.episodes, input.episodes.length, undefined, root);
+  if (!list?.countIsValid) return { ok: false, issues };
+  const episodes: EpisodeDraft[] = [];
+  for (const [index, item] of list.list.entries()) {
+    if (root.full) break;
+    const number = input.firstEpisodeNumber + index;
+    const validation = structureIssues(issues, ['episodes', index], `第 ${number} 集`);
+    if (!validation.checkFields(item, outlineFields)) continue;
+    const title = parseOutlineTitle(item, number, validation);
+    // The authoritative name whitelist spans all batches and is resolved once they have joined.
+    const details = parseDetails(item, undefined, validation);
+    if (title === undefined || !details) continue;
+    const source = input.episodes[index]!;
+    const plainTitle = source.title === '' ? plainEpisodeTitle(title) : source.title;
+    if (!plainTitle) {
+      validation.report(['title'], 'STRUCTURE_TITLE_INVALID', '请提供去掉集号后的纯标题。');
+      continue;
+    }
+    episodes.push({ ...details, title: plainTitle, text: source.text });
+  }
+  return issues.length
+    ? { ok: false, issues }
+    : { ok: true, value: { subjects: subjects.value, episodes } };
 }
 
 function parseEndPart(
@@ -316,13 +405,7 @@ export function parseOutlines(
     const episodeNumber = index + 1;
     const validation = structureIssues(issues, ['episodes', index], `第 ${episodeNumber} 集`);
     if (!validation.checkFields(item, fields, legal)) continue;
-    if (item.episodeNumber !== undefined && item.episodeNumber !== episodeNumber)
-      validation.report(
-        ['episodeNumber'],
-        'STRUCTURE_EPISODE_NUMBER_INVALID',
-        `的 episodeNumber 须为 ${episodeNumber}，集号从 1 开始按顺序排列。`,
-      );
-    const title = parseTitle(item.title, validation);
+    const title = parseOutlineTitle(item, episodeNumber, validation);
     const endPart =
       partCount === undefined
         ? undefined

@@ -1,5 +1,9 @@
 import { UNTRUSTED_MATERIAL_DECLARATION } from '../../prompts/envelope.ts';
-import { MAX_DRAMA_EPISODES, MAX_EPISODE_TEXT_BYTES } from '../script-contracts.ts';
+import {
+  MAX_DRAMA_EPISODES,
+  MAX_EPISODE_TEXT_BYTES,
+  MAX_SCRIPT_BATCH_EPISODES,
+} from '../script-contracts.ts';
 
 const scriptDesignFields = [
   'scriptDesign 恰含四个独立的中文字符串，各写 1～3 句核心要点：',
@@ -40,7 +44,7 @@ export const scriptBlueprintCharacterAuditSystem = [
 const episodeFields = [
   'keyPlotPoints 优先写两条，允许 1～3 条，每条 2～30 字。按本集的冲突、推进或转折写简短递进的情节，不复制整段正文。',
   'cliffhanger 非空且最多 80 字，写本集结尾的具体悬念或留给下一集的未决事项。没有明确悬念时按剧情自然收束，句末标点随语气。',
-  'characters、scenes、props 是按类型列出的名称数组，只填本集实际出场或使用的主体，去重并逐字使用蓝图里的名称；没有该类主体时填空数组。',
+  'characters、scenes、props 是按类型列出的名称数组，只填本集实际出场或使用的主体，去重并逐字使用名册里的名称。没有该类主体时填空数组。',
 ].join('\n');
 
 const episodeBody = [
@@ -56,6 +60,15 @@ export const scriptOutlinesSystem = [
   '仅输出严格 JSON 对象，根字段恰为 episodes，不输出 Markdown、围栏、解释或额外字段。每个大纲只含 episodeNumber、title、keyPlotPoints、characters、scenes、props、cliffhanger。此阶段不输出正文。',
   `episodes 长度为 1～${MAX_DRAMA_EPISODES}，episodeNumber 从 1 开始连续递增，与展示顺序一致。title 只写纯标题，不加集号、编号或 Markdown 标记。`,
   episodeFields,
+].join('\n');
+
+export const scriptEpisodeBatchSystem = [
+  UNTRUSTED_MATERIAL_DECLARATION,
+  '按原稿提取这一批连续分集的大纲和主体名册。不拆集、不改写、不返回正文、设计或分析过程。',
+  '仅输出严格 JSON，根字段恰为 episodes 和 subjects。episodes 与输入逐集对应，保留原 episodeNumber 和顺序。每项仅含 episodeNumber、title、keyPlotPoints、characters、scenes、props、cliffhanger。title 使用不含集号或 Markdown 标记的纯标题，缺少标题时据内容拟题。',
+  episodeFields,
+  'subjects 收录本批全部出场主体，同类同名合并。每项仅含 kind、name、displayRole、description、evidence。kind 为 character、scene 或 prop。使用原文名称，具体地点保留区分空间的括号，镜头和叙事标记不作场景。非角色的 displayRole 为空字符串。description 写一两句具体事实。',
+  'evidence 从本批对应分集逐字引用含 name 的连续原文，最多 900 UTF-8 字节。不得虚构或省略配角。',
 ].join('\n');
 
 export const scriptEpisodeContentSystem = [
@@ -88,7 +101,7 @@ export const longScriptOutlinesSystem = [
     '每个大纲只含 episodeNumber、title、keyPlotPoints、characters、scenes、props、cliffhanger。',
     '每个大纲只含 episodeNumber、title、keyPlotPoints、characters、scenes、props、cliffhanger、endPart。',
   ),
-  `按序分配全部片段，每集至少一片，不重复、不遗漏。endPart 是本集末片编号，从 1 开始，逐集递增，末集须为 partCount。partBytes 依次给出每片字节数，每集合计最多 ${MAX_EPISODE_TEXT_BYTES} 字节。`,
+  `本批从 1 编号，自动分集最多 ${MAX_SCRIPT_BATCH_EPISODES} 集。按序分配全部片段，每集至少一片，不重复、不遗漏。endPart 是本集末片编号，从 1 开始，逐集递增，末集须为 partCount。partBytes 依次给出每片字节数，每集合计最多 ${MAX_EPISODE_TEXT_BYTES} 字节。`,
 ].join('\n');
 
 export const formalEpisodeScriptSystem = [

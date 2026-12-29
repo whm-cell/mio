@@ -1,15 +1,20 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { ProviderError } from '../../src/providers/contracts.ts';
 import { buildConversationSystemPrompt } from '../../src/conversations/prompt.ts';
 import type { EpisodeRow, ProjectRow, WorkspaceRow } from '../../src/drama/contracts.ts';
 import type { ScriptBlueprint, ScriptTaskPlan, TaskRow } from '../../src/drama/script-contracts.ts';
 import { DramaTaskRunner } from '../../src/drama/task-runner.ts';
 import { executeScriptTask } from '../../src/drama/script-task-runner.ts';
 import { createDramaPromptRunner } from '../../src/drama/prompt-execution.ts';
-import { prepareScriptTaskBudget } from '../../src/drama/task-plan.ts';
+import { prepareScriptTaskBudget, titledLongEpisodes } from '../../src/drama/task-plan.ts';
+import { parseScriptDocument } from '../../src/drama/imports/index.ts';
+import { orderedScriptEpisodes } from '../../src/drama/script-dialogue-turn.ts';
+import { wordDocument } from './import-formats-fixture.ts';
 import { estimateTokens, remainingPromptTokens } from '../../src/prompts/budget.ts';
 import {
   episodeRegenerateSpec,
+  scriptDesignSpec,
   scriptLongOutlinesSpec,
   structureBlueprintSpec,
   structureEpisodeContentSpec,
@@ -228,6 +233,727 @@ it('reserves one repair and switches to a bounded source plan when the full sour
   expect(lesser.input.sourcePartEnds?.at(-1)).toBe(plan.input.text.length);
 });
 
+const largeWindow = { contextWindow: 1_000_000, maxOutputTokens: 384_000 };
+
+function manuscript(text: string, episodeCount: number | null = null, instruction = '') {
+  return {
+    project: '夜车',
+    text,
+    episodeCount,
+    episodeDurationSeconds: null,
+    instruction,
+    previousItems: [],
+  };
+}
+
+function scriptExecution(
+  f: ReturnType<typeof promptFixture>,
+  plan: ScriptTaskPlan,
+  budget = largeWindow,
+  beforeAttempt = async () => {},
+) {
+  const snapshot = { ...f.request.snapshot, ...budget };
+  const task: TaskRow = {
+    ...plan,
+    id: randomUUID(),
+    ownerId: f.request.ownerId,
+    projectId: randomUUID(),
+    requestId: randomUUID(),
+    baseRevision: 2,
+    itemId: null,
+    state: 'running',
+    modelRef: snapshot.modelRef,
+    templateVersion: structureBlueprintSpec.templateVersion,
+    snapshot,
+    output: null,
+    observations: [],
+    errorCode: null,
+    errorMessage: null,
+    settledRevision: null,
+  };
+  const observations: (string | undefined)[] = [];
+  const runner = createDramaPromptRunner(f.runtime, task, snapshot, {
+    beforeAttempt,
+    observe: async ({ purpose }) => observations.push(purpose) - 1,
+    recordValidationIssues: async () => {},
+  });
+  return { task, runner, snapshot, observations };
+}
+
+it('keeps 68 DOCX episodes byte for byte and merges complete typed rosters in source order despite out-of-order calls', async () => {
+  const hall = '火车站（候车厅）';
+  const platform = '火车站（站台）';
+  const original = Array.from({ length: 68 }, (_, i) => ({
+    title: i === 0 ? '老牛' : '列车' + (i + 1),
+    body:
+      '旅客' +
+      (i + 1) +
+      '看见' +
+      (i < 8 ? 'A　Li' : 'a li') +
+      '在' +
+      (i < 8 ? hall : platform) +
+      '出示车票。' +
+      '雨'.repeat(960),
+    itemId: randomUUID(),
+  }));
+  const lines = [
+    '开场序幕',
+    ...original.flatMap(({ title, body }, i) => [
+      '第' + String(i + 1).padStart(2, '0') + '集　' + title,
+      body,
+    ]),
+  ];
+  const bytes = wordDocument(
+    lines.map((line) => '<w:p><w:r><w:t>' + line + '</w:t></w:r></w:p>').join(''),
+  );
+  const text = parseScriptDocument('列车.docx', bytes);
+  expect(text).toBe(lines.join('\n'));
+  const input = {
+    ...manuscript(text, null, '　 '),
+    previousItems: original.map(({ title, itemId }) => ({ title, itemId })).reverse(),
+  };
+  const authored = original.map(({ title, body }, i) => ({
+    title,
+    text: (i === 0 ? '开场序幕\n' : '') + body + (i === 67 ? '' : '\n'),
+  }));
+  expect(orderedScriptEpisodes(text)).toEqual(authored);
+  expect(titledLongEpisodes(input)).toEqual(authored);
+  const plan = prepareScriptTaskBudget({ action: 'script_confirm', input }, largeWindow);
+  const changed = prepareScriptTaskBudget(
+    { action: 'script_confirm', input: { ...input, instruction: '调整冲突节奏' } },
+    largeWindow,
+  );
+  const boundaries = Array.from(text.matchAll(/^第\d+集　/gmu), (m) => m.index).slice(1);
+  expect(changed.input).toMatchObject({ sourcePartEnds: [...boundaries, text.length] });
+  expect(changed.input).not.toHaveProperty('episodeBatchEnds');
+  const ends = [8, 16, 24, 32, 40, 48, 56, 64, 68];
+  expect(plan.input).toMatchObject({ episodeBatchEnds: ends });
+  const outlines = episodeOutlines(68).episodes;
+  const wave = Promise.withResolvers<void>();
+  let active = 0,
+    peak = 0;
+  const completed: number[] = [];
+  const f = promptFixture('openai-chat', async (request) => {
+    const messages = promptMessages(await request.json());
+    if (messages[0]!.includes('唯一根字段为 scriptDesign'))
+      return protocolResponse(
+        request,
+        JSON.stringify({ scriptDesign: scriptBlueprint.scriptDesign }),
+      );
+    const range = /仅提取第 (\d+) 至 (\d+) 集/u.exec(messages.at(-1)!)!;
+    const start = Number(range[1]) - 1,
+      end = Number(range[2]);
+    active++;
+    peak = Math.max(peak, active);
+    if (active === 4) wave.resolve();
+    await wave.promise;
+    if (start === 0) await new Promise((resolve) => setImmediate(resolve));
+    const alias = start === 0 ? 'A　Li' : 'a li';
+    const station = start === 0 ? hall : platform;
+    const episodes = outlines.slice(start, end).map((episode) => ({
+      ...episode,
+      characters: ['旅客' + episode.episodeNumber, 'aLi', 'A Li'],
+      scenes: [station],
+      props: ['车 票'],
+    }));
+    const subjects = [
+      ...episodes.map(({ episodeNumber }) => ({ kind: 'character', name: '旅客' + episodeNumber })),
+      { kind: 'character', name: alias },
+      { kind: 'scene', name: station },
+      { kind: 'prop', name: '车票' },
+    ].map((subject) => ({
+      ...subject,
+      evidence: subject.name,
+      displayRole: '',
+      description: '初见于第' + (start + 1) + '集。',
+    }));
+    completed.push(start);
+    active--;
+    return protocolResponse(request, JSON.stringify({ subjects, episodes }));
+  });
+  try {
+    const { task, snapshot, runner, observations } = scriptExecution(f, plan);
+    const result = await executeScriptTask(task, snapshot, runner);
+    if (result.state !== 'succeeded') throw new Error(JSON.stringify(result));
+    expect(peak).toBe(4);
+    expect(completed[0]).not.toBe(0);
+    expect(observations).toEqual(Array<string>(10).fill('structured'));
+    expect(f.requests.map(({ body }) => body.max_tokens)).toEqual(Array<number>(10).fill(16_384));
+    const batches = f.requests.slice(0, -1).map(({ body }) => promptMessages(body));
+    for (const [i, end] of ends.entries()) {
+      const start = i === 0 ? 0 : ends[i - 1]!;
+      const batch = authored
+        .slice(start, end)
+        .map((e, j) => ({ episodeNumber: start + j + 1, ...e }));
+      const messages = batches.find((m) =>
+        m.at(-1)!.includes('第 ' + (start + 1) + ' 至 ' + end + ' 集'),
+      )!;
+      expect(messages[1]).toBe(
+        formatDataBlock('project', input.project) +
+          '\n' +
+          formatDataBlock('episodes', JSON.stringify(batch)),
+      );
+      expect(messages[0]).not.toContain('missingCharacters');
+    }
+    expect(promptMessages(f.requests.at(-1)!.body)[1]).toBe(
+      formatDataBlock(
+        'episode_summaries',
+        original
+          .map(
+            ({ title }, i) =>
+              '第' + (i + 1) + '集 ' + title + '：' + outlines[i]!.keyPlotPoints.join('、'),
+          )
+          .join('\n'),
+      ),
+    );
+    const roster = result.output.subjects;
+    expect(roster).toHaveLength(72);
+    expect(roster.slice(8, 11).map((s) => s.name)).toEqual(['A　Li', hall, '车票']);
+    expect(roster[8]!.description).toBe('初见于第1集。');
+    expect(roster.filter((s) => s.kind === 'scene').map((s) => s.name)).toEqual([hall, platform]);
+    const legal = episodeSubjectNames(roster);
+    expect(result.output.items).toHaveLength(68);
+    for (const [i, item] of result.output.items.entries()) {
+      expect(Buffer.from(item.text).equals(Buffer.from(authored[i]!.text))).toBe(true);
+      expect(item).toMatchObject({
+        itemId: original[i]!.itemId,
+        title: authored[i]!.title,
+        characters: ['旅客' + (i + 1), 'A　Li'],
+        scenes: [i < 8 ? hall : platform],
+        props: ['车票'],
+      });
+      for (const field of ['characters', 'scenes', 'props'] as const)
+        expect(item[field].every((name) => legal[field].has(name))).toBe(true);
+    }
+    expect(structureFitsBudget(result.output)).toBe(true);
+  } finally {
+    await f.runtime.close();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('applies both admission limits to whole authored episodes and only cuts raw source at code points', () => {
+  const admit = (text: string, episodeCount: number | null = null, instruction = '') =>
+    prepareScriptTaskBudget(
+      { action: 'script_confirm', input: manuscript(text, episodeCount, instruction) },
+      largeWindow,
+    ).input;
+  const exact = '第01集　夜\n' + '🐂'.repeat(14_999);
+  expect(admit(exact, 1)).toMatchObject({ episodeBatchEnds: [1] });
+  expect(() => admit(exact + '雨')).toThrow('MODEL_CONTEXT_BUDGET_INSUFFICIENT');
+  const two = '第01集　夜\n' + '🐂'.repeat(7500) + '\n第02集　天明\n' + '石'.repeat(7500);
+  expect(admit(two)).toMatchObject({ episodeBatchEnds: [1, 2] });
+  expect(admit(two, 1)).toHaveProperty('sourcePartEnds');
+  expect(admit(two, null, '调整叙事')).toHaveProperty('sourcePartEnds');
+  const source = '🐂'.repeat(15_000);
+  expect(admit(source)).toEqual(manuscript(source));
+  expect(admit(source + '草')).toMatchObject({ sourcePartEnds: [30_000, 30_001] });
+  expect(admit('序\n\n' + source)).toMatchObject({ sourcePartEnds: [3, 30_003] });
+  const separate = '雨'.repeat(15000) + '\n\n' + '雪'.repeat(15000);
+  const partition = admit(separate);
+  if (!('sourcePartEnds' in partition)) throw new Error('expected source chunks');
+  const ends = partition.sourcePartEnds!;
+  const chunks = ends.map((end, i) => separate.slice(ends[i - 1] ?? 0, end));
+  expect(chunks.join('')).toBe(separate);
+  expect(chunks.every((chunk) => chunk.trim() && Array.from(chunk).length <= 15000)).toBe(true);
+  expect(() => admit('雨'.repeat(300_000), 1)).toThrow('MODEL_CONTEXT_BUDGET_INSUFFICIENT');
+});
+
+it('finishes more than 200 input chunks on a small window without imposing an intermediate count limit', async () => {
+  const tinyWindow = { maxOutputTokens: 512, contextWindow: 3200 };
+  const text = '雨'.repeat(300_000);
+  const plan = prepareScriptTaskBudget(
+    { action: 'script_confirm', input: manuscript(text) },
+    tinyWindow,
+  );
+  if (plan.action !== 'script_confirm') throw new Error('expected confirmation');
+  expect(plan.input.sourcePartEnds!.length).toBeGreaterThan(200);
+  expect(plan.input.sourcePartEnds!.at(-1)).toBe(text.length);
+  const f = promptFixture('openai-chat', async (request) => {
+    const messages = promptMessages(await request.json());
+    const count = /partCount: (\d+)/u.exec(messages.at(-1)!);
+    if (count)
+      return protocolResponse(
+        request,
+        JSON.stringify({
+          episodes: [{ ...episodeOutlines(1, '雨中', []).episodes[0], endPart: Number(count[1]) }],
+        }),
+      );
+    return protocolResponse(
+      request,
+      JSON.stringify(
+        messages[0]!.includes('唯一根字段为 scriptDesign')
+          ? { scriptDesign: scriptBlueprint.scriptDesign }
+          : { subjects: [], facts: '连日下雨。' },
+      ),
+    );
+  });
+  try {
+    const { task, snapshot, runner, observations } = scriptExecution(f, plan, tinyWindow);
+    const result = await executeScriptTask(task, snapshot, runner);
+    if (result.state !== 'succeeded') throw new Error(JSON.stringify(result));
+    expect(result.output.items.map((item) => item.text).join('')).toBe(text);
+    expect(result.output.items).toHaveLength(25);
+    expect(observations).toEqual(
+      Array<string>(plan.input.sourcePartEnds!.length + 1 + 25).fill('structured'),
+    );
+    for (const { body } of f.requests) {
+      const estimate = promptMessages(body).reduce((n, message) => n + estimateTokens(message), 0);
+      expect(estimate + 2 * tinyWindow.maxOutputTokens + 1024).toBeLessThanOrEqual(
+        tinyWindow.contextWindow,
+      );
+    }
+  } finally {
+    await f.runtime.close();
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each([
+  ['unknown name', 'failed', 'MODEL_OUTPUT_INVALID'],
+  ['wrong kind', 'failed', 'MODEL_OUTPUT_INVALID'],
+  ['max-tokens', 'failed', 'MODEL_OUTPUT_TRUNCATED'],
+  ['incomplete', 'unknown', 'MODEL_STREAM_INTERRUPTED'],
+] as const)('stops authored extraction before design for %s', async (mode, state, error) => {
+  const plan = prepareScriptTaskBudget(
+    { action: 'script_confirm', input: manuscript('第01集　老牛\n阿青推开门。') },
+    largeWindow,
+  );
+  const f = promptFixture('openai-chat', (request) =>
+    protocolResponse(
+      request,
+      JSON.stringify({
+        ...episodeOutlines(1),
+        subjects:
+          mode === 'wrong kind'
+            ? [{ ...scriptBlueprint.subjects[0], kind: 'prop', displayRole: '', evidence: '阿青' }]
+            : [],
+      }),
+      false,
+      mode === 'max-tokens' || mode === 'incomplete' ? { ending: mode } : {},
+    ),
+  );
+  try {
+    const { task, snapshot, runner, observations } = scriptExecution(f, plan);
+    expect(await executeScriptTask(task, snapshot, runner)).toMatchObject({ state, error });
+    expect(f.requests).toHaveLength(1);
+    expect(observations).toEqual(['structured']);
+  } finally {
+    await f.runtime.close();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('waits for in-flight observations after a batch truncates and never launches a fifth batch', async () => {
+  const text = Array.from(
+    { length: 40 },
+    (_, i) => '第' + (i + 1) + '集　老牛\n阿青推开门。\n',
+  ).join('');
+  const plan = prepareScriptTaskBudget(
+    { action: 'script_confirm', input: manuscript(text) },
+    largeWindow,
+  );
+  const hold = Promise.withResolvers<void>();
+  const f = promptFixture('openai-chat', async (request, attempt) => {
+    if (attempt === 1)
+      return protocolResponse(request, '{"episodes":[', false, { ending: 'max-tokens' });
+    await hold.promise;
+    return protocolResponse(request, '', false, { ending: 'incomplete' });
+  });
+  try {
+    const { task, snapshot, runner, observations } = scriptExecution(f, plan);
+    let settled = false;
+    const execution = executeScriptTask(task, snapshot, runner).finally(() => {
+      settled = true;
+    });
+    await vi.waitFor(() => {
+      expect(f.requests).toHaveLength(4);
+      expect(observations).toHaveLength(1);
+    });
+    expect(settled).toBe(false);
+    hold.resolve();
+    expect(await execution).toMatchObject({ state: 'unknown', error: 'MODEL_STREAM_INTERRUPTED' });
+    expect(observations).toHaveLength(4);
+    expect(f.requests).toHaveLength(4);
+  } finally {
+    hold.resolve();
+    await f.runtime.close();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('generates ordered local outline ranges for 68 requested episodes from untitled text even on a million-token route', async () => {
+  const parts = Array.from(
+    { length: 68 },
+    (_, i) => ('旅客' + (i + 1) + '抵达车站。').padEnd(498, '沙') + '\n\n',
+  );
+  const plan = prepareScriptTaskBudget(
+    { action: 'script_confirm', input: manuscript(parts.join(''), 68, '依次展现旅客经历') },
+    largeWindow,
+  );
+  expect(plan.input).toMatchObject({ sourcePartEnds: parts.map((_, i) => (i + 1) * 500) });
+  const facts = parts.map((_, i) => ({
+    facts: '旅客' + (i + 1) + '乘车。',
+    subjects: [
+      {
+        ...scriptBlueprint.subjects[0],
+        name: '旅客' + (i + 1),
+        evidence: '旅客' + (i + 1) + '抵达车站。',
+      },
+    ],
+  }));
+  const counts = [8, 8, 8, 8, 8, 8, 8, 8, 4];
+  const outlines = counts.map((count, batch) => ({
+    episodes: episodeOutlines(count).episodes.map((episode) => ({
+      ...episode,
+      title: '站点' + (batch * 8 + episode.episodeNumber),
+      characters: ['旅客' + (batch * 8 + episode.episodeNumber)],
+      endPart: episode.episodeNumber,
+    })),
+  }));
+  const replies = [...facts, { scriptDesign: scriptBlueprint.scriptDesign }, ...outlines];
+  const f = promptFixture('openai-chat', (request, index) =>
+    protocolResponse(request, JSON.stringify(replies[index - 1])),
+  );
+  try {
+    const { task, snapshot, runner, observations } = scriptExecution(f, plan);
+    const result = await executeScriptTask(task, snapshot, runner);
+    if (result.state !== 'succeeded') throw new Error(JSON.stringify(result));
+    expect(observations).toEqual(Array<string>(78).fill('structured'));
+    expect(result.output.items.map((item) => item.text)).toEqual(parts);
+    expect(result.output.items.map((item) => item.title)).toEqual(
+      parts.map((_, i) => '站点' + (i + 1)),
+    );
+    expect(result.output.subjects.map((s) => s.name)).toEqual(
+      parts.map((_, i) => '旅客' + (i + 1)),
+    );
+    expect(result.output.items.map((item) => item.characters)).toEqual(
+      parts.map((_, i) => ['旅客' + (i + 1)]),
+    );
+    for (const [i, count] of counts.entries()) {
+      const messages = promptMessages(f.requests[69 + i]!.body);
+      expect(messages[1]).toContain(
+        formatDataBlock(
+          'script',
+          facts
+            .slice(i * 8, i * 8 + count)
+            .map(({ facts }, j) => '片段 ' + (j + 1) + '：' + facts)
+            .join('\n'),
+        ),
+      );
+      expect(messages.at(-1)).toContain('episodeCount: ' + count + '；');
+      expect(messages.at(-1)).toContain('partCount: ' + count + '\n');
+      expect(messages.at(-1)).toContain('依次展现旅客经历');
+    }
+  } finally {
+    await f.runtime.close();
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each([
+  [10, null],
+  [9, 0],
+  [9, 4],
+  [9, 8],
+] as const)(
+  'resplits %i current bodies (cleared index %s) and preserves the frozen blueprint without a redesign or rewrite',
+  async (target, empty) => {
+    const items = Array.from({ length: target }, (_, i) => ({
+      ...episodeDraft(i + 1),
+      summary: '追寻线索',
+      itemId: randomUUID(),
+      text: i === empty ? '' : '阿青编辑了第' + (i + 1) + '段。' + '石'.repeat(2000),
+    }));
+    const structure = { ...scriptBlueprint, schema: 'mio.drama.structure.v1' as const, items };
+    const source = items.map((item) => item.text).join('\n\n');
+    const plan = prepareScriptTaskBudget(
+      {
+        action: 'script_resplit',
+        input: { ...manuscript(source, target, '重排冲突'), blueprint: scriptBlueprint },
+      },
+      largeWindow,
+      structure,
+    );
+    if (plan.action !== 'script_resplit' || !plan.input.sourcePartEnds)
+      throw new Error('expected resplit chunks');
+    const ends = plan.input.sourcePartEnds;
+    const parts = ends.map((end, i) => source.slice(ends[i - 1] ?? 0, end));
+    expect(parts.length).toBeGreaterThanOrEqual(target);
+    expect(parts.every((part) => part.trim())).toBe(true);
+    expect(parts.join('')).toBe(source);
+    const replies = ends.map(() => ({ facts: '阿青按线索寻人。', subjects: [] }));
+    const f = promptFixture('openai-chat', async (request, index) => {
+      if (index <= ends.length)
+        return protocolResponse(request, JSON.stringify(replies[index - 1]));
+      const prompt = promptMessages(await request.json()).at(-1)!;
+      const count = Number(/episodeCount: (\d+)/u.exec(prompt)![1]);
+      const length = Number(/partCount: (\d+)/u.exec(prompt)![1]);
+      const episodes = episodeOutlines(count).episodes.map((outline, i) => ({
+        ...outline,
+        endPart: i === count - 1 ? length : i + 1,
+      }));
+      return protocolResponse(request, JSON.stringify({ episodes }));
+    });
+    try {
+      const { task, snapshot, runner } = scriptExecution(f, plan);
+      const result = await executeScriptTask(task, snapshot, runner);
+      if (result.state !== 'succeeded') throw new Error(JSON.stringify(result));
+      expect(result.output.items).toHaveLength(target);
+      expect(result.output.items.every((item) => item.text.trim())).toBe(true);
+      expect(result.output.items.map((item) => item.text).join('')).toBe(source);
+      expect(result.output).toMatchObject(scriptBlueprint);
+      expect(f.requests).toHaveLength(ends.length + 2);
+      expect(f.requests.slice(-2).map(({ body }) => promptMessages(body).at(-1))).toEqual([
+        expect.stringContaining('episodeCount: 8；'),
+        expect.stringContaining('episodeCount: ' + (target - 8) + '；'),
+      ]);
+    } finally {
+      await f.runtime.close();
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+it('keeps an interrupted batch unknown when another loses route eligibility before dispatch', async () => {
+  const text = Array.from(
+    { length: 9 },
+    (_, i) => '第' + (i + 1) + '集　老牛\n阿青推开门。\n',
+  ).join('');
+  const plan = prepareScriptTaskBudget(
+    { action: 'script_confirm', input: manuscript(text) },
+    largeWindow,
+  );
+  const f = promptFixture('openai-chat', (request) =>
+    protocolResponse(request, '', false, { ending: 'incomplete' }),
+  );
+  try {
+    let attempts = 0;
+    const { task, snapshot, runner, observations } = scriptExecution(
+      f,
+      plan,
+      largeWindow,
+      async () => {
+        if (++attempts === 2) throw new ProviderError(409, 'MODEL_ROUTE_DISABLED');
+      },
+    );
+    expect(await executeScriptTask(task, snapshot, runner)).toMatchObject({
+      state: 'unknown',
+      error: 'MODEL_STREAM_INTERRUPTED',
+    });
+    expect(attempts).toBe(2);
+    expect(f.requests).toHaveLength(1);
+    expect(observations).toEqual(['structured']);
+  } finally {
+    await f.runtime.close();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('uses a clean generated title for a number-only heading and keeps the exact body', async () => {
+  const plan = prepareScriptTaskBudget(
+    { action: 'script_confirm', input: manuscript('第01集\n阿青推门。\n') },
+    largeWindow,
+  );
+  const replies = [
+    {
+      episodes: [{ ...episodeOutlines(1).episodes[0], title: '## 第01集　老牛' }],
+      subjects: [{ ...scriptBlueprint.subjects[0], evidence: '阿青' }],
+    },
+    { scriptDesign: scriptBlueprint.scriptDesign },
+  ];
+  const f = promptFixture('openai-chat', (request, index) =>
+    protocolResponse(request, JSON.stringify(replies[index - 1])),
+  );
+  try {
+    const { task, snapshot, runner } = scriptExecution(f, plan);
+    expect(await executeScriptTask(task, snapshot, runner)).toMatchObject({
+      state: 'succeeded',
+      output: { items: [{ title: '老牛', text: '阿青推门。\n' }] },
+    });
+    expect(f.requests).toHaveLength(2);
+  } finally {
+    await f.runtime.close();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('retains byte-feasible batch boundaries for a nine-episode resplit close to the 256 KiB limit', async () => {
+  const items = Array.from({ length: 10 }, (_, i) => ({
+    ...episodeDraft(i + 1),
+    summary: '追寻线索',
+    itemId: randomUUID(),
+    text: '雨'.repeat(74_998),
+  }));
+  const structure = { ...scriptBlueprint, schema: 'mio.drama.structure.v1' as const, items };
+  const source = items.map((item) => item.text).join('\n\n');
+  const plan = prepareScriptTaskBudget(
+    { action: 'script_resplit', input: { ...manuscript(source, 9), blueprint: scriptBlueprint } },
+    largeWindow,
+    structure,
+  );
+  if (plan.action !== 'script_resplit' || !plan.input.sourcePartEnds)
+    throw new Error('expected resplit chunks');
+  const ends = plan.input.sourcePartEnds;
+  const counts: number[] = [];
+  const f = promptFixture('openai-chat', async (request, index) => {
+    if (index <= ends.length)
+      return protocolResponse(request, JSON.stringify({ facts: '阿青寻找线索。', subjects: [] }));
+    const prompt = promptMessages(await request.json()).at(-1)!;
+    const sizes = JSON.parse(/partBytes: (\[.*\])/u.exec(prompt)![1]!) as number[];
+    const boundaries: number[] = [];
+    let bytes = 0;
+    for (const [i, width] of sizes.entries()) {
+      if (bytes + width > MAX_EPISODE_TEXT_BYTES) {
+        boundaries.push(i);
+        bytes = 0;
+      }
+      bytes += width;
+    }
+    boundaries.push(sizes.length);
+    counts.push(boundaries.length);
+    const episodes = episodeOutlines(boundaries.length).episodes.map((outline, i) => ({
+      ...outline,
+      endPart: boundaries[i],
+    }));
+    return protocolResponse(request, JSON.stringify({ episodes }));
+  });
+  try {
+    const { task, snapshot, runner } = scriptExecution(f, plan);
+    const result = await executeScriptTask(task, snapshot, runner);
+    if (result.state !== 'succeeded') throw new Error(JSON.stringify(result));
+    expect(counts).toEqual([8, 1]);
+    expect(result.output.items).toHaveLength(9);
+    expect(
+      result.output.items.every((item) => Buffer.byteLength(item.text) <= MAX_EPISODE_TEXT_BYTES),
+    ).toBe(true);
+    expect(result.output.items.map((item) => item.text).join('')).toBe(source);
+  } finally {
+    await f.runtime.close();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('fails an unfinished JSON object on a clean stream stop without dispatching a repair', async () => {
+  const input = manuscript('第01集　山门\n阿青推门。');
+  const plan = prepareScriptTaskBudget({ action: 'script_confirm', input }, largeWindow);
+  const f = promptFixture('openai-chat', (request) =>
+    protocolResponse(request, '{"episodes":[{"episodeNumber":1}'),
+  );
+  try {
+    const { task, snapshot, runner, observations } = scriptExecution(f, plan);
+    expect(await executeScriptTask(task, snapshot, runner)).toMatchObject({
+      state: 'failed',
+      error: 'MODEL_OUTPUT_INVALID',
+    });
+    expect(observations).toEqual(['structured']);
+    expect(f.requests).toHaveLength(1);
+  } finally {
+    await f.runtime.close();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('packs headings that exceed the final episode limit by budget and rejects impossible summary inputs at admission', () => {
+  const text = Array.from({ length: 10_000 }, (_, i) => '第' + (i + 1) + '集\n雨\n').join('');
+  const small = { contextWindow: 3200, maxOutputTokens: 512 };
+  const plan = prepareScriptTaskBudget(
+    { action: 'script_confirm', input: manuscript(text) },
+    small,
+  );
+  if (plan.action !== 'script_confirm' || !plan.input.sourcePartEnds)
+    throw new Error('expected budgeted parts');
+  const ends = plan.input.sourcePartEnds;
+  expect(ends.at(-1)).toBe(text.length);
+  expect(ends.length).toBeLessThan(100);
+  const title = '回'.repeat(90);
+  const titled = Array.from({ length: 68 }, (_, i) => '第' + (i + 1) + '集　' + title + '\n雨\n');
+  expect(
+    prepareScriptTaskBudget(
+      { action: 'script_confirm', input: manuscript(titled.slice(0, 2).join('')) },
+      small,
+    ).input,
+  ).toMatchObject({ episodeBatchEnds: [2] });
+  expect(() =>
+    prepareScriptTaskBudget(
+      { action: 'script_confirm', input: manuscript(titled.join('')) },
+      small,
+    ),
+  ).toThrow('MODEL_CONTEXT_BUDGET_INSUFFICIENT');
+  const minimal = scriptDesignSpec.buildInput({
+    sharedContext: formatDataBlock(
+      'episode_summaries',
+      titled.map((_, i) => '第' + (i + 1) + '集 ' + title + '：a').join('\n'),
+    ),
+    verifiedSubjects: [],
+  });
+  const window =
+    estimateTokens(minimal.system) +
+    estimateTokens(minimal.sharedContext!) +
+    estimateTokens(minimal.prompt) +
+    2 * small.maxOutputTokens +
+    1024;
+  const atLimit = { action: 'script_confirm' as const, input: manuscript(titled.join('')) };
+  expect(
+    prepareScriptTaskBudget(atLimit, { ...small, contextWindow: window }).input,
+  ).toHaveProperty('episodeBatchEnds');
+  expect(() => prepareScriptTaskBudget(atLimit, { ...small, contextWindow: window - 1 })).toThrow(
+    'MODEL_CONTEXT_BUDGET_INSUFFICIENT',
+  );
+  expect(() =>
+    prepareScriptTaskBudget(
+      { action: 'script_confirm', input: manuscript('雨'.repeat(300000)) },
+      { contextWindow: 2450, maxOutputTokens: 512 },
+    ),
+  ).toThrow('MODEL_CONTEXT_BUDGET_INSUFFICIENT');
+});
+
+it('shortens only the summary when the ordered titles and full plot points exceed the design window', async () => {
+  const titles = Array.from({ length: 32 }, (_, i) => '站点' + (i + 1));
+  const input = manuscript(
+    titles.map((title, i) => '第' + (i + 1) + '集　' + title + '\n列车进站。\n').join(''),
+  );
+  const small = { contextWindow: 3200, maxOutputTokens: 512 };
+  const plan = prepareScriptTaskBudget({ action: 'script_confirm', input }, small);
+  const outlines = episodeOutlines(32, '列车', []).episodes.map((outline) => ({
+    ...outline,
+    keyPlotPoints: ['雨'.repeat(30), '风'.repeat(30)],
+  }));
+  const f = promptFixture('openai-chat', async (request) => {
+    const messages = promptMessages(await request.json());
+    const range = /仅提取第 (\d+) 至 (\d+) 集/u.exec(messages.at(-1)!);
+    return protocolResponse(
+      request,
+      JSON.stringify(
+        range
+          ? { subjects: [], episodes: outlines.slice(Number(range[1]) - 1, Number(range[2])) }
+          : { scriptDesign: scriptBlueprint.scriptDesign },
+      ),
+    );
+  });
+  try {
+    const { task, snapshot, runner } = scriptExecution(f, plan, small);
+    const result = await executeScriptTask(task, snapshot, runner);
+    if (result.state !== 'succeeded') throw new Error(JSON.stringify(result));
+    const messages = promptMessages(f.requests.at(-1)!.body);
+    expect(messages[0]).toContain('唯一根字段为 scriptDesign');
+    const summary = messages[1]!;
+    expect(summary).not.toContain('风'.repeat(30));
+    for (const [i, title] of titles.entries()) {
+      expect(summary).toContain('第' + (i + 1) + '集 ' + title + '：雨');
+      expect(result.output.items[i]!.summary).toBe(outlines[i]!.keyPlotPoints.join('、'));
+    }
+    expect(
+      messages.reduce((n, message) => n + estimateTokens(message), 0) +
+        2 * small.maxOutputTokens +
+        1024,
+    ).toBeLessThanOrEqual(small.contextWindow);
+  } finally {
+    await f.runtime.close();
+    vi.unstubAllGlobals();
+  }
+});
+
 it('preserves the entire verified cast and repairs oversized boundaries of a long manuscript without losing source text', async () => {
   const people = Array.from({ length: 56 }, (_, index) => ({
     kind: 'character' as const,
@@ -237,38 +963,40 @@ it('preserves the entire verified cast and repairs oversized boundaries of a lon
   }));
   const parts = Array.from({ length: 4 }, (_, index) => {
     const heading = index === 0 ? '## 第1集：夜车\n' : '';
+    const group = people
+      .slice(14 * index, 14 * (index + 1))
+      .map(({ name }) => name + '上车。')
+      .join('');
     return (
-      (
-        heading +
-        people
-          .slice(14 * index, 14 * (index + 1))
-          .map(({ name }) => name + '上车。')
-          .join('')
-      ).padEnd(74_998, '雨') + '\n\n'
+      (heading + group).padEnd(14_998, '雨') + '\n\n' + ('雨'.repeat(14_998) + '\n\n').repeat(4)
     );
   });
   const text = parts.join('');
   const { scriptDesign } = scriptBlueprint;
   const episodes = episodeOutlines(4).episodes.map((episode, index) => ({
     ...episode,
-    endPart: index + 1,
+    endPart: (index + 1) * 5,
   }));
-  const partsWithFacts = parts.map((_, index) => ({
+  const ends = Array.from({ length: 20 }, (_, index) => (index + 1) * 15_000);
+  const factsFor = (part: string, index: number) => ({
     facts: '列车驶过第' + (index + 1) + '站。',
-    subjects: people.slice(index * 14, (index + 1) * 14).map((subject) => ({
-      ...subject,
-      evidence: subject.name + '上车。',
-    })),
-  }));
+    subjects: people
+      .filter(({ name }) => part.includes(name + '上车。'))
+      .map((subject) => ({
+        ...subject,
+        evidence: subject.name + '上车。',
+      })),
+  });
   const replies = [
-    ...partsWithFacts,
+    ...ends.map((end, i) => factsFor(text.slice(end - 15_000, end), i)),
     { scriptDesign, subjects: [{ kind: 'character', name: '未出场的人' }] },
     { scriptDesign },
     {
       episodes: [
-        { ...episodes[0], endPart: 2 },
-        { ...episodes[1], endPart: 3 },
-        { ...episodes[2], endPart: 4 },
+        { ...episodes[0], endPart: 10 },
+        { ...episodes[1], endPart: 12 },
+        episodes[2],
+        episodes[3],
       ],
     },
     { episodes },
@@ -284,7 +1012,7 @@ it('preserves the entire verified cast and repairs oversized boundaries of a lon
         input: {
           project: '夜车',
           text,
-          episodeCount: null,
+          episodeCount: 4,
           episodeDurationSeconds: null,
           instruction: '',
           previousItems: [],
@@ -293,57 +1021,38 @@ it('preserves the entire verified cast and repairs oversized boundaries of a lon
       snapshot,
     );
     if (plan.action !== 'script_confirm') throw new Error('expected confirmation');
-    expect(plan.input.sourcePartEnds).toEqual([75_000, 150_000, 225_000, 300_000]);
-    const task: TaskRow = {
-      ...plan,
-      id: randomUUID(),
-      ownerId: f.request.ownerId,
-      projectId: randomUUID(),
-      requestId: randomUUID(),
-      baseRevision: 2,
-      itemId: null,
-      state: 'running',
-      modelRef: snapshot.modelRef,
-      templateVersion: structureBlueprintSpec.templateVersion,
-      snapshot,
-      output: null,
-      observations: [],
-      errorCode: null,
-      errorMessage: null,
-      settledRevision: null,
-    };
-    const observations: (string | undefined)[] = [];
-    const runner = createDramaPromptRunner(f.runtime, task, snapshot, {
-      beforeAttempt: async () => {},
-      observe: async ({ purpose }) => observations.push(purpose) - 1,
-      recordValidationIssues: async () => {},
-    });
+    expect(plan.input.sourcePartEnds).toEqual(ends);
+    const { task, runner, observations } = scriptExecution(f, plan, snapshot);
     const result = await executeScriptTask(task, snapshot, runner);
     if (result.state !== 'succeeded') throw new Error(JSON.stringify(result));
     expect(observations).toEqual([
-      ...Array<string>(4).fill('structured'),
+      ...Array<string>(ends.length).fill('structured'),
       'structured',
       'structured-repair',
       'structured',
       'structured-repair',
     ]);
     const messages = f.requests.map(({ body }) => promptMessages(body));
-    expect(messages[4]![0]).toContain('唯一根字段为 scriptDesign');
-    expect(messages[4]![1]).not.toContain('旅客55');
-    expect(messages[5]!.at(-1)).toContain('请仅提供 scriptDesign');
-    expect(messages[6]![1]).toContain('旅客55');
-    expect(messages[6]!.at(-1)).toContain(
-      'partBytes: ' + JSON.stringify(parts.map((part) => Buffer.byteLength(part))),
+    const [design, repair, outline, boundary] = messages.slice(ends.length);
+    expect(design![0]).toContain('唯一根字段为 scriptDesign');
+    expect(design![1]).not.toContain('旅客55');
+    expect(repair!.at(-1)).toContain('请仅提供 scriptDesign');
+    expect(outline![1]).toContain('旅客55');
+    expect(outline!.at(-1)).toContain(
+      'partBytes: ' +
+        JSON.stringify(ends.map((end) => Buffer.byteLength(text.slice(end - 15_000, end)))),
     );
-    expect(messages[7]!.at(-1)).toContain('STRUCTURE_END_PART_INVALID');
+    expect(boundary!.at(-1)).toContain('STRUCTURE_END_PART_INVALID');
+    expect(boundary!.at(-1)).toContain('字节');
     expect(result.output.subjects).toEqual(people);
     expect(result.output.items.map((item) => item.text)).toEqual(parts);
     expect(structureFitsBudget(result.output)).toBe(true);
 
     // Refresh retains 阿青 because the episodes reference her, even if the model omits her.
+    const refreshFacts = parts.map(factsFor);
     replies.push(
-      { ...partsWithFacts[0]!, subjects: partsWithFacts[0]!.subjects.slice(1) },
-      ...partsWithFacts.slice(1),
+      { ...refreshFacts[0]!, subjects: refreshFacts[0]!.subjects.slice(1) },
+      ...refreshFacts.slice(1),
       { scriptDesign },
     );
     const refresh = prepareScriptTaskBudget(
@@ -353,6 +1062,7 @@ it('preserves the entire verified cast and repairs oversized boundaries of a lon
       },
       snapshot,
     );
+    expect(refresh.input).toMatchObject({ sourcePartEnds: [75_000, 150_000, 225_000, 300_000] });
     const refreshed = await executeScriptTask({ ...task, ...refresh }, snapshot, runner);
     if (refreshed.state !== 'succeeded') throw new Error(JSON.stringify(refreshed));
     expect(refreshed.output.subjects).toEqual([...people.slice(1), people[0]]);
@@ -421,10 +1131,11 @@ it.each([54, 55, 100, 1000])(
     }));
     const { scriptDesign } = scriptBlueprint;
     const input = { sharedContext, verifiedSubjects: people };
-    expect(structureBlueprintSpec.buildInput(input).system).toContain('唯一根字段为 scriptDesign');
-    expect(
-      structureBlueprintSpec.parseAndValidate(JSON.stringify({ scriptDesign }), input),
-    ).toEqual({ ok: true, value: { scriptDesign, subjects: people } });
+    expect(scriptDesignSpec.buildInput(input).system).toContain('唯一根字段为 scriptDesign');
+    expect(scriptDesignSpec.parseAndValidate(JSON.stringify({ scriptDesign }), input)).toEqual({
+      ok: true,
+      value: { scriptDesign, subjects: people },
+    });
     const first = { kind: 'character', name: '旅客0' };
     for (const subjects of [
       [{ ...first, kind: 'prop' }],
@@ -434,7 +1145,7 @@ it.each([54, 55, 100, 1000])(
       people.map(({ kind, name }) => ({ kind, name })),
     ]) {
       expect(
-        structureBlueprintSpec.parseAndValidate(JSON.stringify({ scriptDesign, subjects }), {
+        scriptDesignSpec.parseAndValidate(JSON.stringify({ scriptDesign, subjects }), {
           sharedContext,
           verifiedSubjects: people,
         }).ok,

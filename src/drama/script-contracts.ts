@@ -3,6 +3,8 @@ import type { ImageRouteTarget } from '../generations/image/execution.ts';
 import type { EpisodeRow, WorkspaceRow } from './contracts.ts';
 
 export const MAX_DRAMA_EPISODES = 200;
+export const MAX_SCRIPT_BATCH_EPISODES = 8;
+export const MAX_SCRIPT_PART_CODE_POINTS = 15_000;
 export const MAX_DRAMA_EPISODE_NUMBER = 100_000;
 
 export const MAX_STRUCTURE_BYTES = 8 * 1024 * 1024;
@@ -218,7 +220,10 @@ interface ScriptTaskRow {
   readonly settledRevision: number | null;
 }
 export type ScriptTaskPlan =
-  | { readonly action: 'script_confirm'; readonly input: ScriptSplitPlan }
+  | {
+      readonly action: 'script_confirm';
+      readonly input: ScriptSplitPlan & { readonly episodeBatchEnds?: readonly number[] };
+    }
   | { readonly action: 'script_resplit'; readonly input: ScriptResplitPlan }
   | { readonly action: 'episode_regenerate'; readonly input: EpisodeRegeneratePlan }
   | { readonly action: 'script_blueprint_refresh'; readonly input: ScriptBlueprintRefreshPlan };

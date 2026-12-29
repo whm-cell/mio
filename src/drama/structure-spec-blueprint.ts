@@ -99,13 +99,17 @@ function parseDesign(raw: unknown): ParseResult<ScriptDesign> {
 
 const subjectFields = ['kind', 'name', 'displayRole', 'description'];
 
-function hasSourceEvidence(source: string, name: string, evidence: unknown): boolean {
-  return modelText(evidence, 900) && evidence.includes(name.trim()) && source.includes(evidence);
+function hasSourceEvidence(source: readonly string[], name: string, evidence: unknown): boolean {
+  return (
+    modelText(evidence, 900) &&
+    evidence.includes(name.trim()) &&
+    source.some((text) => text.includes(evidence))
+  );
 }
 
-function parseSubjects(
+export function parseSubjects(
   raw: unknown,
-  source?: string,
+  source?: readonly string[],
   list: 'subjects' | 'missingCharacters' = 'subjects',
 ): ParseResult<readonly StructureSubject[]> {
   if (!Array.isArray(raw)) return invalidStructure([list], '必须提供主体数组。');
@@ -193,7 +197,7 @@ export function parseBlueprintCharacterAudit(
   if (!parsed.ok) return parsed;
   if (!exactFields(parsed.value, ['missingCharacters']))
     return invalidStructure(['missingCharacters'], '请提供新增角色数组，未发现遗漏时返回空数组。');
-  return parseSubjects(parsed.value.missingCharacters, script, 'missingCharacters');
+  return parseSubjects(parsed.value.missingCharacters, [script], 'missingCharacters');
 }
 
 export function parseScriptPartFacts(
@@ -211,7 +215,7 @@ export function parseScriptPartFacts(
     !useful(parsed.value.facts)
   )
     return invalidStructure(['facts'], '请给出用于全剧分集的关键事实，最多 1800 UTF-8 字节。');
-  const subjects = parseSubjects(parsed.value.subjects, source);
+  const subjects = parseSubjects(parsed.value.subjects, [source]);
   return subjects.ok
     ? { ok: true, value: { facts: parsed.value.facts, subjects: subjects.value } }
     : subjects;

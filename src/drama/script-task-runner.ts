@@ -2,12 +2,24 @@ import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createId } from '@mio/foundation/identifiers';
 import { estimateTokens } from '../prompts/budget.ts';
+import type { StructuredPromptSpec } from '../prompts/contracts.ts';
+import { DramaError } from './contracts.ts';
 import { formatDataBlock } from '../prompts/envelope.ts';
 import type { ChatRuntimeSnapshot } from '../providers/contracts.ts';
-import { isChatRouteAvailabilityFailure, taskFailure } from './prompt-execution.ts';
-import type { DramaPromptResult, DramaPromptRunner, TaskFailure } from './prompt-execution.ts';
+import {
+  dramaPromptFailure,
+  isChatRouteAvailabilityFailure,
+  taskFailure,
+} from './prompt-execution.ts';
+import type { DramaPromptRunner, TaskFailure } from './prompt-execution.ts';
 import { retainReferencedSubjects } from './script-blueprint-edit.ts';
-import { SCRIPT_EPISODES_INCOMPLETE } from './script-contracts.ts';
+import {
+  MAX_DRAMA_EPISODES,
+  MAX_EPISODE_TEXT_BYTES,
+  MAX_SCRIPT_BATCH_EPISODES,
+  SCRIPT_EPISODES_INCOMPLETE,
+} from './script-contracts.ts';
+import { orderedScriptEpisodes } from './script-dialogue-turn.ts';
 import type { ScriptProgressWriter } from './script-progress.ts';
 import type {
   EpisodeScriptTaskRow,
@@ -19,11 +31,13 @@ import type {
   StructureSubject,
   TaskRow,
 } from './script-contracts.ts';
-import type { EpisodeDraft } from './structure-spec-episode.ts';
+import type { EpisodeBatch, EpisodeDraft } from './structure-spec-episode.ts';
 import { episodeSubjectNames } from './structure-spec-episode.ts';
 import {
   episodeRegenerateSpec,
   formalEpisodeScriptSpec,
+  scriptDesignSpec,
+  scriptEpisodeBatchSpec,
   scriptLongOutlinesSpec,
   scriptPartFactsSpec,
   structureBlueprintCharacterAuditSpec,
@@ -40,12 +54,30 @@ import {
   remainingScriptPromptTokens,
   scriptBlueprint,
   scriptPromptFits,
-  titledLongEpisodes,
 } from './task-plan.ts';
 
 const EPISODE_CONCURRENCY = 4;
 
 type RunStage = DramaPromptRunner['run'];
+
+async function runStage<I, O>(
+  run: RunStage,
+  spec: StructuredPromptSpec<I, O>,
+  input: I,
+  stage: string,
+  unstarted = false,
+): Promise<TaskFailure | { state: 'succeeded'; value: O }> {
+  try {
+    const result = await run(spec, input, stage, unstarted);
+    return result.status === 'succeeded'
+      ? { state: 'succeeded', value: result.value }
+      : taskFailure(result);
+  } catch (error) {
+    if (error instanceof DramaError && error.code === 'MODEL_OUTPUT_INVALID')
+      return { state: 'failed', error: error.code, errorMessage: error.message };
+    throw error;
+  }
+}
 
 function reuseEpisodeIds(
   drafts: readonly EpisodeDraft[],
@@ -77,47 +109,24 @@ function admissionUnavailable(error: unknown): boolean {
   );
 }
 
-async function writeEpisodeDrafts(
-  run: RunStage,
-  inputs: readonly StructureEpisodeContentInput[],
-  prior: ScriptEpisodeProgress['drafts'],
-  progress?: ScriptProgressWriter,
+async function runEpisodeWork(
+  count: number,
+  execute: (index: number, stop: () => void) => Promise<void>,
 ) {
   let cursor = 0;
   let stopped = false;
-  const drafts = inputs.map((_input, index) => prior[index + 1] ?? undefined);
-  const failures: Exclude<DramaPromptResult<EpisodeDraft>, { status: 'succeeded' }>[] = [];
+  const stop = () => {
+    stopped = true;
+  };
   async function worker() {
-    while (!stopped && cursor < inputs.length) {
-      const index = cursor++;
-      if (drafts[index] !== undefined) continue;
-      const number = index + 1;
-      await progress?.episode(number, 'running');
-      const result = await run(
-        structureEpisodeContentSpec,
-        inputs[index]!,
-        'episode:' + number,
-      ).catch(async (error: unknown) => {
-        if (admissionUnavailable(error) || isChatRouteAvailabilityFailure(error))
-          await progress?.episode(number, 'failed');
-        throw error;
-      });
-      if (result.status === 'succeeded') {
-        await progress?.episode(number, 'succeeded', result.value);
-        drafts[index] = result.value;
-      } else {
-        failures[index] = result;
-        stopped = true;
-        await progress?.episode(number, result.status === 'unknown' ? 'unknown' : 'failed');
-      }
-    }
+    while (!stopped && cursor < count) await execute(cursor++, stop);
   }
 
   // Do not release the task lock before all in-flight observations have finished.
   const workers = await Promise.allSettled(
-    Array.from({ length: Math.min(EPISODE_CONCURRENCY, inputs.length) }, () =>
+    Array.from({ length: Math.min(EPISODE_CONCURRENCY, count) }, () =>
       worker().catch((error: unknown) => {
-        stopped = true;
+        stop();
         throw error;
       }),
     ),
@@ -125,41 +134,179 @@ async function writeEpisodeDrafts(
   const rejections = workers.filter((worker) => worker.status === 'rejected');
   const unexpected = rejections.find(({ reason }) => !admissionUnavailable(reason));
   if (unexpected !== undefined) throw unexpected.reason;
-  if (failures.some(({ status }) => status !== 'unknown') || rejections.length > 0)
+  return rejections.length;
+}
+
+async function writeEpisodeDrafts(
+  run: RunStage,
+  inputs: readonly StructureEpisodeContentInput[],
+  prior: ScriptEpisodeProgress['drafts'],
+  progress?: ScriptProgressWriter,
+) {
+  const drafts = inputs.map((_input, index) => prior[index + 1] ?? undefined);
+  const failures: TaskFailure[] = [];
+  const rejected = await runEpisodeWork(inputs.length, async (index, stop) => {
+    if (drafts[index] !== undefined) return;
+    const number = index + 1;
+    await progress?.episode(number, 'running');
+    const result = await runStage(
+      run,
+      structureEpisodeContentSpec,
+      inputs[index]!,
+      'episode:' + number,
+    ).catch(async (error: unknown) => {
+      if (admissionUnavailable(error) || isChatRouteAvailabilityFailure(error))
+        await progress?.episode(number, 'failed');
+      throw error;
+    });
+    if (result.state === 'succeeded') {
+      await progress?.episode(number, 'succeeded', result.value);
+      drafts[index] = result.value;
+    } else {
+      failures[index] = result;
+      stop();
+      await progress?.episode(number, result.state === 'unknown' ? 'unknown' : 'failed');
+    }
+  });
+  const failed = failures.find(
+    (result): result is TaskFailure & { state: 'failed' } => result?.state === 'failed',
+  );
+  if (failed || rejected > 0)
     return {
       state: 'failed',
       error: SCRIPT_EPISODES_INCOMPLETE,
-      errorMessage: failures.find((result) => result?.status === 'failed')?.errorMessage ?? null,
+      errorMessage: failed?.errorMessage ?? null,
     } as const;
-  const unknown = failures.find((result) => result?.status === 'unknown');
-  if (unknown !== undefined) return taskFailure(unknown);
+  const unknown = failures.find((result) => result?.state === 'unknown');
+  if (unknown !== undefined) return unknown;
   return drafts as EpisodeDraft[];
 }
 
 function compactPartFacts(
   facts: readonly string[],
   fits: (text: string) => boolean,
+  label: (index: number) => string,
 ): string | null {
   const points = facts.map((fact) => Array.from(fact));
   for (
-    let limit = Math.max(...points.map((part) => part.length));
+    let limit = points.reduce((longest, part) => Math.max(longest, part.length), 0);
     limit > 0;
     limit = Math.floor(limit / 2)
   ) {
     const text = points
-      .map((part, index) => '片段 ' + (index + 1) + '：' + part.slice(0, limit).join(''))
+      .map((part, index) => label(index) + part.slice(0, limit).join(''))
       .join('\n');
     if (fits(text)) return text;
   }
   return null;
 }
 
-function episodeWithSource(
-  { episodeNumber, ...outline }: StructureEpisodeContentInput['outline'],
-  source: { readonly text: string; readonly title?: string },
-): EpisodeDraft {
-  void episodeNumber;
-  return { ...outline, ...source };
+function subjectKey(kind: StructureSubject['kind'], name: string) {
+  return kind + ':' + name.replace(/\s+/gu, '').toLowerCase();
+}
+
+function mergeSubjects(
+  roster: Map<string, StructureSubject>,
+  subjects: readonly StructureSubject[],
+) {
+  for (const subject of subjects) {
+    const key = subjectKey(subject.kind, subject.name);
+    if (!roster.has(key)) roster.set(key, subject);
+  }
+}
+
+async function compileAuthoredEpisodes(
+  run: RunStage,
+  plan: ScriptSplitPlan,
+  ends: readonly number[],
+  snapshot: ChatRuntimeSnapshot,
+): Promise<TaskFailure | { state: 'succeeded'; output: ScriptStructure }> {
+  const episodes = orderedScriptEpisodes(plan.text);
+  const batches: EpisodeBatch[] = [];
+  const failures: TaskFailure[] = [];
+  const rejected = await runEpisodeWork(ends.length, async (index, stop) => {
+    const start = index === 0 ? 0 : ends[index - 1]!;
+    let result;
+    try {
+      result = await runStage(
+        run,
+        scriptEpisodeBatchSpec,
+        {
+          project: plan.project,
+          firstEpisodeNumber: start + 1,
+          episodes: episodes.slice(start, ends[index]),
+        },
+        'source:' + (index + 1),
+        batches.length === 0,
+      );
+    } catch (error) {
+      if (!isChatRouteAvailabilityFailure(error)) throw error;
+      stop();
+      failures.push(dramaPromptFailure(error));
+      return;
+    }
+    if (result.state === 'succeeded') batches[index] = result.value;
+    else {
+      stop();
+      failures.push(result);
+    }
+  });
+  const failure =
+    failures.find(({ state }) => state === 'unknown') ??
+    failures.find(({ state }) => state === 'failed');
+  if (failure) return failure;
+  // Only unstarted calls without any prior observation may be requeued by the prompt runner.
+  if (rejected || failures.length)
+    return !rejected && batches.length === 0
+      ? { state: 'pending' }
+      : { state: 'failed', error: 'PROMPT_RUNTIME_UNAVAILABLE' };
+
+  const roster = new Map<string, StructureSubject>();
+  for (const batch of batches) mergeSubjects(roster, batch.subjects);
+  const drafts: EpisodeDraft[] = [];
+  for (const episode of batches.flatMap((batch) => batch.episodes)) {
+    const draft = { ...episode };
+    for (const [field, kind] of [
+      ['characters', 'character'],
+      ['scenes', 'scene'],
+      ['props', 'prop'],
+    ] as const) {
+      const names = new Set<string>();
+      for (const name of episode[field]) {
+        const subject = roster.get(subjectKey(kind, name));
+        if (!subject)
+          return {
+            state: 'failed',
+            error: 'MODEL_OUTPUT_INVALID',
+            errorMessage: `第 ${drafts.length + 1} 集的 ${field} 引用了全剧名册中不存在的同类主体。`,
+          };
+        names.add(subject.name);
+      }
+      draft[field] = [...names];
+    }
+    drafts.push(draft);
+  }
+  const verifiedSubjects = [...roster.values()];
+  const designInput = (text: string) => ({
+    sharedContext: formatDataBlock('episode_summaries', text),
+    verifiedSubjects,
+  });
+  const summary = compactPartFacts(
+    drafts.map(({ summary }) => summary),
+    (text) => scriptPromptFits(snapshot, scriptDesignSpec, designInput(text)),
+    (index) => `第${index + 1}集 ${drafts[index]!.title}：`,
+  );
+  if (summary === null) return { state: 'failed', error: 'MODEL_CONTEXT_BUDGET_INSUFFICIENT' };
+  const design = await runStage(run, scriptDesignSpec, designInput(summary), 'blueprint-summary');
+  if (design.state !== 'succeeded') return design;
+  return {
+    state: 'succeeded',
+    output: {
+      schema: 'mio.drama.structure.v1',
+      ...design.value,
+      items: reuseEpisodeIds(drafts, plan.previousItems),
+    },
+  };
 }
 
 async function extractLongBlueprint(
@@ -169,18 +316,14 @@ async function extractLongBlueprint(
   },
   ends: readonly number[],
   snapshot: ChatRuntimeSnapshot,
-  headingGuide = '',
   existingBlueprint?: ScriptBlueprint,
 ): Promise<TaskFailure | { state: 'succeeded'; facts: string[]; blueprint: ScriptBlueprint }> {
   const facts: string[] = [];
   const subjects = new Map<string, StructureSubject>();
-  const addSubject = (subject: StructureSubject) => {
-    const key = subject.kind + ':' + subject.name.replace(/\s+/gu, '').toLowerCase();
-    if (!subjects.has(key)) subjects.set(key, subject);
-  };
   let offset = 0;
   for (const [index, end] of ends.entries()) {
-    const result = await run(
+    const result = await runStage(
+      run,
       scriptPartFactsSpec,
       {
         project: plan.project,
@@ -189,9 +332,9 @@ async function extractLongBlueprint(
       'source:' + (index + 1),
       index === 0,
     );
-    if (result.status !== 'succeeded') return taskFailure(result);
+    if (result.state !== 'succeeded') return result;
     facts.push(result.value.facts);
-    if (!existingBlueprint) for (const subject of result.value.subjects) addSubject(subject);
+    if (!existingBlueprint) mergeSubjects(subjects, result.value.subjects);
     offset = end;
   }
 
@@ -204,22 +347,45 @@ async function extractLongBlueprint(
     sharedContext:
       structureSharedContext({
         project: plan.project,
-        text: text + headingGuide,
+        text,
       }) + instruction,
     verifiedSubjects,
   });
-  const blueprintText = compactPartFacts(facts, (text) =>
-    scriptPromptFits(snapshot, structureBlueprintSpec, finalizeBlueprint(text)),
+  const blueprintText = compactPartFacts(
+    facts,
+    (text) => scriptPromptFits(snapshot, scriptDesignSpec, finalizeBlueprint(text)),
+    () => '',
   );
   if (blueprintText === null)
     return { state: 'failed', error: 'MODEL_CONTEXT_BUDGET_INSUFFICIENT' };
-  const finalized = await run(
-    structureBlueprintSpec,
+  const finalized = await runStage(
+    run,
+    scriptDesignSpec,
     finalizeBlueprint(blueprintText),
     'blueprint-summary',
   );
-  if (finalized.status !== 'succeeded') return taskFailure(finalized);
+  if (finalized.state !== 'succeeded') return finalized;
   return { state: 'succeeded', facts, blueprint: finalized.value };
+}
+
+/** Keep a feasible partition by bytes, then spread any extra episode cuts over the free boundaries. */
+function outlineBatchEnds(partBytes: readonly number[], target: number) {
+  const cuts = new Set<number>([partBytes.length]);
+  const optional: number[] = [];
+  let bytes = 0;
+  for (const [index, size] of partBytes.entries()) {
+    if (bytes + size > MAX_EPISODE_TEXT_BYTES) {
+      cuts.add(index);
+      bytes = 0;
+    } else if (index > 0) optional.push(index);
+    bytes += size;
+  }
+  const extra = target - cuts.size;
+  for (let i = 1; i <= extra; i++)
+    cuts.add(optional[Math.floor((i * optional.length) / (extra + 1))]!);
+  return [...cuts]
+    .sort((a, b) => a - b)
+    .filter((_, i) => (i + 1) % MAX_SCRIPT_BATCH_EPISODES === 0 || i + 1 === target);
 }
 
 async function compileLongScript(
@@ -229,17 +395,11 @@ async function compileLongScript(
   snapshot: ChatRuntimeSnapshot,
   existingBlueprint?: ScriptBlueprint,
 ): Promise<TaskFailure | { readonly state: 'succeeded'; readonly output: ScriptStructure }> {
-  const titled = existingBlueprint ? [] : titledLongEpisodes(plan);
-  const headingGuide = titled.length
-    ? '\n既有分集标题：' + JSON.stringify(titled.map(({ title }) => title))
-    : '';
-  // Confirmation and resplitting apply their instruction at the outline stage.
   const result = await extractLongBlueprint(
     run,
     { project: plan.project, text: plan.text },
     ends,
     snapshot,
-    headingGuide,
     existingBlueprint,
   );
   if (result.state !== 'succeeded') return result;
@@ -247,40 +407,49 @@ async function compileLongScript(
   const partBytes = ends.map((end, index) =>
     Buffer.byteLength(plan.text.slice(index === 0 ? 0 : ends[index - 1]!, end)),
   );
-  const input = (text: string) => ({
-    sharedContext: structureSharedContext(
-      { project: plan.project, text: text + headingGuide },
-      blueprint,
-    ),
-    subjectNames: episodeSubjectNames(blueprint.subjects),
-    action: existingBlueprint ? ('script_resplit' as const) : ('script_confirm' as const),
-    episodeCount: titled.length || plan.episodeCount,
-    episodeDurationSeconds: plan.episodeDurationSeconds,
-    instruction: plan.instruction,
-    partBytes,
-  });
-  const text = compactPartFacts(facts, (summary) =>
-    titled.length
-      ? scriptPromptFits(snapshot, structureOutlinesSpec, input(summary))
-      : scriptPromptFits(snapshot, scriptLongOutlinesSpec, input(summary)),
-  );
-  if (text === null) return { state: 'failed', error: 'MODEL_CONTEXT_BUDGET_INSUFFICIENT' };
-
-  let drafts: EpisodeDraft[];
-  if (titled.length) {
-    const outline = await run(structureOutlinesSpec, input(text), 'outlines');
-    if (outline.status !== 'succeeded') return taskFailure(outline);
-    drafts = outline.value.map((episode, index) => episodeWithSource(episode, titled[index]!));
-  } else {
-    const outline = await run(scriptLongOutlinesSpec, input(text), 'outlines');
-    if (outline.status !== 'succeeded') return taskFailure(outline);
-    let start = 0;
-    drafts = outline.value.map(({ outline, endPart }) => {
-      const end = ends[endPart - 1]!;
-      const text = plan.text.slice(start, end);
-      start = end;
-      return episodeWithSource(outline, { text });
+  const roster = {
+    scriptDesign: blueprint.scriptDesign,
+    subjects: blueprint.subjects.map(({ kind, name }) => ({ kind, name })),
+  };
+  const subjectNames = episodeSubjectNames(blueprint.subjects);
+  const drafts: EpisodeDraft[] = [];
+  const target = plan.episodeCount ?? Math.min(ends.length, MAX_DRAMA_EPISODES);
+  let firstPart = 0;
+  let start = 0;
+  for (const [index, lastPart] of outlineBatchEnds(partBytes, target).entries()) {
+    const first = index * MAX_SCRIPT_BATCH_EPISODES;
+    const bytes = partBytes.slice(firstPart, lastPart);
+    const input = (text: string) => ({
+      sharedContext: structureSharedContext({ project: plan.project, text }, roster),
+      subjectNames,
+      action: existingBlueprint ? ('script_resplit' as const) : ('script_confirm' as const),
+      episodeCount:
+        plan.episodeCount === null ? null : Math.min(MAX_SCRIPT_BATCH_EPISODES, target - first),
+      episodeDurationSeconds: plan.episodeDurationSeconds,
+      instruction: plan.instruction,
+      partBytes: bytes,
     });
+    const text = compactPartFacts(
+      facts.slice(firstPart, lastPart),
+      (summary) => scriptPromptFits(snapshot, scriptLongOutlinesSpec, input(summary)),
+      (i) => `片段 ${i + 1}：`,
+    );
+    if (text === null) return { state: 'failed', error: 'MODEL_CONTEXT_BUDGET_INSUFFICIENT' };
+    const result = await runStage(
+      run,
+      scriptLongOutlinesSpec,
+      input(text),
+      target <= MAX_SCRIPT_BATCH_EPISODES ? 'outlines' : String(index + 1),
+    );
+    if (result.state !== 'succeeded') return result;
+    for (const { outline, endPart } of result.value) {
+      const end = ends[firstPart + endPart - 1]!;
+      const { episodeNumber, ...details } = outline;
+      void episodeNumber;
+      drafts.push({ ...details, text: plan.text.slice(start, end) });
+      start = end;
+    }
+    firstPart = lastPart;
   }
   return {
     state: 'succeeded',
@@ -296,10 +465,8 @@ export async function executeFormalEpisodeScript(
   task: EpisodeScriptTaskRow,
   run: RunStage,
 ): Promise<TaskFailure | { readonly state: 'succeeded'; readonly text: string }> {
-  const result = await run(formalEpisodeScriptSpec, task.input, 'formal-episode', true);
-  return result.status === 'succeeded'
-    ? { state: 'succeeded', text: result.value }
-    : taskFailure(result);
+  const result = await runStage(run, formalEpisodeScriptSpec, task.input, 'formal-episode', true);
+  return result.state === 'succeeded' ? { state: 'succeeded', text: result.value } : result;
 }
 
 export async function executeScriptTask(
@@ -316,8 +483,14 @@ export async function executeScriptTask(
 
   if (task.action === 'episode_regenerate') {
     const plan = task.input;
-    const result = await run(episodeRegenerateSpec, regeneratePromptInput(plan), 'rewrite', true);
-    if (result.status !== 'succeeded') return taskFailure(result);
+    const result = await runStage(
+      run,
+      episodeRegenerateSpec,
+      regeneratePromptInput(plan),
+      'rewrite',
+      true,
+    );
+    if (result.state !== 'succeeded') return result;
     const itemId = plan.structure.items[plan.itemIndex]!.itemId;
     return {
       state: 'succeeded',
@@ -333,7 +506,8 @@ export async function executeScriptTask(
       if (result.state !== 'succeeded') return result;
       blueprint = result.blueprint;
     } else {
-      const result = await run(
+      const result = await runStage(
+        run,
         structureBlueprintRefreshSpec,
         {
           sharedContext: structureSharedContext(plan, scriptBlueprint(plan.structure)),
@@ -342,7 +516,7 @@ export async function executeScriptTask(
         'blueprint-refresh',
         true,
       );
-      if (result.status !== 'succeeded') return taskFailure(result);
+      if (result.state !== 'succeeded') return result;
       blueprint = result.value;
     }
     return {
@@ -355,6 +529,8 @@ export async function executeScriptTask(
     };
   }
 
+  if (task.action === 'script_confirm' && task.input.episodeBatchEnds)
+    return compileAuthoredEpisodes(run, task.input, task.input.episodeBatchEnds, snapshot);
   const plan = task.input;
   if (plan.sourcePartEnds)
     return compileLongScript(
@@ -369,27 +545,28 @@ export async function executeScriptTask(
   let blueprint;
   if (checkpoint) blueprint = checkpoint.blueprint;
   else if (task.action === 'script_confirm') {
-    const result = await run(
+    const result = await runStage(
+      run,
       structureBlueprintSpec,
       { sharedContext: structureSharedContext(plan) },
       'blueprint',
       true,
     );
-    if (result.status !== 'succeeded') return taskFailure(result);
+    if (result.state !== 'succeeded') return result;
     const characterNames = result.value.subjects
       .filter(({ kind }) => kind === 'character')
       .map(({ name }) => name);
-    const audit = await run(
+    const audit = await runStage(
+      run,
       structureBlueprintCharacterAuditSpec,
       { source: plan, characterNames },
       'character-audit',
     );
-    if (audit.status !== 'succeeded') return taskFailure(audit);
-    const characterKey = (name: string) => name.replace(/\s+/gu, '').toLowerCase();
-    const known = new Set(characterNames.map(characterKey));
+    if (audit.state !== 'succeeded') return audit;
+    const known = new Set(characterNames.map((name) => subjectKey('character', name)));
     const subjects = [...result.value.subjects];
     for (const character of audit.value) {
-      const key = characterKey(character.name);
+      const key = subjectKey(character.kind, character.name);
       if (known.has(key)) continue;
       known.add(key);
       subjects.push(character);
@@ -414,13 +591,14 @@ export async function executeScriptTask(
       !scriptPromptFits(snapshot, structureOutlinesSpec, outlinesInput)
     )
       return { state: 'failed', error: 'MODEL_CONTEXT_BUDGET_INSUFFICIENT' };
-    const outlines = await run(
+    const outlines = await runStage(
+      run,
       structureOutlinesSpec,
       outlinesInput,
       'outlines',
       task.action === 'script_resplit',
     );
-    if (outlines.status !== 'succeeded') return taskFailure(outlines);
+    if (outlines.state !== 'succeeded') return outlines;
     frozenOutlines = outlines.value;
   }
   const inputs = frozenOutlines.map((outline, index, all) => ({

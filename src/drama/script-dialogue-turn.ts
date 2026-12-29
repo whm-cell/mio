@@ -227,11 +227,11 @@ function sections(text: string, unit: '集' | '场'): Section[] {
   const headings = Array.from(
     text.matchAll(
       new RegExp(
-        '^(?:#{1,6}[ \\t]*)?第[ \\t]*(' +
+        '^(?:#{1,6}[ \\t\\u3000]*)?第[ \\t\\u3000]*(' +
           serial +
-          ')[ \\t]*' +
+          ')[ \\t\\u3000]*' +
           unit +
-          '(?:(?:[ \\t]*[：:—-][ \\t]*|[ \\t]+)([^\\r\\n]*))?[ \\t]*(?:\\r?\\n|$)',
+          '(?:(?:[ \\t\\u3000]*[：:—-][ \\t\\u3000]*|[ \\t\\u3000]+)([^\\r\\n]*))?[ \\t\\u3000]*(?:\\r?\\n|$)',
         'gmu',
       ),
     ),
@@ -402,11 +402,19 @@ export function dialogueExcerpt(text: string, scope: DialogueScope): string | nu
 }
 
 /** Preserve each original body after its heading, including original line separators. */
-export function orderedScriptEpisodes(text: string) {
+export function plainEpisodeTitle(title: string) {
+  const [heading] = sections(title, '集');
+  return heading?.start === 0 ? heading.title : title.replace(/^#{1,6}\s*/u, '');
+}
+
+export function orderedEpisodeSections(text: string) {
   const episodes = sections(text, '集');
-  if (!episodes.length || episodes.some(({ number }, index) => number !== index + 1)) return [];
-  return episodes.map((episode, index) => ({
-    title: episode.title || '第' + episode.number + '集',
+  return episodes.every(({ number }, index) => number === index + 1) ? episodes : [];
+}
+
+export function orderedScriptEpisodes(text: string) {
+  return orderedEpisodeSections(text).map((episode, index) => ({
+    title: episode.title,
     text:
       (index === 0 ? text.slice(0, episode.start) : '') +
       text.slice(episode.bodyStart, episode.end),

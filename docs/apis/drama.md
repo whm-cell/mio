@@ -275,7 +275,7 @@ ScriptStructure 使用 `mio.drama.structure.v1`，包含 `schema`、`scriptDesig
 
 - `scriptDesign` 包含 `storySynopsis`、`storyBackground`、`worldSetting`、`coreConflict`，分别是故事梗概、故事背景、世界观设定、核心冲突。每项最多 16 KiB。模型生成蓝图时按字段顺序要求 24–220、20–180、18–180、18–180 个有效文字。
 - `subjects` 不限项数，仍受整包大小和单字段长度限制。每项包含 `kind`（`character | scene | prop`）、`name`、`displayRole` 和 `description`。主体名称非空且最多 300 UTF-8 字节，描述最多 16 KiB。非角色的 `displayRole` 为空。
-- `items` 为 1–200 个有序条目，每项包含稳定的 UUIDv4 `itemId`、`title`、`keyPlotPoints`、`characters`、`scenes`、`props`、`cliffhanger`、`summary`、`text`。标题非空且最多 100 字，摘要最多 3000 字，单集正文最多 256 KiB UTF-8。模型生成的 `keyPlotPoints` 原始数组为 1–3 条，提示词优先写两条。每条原始值最多 120 UTF-8 字节，去除首尾空白后按 Unicode 码点计为 2–30 字。校验后按首次出现顺序去重，以顿号连接为 `summary`。生成的 `cliffhanger` 原始值最多 320 UTF-8 字节，去除首尾空白后为 1–80 字，句末标点随语气。主体数组只引用冻结蓝图中同类型的完整名称，每个名称至多出现一次。手工摘要可独立编辑。
+- `items` 为 1–200 个有序条目，每项包含稳定的 UUIDv4 `itemId`、`title`、`keyPlotPoints`、`characters`、`scenes`、`props`、`cliffhanger`、`summary`、`text`。标题非空且最多 100 字，摘要最多 3000 字，单集正文最多 256 KiB UTF-8。模型生成的 `keyPlotPoints` 原始数组为 1–3 条，提示词优先写两条。每条原始值最多 120 UTF-8 字节，去除首尾空白后按 Unicode 码点计为 2–30 字。校验后按首次出现顺序去重，以顿号连接为 `summary`。生成的 `cliffhanger` 原始值最多 320 UTF-8 字节，去除首尾空白后为 1–80 字，句末标点随语气。模型生成的主体数组只引用冻结蓝图中同类型的完整名称，每个名称至多出现一次。手工摘要可独立编辑。
 
 `Task={id,projectId,requestId,baseRevision,action,itemId,state,modelRef,templateVersion,output,observations,errorCode,errorMessage,settledRevision}`。action 涵盖 `script_confirm | script_resplit | episode_regenerate | script_blueprint_refresh | episode_script_generate | subject_extract | subject_fields | subject_image | subject_edit | storyboard_generate | storyboard_rework | shot_image | shot_image_edit | shot_audio | shot_video | shot_frame | shot_video_trim`；state 为 `pending | running | succeeded | failed | conflicted | unknown`。不返回入模上下文、路由快照或凭证；数据库仅保留加密凭证信封和去除 apiKey 的路由快照。observations 是现有 PromptRuntime 的出站观测摘要，不包含正文/思考/私有提示词。
 
@@ -283,17 +283,20 @@ ScriptStructure 使用 `mio.drama.structure.v1`，包含 `schema`、`scriptDesig
 
 主体图片、镜头图片、配音和视频的 `output` 子项以及配音的 `lines` 各自保留可选的 `errorMessage`，旧记录可能缺少此字段。批量任务沿用原有状态优先级，任务失败时取决定状态的首个失败子项的说明。其他子项仍可独立成功或失败，展示时优先采用对应子项的说明。抽帧和裁剪沿用计算服务错误码。
 
-结构化任务受理时冻结输入、所选 `modelRef`、去除密钥的 `ChatRuntimeSnapshot` 和 `templateVersion`。新受理任务需要路由显式声明 `maxOutputTokens`，缺失返回 409 `MODEL_MAX_OUTPUT_TOKENS_REQUIRED`。剧本任务使用 `drama.script_confirm@v1`、`drama.script_resplit@v1`、`drama.episode_regenerate@v1`、`drama.script_blueprint_refresh@v1`、`drama.episode_script_generate@v1`。Mio 向 SDK 提交冻结的 `maxOutputTokens` 与模板预算的较小值。蓝图提取、分集正文、单集重写、正式集正文生成与分镜生成的模板预算为 32,768 tokens。蓝图角色审计、分集大纲、长稿片段事实、长稿连续大纲、蓝图更新、主体发现、主体视觉卡、主体字段整理、分镜返工和工作簿补词的预算为 16,384 tokens。规划时从窗口扣除系统与共享输入的估算、单次有效输出预算及 1024 tokens 余量。有修复的模板须为首轮和修复各预留一份有效输出预算。
+结构化任务受理时冻结输入、所选 `modelRef`、去除密钥的 `ChatRuntimeSnapshot` 和 `templateVersion`。新受理任务需要路由显式声明 `maxOutputTokens`，缺失返回 409 `MODEL_MAX_OUTPUT_TOKENS_REQUIRED`。剧本任务使用 `drama.script_confirm@v1`、`drama.script_resplit@v1`、`drama.episode_regenerate@v1`、`drama.script_blueprint_refresh@v1`、`drama.episode_script_generate@v1`。Mio 向 SDK 提交冻结的 `maxOutputTokens` 与模板预算的较小值。蓝图提取、分集正文、单集重写、正式集正文生成与分镜生成的模板预算为 32,768 tokens。蓝图角色审计、分集大纲、已有分集的大纲与主体联合提取、长稿片段事实、长稿连续大纲、四项剧本设计汇总、蓝图更新、主体发现、主体视觉卡、主体字段整理、分镜返工和工作簿补词的预算为 16,384 tokens。规划时从窗口扣除系统与共享输入的估算、单次有效输出预算及 1024 tokens 余量。有修复的模板须为首轮和修复各预留一份有效输出预算。
 
-剧本确认依次提取蓝图、生成全量大纲、为每集生成正文。冻结蓝图前用完整原稿查漏角色，新增角色需有包含名字的原文证据，已提取的蓝图成员继续保留。失败或未知的审计沿同一任务结算。确认沿用当前有效设定，自动集数由模型按剧情拆集。按集号验证连续大纲，以固定上限 4 并发执行每集正文。每集请求复用相同系统提示、已解析的项目风格、冻结蓝图和完整原稿，末条请求包含本集大纲及上一集的摘要与集尾停点。完稿后优先按标题复用已有条目 ID，其余按顺序复用可用 ID。模型须有 `contextWindow`，缺失为 409 MODEL_CONTEXT_WINDOW_REQUIRED。出站前核对原文及修复预算。
+剧本确认沿用当前有效设定。受理时按原稿、集数和指令确定处理方式，冻结原文和所需分界。模型未声明 `contextWindow` 时返回 409 `MODEL_CONTEXT_WINDOW_REQUIRED`。完稿后优先按标题复用已有条目 ID，其余按顺序复用可用 ID。
 
-确认的完整原文超出所选窗口时，受理前冻结覆盖全稿的片段。每片同时满足模型提示预算与 256 KiB UTF-8 上限。逐片提取事实与名册时，新增主体须提供包含原名的本片段连续原文。服务端按首次出现顺序合并同类同名主体，保留全部已核验记录及其定位和描述。汇总只返回 `scriptDesign`，不能替换名册。
-
-原稿有连续分集标题、目标集数匹配且未指示重写时，若每集正文均在 256 KiB 以内，沿用原有标题和正文，首个标题前的原文计入第一集。任一集超限或不满足上述条件时，按模型给出的连续片段范围分集，不跳过或重叠，原文逐字保留。指定集数时，若原片段组合无法满足单集字节上限，分片计划会在完整码点之间补充分界。重新分集的当前正文超预算时复用分片与连续覆盖模式，使用现行已修改的分集正文，沿用冻结蓝图，并按新目标分集。放不下最小片段与修复预算时受理返回 409 MODEL_CONTEXT_BUDGET_INSUFFICIENT。
+- **已有完整分集**。从第 1 集起连续编号、有正文的分集可使用 `第01集　老牛` 等全角空格标题。确认指令去除首尾空白后为空、集数为自动或与原稿一致，且原有标题与正文符合单集限制时，按原顺序保留各集正文，首个标题前的原文并入第一集，保留首尾换行。优先采用去掉集号的原题，缺题时使用模型生成的纯标题。
+- 出站前按连续整集划批，每批最多 8 集，标题和正文合计最多 15,000 个 Unicode 码点，还须满足所选模型的输入与修复预算。小稿可只分一批。单集无法单独放入一批，或全剧标题与最短摘要无法放入汇总窗口时，受理返回 409 `MODEL_CONTEXT_BUDGET_INSUFFICIENT`。最多 4 批并发，每批一次提取 `episodes` 和 `subjects`。各集沿用原集号，主体附包含名称、可在本批对应标题或正文逐字核实的 `evidence`。不另做角色审计，不生成分集正文。
+- 服务端按原稿批次及主体首次出现的顺序合并名册，同类型名称去除所有空白（含全角空格）并转为小写后比较，保留首条的原名、定位和描述。场景括号保留，`火车站（候车厅）` 与 `火车站（站台）` 分开。将各集同类引用对齐到规范名并按顺序去重，无法匹配时任务以 `MODEL_OUTPUT_INVALID` 失败。最后只用按序排列的分集标题和摘要汇总一次 `scriptDesign`，仅在输入超预算时压缩摘要。
+- **其他确认与重新分集**。无完整分集、指定改写指令、变更集数及重新分集时，整稿超过 15,000 个码点或超出所选模型输入预算即在受理前分片。可作为分集的原有标题或已编辑正文提供自然分界，空正文分隔符并入相邻片段。其他原稿优先沿自然段或场次分界，超长段在完整码点之间切分。中间片段数不受 200 集限制，最终仍须为 1–200 集。最小片段、必要的汇总输入或修复预算无法容纳，或指定集数不足以覆盖原文字节时，受理返回 409 `MODEL_CONTEXT_BUDGET_INSUFFICIENT`。
+- 长稿逐片提取事实和有逐字原文证据的主体，确认时按上述同类名称规则合并全部主体，仅汇总四项设计。重新分集使用现行已编辑正文及冻结蓝图。按原稿顺序分批生成连续大纲，每批最多 8 集，只分配该批片段，按范围拼回正文，不跳过或重叠。指定集数时，若原片段组合不满足单集字节上限，规划时在完整码点之间补充分界。
+- **可整稿处理的短稿**。确认时依次提取蓝图、用全稿查漏有原文证据的角色、生成全量大纲并按集生成正文。角色查漏保留全部已有主体，失败或未知沿同一任务结算。自动集数由模型按剧情确定。正文最多 4 集并发，每集复用相同系统提示、项目风格、冻结蓝图和完整原稿，末条请求包含本集大纲及上一集的摘要与集尾停点。
 
 执行沿用无会话 PromptRuntime、`maxRetries=0` 和每次结构化调用的一次校验修复预算。每次出站前按已冻结的精确型号复核目录和 chat 路由。队列首个调用、各步骤与分块、主体查漏和补词及修复尝试均适用。目录型号缺失、型号下架、chat 路由停用、路由缺失或适配未就绪分别以 `MODEL_NOT_FOUND`、`MODEL_HIDDEN`、`MODEL_ROUTE_DISABLED`、`ADAPTER_PENDING` 结算 `failed`。失效后的尝试零出站，已出站的并行调用继续收敛。预算调整后继续使用受理时冻结的设置。
 
-大纲与单集正文均校验严格 JSON，只接受各层约定的字段。大纲仅返回 `episodes` 根字段，各集从 1 连续编号，有指定集数时须恰好命中。大纲不含 `text`，单集正文须含非空 `text`。生成标题原始值最多 400 UTF-8 字节，去除首尾空白后为 1–100 字。长稿大纲另含严格递增的 `endPart`，最后一集结束于原稿最后一个片段。按 `partBytes` 校验每集连续片段的总字节数，超过 256 KiB 时要求修复分界。任务结算时复核完整结构，超限按 `STRUCTURE_OUTPUT_TOO_LARGE` 失败，不写入工作区。蓝图主体、角色查漏和分集校验均按一次修复最多汇总 20 条诊断，给出字段或数组索引、具体修改要求及适用的蓝图候选名称。
+大纲与单集正文均校验严格 JSON，只接受各层约定的字段。除已有分集联合提取外，大纲仅返回 `episodes` 根字段，每批从 1 连续编号，有指定集数时各批须命中分配的集数。大纲不含 `text`，单集正文须含非空 `text`。生成标题原始值最多 400 UTF-8 字节，去除首尾空白后为 1–100 字。长稿大纲另含严格递增的 `endPart`，片段从本批第 1 片开始计数，末集结束于本批最后一个片段。按 `partBytes` 校验每集连续片段的总字节数，超过 256 KiB 时要求修复分界。任务结算时复核完整结构，超限按 `STRUCTURE_OUTPUT_TOO_LARGE` 失败，不写入工作区。蓝图主体、角色查漏和分集校验均按一次修复最多汇总 20 条诊断，给出字段或数组索引、具体修改要求及适用的蓝图候选名称。
 
 首轮及修复轮的结果均未通过校验时，在各自已有的 `structured` 和 `structured-repair` 观测附加 `validationIssues`，每轮最多 10 条 `{path,code,message}`。诊断采用固定字段和消息，未知路径分量及额外字段名以 `*` 显示。两轮观测照常保留 HTTP 状态、用量和终止原因。服务日志记录任务 ID、action、阶段和同样脱敏的摘要。附加摘要写入失败时，任务仍按已确定的校验结果结算，保留原出站观测。主体校验可一次向修复模型指出多个主体的字段错误，包含主体序号、名称及具体修改要求。引文先匹配连续原文，未命中时才折叠换行与连续空白，保持标点和完整名称边界。
 
@@ -305,7 +308,7 @@ ScriptStructure 使用 `mio.drama.structure.v1`，包含 `schema`、`scriptDesig
 - `STRUCTURE_SUBJECT_LIST_INVALID` 表示主体列表类型错误，`STRUCTURE_SUBJECT_UNKNOWN` 或 `STRUCTURE_SUBJECT_DUPLICATE` 表示数组成员与同类蓝图名称不匹配或重复。
 - `STRUCTURE_END_PART_INVALID` 表示长稿结束片段编号越界、未递增、单集覆盖的片段合计超过 256 KiB 或最后一集未覆盖原稿末尾。JSON 解析错误保留 `INVALID_JSON`。
 
-任一次调用输出截断以 `MODEL_OUTPUT_TRUNCATED` 结束该调用，出站未知沿原任务结算。蓝图或大纲无法完成时结束任务。有任何一集确定失败时停止启动新集，等已启动的集保存观测及成功的逐集正文，部分结果保留在任务内。模型调用或校验导致的分集失败返回 `SCRIPT_DAG_EPISODES_INCOMPLETE`，出站资格失效使用前述具体错误码。仅存在不确定出站时结算 unknown。意外执行异常优先交由 worker 按 unknown/EXECUTION_INTERRUPTED 结算。
+已有分集的某批提取失败时停止启动新批，等待全部在途观测落库后结算，断流的任务记为 `unknown`，不自动重发。任一次调用以 `max-tokens` 结束时返回 `MODEL_OUTPUT_TRUNCATED`。即使供应商报告正常结束，已开始输出的 JSON 对象或数组无法完整解析时也以 `MODEL_OUTPUT_INVALID` 结束该调用，不让修复轮补写缺失内容。出站未知沿原任务结算。蓝图或大纲无法完成时结束任务。有任何一集确定失败时停止启动新集，等已启动的集保存观测及成功的逐集正文，部分结果保留在任务内。模型调用或校验导致的分集失败返回 `SCRIPT_DAG_EPISODES_INCOMPLETE`，出站资格失效使用前述具体错误码。仅存在不确定出站时结算 unknown。意外执行异常优先交由 worker 按 unknown/EXECUTION_INTERRUPTED 结算。
 
 worker 在独立连接持有每任务 advisory lock，以防并发执行；数据库事务不跨模型调用。进程丢失后已 running 的任务置 unknown/EXECUTION_INTERRUPTED，不再出站，pending 的任务可继续。成功结算短事务重新核对工作区 baseRevision 与项目状态；一致则写新结构和不可变修订，否则 conflicted，output 保留且不覆盖当前稿。归档项目不再启动 pending 任务；已运行结果不覆盖归档项目。GET 不触发执行或重发。
 
@@ -431,7 +434,7 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 错误：409 STRUCTURE_REQUIRED；其余同 confirm。
 
-副作用：复用当前 scriptDesign 和 subjects 作为冻结蓝图，直接按重分集指令及集数、时长目标执行大纲和正文两阶段。现有发布分集和媒体历史继续保留。
+副作用：复用当前 scriptDesign 和 subjects 作为冻结蓝图，按重分集指令及集数、时长目标执行。短稿生成大纲和正文，长稿按上述片段范围生成大纲并拼回正文。现有发布分集和媒体历史继续保留。
 
 ## POST /api/v1/drama-projects/{id}/script/structure/items/{itemId}/regenerate
 
@@ -443,7 +446,7 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 错误：404 STRUCTURE_ITEM_NOT_FOUND、409 STRUCTURE_REQUIRED；其余同 confirm。
 
-副作用：仅执行单集改写，保留正式分集和媒体历史。
+副作用：仅执行单集改写。模型接收当前正文、四项剧本设计和本集按类型引用的主体详情。服务端仍对照完整名册校验改写结果，同名异类不能互相替代。保留正式分集和媒体历史。
 
 ## POST /api/v1/drama-projects/{id}/script/structure/publish
 

@@ -185,7 +185,17 @@ it('checks EXIF-oriented workbench inputs and transfers both holders to history 
     .poll(() => f.service.getImage(f.actor, jobId), { timeout: 6000 })
     .toMatchObject({ status: 'completed' });
   expect(vision).toHaveBeenCalledOnce();
-  expect(vision.mock.calls[0]![0].input.images).toMatchObject([
+  // The live regression placed the original potted plant on the requested chair.
+  // Check what the compiler asks the VLM to do, independently of the supplier fixture.
+  const visualInput = vision.mock.calls[0]![0].input;
+  expect(visualInput.prompt).toContain(
+    '<mio_material name="edit-intent">换成一把木椅</mio_material>',
+  );
+  expect(visualInput.prompt).toContain('原位置只放置新物体');
+  expect(visualInput.prompt).toContain('花盆和整株绿植一起移除');
+  expect(visualInput.prompt).toContain('禁止把原盆栽搬到新家具上');
+  expect(visualInput.prompt).toContain('只换花盆或修改材质');
+  expect(visualInput.images).toMatchObject([
     { width: 2, height: 3 },
     { width: 2, height: 3 },
   ]);

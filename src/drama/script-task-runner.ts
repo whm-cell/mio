@@ -9,7 +9,6 @@ import type { DramaPromptResult, DramaPromptRunner, TaskFailure } from './prompt
 import { retainReferencedSubjects } from './script-blueprint-edit.ts';
 import { SCRIPT_EPISODES_INCOMPLETE } from './script-contracts.ts';
 import type { ScriptProgressWriter } from './script-progress.ts';
-import { MAX_STRUCTURE_SUBJECTS } from './structure-limits.ts';
 import type {
   EpisodeScriptTaskRow,
   ScriptBlueprint,
@@ -22,7 +21,6 @@ import type {
 } from './script-contracts.ts';
 import type { EpisodeDraft } from './structure-spec-episode.ts';
 import { episodeSubjectNames } from './structure-spec-episode.ts';
-import { blueprintSubjectCount } from './structure-spec-blueprint.ts';
 import {
   episodeRegenerateSpec,
   formalEpisodeScriptSpec,
@@ -168,7 +166,6 @@ async function extractLongBlueprint(
   run: RunStage,
   plan: ScriptPromptSource & {
     readonly instruction?: string;
-    readonly structure?: ScriptStructure;
   },
   ends: readonly number[],
   snapshot: ChatRuntimeSnapshot,
@@ -200,16 +197,6 @@ async function extractLongBlueprint(
 
   if (existingBlueprint) return { state: 'succeeded', facts, blueprint: existingBlueprint };
   const verifiedSubjects = [...subjects.values()];
-  const referencedSubjects = plan.structure ? retainReferencedSubjects(plan.structure, []) : [];
-  const subjectCount = blueprintSubjectCount(verifiedSubjects, referencedSubjects);
-  const names = (list: readonly StructureSubject[]) =>
-    JSON.stringify(list.map(({ kind, name }) => ({ kind, name })));
-  const knownNames =
-    '\n已识别主体：' +
-    names(verifiedSubjects) +
-    (subjectCount > MAX_STRUCTURE_SUBJECTS && referencedSubjects.length
-      ? '\n分集已引用主体：' + names(referencedSubjects)
-      : '');
   const instruction = plan.instruction
     ? '\n' + formatDataBlock('instruction', plan.instruction)
     : '';
@@ -217,10 +204,9 @@ async function extractLongBlueprint(
     sharedContext:
       structureSharedContext({
         project: plan.project,
-        text: text + headingGuide + knownNames,
+        text: text + headingGuide,
       }) + instruction,
     verifiedSubjects,
-    referencedSubjects,
   });
   const blueprintText = compactPartFacts(facts, (text) =>
     scriptPromptFits(snapshot, structureBlueprintSpec, finalizeBlueprint(text)),
@@ -405,8 +391,6 @@ export async function executeScriptTask(
     for (const character of audit.value) {
       const key = characterKey(character.name);
       if (known.has(key)) continue;
-      if (subjects.length >= MAX_STRUCTURE_SUBJECTS)
-        return { state: 'failed', error: 'STRUCTURE_OUTPUT_TOO_LARGE' };
       known.add(key);
       subjects.push(character);
     }

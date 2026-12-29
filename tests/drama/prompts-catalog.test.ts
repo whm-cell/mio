@@ -20,7 +20,6 @@ import { episodeSubjectNames } from '../../src/drama/structure-spec-episode.ts';
 import {
   MAX_EPISODE_TEXT_BYTES,
   MAX_STRUCTURE_BYTES,
-  MAX_STRUCTURE_SUBJECTS,
   structureFitsBudget,
 } from '../../src/drama/structure-limits.ts';
 import {
@@ -229,7 +228,7 @@ it('reserves one repair and switches to a bounded source plan when the full sour
   expect(lesser.input.sourcePartEnds?.at(-1)).toBe(plan.input.text.length);
 });
 
-it('repairs the verified cast and oversized boundaries of a long manuscript without losing source text', async () => {
+it('preserves the entire verified cast and repairs oversized boundaries of a long manuscript without losing source text', async () => {
   const people = Array.from({ length: 56 }, (_, index) => ({
     kind: 'character' as const,
     name: index === 0 ? '阿青' : '旅客' + index,
@@ -249,22 +248,22 @@ it('repairs the verified cast and oversized boundaries of a long manuscript with
     );
   });
   const text = parts.join('');
-  const selected = [...people.slice(0, 53), people.at(-1)!];
   const { scriptDesign } = scriptBlueprint;
   const episodes = episodeOutlines(4).episodes.map((episode, index) => ({
     ...episode,
     endPart: index + 1,
   }));
-  const replies = [
-    ...parts.map((_, index) => ({
-      facts: '列车驶过第' + (index + 1) + '站。',
-      subjects: people.slice(index * 14, (index + 1) * 14).map((subject) => ({
-        ...subject,
-        evidence: subject.name + '上车。',
-      })),
+  const partsWithFacts = parts.map((_, index) => ({
+    facts: '列车驶过第' + (index + 1) + '站。',
+    subjects: people.slice(index * 14, (index + 1) * 14).map((subject) => ({
+      ...subject,
+      evidence: subject.name + '上车。',
     })),
+  }));
+  const replies = [
+    ...partsWithFacts,
     { scriptDesign, subjects: [{ kind: 'character', name: '未出场的人' }] },
-    { scriptDesign, subjects: selected.map(({ kind, name }) => ({ kind, name })) },
+    { scriptDesign },
     {
       episodes: [
         { ...episodes[0], endPart: 2 },
@@ -329,23 +328,23 @@ it('repairs the verified cast and oversized boundaries of a long manuscript with
       'structured-repair',
     ]);
     const messages = f.requests.map(({ body }) => promptMessages(body));
-    expect(messages[4]![0]).toContain('精选');
-    expect(messages[4]![1]).toContain('旅客55');
-    expect(messages[5]!.at(-1)).toContain('逐字匹配');
+    expect(messages[4]![0]).toContain('唯一根字段为 scriptDesign');
+    expect(messages[4]![1]).not.toContain('旅客55');
+    expect(messages[5]!.at(-1)).toContain('请仅提供 scriptDesign');
+    expect(messages[6]![1]).toContain('旅客55');
     expect(messages[6]!.at(-1)).toContain(
       'partBytes: ' + JSON.stringify(parts.map((part) => Buffer.byteLength(part))),
     );
     expect(messages[7]!.at(-1)).toContain('STRUCTURE_END_PART_INVALID');
-    expect(result.output.subjects).toEqual(selected);
+    expect(result.output.subjects).toEqual(people);
     expect(result.output.items.map((item) => item.text)).toEqual(parts);
     expect(structureFitsBudget(result.output)).toBe(true);
 
     // Refresh retains 阿青 because the episodes reference her, even if the model omits her.
-    const otherNames = people.slice(1, 55).map(({ kind, name }) => ({ kind, name }));
     replies.push(
-      ...replies.slice(0, 4),
-      { scriptDesign, subjects: otherNames },
-      { scriptDesign, subjects: otherNames.slice(0, 53) },
+      { ...partsWithFacts[0]!, subjects: partsWithFacts[0]!.subjects.slice(1) },
+      ...partsWithFacts.slice(1),
+      { scriptDesign },
     );
     const refresh = prepareScriptTaskBudget(
       {
@@ -356,9 +355,9 @@ it('repairs the verified cast and oversized boundaries of a long manuscript with
     );
     const refreshed = await executeScriptTask({ ...task, ...refresh }, snapshot, runner);
     if (refreshed.state !== 'succeeded') throw new Error(JSON.stringify(refreshed));
-    expect(refreshed.output.subjects).toEqual([...people.slice(1, 54), people[0]]);
-    expect(observations.slice(-2)).toEqual(['structured', 'structured-repair']);
-    expect(promptMessages(f.requests.at(-1)!.body).at(-1)).toContain('已引用');
+    expect(refreshed.output.subjects).toEqual([...people.slice(1), people[0]]);
+    expect(observations.slice(-5)).toEqual(Array<string>(5).fill('structured'));
+    expect(promptMessages(f.requests.at(-1)!.body)[1]).toContain('更新蓝图');
     expect(structureFitsBudget(refreshed.output)).toBe(true);
   } finally {
     await f.runtime.close();
@@ -413,52 +412,36 @@ it('leaves a feasible three-episode outline when four equal prompt chunks cannot
   ).toBe(true);
 });
 
-it('keeps the design-only path through 54 subjects and requires unique exact pairs above it', () => {
-  const people = Array.from({ length: MAX_STRUCTURE_SUBJECTS + 1 }, (_, i) => ({
-    ...scriptBlueprint.subjects[0]!,
-    name: '旅客' + i,
-  }));
-  const { scriptDesign } = scriptBlueprint;
-  const verifiedSubjects = people.slice(0, MAX_STRUCTURE_SUBJECTS);
-  expect(
-    structureBlueprintSpec.parseAndValidate(JSON.stringify({ scriptDesign }), {
-      sharedContext,
-      verifiedSubjects,
-    }),
-  ).toEqual({ ok: true, value: { scriptDesign, subjects: verifiedSubjects } });
-  const overlap = {
-    sharedContext,
-    verifiedSubjects,
-    referencedSubjects: verifiedSubjects.slice(0, 1),
-  };
-  expect(structureBlueprintSpec.buildInput(overlap).system).not.toContain('精选');
-  expect(
-    structureBlueprintSpec.parseAndValidate(JSON.stringify({ scriptDesign }), overlap).ok,
-  ).toBe(true);
-  const distinct = {
-    ...overlap,
-    referencedSubjects: [{ ...verifiedSubjects[0]!, kind: 'prop' as const, displayRole: '' }],
-  };
-  expect(structureBlueprintSpec.buildInput(distinct).system).toContain('精选');
-  expect(
-    structureBlueprintSpec.parseAndValidate(JSON.stringify({ scriptDesign }), distinct).ok,
-  ).toBe(false);
-  const first = { kind: 'character', name: '旅客0' };
-  for (const subjects of [
-    [{ ...first, kind: 'prop' }],
-    [{ ...first, name: '旅客0 ' }],
-    [first, first],
-    [{ ...first, description: '改写描述' }],
-    people.map(({ kind, name }) => ({ kind, name })),
-  ]) {
+it.each([54, 55, 100, 1000])(
+  'keeps all %i verified subjects and rejects replacement rosters',
+  (count) => {
+    const people = Array.from({ length: count }, (_, i) => ({
+      ...scriptBlueprint.subjects[0]!,
+      name: '旅客' + i,
+    }));
+    const { scriptDesign } = scriptBlueprint;
+    const input = { sharedContext, verifiedSubjects: people };
+    expect(structureBlueprintSpec.buildInput(input).system).toContain('唯一根字段为 scriptDesign');
     expect(
-      structureBlueprintSpec.parseAndValidate(JSON.stringify({ scriptDesign, subjects }), {
-        sharedContext,
-        verifiedSubjects: people,
-      }).ok,
-    ).toBe(false);
-  }
-});
+      structureBlueprintSpec.parseAndValidate(JSON.stringify({ scriptDesign }), input),
+    ).toEqual({ ok: true, value: { scriptDesign, subjects: people } });
+    const first = { kind: 'character', name: '旅客0' };
+    for (const subjects of [
+      [{ ...first, kind: 'prop' }],
+      [{ ...first, name: '旅客0 ' }],
+      [first, first],
+      [{ ...first, description: '改写描述' }],
+      people.map(({ kind, name }) => ({ kind, name })),
+    ]) {
+      expect(
+        structureBlueprintSpec.parseAndValidate(JSON.stringify({ scriptDesign, subjects }), {
+          sharedContext,
+          verifiedSubjects: people,
+        }).ok,
+      ).toBe(false);
+    }
+  },
+);
 
 it('accepts exactly 256 KiB per long episode and diagnoses a one-byte overflow in the final range', () => {
   const raw = JSON.stringify({
@@ -481,6 +464,22 @@ it('accepts exactly 256 KiB per long episode and diagnoses a one-byte overflow i
     ok: false,
     issues: [{ code: 'STRUCTURE_END_PART_INVALID', path: ['episodes', 1, 'endPart'] }],
   });
+});
+
+it('aggregates subject diagnostics up to the same 20-issue repair budget as episodes', () => {
+  const subjects = Array.from({ length: 24 }, (_, index) => ({
+    ...scriptBlueprint.subjects[0]!,
+    name: '乘客' + index,
+    description: '',
+  }));
+  const result = structureBlueprintSpec.parseAndValidate(
+    JSON.stringify({ ...scriptBlueprint, subjects }),
+    { sharedContext },
+  );
+  if (result.ok) throw new Error('invalid subjects accepted');
+  expect(result.issues.map(({ path }) => path)).toEqual(
+    Array.from({ length: 20 }, (_, index) => ['subjects', index, 'description']),
+  );
 });
 
 it('rejects placeholders, presentation boilerplate, redundant design and camera-only scene names', () => {
@@ -912,7 +911,7 @@ it.each([1, 10])(
     const diagnosticsPerEpisode = 20 / episodeCount;
     const surnames = Array.from(
       '赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦尤许何吕施张孔曹严华金魏陶姜戚谢邹喻柏水窦章云苏潘葛奚范彭郎鲁韦昌马苗凤花',
-    ).slice(0, MAX_STRUCTURE_SUBJECTS);
+    );
     const characters = surnames.map((surname) => ({
       kind: 'character' as const,
       name: surname + '明远',

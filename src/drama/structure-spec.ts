@@ -26,7 +26,6 @@ import type {
   StructureSubject,
 } from './script-contracts.ts';
 import {
-  blueprintSubjectCount,
   parseBlueprint,
   parseBlueprintCharacterAudit,
   parseScriptPartFacts,
@@ -129,26 +128,21 @@ export const structureBlueprintSpec = scriptSpec<
   {
     readonly sharedContext: string;
     readonly verifiedSubjects?: readonly StructureSubject[];
-    readonly referencedSubjects?: readonly StructureSubject[];
   },
   ScriptBlueprint
 >(
   'drama.script_confirm@v1',
   LONG_STRUCTURED_OUTPUT_BUDGET,
   0.2,
-  ({ sharedContext, verifiedSubjects, referencedSubjects }) => ({
-    system:
-      verifiedSubjects === undefined
-        ? scriptBlueprintSystem
-        : longScriptDesignSystem(blueprintSubjectCount(verifiedSubjects, referencedSubjects)),
+  ({ sharedContext, verifiedSubjects }) => ({
+    system: verifiedSubjects === undefined ? scriptBlueprintSystem : longScriptDesignSystem,
     sharedContext,
     prompt:
       verifiedSubjects === undefined
         ? '通读原稿，提取剧本设计和主体库。'
         : '综合按原始顺序列出的各片段事实，形成完整剧本设计。保留最末片段的转折和结果。',
   }),
-  (raw, { verifiedSubjects, referencedSubjects }) =>
-    parseBlueprint(raw, verifiedSubjects, referencedSubjects),
+  (raw, { verifiedSubjects }) => parseBlueprint(raw, verifiedSubjects),
 );
 
 export const structureBlueprintCharacterAuditSpec = scriptSpec<

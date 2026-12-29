@@ -2708,7 +2708,7 @@ it('edits blueprint fields and propagates roster changes, then refreshes only th
   expect(removed.structure.subjects.map(({ name }) => name)).toEqual(['山上的教室', '青禾']);
 });
 
-it('selects from 54 verified subjects when a long blueprint refresh must retain one more character', async () => {
+it('keeps all 54 verified subjects when a long blueprint refresh must retain one more character', async () => {
   const p = await project();
   const path = base(p.id) + '/script/structure';
   await confirm(p.id, 2, 2);
@@ -2743,16 +2743,7 @@ it('selects from 54 verified subjects when a long blueprint refresh must retain 
   );
   expect(saved.structure.items.map(({ characters }) => characters)).toEqual([['阿青'], ['阿青']]);
   for (const subjects of parts) f.respond(JSON.stringify({ facts: '旅客在雨中上车。', subjects }));
-  const selected = passengers.slice(0, 53);
-  f.modelResponses.push(async (request) => {
-    const [system] = promptMessages(await request.json());
-    const { scriptDesign } = scriptBlueprint;
-    const subjects = selected.map(({ kind, name }) => ({ kind, name }));
-    return protocolResponse(
-      request,
-      JSON.stringify(system!.includes('精选') ? { scriptDesign, subjects } : { scriptDesign }),
-    );
-  });
+  f.respond(JSON.stringify({ scriptDesign: scriptBlueprint.scriptDesign }));
   const before = f.modelRequests.length;
   const job = await json<TaskRow>(
     await call(path + '/blueprint/extractions', {
@@ -2770,10 +2761,11 @@ it('selects from 54 verified subjects when a long blueprint refresh must retain 
   });
   expect(f.modelRequests).toHaveLength(before + 3);
   const [system, context] = promptMessages(f.modelRequests.at(-1)!.body);
-  expect(system).toContain('精选');
-  expect(context).toContain('分集已引用主体：[{"kind":"character","name":"阿青"}]');
+  expect(system).toContain('唯一根字段为 scriptDesign');
+  expect(context).toContain('旅客在雨中上车。');
+  expect(context).not.toContain('分集已引用主体');
   const { data: refreshed } = await json<ActiveStructure>(await call(path));
-  expect(refreshed.subjects).toEqual([...selected, ...scriptBlueprint.subjects]);
+  expect(refreshed.subjects).toEqual([...passengers, ...scriptBlueprint.subjects]);
   expect(refreshed.items).toEqual(saved.structure.items);
 });
 
@@ -2854,7 +2846,167 @@ it('checks the structure, budget and revision before a published refresh and pro
   expect(saved.data.scriptDesign.coreConflict).toBe(coreConflict);
 });
 
-it('checks missed named characters against the whole original before closing downstream references', async () => {
+it.each([100, 1000])(
+  'parses, edits, publishes and reads back all %i blueprint subjects',
+  async (count) => {
+    const route = makeChatRouteFixture('large-roster-' + count, 'deepseek', {
+      contextWindow: 1_000_000,
+      maxOutputTokens: 384_000,
+    });
+    const { modelRef } = await f.chat(f.owner.userId, undefined, route);
+    const people = Array.from({ length: count }, (_, index) => ({
+      ...scriptBlueprint.subjects[0]!,
+      name: '旅客' + index,
+    }));
+    const names = people.map(({ name }) => name);
+    const p = await project(names.join('、') + '一起走下列车。');
+    const path = base(p.id) + '/script';
+    const before = f.modelRequests.length;
+    f.respond(JSON.stringify({ ...scriptBlueprint, subjects: people }));
+    f.respond(emptyCharacterAudit);
+    f.respond(JSON.stringify(episodeOutlines(1, '下车', names)));
+    f.respond(JSON.stringify(episodeDraft(1, '下车', names)));
+    const accepted = await json<TaskRow>(
+      await call(path + '/confirm', {
+        requestId: randomUUID(),
+        baseRevision: 2,
+        episodeCount: 1,
+        modelRef,
+      }),
+      202,
+    );
+    expect(await task(p.id, accepted.id)).toMatchObject({ state: 'succeeded', settledRevision: 3 });
+    expect(f.modelRequests).toHaveLength(before + 4);
+    const { data } = await json<ActiveStructure>(await call(path + '/structure'));
+    expect(data.subjects).toEqual(people);
+    expect(data.items[0]!.characters).toEqual(names);
+    const characters = names.toReversed();
+    const edited = await json<ScriptWorkspaceRow & { structure: ScriptStructure }>(
+      await call(
+        path + '/structure',
+        {
+          requestId: randomUUID(),
+          baseRevision: 3,
+          operations: [{ op: 'update', itemId: data.items[0]!.itemId, changes: { characters } }],
+        },
+        'PATCH',
+      ),
+    );
+    expect(edited.structure.items[0]!.characters).toEqual(characters);
+    await json(
+      await call(path + '/structure/publish', {
+        requestId: randomUUID(),
+        baseRevision: edited.revision,
+        impactPolicy: 'preserve_downstream',
+      }),
+      201,
+    );
+    const published = await json<ActiveStructure>(await call(path + '/structure'));
+    expect(published.data.subjects).toEqual(people);
+    expect(published.publishedData).toEqual(edited.structure);
+    expect(published.publishedRevision).toBe(5);
+  },
+);
+
+it('repairs simultaneous subject errors with one complete diagnostic list and one repair call', async () => {
+  const p = await project('阿青走过山城，翻看旧信。');
+  const path = base(p.id) + '/script';
+  const before = f.modelRequests.length;
+  const subjects = [
+    ...scriptBlueprint.subjects,
+    { kind: 'scene', name: '山城', displayRole: '', description: '城门封闭。' },
+    { kind: 'prop', name: '旧信', displayRole: '', description: '写着山城地址。' },
+  ];
+  f.respond(
+    JSON.stringify({
+      ...scriptBlueprint,
+      subjects: [
+        { ...subjects[0], name: '待补充' },
+        { ...subjects[1], displayRole: '主角' },
+        { ...subjects[2], description: '' },
+      ],
+    }),
+  );
+  f.respond(JSON.stringify({ ...scriptBlueprint, subjects }));
+  f.respond(emptyCharacterAudit);
+  queueSplit(1);
+  const accepted = await json<TaskRow>(
+    await call(path + '/confirm', {
+      requestId: randomUUID(),
+      baseRevision: 2,
+      episodeCount: 1,
+      modelRef: chat.modelRef,
+    }),
+    202,
+  );
+  const result = await task(p.id, accepted.id);
+  expect(result.state).toBe('succeeded');
+  expect(result.observations.map(({ purpose }) => purpose)).toEqual([
+    'structured',
+    'structured-repair',
+    'structured',
+    'structured',
+    'structured',
+  ]);
+  const repair = promptMessages(f.modelRequests[before + 1]!.body).at(-1)!;
+  for (const [index, field] of ['name', 'displayRole', 'description'].entries())
+    expect(repair).toContain(JSON.stringify(['subjects', index, field]));
+  expect((await json<ActiveStructure>(await call(path + '/structure'))).data.subjects).toEqual(
+    subjects,
+  );
+});
+
+it('records safe field diagnoses for both failed blueprint attempts', async () => {
+  const p = await project();
+  const before = f.modelRequests.length;
+  const invalid = JSON.stringify({
+    ...scriptBlueprint,
+    subjects: [
+      { ...scriptBlueprint.subjects[0], kind: 'private-kind' },
+      { ...scriptBlueprint.subjects[0], name: '待补充', description: '' },
+    ],
+  });
+  f.respond(invalid);
+  f.respond(invalid);
+  const accepted = await json<TaskRow>(
+    await call(base(p.id) + '/script/confirm', {
+      requestId: randomUUID(),
+      baseRevision: 2,
+      modelRef: chat.modelRef,
+    }),
+    202,
+  );
+  const failed = await task(p.id, accepted.id);
+  expect(failed).toMatchObject({
+    state: 'failed',
+    errorCode: 'MODEL_OUTPUT_INVALID',
+    output: null,
+  });
+  expect(f.modelRequests).toHaveLength(before + 2);
+  expect(failed.observations).toHaveLength(2);
+  for (const observation of failed.observations) {
+    expect(observation.validationIssues).toEqual([
+      {
+        path: ['subjects', 0, 'kind'],
+        code: 'SUBJECT_KIND_INVALID',
+        message: 'Invalid subject kind.',
+      },
+      {
+        path: ['subjects', 1, 'name'],
+        code: 'SUBJECT_NAME_INVALID',
+        message: 'Invalid subject name.',
+      },
+      {
+        path: ['subjects', 1, 'description'],
+        code: 'SUBJECT_FIELD_INVALID',
+        message: 'Invalid subject field value.',
+      },
+    ]);
+  }
+  expect(JSON.stringify(failed.observations)).not.toContain('private-kind');
+});
+
+it('adds the 55th character after checking evidence against the whole original and closes references', async () => {
   const evidence = '老魏接过空药罐，从抽屉里掏出那张有油污的地址。';
   const p = await project('阿青离开山城调查钥匙。\n\n她绕过车站，来到最后一间药铺。' + evidence);
   const path = base(p.id) + '/script';
@@ -2863,8 +3015,15 @@ it('checks missed named characters against the whole original before closing dow
     displayRole: '药铺掌柜',
     description: '把地址交给阿青的老掌柜。',
   };
+  const roster = [
+    ...scriptBlueprint.subjects,
+    ...Array.from({ length: 53 }, (_, index) => ({
+      ...scriptBlueprint.subjects[0]!,
+      name: '旅客' + index,
+    })),
+  ];
   const before = f.modelRequests.length;
-  f.respond(JSON.stringify(scriptBlueprint));
+  f.respond(JSON.stringify({ ...scriptBlueprint, subjects: roster }));
   f.respond(
     JSON.stringify({ missingCharacters: [{ ...lateCharacter, evidence: '老魏来自南方。' }] }),
   );
@@ -2900,10 +3059,7 @@ it('checks missed named characters against the whole original before closing dow
   expect(calls[2]!.at(-1)).toContain('逐字保留证据');
   expect(calls[3]![1]).toContain('老魏');
   const { data } = await json<ActiveStructure>(await call(path + '/structure'));
-  expect(data.subjects).toEqual([
-    ...scriptBlueprint.subjects,
-    { ...lateCharacter, kind: 'character' },
-  ]);
+  expect(data.subjects).toEqual([...roster, { ...lateCharacter, kind: 'character' }]);
   expect(data.items.map(({ characters }) => characters)).toEqual([['阿青'], ['阿青', '老魏']]);
 });
 

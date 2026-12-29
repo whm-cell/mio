@@ -43,7 +43,6 @@ import {
   MAX_EPISODE_TEXT_BYTES,
   MAX_SCRIPT_DESIGN_BYTES,
   MAX_STRUCTURE_SUBJECT_DESCRIPTION_BYTES,
-  MAX_STRUCTURE_SUBJECTS,
   MAX_STRUCTURE_SUBJECT_NAME_BYTES,
 } from './structure-limits.ts';
 import type {
@@ -334,7 +333,7 @@ const structureItemFields = [
 ];
 
 function structureSubjectNames(value: unknown): readonly string[] {
-  if (!Array.isArray(value) || value.length > MAX_STRUCTURE_SUBJECTS) invalid();
+  if (!Array.isArray(value)) invalid();
   return value.map((entry) => {
     const name = text(entry, MAX_STRUCTURE_SUBJECT_NAME_BYTES, true);
     if (Buffer.byteLength(name) > MAX_STRUCTURE_SUBJECT_NAME_BYTES) invalid();
@@ -661,8 +660,13 @@ function overviewMediaQuery(
   return { section, episodeId, limit: Number(limit), afterId };
 }
 
-function uuidList(value: unknown, max: number, allowEmpty = true): readonly string[] {
-  if (!Array.isArray(value) || value.length > max || (!allowEmpty && value.length === 0)) invalid();
+function uuidList(value: unknown, max?: number, allowEmpty = true): readonly string[] {
+  if (
+    !Array.isArray(value) ||
+    (max !== undefined && value.length > max) ||
+    (!allowEmpty && value.length === 0)
+  )
+    invalid();
   const ids = value.map(uuid);
   if (new Set(ids).size !== ids.length) invalid();
   return ids;
@@ -1952,7 +1956,7 @@ async function dispatch(
     case 'episode-subjects': {
       keys(body, ['baseRevision', 'subjectIds']);
       const baseRevision = revision(body.baseRevision);
-      const subjectIds = uuidList(body.subjectIds, 54);
+      const subjectIds = uuidList(body.subjectIds);
       return service.run((store) =>
         store.subjects.replaceEpisode(ownerId, id, baseRevision, subjectIds),
       );

@@ -8,7 +8,6 @@ export const MAX_DRAMA_EPISODE_NUMBER = 100_000;
 export const MAX_STRUCTURE_BYTES = 8 * 1024 * 1024;
 export const MAX_SCRIPT_DESIGN_BYTES = 16 * 1024;
 export const MAX_EPISODE_TEXT_BYTES = 256 * 1024;
-export const MAX_STRUCTURE_SUBJECTS = 54;
 export const MAX_STRUCTURE_SUBJECT_NAME_BYTES = 300;
 export const MAX_STRUCTURE_SUBJECT_DESCRIPTION_BYTES = 16 * 1024;
 
@@ -62,7 +61,6 @@ export interface ScriptStructure extends ScriptBlueprint {
 }
 export function structureFitsBudget(value: ScriptStructure): boolean {
   return (
-    value.subjects.length <= MAX_STRUCTURE_SUBJECTS &&
     value.items.length >= 1 &&
     value.items.length <= MAX_DRAMA_EPISODES &&
     Object.values(value.scriptDesign).every(

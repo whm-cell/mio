@@ -2921,6 +2921,79 @@ it('recomputes model-owned global facts when a selected episode removes the last
   });
 });
 
+it('replaces all 100 episode bindings and preserves them on invalid, stale or cross-project writes', async () => {
+  const p = await project();
+  const e = await episode(p.id, 1);
+  const previous = await subject(p.id);
+  const foreign = await subject((await project()).id);
+  const { rows } = await f.pool.query<{ id: string }>(
+    `INSERT INTO mio_drama_subjects(owner_id,project_id,kind,name)
+     SELECT $1,$2,'character','旅客'||n FROM generate_series(1,100) n RETURNING id`,
+    [f.owner.userId, p.id],
+  );
+  const ids = rows.map(({ id }) => id);
+  expect(ids).toHaveLength(100);
+  const replace = (baseRevision: number, subjectIds: string[]) =>
+    call(`/api/v1/drama-episodes/${e.id}/subjects`, { baseRevision, subjectIds }, 'PUT');
+  const linked = async () => {
+    const { items } = await json<{ items: SubjectRow[] }>(
+      await call(`/api/v1/drama-projects/${p.id}/subjects?episodeId=${e.id}`),
+    );
+    return items.map(({ id }) => id).sort();
+  };
+  await json(await replace(e.revision, [previous.id]));
+  const revision = e.revision + 2;
+  expect(await json(await replace(e.revision + 1, ids))).toEqual({
+    episodeId: e.id,
+    subjectIds: ids,
+    revision,
+  });
+  expect(await linked()).toEqual(ids.toSorted());
+  for (const invalid of [['invalid-id'], [ids[0]!, ids[0]!]]) {
+    expect(await json(await replace(revision, invalid), 400)).toMatchObject({
+      error: { code: 'BODY_INVALID' },
+    });
+  }
+  expect(await json(await replace(revision - 1, []), 409)).toMatchObject({
+    error: { code: 'REVISION_CONFLICT' },
+  });
+  expect(await json(await replace(revision, [ids[0]!, foreign.id]), 404)).toMatchObject({
+    error: { code: 'SUBJECT_NOT_FOUND' },
+  });
+  expect(await linked()).toEqual(ids.toSorted());
+  expect(await json(await replace(revision, []))).toEqual({
+    episodeId: e.id,
+    subjectIds: [],
+    revision: revision + 1,
+  });
+  expect(await linked()).toEqual([]);
+});
+
+it('still limits subject references and explicit image batches to 54 IDs', async () => {
+  const p = await project();
+  const s = await subject(p.id);
+  // A mismatched revision distinguishes accepted lists from body errors without starting images.
+  for (const [size, status, code] of [
+    [54, 409, 'REVISION_CONFLICT'],
+    [55, 400, 'BODY_INVALID'],
+  ] as const) {
+    const ids = Array.from({ length: size }, () => randomUUID());
+    const references = await call(
+      path(s.id) + '/references',
+      { baseRevision: s.revision + 1, assetIds: ids },
+      'PUT',
+    );
+    const batch = await call(`/api/v1/drama-projects/${p.id}/subject-generations`, {
+      requestId: randomUUID(),
+      baseRevision: p.revision + 1,
+      modelRef: 'fixture',
+      subjectIds: ids,
+    });
+    for (const response of [references, batch])
+      expect(await json(response, status)).toMatchObject({ error: { code } });
+  }
+});
+
 it('keeps references out of candidates, enforces owners/revisions, and never promotes another candidate after primary removal', async () => {
   const p = await project(),
     s = await subject(p.id);

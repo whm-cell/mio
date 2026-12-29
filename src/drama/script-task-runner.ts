@@ -31,6 +31,7 @@ import type {
   StructureSubject,
   TaskRow,
 } from './script-contracts.ts';
+import { subjectKey } from './structure-spec-blueprint.ts';
 import type { EpisodeBatch, EpisodeDraft } from './structure-spec-episode.ts';
 import { episodeSubjectNames } from './structure-spec-episode.ts';
 import {
@@ -199,10 +200,6 @@ function compactPartFacts(
     if (fits(text)) return text;
   }
   return null;
-}
-
-function subjectKey(kind: StructureSubject['kind'], name: string) {
-  return kind + ':' + name.replace(/\s+/gu, '').toLowerCase();
 }
 
 function mergeSubjects(

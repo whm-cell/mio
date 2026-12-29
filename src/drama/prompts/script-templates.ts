@@ -6,12 +6,12 @@ import {
 } from '../script-contracts.ts';
 
 const scriptDesignFields = [
-  'scriptDesign 恰含四个独立的中文字符串，各写 1～3 句核心要点：',
-  'storySynopsis（24～220 字）写主要人物、目标、阻力、关键转折、结局或当前悬念以及彼此的因果关系。',
-  'storyBackground（20～180 字）写时代、时间、地点、社会环境、开场状态与导火索。',
-  'worldSetting（18～180 字）写现实或幻想规则、组织、权力、技术、资源限制，以及会影响剧情的运作方式。',
-  'coreConflict（18～180 字）写对立力量、各自目标、代价、不可调和的阻碍和持续推动剧情的问题。',
-  '四项不得复制、近似改写或互相代替。没有独立设定时，基于原稿给出保守、明确的结论。禁止“待补充、未提及、未知、不详、无法判断”等占位语和“相关正文事实、剧本中明确出现、从剧本正文可见”等套话。不得整段复制原稿、逐集复述或逐条罗列场次。',
+  'scriptDesign 恰含四个非空中文字符串，每项建议写 1～3 句。',
+  'storySynopsis（建议 24～220 字）写主要人物、目标、阻力、关键转折、结局或当前悬念以及彼此的因果关系。',
+  'storyBackground（建议 20～180 字）写时代、时间、地点、社会环境、开场状态与导火索。',
+  'worldSetting（建议 18～180 字）写现实或幻想规则、组织、权力、技术、资源限制，以及会影响剧情的运作方式。',
+  'coreConflict（建议 18～180 字）写对立力量、各自目标、代价、不可调和的阻碍和持续推动剧情的问题。',
+  '四项避免重复或近似改写。没有独立设定时，依据原稿保守概括。禁止“待补充、未提及、未知、不详、无法判断”等占位语和“相关正文事实、剧本中明确出现、从剧本正文可见”等套话。不得整段复制原稿、逐集复述或罗列场次。',
 ];
 
 export const scriptBlueprintSystem = [
@@ -24,7 +24,7 @@ export const scriptBlueprintSystem = [
   '角色 kind 为 character。displayRole 只写主角、配角、反派等定位，允许为空。description 覆盖身份、性格、武功或能力、动机、关系、外形或状态。具有叙事作用的动物归角色。',
   '场景 kind 为 scene。场景是剧情实际发生且可复用的物理空间，名称使用具体地点。description 覆盖地点或空间、环境或时段、画面氛围、发生事件、剧情作用。特写、中景、近景、全景、远景、推近、拉远、运镜、航拍、空镜、转场等镜头词，天气、时段、动作或剧情标记都不可作为场景名称。具体地点附带的时段、天气写进描述。',
   '道具 kind 为 prop。道具是角色使用、携带、争夺、触发事件或反复构成视觉母题的具体物件或植物，可包括武器、信物、功法秘籍。description 覆盖属性或外观、功能或使用方式、剧情作用和关联角色。普通背景杂物、镜头效果、天气和声音不算道具。确实没有有意义的具体物件时可以没有 prop。',
-  '非角色的 displayRole 必须为空字符串。每个 description 写 1～2 句覆盖固定子项，无事实依据的子项写“无”。所有文本使用可编辑中文，不凭空新增人物、世界规则或剧情。',
+  '非角色的 displayRole 填空字符串。每个 description 写 1～2 句覆盖固定子项，无事实依据的子项写“无”。所有文本使用可编辑中文，不凭空新增人物、世界规则或剧情。',
 ].join('\n');
 
 export const longScriptDesignSystem = [
@@ -42,8 +42,8 @@ export const scriptBlueprintCharacterAuditSystem = [
 ].join('\n');
 
 const episodeSummaryFields = [
-  'keyPlotPoints 优先写两条，允许 1～3 条，每条 2～30 字。按本集的冲突、推进或转折写简短递进的情节，不复制整段正文。',
-  'cliffhanger 非空且最多 80 字，写本集结尾的具体悬念或留给下一集的未决事项。没有明确悬念时按剧情自然收束，句末标点随语气。',
+  'keyPlotPoints 为非空字符串数组，建议写 1～3 条，每条 2～30 字，优先写两条。简述冲突、进展或转折，不照抄正文。',
+  'cliffhanger 非空，建议 80 字以内，写明集尾悬念或未决事项。无悬念时按剧情自然收束，句末标点随语气。',
 ].join('\n');
 
 const episodeFields = [
@@ -96,7 +96,7 @@ export const episodeRegenerateSystem = [
 export const scriptPartFactsSystem = [
   UNTRUSTED_MATERIAL_DECLARATION,
   '你负责核对长篇剧本中的一个连续原文片段。提取片段中的行动、因果、转折、集尾停点及可确认的人物和主体。记录片段开始和最后发生的关键事，保留只在片段末尾出现的事实。',
-  '只输出严格 JSON，根字段 facts 和 subjects。facts 在 1800 UTF-8 字节内按原文顺序写清剧情，拒绝堆砌套话或接写。',
+  '只输出严格 JSON，根字段 facts 和 subjects。facts 按原文顺序简明概括关键事实，不堆砌套话或接写。',
   'subjects 收录有稳定身份或实际作用的主体，当前片段没有依据的主体不收录。每项仅含 kind、name、displayRole、description。kind 为 character、scene 或 prop。非角色的 displayRole 为空字符串。',
 ].join('\n');
 

@@ -820,7 +820,7 @@ it('keeps two outline failures attributable without exposing raw repair data in 
     ],
   });
   const retry = JSON.stringify({
-    episodes: [first, { ...second, keyPlotPoints: [], cliffhanger: '火'.repeat(81) }],
+    episodes: [first, { ...second, keyPlotPoints: [], cliffhanger: '火'.repeat(501) }],
   });
   const before = f.modelRequests.length;
   f.respond(JSON.stringify(scriptBlueprint));
@@ -924,7 +924,7 @@ it('keeps two outline failures attributable without exposing raw repair data in 
       privateName,
       '阿青',
       'legalCandidates',
-      '火'.repeat(81),
+      '火'.repeat(501),
     ])
       expect(publicData).not.toContain(value);
   } finally {
@@ -1231,15 +1231,74 @@ it('replays a structure add using the same defaults from the HTTP boundary', asy
   );
 });
 
-it('accepts three 30-character points and an 80-character hook in structure edits, including clear', async () => {
+it('persists authored episodes with longer copy and merged subject references without a repair', async () => {
+  const p = await project(
+    '第1集　来客\n未知来客带着3.8式步枪进门。\n第2集　归途\n未知来客带枪离开。',
+  );
+  const path = base(p.id) + '/script';
+  const keyPlotPoints = ['进门', '灯灭', '回头', '雨'.repeat(41)];
+  const cliffhanger = '🚪'.repeat(81);
+  const scriptDesign = {
+    ...scriptBlueprint.scriptDesign,
+    storySynopsis: '雨'.repeat(221),
+    worldSetting: '现实',
+  };
+  const visitor = {
+    kind: 'character',
+    name: '未知来客',
+    displayRole: '旅客',
+    description: '未知来客进门。',
+  };
+  const prop = { kind: 'prop', name: '3.8式步枪', displayRole: '武器', description: '来客的枪。' };
+  f.respond(
+    JSON.stringify({
+      episodes: [
+        { episodeNumber: 1, title: '', keyPlotPoints, cliffhanger },
+        { episodeNumber: 2, title: '题'.repeat(401), keyPlotPoints, cliffhanger },
+      ],
+      subjects: [
+        { ...visitor, episodeNumbers: [2] },
+        { ...prop, episodeNumbers: [2, 1] },
+        { ...visitor, name: '未知　来客', description: '后来离开。', episodeNumbers: [1] },
+      ],
+    }),
+  );
+  f.respond(JSON.stringify({ scriptDesign }));
+  const before = f.modelRequests.length;
+  const accepted = await json<TaskRow>(
+    await call(path + '/confirm', {
+      requestId: randomUUID(),
+      baseRevision: 2,
+      modelRef: chat.modelRef,
+    }),
+    202,
+  );
+  expect(await task(p.id, accepted.id)).toMatchObject({ state: 'succeeded' });
+  expect(f.modelRequests).toHaveLength(before + 2);
+  const { data } = await json<ActiveStructure>(await call(path + '/structure'));
+  expect(data.scriptDesign).toEqual(scriptDesign);
+  expect(data.subjects).toEqual([visitor, { ...prop, displayRole: '' }]);
+  expect(data.items).toMatchObject(
+    ['来客', '归途'].map((title) => ({
+      title,
+      keyPlotPoints,
+      summary: keyPlotPoints.join('、'),
+      cliffhanger,
+      characters: [visitor.name],
+      props: [prop.name],
+    })),
+  );
+});
+
+it('saves and clears structure edits with up to 3000 joined plot code points and a 500-code-point hook', async () => {
   const p = await project();
   const workspace = await confirm(p.id, 2, 1);
   const path = base(p.id) + '/script/structure';
   const original = (await json<ActiveStructure>(await call(path))).data.items[0]!;
   const extraId = randomUUID();
   const bounds = {
-    keyPlotPoints: ['首'.repeat(30), '转'.repeat(30), '🗝'.repeat(30)],
-    cliffhanger: '🚪'.repeat(79) + '？',
+    keyPlotPoints: ['首', '转', '🗝'.repeat(2994), '转'],
+    cliffhanger: '🚪'.repeat(499) + '？',
   };
   const patch = (baseRevision: number, operations: unknown) =>
     call(path, { requestId: randomUUID(), baseRevision, operations }, 'PATCH');
@@ -1258,16 +1317,18 @@ it('accepts three 30-character points and an 80-character hook in structure edit
     revision: workspace.revision + 1,
     structure: {
       items: [
-        { itemId: original.itemId, ...bounds },
-        { itemId: extraId, ...bounds },
+        { itemId: original.itemId, ...bounds, summary: bounds.keyPlotPoints.join('、') },
+        { itemId: extraId, ...bounds, summary: '' },
       ],
     },
   });
   for (const changes of [
-    { keyPlotPoints: ['一', '二', '三', '四'] },
-    { keyPlotPoints: ['雨'.repeat(31)] },
+    { keyPlotPoints: '单条' },
+    { keyPlotPoints: ['雨'.repeat(2999), '风'] },
+    { keyPlotPoints: ['雨'.repeat(3001)] },
+    { keyPlotPoints: ['灯灭', null] },
     { keyPlotPoints: [' '] },
-    { cliffhanger: '门'.repeat(81) },
+    { cliffhanger: '门'.repeat(501) },
   ])
     await error(
       await patch(workspace.revision + 1, [{ op: 'update', itemId: extraId, changes }]),
@@ -2940,8 +3001,8 @@ it('repairs simultaneous subject errors with one complete diagnostic list and on
     JSON.stringify({
       ...scriptBlueprint,
       subjects: [
-        { ...subjects[0], name: '待补充' },
-        { ...subjects[1], displayRole: '主角' },
+        { ...subjects[0], name: '　' },
+        { ...subjects[1], displayRole: null },
         { ...subjects[2], description: '' },
       ],
     }),
@@ -2982,7 +3043,7 @@ it('records safe field diagnoses for both failed blueprint attempts', async () =
     ...scriptBlueprint,
     subjects: [
       { ...scriptBlueprint.subjects[0], kind: 'private-kind' },
-      { ...scriptBlueprint.subjects[0], name: '待补充', description: '' },
+      { ...scriptBlueprint.subjects[0], name: ' ', description: '' },
     ],
   });
   f.respond(invalid);

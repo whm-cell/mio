@@ -273,9 +273,9 @@
 
 ScriptStructure 使用 `mio.drama.structure.v1`，包含 `schema`、`scriptDesign`、`subjects` 和 `items`。草稿、已发布快照、修订和结构化任务输出使用该结构。整包最多 8 MiB。
 
-- `scriptDesign` 包含 `storySynopsis`、`storyBackground`、`worldSetting`、`coreConflict`，分别是故事梗概、故事背景、世界观设定、核心冲突。每项最多 16 KiB。模型生成蓝图时按字段顺序要求 24–220、20–180、18–180、18–180 个有效文字。
-- `subjects` 不限项数，仍受整包大小和单字段长度限制。每项包含 `kind`（`character | scene | prop`）、`name`、`displayRole` 和 `description`。主体名称非空且最多 300 UTF-8 字节，描述最多 16 KiB。非角色的 `displayRole` 为空。
-- `items` 为 1–200 个有序条目，每项包含稳定的 UUIDv4 `itemId`、`title`、`keyPlotPoints`、`characters`、`scenes`、`props`、`cliffhanger`、`summary`、`text`。标题非空且最多 100 字，摘要最多 3000 字，单集正文最多 256 KiB UTF-8。模型生成的 `keyPlotPoints` 原始数组为 1–3 条，提示词优先写两条。每条原始值最多 120 UTF-8 字节，去除首尾空白后按 Unicode 码点计为 2–30 字。校验后按首次出现顺序去重，以顿号连接为 `summary`。生成的 `cliffhanger` 原始值最多 320 UTF-8 字节，去除首尾空白后为 1–80 字，句末标点随语气。模型生成的主体数组只引用冻结蓝图中同类型的完整名称，每个名称至多出现一次。手工摘要可独立编辑。
+- `scriptDesign` 恰含 `storySynopsis`、`storyBackground`、`worldSetting`、`coreConflict`，分别是故事梗概、故事背景、世界观设定、核心冲突。模型生成时每项必须是去除首尾空白后非空的字符串，原始值最多 16 KiB，按原值保存。提示词建议各写 24–220、20–180、18–180、18–180 字并避免占位、套话和重复，解析时不按这些写作建议拒绝结果。
+- `subjects` 不限项数，仍受整包大小和单字段长度限制。蓝图每项包含 `kind`（`character | scene | prop`）、`name`、`displayRole` 和 `description`。模型生成的名称和描述去除首尾空白后须非空，原始值分别最多 300 UTF-8 字节和 16 KiB。场景名禁止使用镜头词或叙事标记。`displayRole` 必须是最多 400 UTF-8 字节的字符串，角色保留去除首尾空白后的定位，场景和道具统一存为空字符串。逐条校验后按类型和名称去重，名称去除所有空白并转小写后比较，保留首次出现的主体。
+- `items` 为 1–200 个有序条目，每项包含稳定的 UUIDv4 `itemId`、`title`、`keyPlotPoints`、`characters`、`scenes`、`props`、`cliffhanger`、`summary`、`text`。标题非空且最多 100 字，摘要最多 3000 个 Unicode 码点，单集正文最多 256 KiB UTF-8。模型生成的 `keyPlotPoints` 必须是非空数组，每项是原始值最多 16 KiB、去除首尾空白后非空的字符串。按去除首尾空白后的值保留首次出现顺序并去重，以顿号连接为 `summary`，含分隔符最多 3000 个 Unicode 码点。生成的 `cliffhanger` 原始值最多 2000 UTF-8 字节，去除首尾空白后为 1–500 个 Unicode 码点。提示词建议要点 1–3 条、每条 2–30 字，钩子 80 字以内。模型生成的分集主体引用只允许冻结蓝图中同类型的完整名称，每个名称至多出现一次。手工摘要可独立编辑。
 
 `Task={id,projectId,requestId,baseRevision,action,itemId,state,modelRef,templateVersion,output,observations,errorCode,errorMessage,settledRevision}`。action 涵盖 `script_confirm | script_resplit | episode_regenerate | script_blueprint_refresh | episode_script_generate | subject_extract | subject_fields | subject_image | subject_edit | storyboard_generate | storyboard_rework | shot_image | shot_image_edit | shot_audio | shot_video | shot_frame | shot_video_trim`；state 为 `pending | running | succeeded | failed | conflicted | unknown`。不返回入模上下文、路由快照或凭证；数据库仅保留加密凭证信封和去除 apiKey 的路由快照。observations 是现有 PromptRuntime 的出站观测摘要，不包含正文/思考/私有提示词。
 
@@ -288,15 +288,15 @@ ScriptStructure 使用 `mio.drama.structure.v1`，包含 `schema`、`scriptDesig
 剧本确认沿用当前有效设定。受理时按原稿、集数和指令确定处理方式，冻结原文和所需分界。模型未声明 `contextWindow` 时返回 409 `MODEL_CONTEXT_WINDOW_REQUIRED`。完稿后优先按标题复用已有条目 ID，其余按顺序复用可用 ID。
 
 - **已有完整分集**。从第 1 集起连续编号、有正文的分集可使用 `第01集　老牛` 等全角空格标题。确认指令去除首尾空白后为空、集数为自动或与原稿一致，且原有标题与正文符合单集限制时，按原顺序保留各集正文，首个标题前的原文并入第一集，保留首尾换行。优先采用去掉集号的原题，缺题时使用模型生成的纯标题。
-- 出站前按连续整集划批，每批最多 8 集，标题和正文合计最多 15,000 个 Unicode 码点，还须满足所选模型的输入与修复预算。小稿可只分一批。单集无法单独放入一批，或全剧标题与最短摘要无法放入汇总窗口时，受理返回 409 `MODEL_CONTEXT_BUDGET_INSUFFICIENT`。最多 4 批并发，每批一次提取 `episodes` 和 `subjects`。每集仅输出 `episodeNumber`、`title`、`keyPlotPoints`、`cliffhanger`，沿用原集号和顺序。每个主体仅含五个并列字段 `kind`、`name`、`displayRole`、`description`、`episodeNumbers`。前四项沿用短稿蓝图的四字段约定，`episodeNumbers` 是该主体实际出场或使用的非空集号数组，元素必须是本批输入中的安全整数集号。服务端对合法集号去重并按升序排列。不另做角色审计，不生成分集正文。
+- 出站前按连续整集划批，每批最多 8 集，标题和正文合计最多 15,000 个 Unicode 码点，还须满足所选模型的输入与修复预算。小稿可只分一批。单集无法单独放入一批，或全剧标题与最短摘要无法放入汇总窗口时，受理返回 409 `MODEL_CONTEXT_BUDGET_INSUFFICIENT`。最多 4 批并发，每批一次提取 `episodes` 和 `subjects`。每集仅输出 `episodeNumber`、`title`、`keyPlotPoints`、`cliffhanger`，沿用原集号和顺序。原稿有标题时，模型的 `title` 字段仍须提供且为字符串，允许空串或超长值，最终直接采用原题。原稿无题时按生成标题限制校验，去掉集号后仍须有纯标题。每个主体仅含五个并列字段 `kind`、`name`、`displayRole`、`description`、`episodeNumbers`。前四项沿用短稿蓝图的四字段约定，`episodeNumbers` 是该主体实际出场或使用的非空集号数组，元素必须是本批输入中的安全整数集号。批内同类型同名主体的每条记录都须先通过字段及集号校验，再保留首条主体，将出场集号取并集并升序排列。不另做角色审计，不生成分集正文。
 - 服务端按原稿批次及主体首次出现的顺序合并名册，同类型名称去除所有空白（含全角空格）并转为小写后比较，保留首条的原名、定位和描述。场景括号保留，`火车站（候车厅）` 与 `火车站（站台）` 分开。服务端按 `episodeNumbers` 将规范名写入对应分集的 `characters`、`scenes`、`props`，各类按写入顺序去重，无引用时为空数组。`episodeNumbers` 仅供批内提取与合并使用。最后只用按序排列的分集标题和摘要汇总一次 `scriptDesign`，仅在输入超预算时压缩摘要。
 - **其他确认与重新分集**。无完整分集、指定改写指令、变更集数及重新分集时，整稿超过 15,000 个码点或超出所选模型输入预算即在受理前分片。可作为分集的原有标题或已编辑正文提供自然分界，空正文分隔符并入相邻片段。其他原稿优先沿自然段或场次分界，超长段在完整码点之间切分。中间片段数不受 200 集限制，最终仍须为 1–200 集。最小片段、必要的汇总输入或修复预算无法容纳，或指定集数不足以覆盖原文字节时，受理返回 409 `MODEL_CONTEXT_BUDGET_INSUFFICIENT`。
-- 长稿逐片提取事实和当前片段有依据的主体，`subjects` 沿用上述四字段约定。确认时按上述同类名称规则合并全部主体，仅汇总四项设计。重新分集使用现行已编辑正文及冻结蓝图。按原稿顺序分批生成连续大纲，每批最多 8 集，只分配该批片段，按范围拼回正文，不跳过或重叠。指定集数时，若原片段组合不满足单集字节上限，规划时在完整码点之间补充分界。
+- 长稿逐片提取事实和当前片段有依据的主体，`facts` 必须是去除首尾空白后非空且原始值最多 16 KiB 的字符串，`subjects` 沿用上述四字段约定。确认时按上述同类名称规则合并全部主体，仅汇总四项设计。重新分集使用现行已编辑正文及冻结蓝图。按原稿顺序分批生成连续大纲，每批最多 8 集，只分配该批片段，按范围拼回正文，不跳过或重叠。指定集数时，若原片段组合不满足单集字节上限，规划时在完整码点之间补充分界。
 - **可整稿处理的短稿**。确认时依次提取蓝图、用全稿查漏有原文证据的角色、生成全量大纲并按集生成正文。角色查漏保留全部已有主体，失败或未知沿同一任务结算。自动集数由模型按剧情确定。正文最多 4 集并发，每集复用相同系统提示、项目风格、冻结蓝图和完整原稿，末条请求包含本集大纲及上一集的摘要与集尾停点。
 
 执行沿用无会话 PromptRuntime、`maxRetries=0` 和每次结构化调用的一次校验修复预算。每次出站前按已冻结的精确型号复核目录和 chat 路由。队列首个调用、各步骤与分块、主体查漏和补词及修复尝试均适用。目录型号缺失、型号下架、chat 路由停用、路由缺失或适配未就绪分别以 `MODEL_NOT_FOUND`、`MODEL_HIDDEN`、`MODEL_ROUTE_DISABLED`、`ADAPTER_PENDING` 结算 `failed`。失效后的尝试零出站，已出站的并行调用继续收敛。预算调整后继续使用受理时冻结的设置。
 
-大纲与单集正文均校验严格 JSON，只接受各层约定的字段。除已有分集联合提取外，大纲仅返回 `episodes` 根字段，每批从 1 连续编号，有指定集数时各批须命中分配的集数。大纲不含 `text`，单集正文须含非空 `text`。生成标题原始值最多 400 UTF-8 字节，去除首尾空白后为 1–100 字。长稿大纲另含严格递增的 `endPart`，片段从本批第 1 片开始计数，末集结束于本批最后一个片段。按 `partBytes` 校验每集连续片段的总字节数，超过 256 KiB 时要求修复分界。任务结算时复核完整结构，超限按 `STRUCTURE_OUTPUT_TOO_LARGE` 失败，不写入工作区。蓝图主体、角色查漏和分集校验均按一次修复最多汇总 20 条诊断，给出字段或数组索引、具体修改要求及适用的蓝图候选名称。
+大纲与单集正文均校验严格 JSON，只接受各层约定的字段。除已有分集联合提取外，大纲仅返回 `episodes` 根字段，每批从 1 连续编号，有指定集数时各批须命中分配的集数。大纲不含 `text`，单集正文须含非空 `text`。实际采用的模型生成标题原始值最多 400 UTF-8 字节，去除首尾空白后为 1–100 字。长稿大纲另含严格递增的 `endPart`，片段从本批第 1 片开始计数，末集结束于本批最后一个片段。按 `partBytes` 校验每集连续片段的总字节数，超过 256 KiB 时要求修复分界。任务结算时复核完整结构，超限按 `STRUCTURE_OUTPUT_TOO_LARGE` 失败，不写入工作区。蓝图主体、角色查漏和分集校验均按一次修复最多汇总 20 条诊断，给出字段或数组索引、具体修改要求及适用的蓝图候选名称。
 
 首轮及修复轮的结果均未通过校验时，在各自已有的 `structured` 和 `structured-repair` 观测附加 `validationIssues`，每轮最多 10 条 `{path,code,message}`。诊断采用固定字段和消息，未知路径分量及额外字段名以 `*` 显示。两轮观测照常保留 HTTP 状态、用量和终止原因。服务日志记录任务 ID、action、阶段和同样脱敏的摘要。附加摘要写入失败时，任务仍按已确定的校验结果结算，保留原出站观测。主体校验可一次向修复模型指出多个主体的字段错误，包含主体序号、字段路径及具体修改要求。
 
@@ -400,7 +400,7 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 身份：active 项目所有者。
 
-输入：`{requestId,baseRevision,operations}`，operations 为 1–100 个按顺序执行的闭集操作：`{op:'add',item,index}`（0 起始位置）、`{op:'update',itemId,changes}`（至少一项）、`{op:'remove',itemId}`、`{op:'reorder',itemIds}`（当前完整互异 ID 排列）。add 省略的 keyPlotPoints、characters、scenes、props 使用空数组，cliffhanger 使用空字符串。幂等请求比对使用完成缺省值后的输入。update 可选修改 title、summary、text、keyPlotPoints、characters、scenes、props、cliffhanger。手工编辑允许 `keyPlotPoints` 为 0–3 条，每条非空且最多 30 个 Unicode 码点，`cliffhanger` 最多 80 个 Unicode 码点并允许空字符串。条目引用的主体名称沿用 300 UTF-8 字节上限。其余字段上限同 ScriptStructure。
+输入：`{requestId,baseRevision,operations}`，operations 为 1–100 个按顺序执行的闭集操作：`{op:'add',item,index}`（0 起始位置）、`{op:'update',itemId,changes}`（至少一项）、`{op:'remove',itemId}`、`{op:'reorder',itemIds}`（当前完整互异 ID 排列）。add 省略的 keyPlotPoints、characters、scenes、props 使用空数组，cliffhanger 使用空字符串。幂等请求比对使用完成缺省值后的输入。update 可选修改 title、summary、text、keyPlotPoints、characters、scenes、props、cliffhanger。手工编辑的 `keyPlotPoints` 为字符串数组，允许用 `[]` 清空。每条不能只含空白或为空，最多 3000 个 Unicode 码点。按原顺序保留重复项，以顿号连接后含分隔符最多 3000 个 Unicode 码点。`cliffhanger` 最多 500 个 Unicode 码点，允许空字符串。上述字段不合法时返回 400 `BODY_INVALID`。条目引用的主体名称沿用 300 UTF-8 字节上限。其余字段上限同 ScriptStructure。
 
 成功：200 `{stage,text,revision,conversationId,structure}`，structure 为更新后的 Structure，追加 manual 修订。已发布的纯蓝图编辑保持 published，其他成功编辑进入 structured。
 
@@ -420,7 +420,7 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 错误：无当前结构返回 409 STRUCTURE_REQUIRED，工作区版本不匹配返回 409 REVISION_CONFLICT，模型与预算错误同 confirm。
 
-受理时按现行分集正文和当前蓝图核算单次请求预算。能容纳时单轮提取，不追加角色查漏。超出窗口则在出站前冻结覆盖全文的片段边界，按长稿片段的四字段约定逐段提取事实与主体，按首次出现顺序合并同类同名主体，再按预算压缩片段事实并结合本轮指令汇总设计。汇总只生成设计，保留全部已核验主体。该路径不生成大纲和分集正文，沿用设计长度和占位词校验。
+受理时按现行分集正文和当前蓝图核算单次请求预算。能容纳时单轮提取，不追加角色查漏。超出窗口则在出站前冻结覆盖全文的片段边界，按长稿片段的四字段约定逐段提取事实与主体，按首次出现顺序合并同类同名主体，再按预算压缩片段事实并结合本轮指令汇总设计。汇总只生成设计，保留全部已核验主体。该路径不生成大纲和分集正文，沿用上述设计与主体校验规则。
 
 副作用：允许在 published 阶段直接提交。成功结算时只更新四项设计与名册，保留仍被引用的主体、分集条目及当前阶段。已发布时在同一事务内同步 `data`、`publishedData` 及两者的修订号，不改正式分集、集号、分镜版本和镜头。任务失败或版本冲突不覆盖工作区，已导入的分镜表仍可使用。
 

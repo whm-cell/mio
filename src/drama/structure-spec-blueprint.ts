@@ -15,17 +15,7 @@ import {
   structureIssues,
 } from './structure-spec-fields.ts';
 
-const designLengths = {
-  storySynopsis: [24, 220],
-  storyBackground: [20, 180],
-  worldSetting: [18, 180],
-  coreConflict: [18, 180],
-} as const satisfies Record<keyof ScriptDesign, readonly [number, number]>;
-const designFields = Object.keys(designLengths) as (keyof ScriptDesign)[];
-const placeholder =
-  /^(?:待补充|待完善|未提及|未说明|未提供|暂无信息|无相关信息|无法判断|无法确定|不详|未知)/u;
-const boilerplate =
-  /相关正文事实|剧本中明确出场|剧本中明确出现|从剧本正文可见|文本出现的时间或时代线索包括|开场状态和背景信息依据剧本|后续应以人物行动/u;
+const designFields = Object.keys(emptyScriptDesign) as (keyof ScriptDesign)[];
 const cameraTerm =
   /^(?:大?特写(?:镜头)?|极(?:近)?特写|[中近全远]景(?:镜头)?|全景拉远|大远景|(?:运动|固定|跟随|过肩|主观|环绕|慢)镜头|运镜|跟[拍镜]|[航俯仰平侧]拍|固定机位|空镜(?:头)?|[推拉摇移]镜(?:头)?|推近|拉远|微距(?:镜头)?|升格|快速剪辑|蒙太奇|淡入|淡出|转场)$/u;
 const heading =
@@ -40,64 +30,24 @@ function isSceneLabel(name: string): boolean {
     .every((part) => cameraTerm.test(part));
 }
 
-function useful(value: string): boolean {
-  const compact = value.replace(/\s+/gu, '');
-  return compact.length > 0 && !placeholder.test(compact) && !boilerplate.test(compact);
-}
-
-function semanticText(value: string): string {
-  return value.toLowerCase().replace(/[^\p{L}\p{N}\p{M}_]/gu, '');
-}
-
-/** Detect near rewrites with bounded edit distance on already length-limited design fields. */
-function designRepeats(left: string, right: string): boolean {
-  const a = Array.from(left);
-  const b = Array.from(right);
-  const longest = Math.max(a.length, b.length);
-  const shortest = Math.min(a.length, b.length);
-  if (shortest / longest >= 0.85 && (left.includes(right) || right.includes(left))) return true;
-  const distanceLimit = Math.floor(longest * 0.08);
-  if (longest - shortest > distanceLimit) return false;
-
-  const distances = b.map((_, index) => index + 1);
-  for (const [i, point] of a.entries()) {
-    let diagonal = i;
-    let before = i + 1;
-    for (const [j, compare] of b.entries()) {
-      const above = distances[j]!;
-      before = Math.min(above + 1, before + 1, diagonal + Number(point !== compare));
-      distances[j] = before;
-      diagonal = above;
-    }
-  }
-  return distances.at(-1)! <= distanceLimit;
-}
-
 function parseDesign(raw: unknown): ParseResult<ScriptDesign> {
   if (!exactFields(raw, designFields))
     return invalidStructure(['scriptDesign'], '必须提供四项独立的剧本设计。');
   const design = { ...emptyScriptDesign };
-  const prior = new Map<keyof ScriptDesign, string>();
   for (const field of designFields) {
     const value = raw[field];
-    const path = ['scriptDesign', field];
-    if (!modelText(value, MAX_SCRIPT_DESIGN_BYTES) || !useful(value))
-      return invalidStructure(path, '请写具体的剧本事实，不使用占位词或说明套话。');
-    const semantic = semanticText(value);
-    const length = Array.from(semantic).length;
-    const [min, max] = designLengths[field];
-    if (length < min || length > max)
-      return invalidStructure(path, `请在 ${min}～${max} 个有效文字内表达完整要点。`);
-    for (const [other, existing] of prior)
-      if (designRepeats(semantic, existing))
-        return invalidStructure(path, `不得复制或近似改写 ${other}。`);
-    prior.set(field, semantic);
+    if (!modelText(value, MAX_SCRIPT_DESIGN_BYTES) || value.trim().length === 0)
+      return invalidStructure(['scriptDesign', field], '剧本设计须为非空且不超过 16 KiB 的文本。');
     design[field] = value;
   }
   return { ok: true, value: design };
 }
 
 export const subjectFields = ['kind', 'name', 'displayRole', 'description'] as const;
+
+export function subjectKey(kind: StructureSubject['kind'], name: string) {
+  return kind + ':' + name.replace(/\s+/gu, '').toLowerCase();
+}
 
 function hasSourceEvidence(source: readonly string[], name: string, evidence: unknown): boolean {
   return (
@@ -109,7 +59,6 @@ function hasSourceEvidence(source: readonly string[], name: string, evidence: un
 
 export function parseSubjectFields(
   subject: Record<string, unknown>,
-  seen: Set<string>,
   report: (field: string, code: string, message: string) => void,
   auditSource?: readonly string[],
 ): StructureSubject | undefined {
@@ -117,11 +66,9 @@ export function parseSubjectFields(
   const { name, displayRole, description } = subject;
   const validKind = kind === 'character' || kind === 'scene' || kind === 'prop';
   if (!validKind) report('kind', 'SUBJECT_KIND_INVALID', '类型必须为 character、scene 或 prop。');
-  const validName =
-    modelText(name, MAX_STRUCTURE_SUBJECT_NAME_BYTES) &&
-    useful(name) &&
-    !/^(?:[#*]|\d+[.、]|(?:角色|场景|道具)\s*[:：])/u.test(name.trim());
-  if (!validName) report('name', 'SUBJECT_NAME_INVALID', '请使用干净的主体名称。');
+  const validName = modelText(name, MAX_STRUCTURE_SUBJECT_NAME_BYTES) && name.trim().length > 0;
+  if (!validName)
+    report('name', 'SUBJECT_NAME_INVALID', '主体名称须为非空且不超过 300 UTF-8 字节的文本。');
   else {
     if (auditSource !== undefined && !hasSourceEvidence(auditSource, name, subject.evidence))
       report(
@@ -131,23 +78,22 @@ export function parseSubjectFields(
       );
     if (kind === 'scene' && isSceneLabel(name))
       report('name', 'SUBJECT_NAME_INVALID', '场景必须是实际地点，不能是镜头语言或叙事标记。');
-    if (validKind) {
-      const key = kind + ':' + name.trim();
-      if (seen.has(key)) report('name', 'SUBJECT_DUPLICATE', '同类型同名主体必须合并。');
-      seen.add(key);
-    }
   }
-  const validRole =
-    modelText(displayRole, 400) &&
-    (displayRole === '' || ((!validKind || kind === 'character') && useful(displayRole)));
+  const validRole = modelText(displayRole, 400);
   if (!validRole)
-    report('displayRole', 'SUBJECT_FIELD_INVALID', '角色定位须为有效文本，非角色使用空字符串。');
+    report('displayRole', 'SUBJECT_FIELD_INVALID', '角色定位须为不超过 400 UTF-8 字节的文本。');
   const validDescription =
-    modelText(description, MAX_STRUCTURE_SUBJECT_DESCRIPTION_BYTES) && useful(description);
+    modelText(description, MAX_STRUCTURE_SUBJECT_DESCRIPTION_BYTES) &&
+    description.trim().length > 0;
   if (!validDescription)
-    report('description', 'SUBJECT_FIELD_INVALID', '请提供具体事实，不使用占位或解释性套话。');
+    report('description', 'SUBJECT_FIELD_INVALID', '主体描述须为非空且不超过 16 KiB 的文本。');
   if (validKind && validName && validRole && validDescription)
-    return { kind, name: name.trim(), displayRole, description };
+    return {
+      kind,
+      name: name.trim(),
+      displayRole: kind === 'character' ? displayRole.trim() : '',
+      description,
+    };
   return undefined;
 }
 
@@ -157,9 +103,8 @@ function parseSubjects(
 ): ParseResult<readonly StructureSubject[]> {
   const [auditSource, list = 'subjects'] = audit;
   if (!Array.isArray(raw)) return invalidStructure([list], '必须提供主体数组。');
-  const subjects: StructureSubject[] = [];
+  const subjects = new Map<string, StructureSubject>();
   const issues: ValidationIssue[] = [];
-  const seen = new Set<string>();
   const fields =
     list === 'missingCharacters'
       ? ['name', 'displayRole', 'description', 'evidence']
@@ -172,10 +117,12 @@ function parseSubjects(
     const report = (field: string, code: string, message: string) => {
       if (!validation.full) issues.push({ path: [list, index, field], code, message });
     };
-    const parsed = parseSubjectFields(subject, seen, report, auditSource);
-    if (parsed) subjects.push(parsed);
+    const parsed = parseSubjectFields(subject, report, auditSource);
+    if (!parsed || issues.length > priorIssues) continue;
+    const key = subjectKey(parsed.kind, parsed.name);
+    if (!subjects.has(key)) subjects.set(key, parsed);
   }
-  return issues.length ? { ok: false, issues } : { ok: true, value: subjects };
+  return issues.length ? { ok: false, issues } : { ok: true, value: [...subjects.values()] };
 }
 
 export function parseBlueprint(
@@ -217,10 +164,10 @@ export function parseScriptPartFacts(raw: string): ParseResult<{
   if (!parsed.ok) return parsed;
   if (
     !exactFields(parsed.value, ['facts', 'subjects']) ||
-    !modelText(parsed.value.facts, 1800) ||
-    !useful(parsed.value.facts)
+    !modelText(parsed.value.facts, MAX_SCRIPT_DESIGN_BYTES) ||
+    parsed.value.facts.trim().length === 0
   )
-    return invalidStructure(['facts'], '请给出用于全剧分集的关键事实，最多 1800 UTF-8 字节。');
+    return invalidStructure(['facts'], '片段事实须为非空且不超过 16 KiB 的文本。');
   const subjects = parseSubjects(parsed.value.subjects);
   return subjects.ok
     ? { ok: true, value: { facts: parsed.value.facts, subjects: subjects.value } }

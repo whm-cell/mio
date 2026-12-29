@@ -162,10 +162,10 @@ it('builds four stage-specific systems with escaped inputs and a stable single-e
     /storySynopsis[\s\S]*storyBackground[\s\S]*worldSetting[\s\S]*coreConflict/u,
   );
   for (const range of [
-    'storySynopsis（24～220 字）',
-    'storyBackground（20～180 字）',
-    'worldSetting（18～180 字）',
-    'coreConflict（18～180 字）',
+    'storySynopsis（建议 24～220 字）',
+    'storyBackground（建议 20～180 字）',
+    'worldSetting（建议 18～180 字）',
+    'coreConflict（建议 18～180 字）',
   ])
     expect(blueprint.system).toContain(range);
   expect(blueprint.system).toContain('displayRole');
@@ -180,8 +180,8 @@ it('builds four stage-specific systems with escaped inputs and a stable single-e
   });
   expect(long.system).toContain('endPart');
   for (const { system } of [outlines, long, episode, regenerate]) {
-    expect(system).toContain('优先写两条，允许 1～3 条，每条 2～30 字');
-    expect(system).toContain('cliffhanger 非空且最多 80 字');
+    expect(system).toContain('建议写 1～3 条，每条 2～30 字，优先写两条');
+    expect(system).toContain('cliffhanger 非空，建议 80 字以内');
     expect(system).toContain('按剧情自然收束，句末标点随语气');
     expect(system).toContain('characters、scenes、props 是按类型列出的名称数组');
     expect(system).not.toContain('episodeNumbers');
@@ -340,6 +340,7 @@ it('accepts a qualified scene without a verbatim quote in both episode batches a
   expect(built.system).toContain('kind、name、displayRole、description、episodeNumbers');
   expect(built.system).not.toMatch(/characters|scenes|props/u);
   expect(partInput.system).not.toContain('episodeNumbers');
+  expect(partInput.system).not.toContain('1800');
   for (const { system } of [built, partInput]) {
     expect(system).toContain('kind、name、displayRole、description');
     expect(system).not.toContain('evidence');
@@ -403,7 +404,75 @@ it('rejects invalid batch episode numbers and preserves their exact paths in san
   expect(summarizeModelValidationIssues(result.issues)).toMatchObject(expected);
 });
 
-it('rejects old per-episode names, nested subjects and duplicate same-kind names in a batch', () => {
+it('merges valid batch subjects by kind and normalized name while preserving first fields and sorted references', () => {
+  const input = {
+    project: '归乡',
+    firstEpisodeNumber: 15,
+    episodes: [
+      { title: '归乡', text: '阿青进门。' },
+      { title: '重逢', text: '老魏回来。' },
+    ],
+  };
+  const first = { kind: 'character', name: '未知 A', displayRole: '旅客', description: '初次出现' };
+  const prop = { ...first, kind: 'prop', name: '未知a', displayRole: '' };
+  const subjects = [
+    { ...first, displayRole: ' 旅客 ', episodeNumbers: [16] },
+    { ...first, description: '另一条', episodeNumbers: [16] },
+    { ...prop, displayRole: '旅客', episodeNumbers: [15] },
+    {
+      ...first,
+      name: '未　知a',
+      displayRole: '配角',
+      description: '再次出现',
+      episodeNumbers: [16, 15, 15],
+    },
+  ];
+  const episodes = batchEpisodes.slice(14, 16).map((episode, index) => ({
+    ...episode,
+    title: index === 0 ? '' : '题'.repeat(401),
+  }));
+  expect(
+    scriptEpisodeBatchSpec.parseAndValidate(JSON.stringify({ episodes, subjects }), input),
+  ).toMatchObject({
+    ok: true,
+    value: {
+      subjects: [
+        { subject: first, episodeNumbers: [15, 16] },
+        { subject: prop, episodeNumbers: [15] },
+      ],
+      episodes: input.episodes,
+    },
+  });
+});
+
+it('requires a string for discarded titles and a usable plain title for untitled episodes', () => {
+  const parse = (sourceTitle: string, title: unknown) =>
+    scriptEpisodeBatchSpec.parseAndValidate(
+      JSON.stringify({ episodes: [{ ...batchEpisodes[0], title }], subjects: [] }),
+      {
+        project: '归乡',
+        firstEpisodeNumber: 1,
+        episodes: [{ title: sourceTitle, text: '到站。' }],
+      },
+    );
+  expect(parse('归乡', undefined)).toMatchObject({
+    ok: false,
+    issues: [{ path: ['episodes', 0, 'title'], code: 'STRUCTURE_FIELD_REQUIRED' }],
+  });
+  for (const result of [
+    parse('归乡', null),
+    parse('', ''),
+    parse('', '第01集'),
+    parse('', '题'.repeat(101)),
+    parse('', ' '.repeat(400) + '题'),
+  ])
+    expect(result).toMatchObject({
+      ok: false,
+      issues: [{ path: ['episodes', 0, 'title'], code: 'STRUCTURE_TITLE_INVALID' }],
+    });
+});
+
+it('rejects old per-episode names, nested subjects and bad fields or references even on duplicates', () => {
   const input = {
     project: '归乡',
     firstEpisodeNumber: 1,
@@ -424,16 +493,39 @@ it('rejects old per-episode names, nested subjects and duplicate same-kind names
     })),
   });
   const episodes = batchEpisodes.slice(0, 1);
+  const subjects = [
+    flat,
+    { ...flat, episodeNumbers: [1, 2] },
+    { subject, episodeNumbers: [1] },
+    { ...flat, description: ' ' },
+    { ...flat, episodeNumbers: [] },
+    { ...flat, extra: 'unexpected' },
+  ];
   const result = scriptEpisodeBatchSpec.parseAndValidate(
-    JSON.stringify({ episodes, subjects: [flat, flat, { subject, episodeNumbers: [1] }] }),
+    JSON.stringify({ episodes, subjects }),
     input,
   );
   expect(result).toMatchObject({
     ok: false,
     issues: expect.arrayContaining([
-      expect.objectContaining({ path: ['subjects', 1, 'name'], code: 'SUBJECT_DUPLICATE' }),
+      expect.objectContaining({
+        path: ['subjects', 1, 'episodeNumbers', 1],
+        code: 'SUBJECT_EPISODE_REF_INVALID',
+      }),
       expect.objectContaining({
         path: ['subjects', 2, 'subject'],
+        code: 'STRUCTURE_FIELD_UNEXPECTED',
+      }),
+      expect.objectContaining({
+        path: ['subjects', 3, 'description'],
+        code: 'SUBJECT_FIELD_INVALID',
+      }),
+      expect.objectContaining({
+        path: ['subjects', 4, 'episodeNumbers'],
+        code: 'SUBJECT_EPISODE_REFS_INVALID',
+      }),
+      expect.objectContaining({
+        path: ['subjects', 5, 'extra'],
         code: 'STRUCTURE_FIELD_UNEXPECTED',
       }),
     ]),
@@ -509,7 +601,10 @@ it('keeps 68 DOCX episodes byte for byte and merges complete typed rosters in so
     if (start === 0) await new Promise((resolve) => setImmediate(resolve));
     const alias = start === 0 ? 'A　Li' : 'a li';
     const station = start === 0 ? hall : platform;
-    const episodes = batchEpisodes.slice(start, end);
+    const episodes = batchEpisodes.slice(start, end).map((episode) => ({
+      ...episode,
+      title: episode.episodeNumber === 1 ? '题'.repeat(401) : '',
+    }));
     const episodeNumbers = episodes.map(({ episodeNumber }) => episodeNumber);
     const subjects = [
       ...episodeNumbers.map((number) => ({
@@ -517,7 +612,8 @@ it('keeps 68 DOCX episodes byte for byte and merges complete typed rosters in so
         name: '旅客' + number,
         episodeNumbers: [number],
       })),
-      { kind: 'character', name: alias, episodeNumbers },
+      { kind: 'character', name: alias, episodeNumbers: episodeNumbers.slice(0, 1) },
+      { kind: 'character', name: 'ALI', episodeNumbers: episodeNumbers.slice(1) },
       { kind: 'scene', name: station, episodeNumbers },
       { kind: 'prop', name: '车票', episodeNumbers },
     ].map((subject) => ({
@@ -718,11 +814,14 @@ it('finishes more than 200 input chunks on a small window without imposing an in
 });
 
 it.each([
-  ['out of range', 'failed', 'MODEL_OUTPUT_INVALID'],
-  ['empty numbers', 'failed', 'MODEL_OUTPUT_INVALID'],
-  ['max-tokens', 'failed', 'MODEL_OUTPUT_TRUNCATED'],
-  ['incomplete', 'unknown', 'MODEL_STREAM_INTERRUPTED'],
-] as const)('stops authored extraction before design for %s', async (mode, state, error) => {
+  ['null point', 'failed', 'MODEL_OUTPUT_INVALID', 'STRUCTURE_PLOT_POINTS_INVALID'],
+  ['blank point', 'failed', 'MODEL_OUTPUT_INVALID', 'STRUCTURE_PLOT_POINTS_INVALID'],
+  ['empty hook', 'failed', 'MODEL_OUTPUT_INVALID', 'STRUCTURE_CLIFFHANGER_INVALID'],
+  ['out of range', 'failed', 'MODEL_OUTPUT_INVALID', 'SUBJECT_EPISODE_REF_INVALID'],
+  ['empty numbers', 'failed', 'MODEL_OUTPUT_INVALID', 'SUBJECT_EPISODE_REFS_INVALID'],
+  ['max-tokens', 'failed', 'MODEL_OUTPUT_TRUNCATED', null],
+  ['incomplete', 'unknown', 'MODEL_STREAM_INTERRUPTED', null],
+] as const)('stops before design for %s', async (mode, state, error, diagnostic) => {
   const plan = prepareScriptTaskBudget(
     { action: 'script_confirm', input: manuscript('第01集　老牛\n阿青推开门。') },
     largeWindow,
@@ -731,7 +830,14 @@ it.each([
     protocolResponse(
       request,
       JSON.stringify({
-        episodes: batchEpisodes.slice(0, 1),
+        episodes: [
+          {
+            ...batchEpisodes[0],
+            ...(mode === 'null point' && { keyPlotPoints: ['进门', null] }),
+            ...(mode === 'blank point' && { keyPlotPoints: ['进门', '　'] }),
+            ...(mode === 'empty hook' && { cliffhanger: '' }),
+          },
+        ],
         subjects: [
           {
             ...scriptBlueprint.subjects[0],
@@ -751,10 +857,7 @@ it.each([
     expect(f.requests).toHaveLength(repairs ? 2 : 1);
     for (const { body } of f.requests)
       expect(promptMessages(body)[0]).toContain('根字段恰为 episodes 和 subjects');
-    if (repairs)
-      expect(promptMessages(f.requests[1]!.body).at(-1)).toContain(
-        mode === 'out of range' ? 'SUBJECT_EPISODE_REF_INVALID' : 'SUBJECT_EPISODE_REFS_INVALID',
-      );
+    if (diagnostic) expect(promptMessages(f.requests[1]!.body).at(-1)).toContain(diagnostic);
   } finally {
     await f.runtime.close();
     vi.unstubAllGlobals();
@@ -1400,7 +1503,60 @@ it('aggregates subject diagnostics up to the same 20-issue repair budget as epis
   );
 });
 
-it('rejects placeholders, presentation boilerplate, redundant design and camera-only scene names', () => {
+it('keeps design prose and part facts intact and deduplicates validated blueprint subjects', () => {
+  const synopsis = '从剧本正文可见' + '阿青冒雨查访。'.repeat(32);
+  const scriptDesign = {
+    storySynopsis: synopsis,
+    storyBackground: synopsis,
+    worldSetting: ' 现实 ',
+    coreConflict: '待补充',
+  };
+  const character = {
+    kind: 'character',
+    name: '未知 A',
+    displayRole: ' 主角 ',
+    description: '未知来客',
+  };
+  const prop = {
+    kind: 'prop',
+    name: '3.8式步枪',
+    displayRole: '武器',
+    description: '剧本中明确出现的步枪',
+  };
+  const alias = { ...character, name: '未　知a', description: '第二条' };
+  const subjects = [character, prop, alias, { ...prop, description: '第二条' }];
+  const expected = [
+    { ...character, displayRole: '主角' },
+    { ...prop, displayRole: '' },
+  ];
+  expect(
+    structureBlueprintSpec.parseAndValidate(JSON.stringify({ scriptDesign, subjects }), {
+      sharedContext,
+    }),
+  ).toEqual({ ok: true, value: { scriptDesign, subjects: expected } });
+  const facts = '未知来客' + '雨'.repeat(600);
+  const part = { project: '归乡', text: '阿青冒雨查访。' };
+  expect(scriptPartFactsSpec.parseAndValidate(JSON.stringify({ facts, subjects }), part)).toEqual({
+    ok: true,
+    value: { facts, subjects: expected },
+  });
+  for (const invalid of ['  ', null, 'a'.repeat(16 * 1024 + 1)])
+    expect(
+      scriptPartFactsSpec.parseAndValidate(JSON.stringify({ facts: invalid, subjects }), part),
+    ).toMatchObject({ ok: false, issues: [{ path: ['facts'] }] });
+  for (const displayRole of [null, '角'.repeat(134)])
+    expect(
+      structureBlueprintSpec.parseAndValidate(
+        JSON.stringify({ scriptDesign, subjects: [prop, { ...prop, displayRole }] }),
+        { sharedContext },
+      ),
+    ).toMatchObject({
+      ok: false,
+      issues: [{ path: ['subjects', 1, 'displayRole'], code: 'SUBJECT_FIELD_INVALID' }],
+    });
+});
+
+it('rejects invalid design fields, oversized names and camera-only scene names', () => {
   const parse = (value: unknown) =>
     structureBlueprintSpec.parseAndValidate(JSON.stringify(value), { sharedContext });
   expect(parse(scriptBlueprint)).toEqual({ ok: true, value: scriptBlueprint });
@@ -1415,25 +1571,20 @@ it('rejects placeholders, presentation boilerplate, redundant design and camera-
     issues: [{ path: ['subjects', 0, 'name'] }],
   });
   for (const scriptDesign of [
-    {
-      ...scriptBlueprint.scriptDesign,
-      storySynopsis: '待补充具体请参考剧本原文然后在后续阶段逐步完善该分集的全部内容。',
-    },
-    {
-      ...scriptBlueprint.scriptDesign,
-      storySynopsis: '从剧本正文可见侦探阿青离开山城追查失踪者，最终护送证人归家。',
-    },
-    { ...scriptBlueprint.scriptDesign, storySynopsis: '太短' },
-    { ...scriptBlueprint.scriptDesign, storySynopsis: '界'.repeat((16 * 1024) / 2) },
-    {
-      ...scriptBlueprint.scriptDesign,
-      storyBackground: scriptBlueprint.scriptDesign.storySynopsis.slice(0, -2) + '还乡。',
-    },
+    { ...scriptBlueprint.scriptDesign, extra: '额外字段' },
+    { ...scriptBlueprint.scriptDesign, coreConflict: undefined },
   ])
     expect(parse({ ...scriptBlueprint, scriptDesign })).toMatchObject({
       ok: false,
-      issues: [{ path: ['scriptDesign', expect.any(String)] }],
+      issues: [{ path: ['scriptDesign'] }],
     });
+  for (const storySynopsis of [null, '　 ', '界'.repeat((16 * 1024) / 2)]) {
+    const scriptDesign = { ...scriptBlueprint.scriptDesign, storySynopsis };
+    expect(parse({ ...scriptBlueprint, scriptDesign })).toMatchObject({
+      ok: false,
+      issues: [{ path: ['scriptDesign', 'storySynopsis'] }],
+    });
+  }
   for (const name of ['特写', '中景', '镜头1：全景/推近', '运镜', '转场'])
     expect(
       parse({
@@ -1467,6 +1618,12 @@ it.each([
     points: ['发现线索', ' 夜归 '],
     cliffhanger: '🚪'.repeat(41),
     expected: ['发现线索', '夜归'],
+  },
+  {
+    name: 'four distinct points and a 500-code-point hook at the storage limits',
+    points: [' 灯 ', '🗝'.repeat(2992), '夜归', '转身', '灯'],
+    cliffhanger: '🚪'.repeat(500),
+    expected: ['灯', '🗝'.repeat(2992), '夜归', '转身'],
   },
 ])('normalizes $name across the episode specs', ({ points, cliffhanger, expected }) => {
   const [first, second] = episodeOutlines(2).episodes;
@@ -1544,7 +1701,7 @@ it('keeps precise diagnostics across episodes, including unknown and duplicate n
         ...first,
         episodeNumber: 3,
         title: '界'.repeat(101),
-        keyPlotPoints: [' 一 ', '界'.repeat(31), '🗝'.repeat(31)],
+        keyPlotPoints: [null, '　 ', ' '.repeat(16 * 1024) + '灯'],
         characters: ['巷口', '巷口', '阿青', '阿青'],
         scenes: null,
         props: undefined,
@@ -1557,7 +1714,7 @@ it('keeps precise diagnostics across episodes, including unknown and duplicate n
         episodeNumber: undefined,
         title: undefined,
         keyPlotPoints: [],
-        cliffhanger: '雨'.repeat(81),
+        cliffhanger: '雨'.repeat(501),
       },
     ],
   });
@@ -1608,11 +1765,11 @@ it('keeps precise diagnostics across episodes, including unknown and duplicate n
   );
   const messages = parsed.issues.map(({ message }) => message);
   for (const message of [
-    '第 1 集的 keyPlotPoints 第 1 条为 1 字',
-    '第 1 集的 keyPlotPoints 第 2 条为 31 字',
-    '第 1 集的 keyPlotPoints 第 3 条须为有效文本，原始值最多 120 UTF-8 字节',
+    '第 1 集的 keyPlotPoints 第 1 条须为非空有效文本',
+    '第 1 集的 keyPlotPoints 第 2 条须为非空有效文本',
+    '第 1 集的 keyPlotPoints 第 3 条须为非空有效文本，原始值最多 16 KiB',
     '第 1 集的 cliffhanger 为空',
-    '第 2 集的 cliffhanger 为 81 字',
+    '第 2 集的 cliffhanger 为 501 字',
   ])
     expect(messages).toEqual(expect.arrayContaining([expect.stringContaining(message)]));
 
@@ -1695,9 +1852,9 @@ it('requires all single-episode fields and independent valid details and text', 
       episodeNumber: 2,
       title: ' '.repeat(400) + '题',
       text: '  ',
-      keyPlotPoints: ['转身', '转身', '转身', '转身'],
+      keyPlotPoints: ['转身', '🗝'.repeat(2998)],
       props: ['阿青'],
-      cliffhanger: '🚪'.repeat(81),
+      cliffhanger: '🚪'.repeat(501),
     }),
   ).toMatchObject({
     ok: false,
@@ -1712,13 +1869,13 @@ it('requires all single-episode fields and independent valid details and text', 
       {
         path: ['keyPlotPoints'],
         code: 'STRUCTURE_PLOT_POINTS_INVALID',
-        message: expect.stringContaining('有 4 条'),
+        message: expect.stringContaining('3000'),
       },
       { path: ['props', 0], code: 'STRUCTURE_SUBJECT_UNKNOWN', legalCandidates: [] },
       {
         path: ['cliffhanger'],
         code: 'STRUCTURE_CLIFFHANGER_INVALID',
-        message: expect.stringContaining('320 UTF-8 字节'),
+        message: expect.stringContaining('2000 UTF-8 字节'),
       },
     ],
   });

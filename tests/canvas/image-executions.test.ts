@@ -965,6 +965,34 @@ async function canvasMask() {
     .toBuffer();
 }
 
+const repaintInstruction = '把画面中部的路牌改为木质指示牌，维持地面投影。';
+async function repaintRuntime(f: Awaited<ReturnType<typeof generationFixture>>) {
+  await bindImageSceneFixture(f.pool, f.provider, 'chat.vision_understand', [
+    {
+      ...makeChatRouteFixture('canvas-repaint-vision', 'openai'),
+      capabilityMetadata: {
+        inputModalities: ['text', 'image'],
+        maxOutputTokens: 1024,
+        allowedInputImageTypes: ['image/jpeg'],
+      },
+    },
+  ]);
+  const prompts = createPromptRuntime({
+    async callModel({ observe }) {
+      const observation = { status: 200, finish: 'stop' };
+      await observe(observation);
+      return {
+        status: 'succeeded',
+        observation,
+        text: JSON.stringify({ ambiguous: false, edit_instruction: repaintInstruction }),
+      };
+    },
+    recordVerification: async () => {},
+  });
+  onTestFinished(() => prompts.close());
+  return prompts;
+}
+
 async function maskedEditFixture(prompts?: PromptRuntime) {
   const f = await generationFixture();
   onTestFinished(f.close);
@@ -978,7 +1006,7 @@ async function maskedEditFixture(prompts?: PromptRuntime) {
     otherId,
     false,
     undefined,
-    await f.start(prompts && { transport: f.transport, prompts }),
+    await f.start({ transport: f.transport, prompts: prompts ?? (await repaintRuntime(f)) }),
     f.objects,
     undefined,
     undefined,
@@ -1143,13 +1171,14 @@ it('erases only the explicit source and forwards vision failures without a paid 
   const form = f.transport.mock.calls[0]![1]!.body as FormData;
   expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(original);
   expect(form.get('prompt')).toBe(instruction);
+  expect(form.has('mask')).toBe(false);
   expect(form.has('input_fidelity')).toBe(false);
 }, 15000);
 
 it.each(['imageAssetId', 'imageAssetIds'])(
   'isolates masked edits with %s from linked images, text and saved references',
   async (field) => {
-    const { f, api, path, original, pixels, target, mask } = await linkedEditFixture(true);
+    const { f, api, path, original, target, mask } = await linkedEditFixture(true);
     const prompt = '移除画面中央的路牌';
     const response = await api.request(path + '/executions', 'POST', {
       requestId: randomUUID(),
@@ -1192,29 +1221,20 @@ it.each(['imageAssetId', 'imageAssetIds'])(
     expect(form.getAll('image')).toHaveLength(1);
     expect(form.has('image[]')).toBe(false);
     expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(original);
-    expect(form.get('input_fidelity')).toBe('high');
-    expect(form.get('prompt')).toContain(prompt + '\n\n严格仅在蒙版透明区域内执行上述修改');
-    expect(form.get('prompt')).not.toContain('<mio_material');
-    const sentMask = await sharp(await (form.get('mask') as File).arrayBuffer())
-      .raw()
-      .toBuffer();
+    expect(form.has('input_fidelity')).toBe(false);
+    expect(form.has('mask')).toBe(false);
+    expect(form.has('size')).toBe(false);
+    expect(form.get('prompt')).toBe(repaintInstruction);
+    expect(JSON.stringify(await read())).not.toContain(repaintInstruction);
     const asset = await f.pool.query(
       "SELECT raw_key FROM mio_assets WHERE id=$1 AND state='ready'",
       [outputs[0].assetId],
     );
-    const output = await sharp(f.stored.get(asset.rows[0].raw_key)!.bytes).raw().toBuffer();
-    const generated = await sharp(f.bytes).raw().toBuffer();
-    expect(output).toHaveLength(pixels.length);
-    expect(sentMask).toHaveLength(pixels.length);
-    for (let i = 0; i < 6; i++) {
-      const selected = i % 3 === 1;
-      expect(sentMask.readUInt32BE(4 * i)).toBe(selected ? 0xffffff00 : 0x000000ff);
-      expect(output.readUInt32BE(4 * i)).toBe((selected ? generated : pixels).readUInt32BE(4 * i));
-    }
+    expect(f.stored.get(asset.rows[0].raw_key)!.bytes).toEqual(f.bytes);
   },
 );
 
-it('keeps multiple explicit masked sources in request order without merging other inputs', async () => {
+it('keeps explicit masked source order and anchors the edit to the first source', async () => {
   const { f, api, path, target, mask, linked } = await linkedEditFixture(true);
   const imageAssetIds = [target.assetId, linked.assetId];
   const response = await api.request(path + '/executions', 'POST', {
@@ -1231,11 +1251,16 @@ it('keeps multiple explicit masked sources in request order without merging othe
   const read = async () => (await api.request(path + '/executions/' + executionId)).json();
   await expect.poll(read, { timeout: 7000 }).toMatchObject({ status: 'succeeded' });
   const form = f.transport.mock.calls[0]![1]!.body as FormData;
-  const images = form.getAll('image[]') as File[];
-  expect(
-    await Promise.all(images.map(async (file) => Buffer.from(await file.arrayBuffer()))),
-  ).toEqual([f.stored.get(target.key)!.bytes, f.stored.get(linked.key)!.bytes]);
-  expect(form.get('prompt')).toBe('按参考图修改');
+  expect(form.has('image[]')).toBe(false);
+  expect(form.has('mask')).toBe(false);
+  expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(
+    f.stored.get(target.key)!.bytes,
+  );
+  expect(form.get('prompt')).toBe(repaintInstruction);
+  const { rows } = await f.pool.query('SELECT command FROM mio_image_jobs');
+  expect(rows[0].command.input.images.map((image: { assetId: string }) => image.assetId)).toEqual(
+    imageAssetIds,
+  );
   expect(form.has('input_fidelity')).toBe(false);
 });
 
@@ -1360,11 +1385,11 @@ it('rejects an explicitly selected read-only grant but ignores a linked grant fo
   expect(f.transport).toHaveBeenCalledOnce();
 });
 
-it.each([false, true])('repaints selected pixels (leased mask %s)', async (leased) => {
+it.each([false, true])('stores the unmodified semantic edit (leased mask %s)', async (leased) => {
   const f = await generationFixture();
   let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
   try {
-    const images = await f.start();
+    const images = await f.start({ transport: f.transport, prompts: await repaintRuntime(f) });
     await bindImageSceneFixture(f.pool, f.provider, 'image.inpaint', [
       { ...findFixtureRoute('gpt-image-2', 'image.generate'), rawModelId: 'canvas-repaint' },
     ]);
@@ -1447,17 +1472,11 @@ it.each([false, true])('repaints selected pixels (leased mask %s)', async (lease
       .toMatchObject({ status: 'succeeded' });
     expect(f.transport).toHaveBeenCalledOnce();
     const form = f.transport.mock.calls[0]![1]!.body as FormData;
-    expect(form.get('prompt')).toBe(
-      '消除笔\n\n严格仅在蒙版透明区域内执行上述修改，使修改内容在尺寸、透视、光影与材质上和原图自然协调；蒙版外的所有区域（包括画面的其他人物、视角与背景）必须与原图保持完全一致，不得改动。',
-    );
-    expect(form.get('input_fidelity')).toBe('high');
+    expect(form.get('prompt')).toBe(repaintInstruction);
+    expect(form.has('input_fidelity')).toBe(false);
+    expect(form.has('mask')).toBe(false);
     expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(f.bytes);
-    const sent = Buffer.from(await (form.get('mask') as File).arrayBuffer());
-    const maskRow = Buffer.from([0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255]);
-    expect(await sharp(sent).raw().toBuffer()).toEqual(Buffer.concat([maskRow, maskRow]));
-    const output = vi.mocked(f.objects.putImage!).mock.calls[0]![1];
-    const row = Buffer.from([119, 153, 187, 255, 255, 0, 0, 255, 119, 153, 187, 255]);
-    expect(await sharp(output).raw().toBuffer()).toEqual(Buffer.concat([row, row]));
+    expect(vi.mocked(f.objects.putImage!).mock.calls[0]![1]).toEqual(red);
 
     const edit = await api.request(path + '/executions', 'POST', {
       requestId: randomUUID(),
@@ -1493,11 +1512,11 @@ it.each([false, true])('repaints selected pixels (leased mask %s)', async (lease
   }
 });
 
-it('uses stored slot order, delegates a PNG mask, and records a client transform atomically', async () => {
+it('uses stored slot order, anchors a PNG selection, and records a client transform atomically', async () => {
   const f = await generationFixture();
   let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
   try {
-    const images = await f.start();
+    const images = await f.start({ transport: f.transport, prompts: await repaintRuntime(f) });
     const otherId = randomUUID();
     const prefixKeys: string[] = [];
     let failPrefix = false;
@@ -1617,15 +1636,12 @@ it('uses stored slot order, delegates a PNG mask, and records a client transform
     f.transport.mockImplementationOnce(async (_url, options) => {
       expect(options?.body).toBeInstanceOf(FormData);
       const form = options!.body as FormData;
-      expect(form.getAll('image[]')).toHaveLength(2);
+      expect(form.has('image[]')).toBe(false);
+      expect(form.getAll('image')).toHaveLength(1);
       expect(form.get('model')).toBe(sceneModel);
-      const maskFile = form.get('mask') as File;
-      expect(maskFile.type).toBe('image/png');
-      expect(Buffer.from(await maskFile.arrayBuffer())).toEqual(maskBytes);
+      expect(form.has('mask')).toBe(false);
       expect(form.has('input_fidelity')).toBe(false);
-      expect(form.get('prompt')).toBe(
-        '按蒙版改图\n\n<mio_material name="edit-text">局部 &lt;标记&gt;&amp;线条</mio_material>',
-      );
+      expect(form.get('prompt')).toBe(repaintInstruction);
       return Response.json({ data: [{ b64_json: f.bytes.toString('base64') }] });
     });
     const accepted = await api.request(executions, 'POST', masked);

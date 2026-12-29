@@ -1564,8 +1564,8 @@ describe('Routed vendor image protocols', () => {
   it.each([
     [true, 0, 'unknown'],
     [true, 1, 'returned'],
-    [true, 3, 'returned'],
-    [true, 8, 'returned'],
+    [true, 3, 'unknown'],
+    [true, 8, 'unknown'],
     [true, 9, 'unknown'],
     [false, 2, 'unknown'],
   ] as const)('bounds edit responses with mask=%s and %i items', async (masked, count, state) => {

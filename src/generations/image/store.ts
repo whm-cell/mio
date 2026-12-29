@@ -21,7 +21,11 @@ import type {
   ModelObservation,
 } from '../../providers/contracts.ts';
 import { findDynamicSceneDefinition } from '../../providers/scene-routing.ts';
-import { activateSceneCandidate, imageCandidateAdmission } from './execution.ts';
+import {
+  activateSceneCandidate,
+  imageCandidateAdmission,
+  imageInputsWithMask,
+} from './execution.ts';
 import type {
   CheckpointRef,
   GeneratedObject,
@@ -298,10 +302,10 @@ export class GenerationStore {
         [command.jobId, JSON.stringify(snapshot)],
       );
       // Persisted commands retain their reference images and mask independently of history.
-      const inputIds = [
-        ...(command.input.images ?? (command.input.image ? [command.input.image] : [])),
-        ...(command.input.mask ? [command.input.mask] : []),
-      ].map((input) => input.assetId);
+      const { image, images, mask } = imageInputsWithMask(command);
+      const inputIds = [...(images ?? (image ? [image] : [])), ...(mask ? [mask] : [])].map(
+        (input) => input.assetId,
+      );
       if (inputIds.length) {
         await replaceAssetHolders(
           client,
@@ -431,7 +435,7 @@ export class GenerationStore {
   }
 
   /** An empty observation list marks an in-flight attempt, even before a response arrives. */
-  async beginEraseVision(row: GenerationExecution) {
+  async beginMaskVision(row: GenerationExecution) {
     const { rowCount } = await this.pool.query(
       `UPDATE mio_image_jobs SET admitted=admitted || '{"eraseVisionObservations":[]}'::jsonb
        WHERE id=(SELECT job_id FROM mio_image_executions
@@ -442,7 +446,7 @@ export class GenerationStore {
     if (!rowCount) throw new Error('IMAGE_CLAIM_LOST');
   }
 
-  async observeEraseVision(
+  async observeMaskVision(
     row: GenerationExecution,
     modelId: string,
     observation: ModelObservation,
@@ -459,7 +463,7 @@ export class GenerationStore {
     row.admitted = rows[0].admitted;
   }
 
-  async saveErasePrompt(row: GenerationExecution, prompt: string): Promise<boolean> {
+  async saveMaskPrompt(row: GenerationExecution, prompt: string): Promise<boolean> {
     const { rowCount } = await this.pool.query(
       `UPDATE mio_image_jobs SET command=jsonb_set(command,'{sceneRouting,resolvedErasePrompt}',to_jsonb($3::text))
        WHERE id=(SELECT job_id FROM mio_image_executions
@@ -798,7 +802,7 @@ export class GenerationStore {
        SELECT $1,id,'image_output',$3 FROM unnest($2::uuid[]) id`,
       [row.owner_id, ids, row.id],
     );
-    const { model, prompt, image, images, mask, size } = row.command.input;
+    const { model, prompt, image, images, mask, size } = imageInputsWithMask(row.command);
     const operation = row.command.businessOperation ?? row.command.input.operation;
     const scene = row.command.sceneRouting;
     const edit = operation === 'edit' || operation === 'outpaint' || scene !== undefined;
@@ -834,6 +838,9 @@ export class GenerationStore {
           ...(history?.sourceSnapshot ?? { name: edit ? '图片编辑' : '图片生成', modelId: model }),
           parameters: {
             ...(scene === undefined ? { n: row.command.input.n ?? 1 } : {}),
+            ...(scene?.sceneKey === 'image.inpaint' && scene.maskMode !== 'erase'
+              ? { prompt }
+              : {}),
             ...(aspectRatio === undefined ? {} : { aspect_ratio: aspectRatio }),
             ...(size === undefined ? {} : { size }),
           },

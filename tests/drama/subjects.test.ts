@@ -3406,6 +3406,19 @@ it('outpaints only the selected subject candidate through the platform scene', a
   }
 }, 15000);
 
+function withImagePrompts() {
+  // The drama fixture replaces the image transports. Keep its protocol stubs and the plugin runtime.
+  const create = ImageRunner.createGenerationRunner;
+  return vi
+    .spyOn(ImageRunner, 'createGenerationRunner')
+    .mockImplementation((store, files, objects, providers, stop, decode, transports) =>
+      create(store, files, objects, providers, stop, decode, {
+        ...transports,
+        prompts: f.ctx.mioPromptRuntime,
+      }),
+    );
+}
+
 it('admits masked subject edits through the platform scene and replays the accepted task after disable', async () => {
   const p = await project();
   const s = await subject(p.id);
@@ -3469,11 +3482,27 @@ it('admits masked subject edits through the platform scene and replays the accep
   await f.pool.query(
     "INSERT INTO mio_provider_scene_bindings (scene_key,enabled) VALUES ('image.inpaint',true)",
   );
+  const inject = withImagePrompts();
   try {
     await f.pool.query(
       "INSERT INTO mio_provider_scene_binding_models(scene_key,priority,raw_model_id) VALUES ('image.inpaint',0,$1)",
       [rawModelId],
     );
+    expect(await json(await call(endpoint, request), 409)).toMatchObject({
+      error: { code: 'SCENE_NOT_ENABLED', message: expect.stringContaining('视觉理解') },
+    });
+    await bindImageSceneFixture(f.pool, provider, 'chat.vision_understand', [
+      {
+        ...makeChatRouteFixture('subject-inpaint-vision', 'openai'),
+        capabilityMetadata: {
+          inputModalities: ['text', 'image'],
+          allowedInputImageTypes: ['image/jpeg'],
+          maxOutputTokens: 1024,
+        },
+      },
+    ]);
+    const instruction = '把人物左侧衣袖换成蓝色，延续衣褶。';
+    f.respond(JSON.stringify({ ambiguous: false, edit_instruction: instruction }));
     const accepted = await json<Task>(await call(endpoint, request), 202);
     expect(accepted).toMatchObject({ sceneKey: 'image.inpaint', modelRef: null });
     const finished = await task(p.id, accepted.id);
@@ -3485,27 +3514,24 @@ it('admits masked subject edits through the platform scene and replays the accep
     expect(edited).toMatchObject({ source: 'edited', displayPrompt: null });
     const form = f.imageTransport.mock.calls.at(-1)![1]?.body as FormData;
     expect(form.get('model')).toBe(rawModelId);
-    expect(form.get('prompt')).toBe(
-      request.instruction +
-        '\n\n严格仅在蒙版透明区域内执行上述修改，使修改内容在尺寸、透视、光影与材质上和原图自然协调；蒙版外的所有区域（包括画面的其他人物、视角与背景）必须与原图保持完全一致，不得改动。',
-    );
-    expect(form.get('input_fidelity')).toBe('high');
+    expect(form.get('prompt')).toBe(instruction);
+    expect(form.has('input_fidelity')).toBe(false);
+    expect(form.has('mask')).toBe(false);
     expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(original);
-    const mask = form.get('mask') as File;
-    expect(mask.type).toBe('image/png');
-    const sent = await sharp(Buffer.from(await mask.arrayBuffer()))
-      .raw()
-      .toBuffer();
-    expect([...sent]).toEqual([255, 255, 255, 0, 0, 0, 0, 255]);
-    const output = await sharp(lastOriginalImage()).raw().toBuffer();
-    expect([...output]).toEqual([119, 153, 187, 255, 4, 5, 6, 255]);
+    expect(JSON.stringify([finished, edited])).not.toContain(instruction);
+    const output = await sharp(lastOriginalImage()).raw().toBuffer({ resolveWithObject: true });
+    expect(output.info).toMatchObject({ width: 3, height: 2 });
+    expect(output.data).toEqual(Buffer.alloc(24, Buffer.from([119, 153, 187, 255])));
     await f.pool.query(
       "UPDATE mio_provider_scene_bindings SET enabled=false,revision=2 WHERE scene_key='image.inpaint'",
     );
     expect(await json(await call(endpoint, request), 202)).toEqual(accepted);
     expect(f.imageTransport).toHaveBeenCalledTimes(sends + 1);
   } finally {
-    await f.pool.query("DELETE FROM mio_provider_scene_bindings WHERE scene_key='image.inpaint'");
+    inject.mockRestore();
+    await f.pool.query(
+      "DELETE FROM mio_provider_scene_bindings WHERE scene_key IN ('image.inpaint','chat.vision_understand')",
+    );
   }
 }, 15000);
 
@@ -3561,16 +3587,7 @@ it('erases a subject candidate without accepting an instruction or exposing the 
   await bindImageSceneFixture(f.pool, provider, 'image.inpaint', [
     { ...findFixtureRoute('gpt-image-2', 'image.generate'), rawModelId: 'subject-erase-image' },
   ]);
-  // The drama fixture replaces the image transports. Keep its protocol stubs and the plugin runtime.
-  const create = ImageRunner.createGenerationRunner;
-  const inject = vi
-    .spyOn(ImageRunner, 'createGenerationRunner')
-    .mockImplementation((store, files, objects, providers, stop, decode, transports) =>
-      create(store, files, objects, providers, stop, decode, {
-        ...transports,
-        prompts: f.ctx.mioPromptRuntime,
-      }),
-    );
+  const inject = withImagePrompts();
   try {
     expect(await json(await call(endpoint, request), 409)).toMatchObject({
       error: { code: 'SCENE_NOT_ENABLED', message: expect.stringContaining('视觉理解') },

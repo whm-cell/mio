@@ -27,7 +27,7 @@ import { shotHistoryContext } from './storyboard-references.ts';
 import type { StoryboardStore } from './storyboard-store.ts';
 import { taskColumns, taskView } from './tasks.ts';
 import {
-  assertEraseVisionAvailable,
+  assertMaskVisionAvailable,
   preflightBusinessImageRoute,
 } from '../generations/image/admission.ts';
 import { assertSceneRouteAvailable } from '../providers/service.ts';
@@ -168,9 +168,11 @@ export class ShotMediaStore {
             sourceSnapshot: { episodeId: shot.episodeId, shotNumber: shot.shotNumber },
           };
           if (input.mode === 'model') {
-            if (input.operation === 'erase') await assertEraseVisionAvailable(providers, ownerId);
-            if (input.routeTarget.kind === 'scene')
+            if (input.routeTarget.kind === 'scene') {
+              if (input.routeTarget.sceneKey === 'image.inpaint')
+                await assertMaskVisionAvailable(providers, ownerId);
               await assertSceneRouteAvailable(providers, ownerId, input.routeTarget.sceneKey);
+            }
             return this.insert(client, ownerId, project.id, shotId, input, 'shot_image_edit', {
               episodeId: shot.episodeId,
               setId: shot.setId,

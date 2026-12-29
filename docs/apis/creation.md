@@ -171,11 +171,11 @@
 | `audio.trim`               | `{startSeconds,endSeconds}`，0.1 秒步长，非负起点且终点更大                                                                             | audio / compute.media |
 | `audio.speed`              | `{speed,preservePitch?:true}`，0.5 至 3，最多两位小数，不能为 1。两项音频编辑均限 600 秒以内源音频，输出 MP3                            | audio / compute.media |
 
-局部重绘和消除笔共用 `image.inpaint` 场景，均要求本人就绪的 PNG 蒙版，转正后与原图尺寸一致且有透明度低于 128 的像素。局部重绘使用用户文案。消除笔由 OneLink 的 `chat.vision_understand` 场景识别目标，内部指令不进入会话标题、轮次输入或历史。未配置 OneLink 返回 `404 PROVIDER_NOT_CONFIGURED`，仅有自定义供应商返回 `409 SCENE_CUSTOM_PROVIDER_UNSUPPORTED`。视觉场景未启用或无合格模型时返回 409 和场景错误码，不创建轮次或图片任务。受理后无法识别目标时，卡片以 `IMAGE_INPUT_INVALID` 提示完整涂抹后重试，不提交生图。
+局部重绘和消除笔共用 `image.inpaint` 场景，均要求本人就绪的 PNG 蒙版，转正后与原图尺寸一致且有透明度低于 128 的像素。两者都由 OneLink 的 `chat.vision_understand` 结合原图和标记预览识别目标。局部重绘额外传入用户文案。两者均只用原图和冻结指令进行语义编辑，内部指令不进入会话标题、轮次输入或历史。未配置 OneLink 返回 `404 PROVIDER_NOT_CONFIGURED`，仅有自定义供应商返回 `409 SCENE_CUSTOM_PROVIDER_UNSUPPORTED`。视觉场景未启用或无合格模型时返回 409 和场景错误码，不创建轮次或图片任务。受理后无法识别目标时，卡片以 `IMAGE_INPUT_INVALID` 提示重新涂抹后重试，不提交生图。
 
 已知时长越界返回 `400 MEDIA_INPUT_INVALID`。缺少时长时由 Worker 探测原件并拒绝越界任务。图片内容校验失败返回 `400 IMAGE_INPUT_INVALID`，直传来源或对象不符返回 `409 UPLOAD_ORIGIN_REQUIRED` 或 `409 ASSET_SOURCE_CHANGED`。动态场景和超清沿用模型能力及原视频限制。
 
-轮次的 `mediaType` 表示输出类型，`taskKind` 决定进度与历史归属。编辑的 `input` 保留操作、来源、参数与可重签的 `references`。每项仅登记一个工作台编辑结果，`displayPrompt` 为空，原件和蒙版由轮次持有。删除会话释放输入持有，保留历史与个人文件。
+轮次的 `mediaType` 表示输出类型，`taskKind` 决定进度与历史归属。编辑的 `input` 保留操作、来源、参数与可重签的 `references`。每项仅登记一个工作台编辑结果，`displayPrompt` 为空，局部重绘保留用户原始文案。原件和蒙版由轮次持有，有效工作台历史另持有输入引用。删除会话释放输入持有，保留历史与个人文件。
 
 - `local` 在同一事务内认领上传、写轮次和历史，返回 202、`state="completed"`、`taskId=null`。按轮次 ID 对应历史，不阻塞删除。
 - `compute.media` 的任务与轮次同库原子受理。accepted、queued 原样返回，running 和 cancel_requested 映射为 processing，reconciling 为 unknown，以上均阻止删除。succeeded 为 completed，failed 和 cancelled 原样返回。计算与本地编辑卡片均为 `recoverable:false`，没有额外的落库等待态。

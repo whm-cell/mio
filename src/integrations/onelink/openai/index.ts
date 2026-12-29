@@ -151,9 +151,8 @@ export async function submitOpenAiImage(
     const payload = await readSyncJsonPayload(response);
     if (
       !Array.isArray(payload.data) ||
-      (maskedEdit
-        ? payload.data.length < 1 || payload.data.length > IMAGE_MAX_MASKED_RESULTS
-        : payload.data.length > (input.n ?? 1))
+      (maskedEdit && payload.data.length === 0) ||
+      payload.data.length > (input.n ?? 1)
     )
       throw new Error('IMAGE_DATA_INVALID');
     const images: (ImageResult | null)[] = [];

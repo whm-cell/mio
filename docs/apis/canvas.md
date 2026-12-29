@@ -415,7 +415,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 **重开与当前输出**　执行查询和节点批次保留 `usedInputs` 的 `{nodeId,resultId,outputVersion}`。前端比较它与当前节点状态，即可显示上游更新。后台结果可继续结算至已归档画布；当节点输出版本已经改变时，只追加结果批次。删除后重新出现的同 ID 节点有新的生命周期，旧执行仍可查询，结果不会写入新节点。
 
-**统一媒体历史**　图片服务在每个输出首次物化时按原序号登记一条 U1 历史。远端生图和模型编辑携带画布上下文、项目 ID 以及受理时冻结的来源快照，包括节点和有序上游结果身份。生图的 `displayPrompt` 是请求正文和有序上游正文的可见原文。模型编辑和浏览器变换的历史提示词为 `null`。发送到模型的 `providerPrompt` 保留请求正文，并将有序上游正文转义为素材块。原生受理回执缺失时，按冻结请求的摘要核对幂等身份。已有原生任务 ID 时，沿该任务的检查点恢复。
+**统一媒体历史**　图片服务在每个输出首次物化时按原序号登记一条 U1 历史。远端生图和模型编辑携带画布上下文、项目 ID 以及受理时冻结的来源快照，包括节点和有序上游结果身份。生图的 `displayPrompt` 是请求正文和有序上游正文的可见原文。模型编辑和浏览器变换的历史提示词为 `null`。执行快照的 `providerPrompt` 保留请求正文，并将有序上游正文转义为素材块。原生受理回执缺失时，按冻结请求的摘要核对幂等身份。已有原生任务 ID 时，沿该任务的检查点恢复。
 
 ## POST /api/v1/canvases/{id}/executions
 
@@ -428,7 +428,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 - `image.erase` 用消除笔编辑，`parameters` 仅接受 `{imageAssetId,maskAssetId}`，分别为本人原图和 PNG 蒙版的 UUIDv4。传入 `modelRef`（含 null）、`prompt`、`imageAssetIds`、`maskMode` 或其他额外字段返回 400 `BODY_INVALID`。执行视图和历史的 `displayPrompt` 均为 `null`。
 - `image.edit` 使用参考图编辑。蒙版重绘的 `n` 最多为 8，超限时图片准入以 `IMAGE_INPUT_INVALID` 拒绝，不提交生图。传 `maskAssetId` 引用本人 PNG 蒙版时，使用[平台局部涂抹重绘](../providers.md#局部涂抹重绘)，须省略 `modelRef`，传 null 同样返回 400 `BODY_INVALID`。
   - 同时传入 `maskAssetId` 和显式源图（`imageAssetId` 或非空 `imageAssetIds`）时，只使用指定的源图、蒙版和请求中的 `prompt`，不读取启用的直接上游连线（图片和文本）或本节点保存的独立参考槽。此时省略 `prompt` 或只传空白返回 400 `BODY_INVALID`，执行和结果批次的 `usedInputs` 均为 `[]`。
-  - 未显式指定源图或未传蒙版时，沿用[图片节点执行](#图片节点执行)的合并规则。
+  - 未显式指定源图或未传蒙版时，沿用[图片节点执行](#图片节点执行)的合并规则。 局部重绘保留请求原文和参考顺序，取首张原图作为视觉定位和语义编辑的目标。蒙版只用于标记预览，内部指令不进入历史。
 - `image.outpaint` 提交 `parameters: {imageAssetId,geometry,prompt?}`。`imageAssetId` 指定唯一的本人原图，忽略上游图片、文本连线和本节点独立槽。执行和结果批次的 `usedInputs` 均为 `[]`。`geometry` 含 `left,top,right,bottom` 四个非负安全整数，单位为像素，至少一边大于零。省略 `prompt`、传空字符串或纯空白时，使用与创作对话框相同的自然扩图默认指令，不回显该指令。提示词含非空白字符时原样使用。传入的 `prompt` 须符合图片提示词长度与文本合法性要求。执行视图和历史的 `displayPrompt` 均为 `null`。传入 `modelRef`（含 null）或其他参数返回 400 `BODY_INVALID`。[扩图](../providers.md#扩图)
 - `image.smart_upscale` 提交 `parameters: {imageAssetId,size,prompt?,aspectRatio?}`。指定本人图片为唯一参考图，`size` 取 `2K`、`3K` 或 `4K`。提示词由 `prompt` 或已选上游文本提供，图像连线和独立槽省略。传入 `modelRef`（含 null）或其他参数返回 400 `BODY_INVALID`。[智能超清](../providers.md#智能超清)
 - `image.transform` 登记浏览器裁剪或翻转的已确认私有 PNG。输入 `parameters: {sourceAssetId,assetId}`，二者为不同的本人资产。省略 `modelRef`。
@@ -446,7 +446,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 蒙版编辑、智能超清和扩图在写入新执行前检查场景。本人账号未配置返回 404 `PROVIDER_NOT_CONFIGURED`。账号禁用、凭据被拒、场景未启用或无合格模型分别返回 409 `PROVIDER_DISABLED`、`PROVIDER_AUTH_REJECTED`、`SCENE_NOT_ENABLED`、`SCENE_MODEL_UNAVAILABLE`。已受理请求继续按同一 `requestId` 重放。
 
-消除笔在创建画布执行前检查 `image.inpaint`。返回 202 后，图片服务在写入图片任务前检查 OneLink 的 `chat.vision_understand`。视觉场景未启用、无合格模型或仅有自定义供应商时，画布执行转为 `failed`，通过 `errorCode` 和 `errorMessage` 返回原因，不创建图片任务。视觉理解无法识别目标时返回 `IMAGE_INPUT_INVALID`，提示完整涂抹后重试。两种情况都不提交生图。
+消除笔和带蒙版的图片编辑在创建画布执行前检查 OneLink 的 `image.inpaint`，仅启用自定义卡返回 409 `SCENE_CUSTOM_PROVIDER_UNSUPPORTED`。返回 202 后，图片服务在写入图片任务前检查 `chat.vision_understand`。视觉场景不可用时画布执行转为 `failed`，通过 `errorCode` 和 `errorMessage` 返回原因，不创建图片任务。无法识别目标位置时以 `IMAGE_INPUT_INVALID` 提示重新涂抹。两种情况都不提交生图。成功时按模型实际成图登记结果，不保证选区外像素完全不变。
 
 副作用：原子保存输入快照和执行意图。图片、配音、视频和媒体计算以画布执行 ID 幂等受理原生任务。浏览器变换以 COS 条件读取核对已确认原件的 PNG 文件头、尺寸和文件头校验码，再在短事务核对同一原件及版本，写入一批结果和一条编辑历史。结果可用时持有媒体，目标输出版本未变时更新当前结果。
 

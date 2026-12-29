@@ -46,6 +46,7 @@ import { ProviderError } from '../../providers/contracts.ts';
 import { modelReference } from '../../providers/catalog.ts';
 import { deriveImageCapabilityMetadata } from '../../providers/onelink/router.ts';
 import type { ImageAdmissionSnapshot } from '../../providers/contracts.ts';
+import { MASKED_EDIT_ONELINK_MESSAGE } from '../../providers/scene-routing.ts';
 import { sceneRouteError } from '../../providers/service.ts';
 import type { ProviderService, SceneRouteProvider } from '../../providers/service.ts';
 import type { AssetObjectStore } from '../../assets/contracts.ts';
@@ -69,7 +70,7 @@ import type {
 } from './store.ts';
 import { GenerationError } from '../errors.ts';
 import { diagnoseWorkbenchEdit } from './mask.ts';
-import { ERASE_MAX_INSTRUCTION_CHARACTERS, ERASE_VISION_SCENE } from './erase-vision.ts';
+import { MASK_MAX_INSTRUCTION_CHARACTERS, MASK_VISION_SCENE } from './erase-vision.ts';
 
 const parameterKinds = {
   prompt: 'string',
@@ -275,9 +276,10 @@ function adaptOneLinkScene(
 
   const upscale = sceneKey === 'image.smart_upscale';
   const openai = driver === 'openai-images';
-  // Only synchronous OpenAI edits can carry a mask or non-Kling pixel geometry.
+  // Visual edits and non-Kling expansion use synchronous OpenAI edits.
   if (!upscale && (!openai || route.requiresAsync)) return undefined;
-  if (sceneKey === 'image.inpaint' && intent.geometry !== undefined) return undefined;
+  if (sceneKey === 'image.inpaint' && (intent.geometry !== undefined || intent.async))
+    return undefined;
   if (upscale && isKlingExpandRoute(route, 'onelink')) return undefined;
 
   const operation = sceneKey === 'image.outpaint' ? 'outpaint' : openai ? 'edit' : 'generate';
@@ -290,7 +292,6 @@ function adaptOneLinkScene(
   if (openai) {
     if (!spec.supportedOperations.includes(operation))
       paramSpec.supportedOperations = [...spec.supportedOperations, operation];
-    if (sceneKey === 'image.inpaint') paramSpec.allowMaskPng = true;
     if (operation === 'outpaint') paramSpec.allowOutpaintGeometry = true;
   } else {
     paramSpec.allowGenerateReferences = true;
@@ -301,6 +302,8 @@ function adaptOneLinkScene(
   }
 
   const options = { ...intent };
+  // The PNG is local positioning data. Only direct model edits require native mask support.
+  if (sceneKey === 'image.inpaint') delete options.maskAssetId;
   if (upscale) {
     const size = intent.size!;
     if (driver === 'gemini-images' && !geminiImageLimits(modelId)?.allowedSizes.includes(size))
@@ -627,24 +630,24 @@ async function inputAsset(
   };
 }
 
-export async function assertEraseVisionAvailable(
+export async function assertMaskVisionAvailable(
   providers: Partial<SceneRouteProvider> | undefined,
   ownerId: string,
 ) {
   const resolution = await providers?.resolveSceneRouteCandidates?.(
     { userId: ownerId },
-    ERASE_VISION_SCENE,
+    MASK_VISION_SCENE,
   );
   if (resolution?.ok) return;
   const { status, code } = sceneRouteError(resolution?.code ?? 'PROVIDER_NOT_CONFIGURED');
   const messages: Record<string, string> = {
-    SCENE_CUSTOM_PROVIDER_UNSUPPORTED: '当前消除笔视觉理解仅支持 OneLink 平台模型',
-    PROVIDER_NOT_CONFIGURED: '请先配置 OneLink 供应商，再使用消除笔',
-    PROVIDER_DISABLED: '请先启用本人的 OneLink 供应商，再使用消除笔',
-    PROVIDER_AUTH_REJECTED: '请先核对本人的 OneLink 凭据，再使用消除笔',
+    SCENE_CUSTOM_PROVIDER_UNSUPPORTED: MASKED_EDIT_ONELINK_MESSAGE,
+    PROVIDER_NOT_CONFIGURED: '请先配置 OneLink 供应商，再使用局部重绘或消除笔',
+    PROVIDER_DISABLED: '请先启用本人的 OneLink 供应商，再使用局部重绘或消除笔',
+    PROVIDER_AUTH_REJECTED: '请先核对本人的 OneLink 凭据，再使用局部重绘或消除笔',
   };
   const publicMessage =
-    messages[code] ?? '消除笔暂无可用的视觉理解模型，请联系管理员在管理后台配置';
+    messages[code] ?? '局部重绘和消除笔暂无可用的视觉理解模型，请联系管理员在管理后台配置';
   throw new GenerationError(status, code, undefined, { publicMessage });
 }
 
@@ -698,12 +701,8 @@ export function createGenerationAdmission(
       !edit &&
       persist === undefined &&
       validateRequest(requestId, routeIdentity, intent, workbench && !outpaint, smartUpscale);
-    const mode = intent.maskMode;
-    if (
-      mode !== undefined &&
-      (!inpaint || intent.maskAssetId === undefined || (mode !== 'inpaint' && mode !== 'erase'))
-    )
-      inputError();
+    const mode = inpaint && intent.maskMode === undefined ? 'inpaint' : intent.maskMode;
+    if (mode !== undefined && (!inpaint || (mode !== 'inpaint' && mode !== 'erase'))) inputError();
     if (smartUpscale && !edit) {
       if (
         ['maskAssetId', 'geometry', 'operation', 'async', 'n'].some((key) =>
@@ -730,7 +729,7 @@ export function createGenerationAdmission(
       : smartUpscale || outpaint || mode === 'erase'
         ? references(intent, false, true)
         : undefined;
-    if (inpaint && !edit) {
+    if (inpaint) {
       if (intent.operation !== undefined && intent.operation !== 'edit') inputError();
       if (intent.maskAssetId === undefined) inputError('局部重绘需要提供编辑蒙版');
     }
@@ -783,7 +782,7 @@ export function createGenerationAdmission(
       inputError(`蒙版重绘每次最多生成 ${IMAGE_MAX_MASKED_RESULTS} 张图片`);
     try {
       const providers = provider();
-      if (mode === 'erase') await assertEraseVisionAvailable(providers, actor.userId);
+      if (inpaint) await assertMaskVisionAvailable(providers, actor.userId);
       if (!providers)
         throw new GenerationError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'IMAGE_UNAVAILABLE');
       const httpReferences = sceneReferences ?? (tool ? undefined : references(intent, workbench));
@@ -926,7 +925,13 @@ export function createGenerationAdmission(
         const { modelId, modelKey, vendor, profile, adaptationVersion, capabilityMetadata } =
           candidate;
         const { route } = resolved;
-        const input = compileImageInput(modelId, resolved, options, images, mask);
+        const input = compileImageInput(
+          modelId,
+          resolved,
+          options,
+          images,
+          inpaint ? undefined : mask,
+        );
         if (typeof input === 'string') {
           if (scene) continue;
           inputError(input);
@@ -962,7 +967,9 @@ export function createGenerationAdmission(
       }
       const active = candidates[0];
       if (!active) noSceneCandidate(edit !== undefined);
-      const budgetError = diagnoseImageReferenceBudget(active.input);
+      const budgetError = diagnoseImageReferenceBudget(
+        inpaint ? { ...active.input, mask: mask! } : active.input,
+      );
       if (budgetError)
         throw new GenerationError(
           HTTP_STATUS.PAYLOAD_TOO_LARGE,
@@ -985,7 +992,7 @@ export function createGenerationAdmission(
               sceneKey: target.sceneKey,
               sceneRevision: scene.bindingRevision,
               candidateIndex: 0,
-              ...(mode !== undefined ? { maskMode: mode } : {}),
+              ...(mode !== undefined ? { maskMode: mode, mask: mask! } : {}),
               candidates: candidates.map(freezeSceneCandidate),
               ...(edit && edit.editPrompt !== active.input.prompt
                 ? { editPrompt: edit.editPrompt }
@@ -1019,10 +1026,9 @@ export function createGenerationAdmission(
           .map((_, index) => activateSceneCandidate(command, sceneRouting, index + 1)) ?? []),
       ];
       // Reserve the frozen instruction on every fallback. JSON escapes need at most six bytes per character.
-      const reserve =
-        mode === 'erase'
-          ? Buffer.byteLength(',"resolvedErasePrompt":""') + ERASE_MAX_INSTRUCTION_CHARACTERS * 6
-          : 0;
+      const reserve = inpaint
+        ? Buffer.byteLength(',"resolvedErasePrompt":""') + MASK_MAX_INSTRUCTION_CHARACTERS * 6
+        : 0;
       if (
         commands.some(
           (value) =>

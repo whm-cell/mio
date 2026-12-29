@@ -12,6 +12,7 @@ import * as AudioJobs from '../../src/audio/jobs/service.ts';
 import { VoiceError } from '../../src/audio/voices/contracts.ts';
 import { submitAudio } from '../../src/integrations/onelink/audio.ts';
 import type { ModelTransport } from '../../src/integrations/onelink/models.ts';
+import * as ImageRunner from '../../src/generations/image/runner.ts';
 import * as Providers from '../../src/providers/service.ts';
 import { ShotMediaRunner } from '../../src/drama/shot-media-runner.ts';
 import { ShotMediaStore } from '../../src/drama/shot-media.ts';
@@ -1315,11 +1316,38 @@ it('outpaints and repaints the selected shot candidate through the respective pl
   await f.pool.query(
     "INSERT INTO mio_provider_scene_bindings(scene_key,enabled) VALUES('image.inpaint',true)",
   );
+  // The drama fixture replaces the image transports. Keep its protocol stubs and the plugin runtime.
+  const create = ImageRunner.createGenerationRunner;
+  const inject = vi
+    .spyOn(ImageRunner, 'createGenerationRunner')
+    .mockImplementation((store, files, objects, providers, stop, decode, transports) =>
+      create(store, files, objects, providers, stop, decode, {
+        ...transports,
+        prompts: f.ctx.mioPromptRuntime,
+      }),
+    );
   try {
     await f.pool.query(
       "INSERT INTO mio_provider_scene_binding_models(scene_key,priority,raw_model_id) VALUES ('image.inpaint',0,$1)",
       [hidden],
     );
+    const noVision = await call(maskedEdit);
+    expect(noVision.status).toBe(409);
+    expect(await noVision.json()).toMatchObject({
+      error: { code: 'SCENE_NOT_ENABLED', message: expect.stringContaining('视觉理解') },
+    });
+    await bindImageSceneFixture(f.pool, service, 'chat.vision_understand', [
+      {
+        ...makeChatRouteFixture('shot-inpaint-vision', 'openai'),
+        capabilityMetadata: {
+          inputModalities: ['text', 'image'],
+          allowedInputImageTypes: ['image/jpeg'],
+          maxOutputTokens: 1024,
+        },
+      },
+    ]);
+    const instruction = '重绘画面左侧天空，衔接云层。';
+    f.respond(JSON.stringify({ ambiguous: false, edit_instruction: instruction }));
     const taskId = await submit(maskedEdit);
     const taskPosition = `episode/${s.episode.id}/shot-candidate/${shot!.id}/task/${taskId}`;
     const held = async (type: string, id: string) =>
@@ -1373,30 +1401,33 @@ it('outpaints and repaints the selected shot candidate through the respective pl
     });
     const sceneForm = f.imageTransport.mock.calls.at(-1)![1]?.body as FormData;
     expect(sceneForm.get('model')).toBe(hidden);
-    expect(sceneForm.get('input_fidelity')).toBe('high');
-    expect(sceneForm.get('prompt')).toBe(
-      maskedEdit.instruction +
-        '\n\n严格仅在蒙版透明区域内执行上述修改，使修改内容在尺寸、透视、光影与材质上和原图自然协调；蒙版外的所有区域（包括画面的其他人物、视角与背景）必须与原图保持完全一致，不得改动。',
-    );
-    const sentMask = sceneForm.get('mask') as File;
-    expect(sentMask.type).toBe('image/png');
-    const normalized = await sharp(Buffer.from(await sentMask.arrayBuffer()))
-      .raw()
-      .toBuffer();
+    expect(sceneForm.has('input_fidelity')).toBe(false);
+    expect(sceneForm.has('mask')).toBe(false);
+    expect(sceneForm.get('prompt')).toBe(instruction);
+    expect(Buffer.from(await (sceneForm.get('image') as File).arrayBuffer())).toEqual(original);
     const output = await sharp(
       f.objects.putImage.mock.calls.findLast(([key]) => !key.startsWith('mio/thumbnails/'))![1],
     )
       .raw()
-      .toBuffer();
-    const source = await sharp(original).raw().toBuffer();
-    for (let i = 0; i < 16 * 16; i++) {
-      const x = i % 16;
-      expect(normalized.readUInt32BE(i * 4)).toBe(x < 8 ? 0xffffff00 : 0x000000ff);
-      if (x >= 8) expect(output.readUInt32BE(i * 4)).toBe(source.readUInt32BE(i * 4));
-      if (x < 6) expect(output.readUInt32BE(i * 4)).toBe(0x7799bbff);
-    }
+      .toBuffer({ resolveWithObject: true });
+    expect(output.info).toMatchObject({ width: 3, height: 2 });
+    expect(output.data).toEqual(Buffer.alloc(24, Buffer.from([119, 153, 187, 255])));
+    const history = await f.pool.query(
+      'SELECT source_snapshot,display_prompt,width,height FROM mio_asset_history WHERE business_task_id=$1',
+      [jobId],
+    );
+    expect(history.rows).toMatchObject([
+      {
+        source_snapshot: { parameters: { prompt: maskedEdit.instruction } },
+        display_prompt: null,
+        width: 3,
+        height: 2,
+      },
+    ]);
+    expect(JSON.stringify(history.rows)).not.toContain(instruction);
     expect(f.imageTransport).toHaveBeenCalledTimes(calls + 3);
 
+    f.respond(JSON.stringify({ ambiguous: false, edit_instruction: instruction }));
     const failed = await submit({
       ...maskedEdit,
       requestId: randomUUID(),
@@ -1436,7 +1467,10 @@ it('outpaints and repaints the selected shot candidate through the respective pl
     ).toEqual([]);
     expect(f.imageTransport).toHaveBeenCalledTimes(calls + 4);
   } finally {
-    await f.pool.query("DELETE FROM mio_provider_scene_bindings WHERE scene_key='image.inpaint'");
+    inject.mockRestore();
+    await f.pool.query(
+      "DELETE FROM mio_provider_scene_bindings WHERE scene_key IN ('image.inpaint','chat.vision_understand')",
+    );
   }
 }, 15000);
 

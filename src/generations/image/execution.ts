@@ -1,5 +1,5 @@
 import type { LogContext } from '@mio/foundation/logging';
-import type { ImageDriver, ImageInput, ImageRouteConfig } from './contracts.ts';
+import type { ImageAssetRef, ImageDriver, ImageInput, ImageRouteConfig } from './contracts.ts';
 import type {
   AccountCredentialSnapshot,
   ImageAdmissionSnapshot,
@@ -37,11 +37,18 @@ export interface FrozenImageSceneRouting {
   readonly candidateIndex: number;
   readonly candidates: readonly FrozenSceneCandidate[];
   readonly requestedAspectRatio?: string;
-  /** Jobs admitted before erasure support use the original inpaint path. */
+  /** Older jobs stored the mask on input and omitted the inpaint mode. */
+  readonly mask?: ImageAssetRef;
   readonly maskMode?: 'inpaint' | 'erase';
+  /** Keep the existing JSONB key for both modes, including in-flight erasures. */
   readonly resolvedErasePrompt?: string;
   /** Present when an internal instruction replaces the user's text. */
   readonly editPrompt?: string;
+}
+
+// The upload is still an input for admission limits and asset retention.
+export function imageInputsWithMask({ input, sceneRouting }: GenerationRequest): ImageInput {
+  return sceneRouting?.mask ? { ...input, mask: sceneRouting.mask } : input;
 }
 
 export function freezeSceneCandidate({

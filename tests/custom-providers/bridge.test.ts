@@ -116,6 +116,17 @@ it('chooses active and personal defaults before exact platform matches and resto
 
   expect(await bridge.selectChat(actor)).toMatchObject({ modelRef: platformRef });
   const off = await bridge.settings(actor, original.revision, { enabled: false });
+  const customScenes = (await bridge.models(actor)).scenes;
+  for (const key of ['image.inpaint', 'chat.vision_understand']) {
+    expect(customScenes[key]).toEqual({
+      available: false,
+      reason: 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED',
+    });
+    expect(await bridge.resolveSceneRouteCandidates(actor, key)).toEqual({
+      ok: false,
+      code: 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED',
+    });
+  }
   expect(await bridge.selectChat(actor)).toMatchObject({ modelRef: fullMatch.modelRef });
   await custom.patchModel(actor.userId, earlier.id, fullMatch.modelKey, { enabled: false });
   expect(await bridge.selectChat(actor)).toMatchObject({ modelRef: shortMatch.modelRef });

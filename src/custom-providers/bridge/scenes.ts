@@ -10,7 +10,11 @@ import type {
   SceneImageAdmissionSnapshot,
   SceneUnavailableReason,
 } from '../../providers/contracts.ts';
-import { DYNAMIC_SCENE_REGISTRY, imageRouteSupportsScene } from '../../providers/scene-routing.ts';
+import {
+  DYNAMIC_SCENE_REGISTRY,
+  imageRouteSupportsScene,
+  MASKED_EDIT_ONELINK_MESSAGE,
+} from '../../providers/scene-routing.ts';
 import type {
   CustomSceneRouteResolution,
   DynamicSceneDefinition,
@@ -27,11 +31,12 @@ import { readCustomCatalog } from './aggregate.ts';
 import { chooseProviderDefault } from './defaults.ts';
 import type { CustomModelGroup } from './defaults.ts';
 
-function chatWithoutOneLink(scene: DynamicSceneDefinition, reason: SceneUnavailableReason) {
-  return (
-    scene.domain === 'chat' &&
-    (reason === 'PROVIDER_NOT_CONFIGURED' || reason === 'PROVIDER_DISABLED')
-  );
+function oneLinkOnly(scene: DynamicSceneDefinition) {
+  return scene.domain === 'chat' || scene.sceneKey === 'image.inpaint';
+}
+
+function missingOneLink(reason: SceneUnavailableReason) {
+  return reason === 'PROVIDER_NOT_CONFIGURED' || reason === 'PROVIDER_DISABLED';
 }
 
 function resolveCustomScene(
@@ -43,8 +48,14 @@ function resolveCustomScene(
 ):
   | { provider: CustomProviderView; resolution: CustomSceneRouteResolution }
   | { resolution: { ok: false; code: SceneUnavailableReason } } {
-  if (scene.domain !== 'image') return { resolution: { ok: false, code: oneLinkReason } };
   const hasEnabledCustomProvider = groups.some(({ provider }) => provider.enabled);
+  if (oneLinkOnly(scene) || scene.domain !== 'image') {
+    const code =
+      oneLinkOnly(scene) && missingOneLink(oneLinkReason) && hasEnabledCustomProvider
+        ? 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED'
+        : oneLinkReason;
+    return { resolution: { ok: false, code } };
+  }
   if (binding?.enabled !== true)
     return {
       resolution: {
@@ -122,20 +133,11 @@ export function projectSceneSources(
   for (const scene of DYNAMIC_SCENE_REGISTRY) {
     const key = scene.sceneKey;
     const platform = platformViews[key]!;
-    if (scene.domain !== 'image') {
-      scenes[key] =
-        !platform.available &&
-        chatWithoutOneLink(scene, platform.reason) &&
-        groups.some(({ provider }) => provider.enabled)
-          ? { available: false, reason: 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED' }
-          : platform;
-      continue;
-    }
     if (platform.available) {
-      scenes[key] = {
-        ...platform,
-        resolvedSource: { providerKind: 'onelink', providerName: 'OneLinkAI' },
-      };
+      scenes[key] =
+        scene.domain === 'image'
+          ? { ...platform, resolvedSource: { providerKind: 'onelink', providerName: 'OneLinkAI' } }
+          : platform;
       continue;
     }
     const { resolution } = resolveCustomScene(
@@ -180,12 +182,13 @@ export function createSceneRoutes(
     const platform = await onelink.readScene(actor, sceneKey, requiredOperation);
     if (!('scene' in platform)) return platform;
     if (
-      chatWithoutOneLink(platform.scene, platform.resolution.code) &&
+      oneLinkOnly(platform.scene) &&
+      missingOneLink(platform.resolution.code) &&
       (await custom.policy()).enabled &&
       (await custom.listProviders(actor.userId)).some((provider) => provider.enabled)
     )
       return { resolution: { ok: false, code: 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED' } } as const;
-    if (platform.scene.domain !== 'image') return platform;
+    if (oneLinkOnly(platform.scene) || platform.scene.domain !== 'image') return platform;
     const policy = await custom.policy();
     if (!policy.enabled) return platform;
     const [{ groups, activeDefaults }, state] = await Promise.all([
@@ -222,7 +225,14 @@ export function createSceneRoutes(
     ): Promise<SceneImageAdmissionSnapshot> {
       const state = await read(actor, sceneKey, 'image.generate');
       if ('snapshot' in state) return state.snapshot();
-      if (!('provider' in state)) throw sceneRouteError(state.resolution.code);
+      if (!('provider' in state)) {
+        const { code } = state.resolution;
+        if (sceneKey === 'image.inpaint' && code === 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED')
+          throw new ProviderError(HTTP_STATUS.CONFLICT, code, undefined, {
+            publicMessage: MASKED_EDIT_ONELINK_MESSAGE,
+          });
+        throw sceneRouteError(code);
+      }
       const { candidates, revision } = state.resolution;
       const first = candidates[0]!;
       const admitted = await custom.findImageAdmission(actor.userId, first.modelKey);

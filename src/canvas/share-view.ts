@@ -154,10 +154,13 @@ function sharedLayout(
   };
 }
 
-export function publicSnapshot(row: SharedCanvasRow, includeClone: boolean) {
+export function publicSnapshot(row: SharedCanvasRow, purpose: 'share' | 'import' | 'example') {
   const { businessBindings, viewport, engineVersion } = row.document;
-  // Clip projects stay private. Exported videos are independent, ordinary nodes.
-  const records = row.document.records.filter((record) => record.props.nodeType !== 'clip');
+  // Only the share link shows clip layouts. Filter before assigning IDs to imports and examples.
+  const records =
+    purpose === 'share'
+      ? row.document.records
+      : row.document.records.filter((record) => record.props.nodeType !== 'clip');
   const ids = new Map(records.map((record, index) => [record.id, 'item-' + (index + 1)]));
   const direct = new Map(row.direct.map((input) => [input.node_id, input.asset_id]));
   const results = new Map<string, SharedResultRow[]>();
@@ -175,7 +178,7 @@ export function publicSnapshot(row: SharedCanvasRow, includeClone: boolean) {
     const layout = sharedLayout(record, ids, assetId);
     publicRecords.push(layout);
     if (layout.type === 'canvasGroup') continue;
-    if (includeClone) {
+    if (purpose === 'import') {
       nodeTypes.set(layout.id, layout.props.nodeType);
       if (assetId !== undefined)
         inputs.push({ nodeId: layout.id, positionId: topLevelInputPositionId(layout.id), assetId });
@@ -224,7 +227,7 @@ export async function readShareSnapshot(database: Query, token: string, includeC
     [token],
   );
   const row = rows[0] ?? shareNotFound();
-  const { snapshot, nodeTypes, inputs } = publicSnapshot(row, includeClone);
+  const { snapshot, nodeTypes, inputs } = publicSnapshot(row, includeClone ? 'import' : 'share');
   return {
     sourceOwnerId: row.owner_id,
     sourceCanvasId: row.id,

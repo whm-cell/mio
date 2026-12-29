@@ -78,7 +78,7 @@ export async function previewCanvas(
     });
     const { snapshot, originals } = publicSnapshot(
       { ...row, document: { ...row.document, records, businessBindings }, direct },
-      false,
+      'example',
     );
     // Metadata is keyed by original IDs, in the projection's filtered record order.
     const frozen = displayMeta[row.id];

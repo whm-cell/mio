@@ -169,7 +169,7 @@ export const scriptEpisodeBatchSpec = scriptSpec(
         ),
       ),
     ].join('\n'),
-    prompt: `仅提取第 ${firstEpisodeNumber} 至 ${firstEpisodeNumber + episodes.length - 1} 集，保留集号，逐集核对人物、场景和道具。`,
+    prompt: `仅提取第 ${firstEpisodeNumber} 至 ${firstEpisodeNumber + episodes.length - 1} 集，保留集号，为每个主体标注本批出场集号。`,
   }),
   parseEpisodeBatch,
 );

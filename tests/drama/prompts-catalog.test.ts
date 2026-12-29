@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { summarizeModelValidationIssues } from '@mio/foundation/logging';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ProviderError } from '../../src/providers/contracts.ts';
 import { buildConversationSystemPrompt } from '../../src/conversations/prompt.ts';
@@ -182,6 +183,8 @@ it('builds four stage-specific systems with escaped inputs and a stable single-e
     expect(system).toContain('优先写两条，允许 1～3 条，每条 2～30 字');
     expect(system).toContain('cliffhanger 非空且最多 80 字');
     expect(system).toContain('按剧情自然收束，句末标点随语气');
+    expect(system).toContain('characters、scenes、props 是按类型列出的名称数组');
+    expect(system).not.toContain('episodeNumbers');
   }
   expect(episode.sharedContext).toBe(continued.sharedContext);
   expect(episode.system).toBe(continued.system);
@@ -282,13 +285,25 @@ function scriptExecution(
   return { task, runner, snapshot, observations };
 }
 
+const batchEpisodes = episodeOutlines(68).episodes.map(
+  ({ episodeNumber, title, keyPlotPoints, cliffhanger }) => ({
+    episodeNumber,
+    title,
+    keyPlotPoints,
+    cliffhanger,
+  }),
+);
+
 it('accepts a qualified scene without a verbatim quote in both episode batches and part facts', () => {
   const text = '【00:00-00:40】　日·内·茅屋\n阿青进门。';
   const part = { project: '归乡', text };
   const batch = {
     project: part.project,
     firstEpisodeNumber: 1,
-    episodes: [{ title: '归乡', text }],
+    episodes: [
+      { title: '归乡', text },
+      { title: '再访', text: '阿青回到茅屋。' },
+    ],
   };
   const scene = {
     kind: 'scene',
@@ -297,19 +312,35 @@ it('accepts a qualified scene without a verbatim quote in both episode batches a
     description: '阿青进门的屋内。',
   };
   const subjects = [...scriptBlueprint.subjects, scene];
-  const episodes = [{ ...episodeOutlines(1).episodes[0], scenes: [scene.name] }];
+  const episodes = batchEpisodes.slice(0, 2);
   const facts = '阿青走进茅屋。';
+  const flat = subjects.map((subject) => ({ ...subject, episodeNumbers: [2, 1, 1] }));
   expect(
-    scriptEpisodeBatchSpec.parseAndValidate(JSON.stringify({ episodes, subjects }), batch),
-  ).toMatchObject({ ok: true, value: { subjects, episodes: [{ text, scenes: [scene.name] }] } });
+    scriptEpisodeBatchSpec.parseAndValidate(JSON.stringify({ episodes, subjects: flat }), batch),
+  ).toEqual({
+    ok: true,
+    value: {
+      subjects: subjects.map((subject) => ({ subject, episodeNumbers: [1, 2] })),
+      episodes: episodes.map(({ keyPlotPoints, cliffhanger }, i) => ({
+        ...batch.episodes[i],
+        keyPlotPoints,
+        cliffhanger,
+        summary: keyPlotPoints.join('、'),
+      })),
+    },
+  });
   expect(scriptPartFactsSpec.parseAndValidate(JSON.stringify({ facts, subjects }), part)).toEqual({
     ok: true,
     value: { facts, subjects },
   });
-  for (const { system } of [
-    scriptEpisodeBatchSpec.buildInput(batch),
-    scriptPartFactsSpec.buildInput(part),
-  ]) {
+  const built = scriptEpisodeBatchSpec.buildInput(batch);
+  const partInput = scriptPartFactsSpec.buildInput(part);
+  expect(built.prompt).toBe('仅提取第 1 至 2 集，保留集号，为每个主体标注本批出场集号。');
+  expect(built.system).toContain('每项仅含 episodeNumber、title、keyPlotPoints、cliffhanger');
+  expect(built.system).toContain('kind、name、displayRole、description、episodeNumbers');
+  expect(built.system).not.toMatch(/characters|scenes|props/u);
+  expect(partInput.system).not.toContain('episodeNumbers');
+  for (const { system } of [built, partInput]) {
     expect(system).toContain('kind、name、displayRole、description');
     expect(system).not.toContain('evidence');
   }
@@ -319,7 +350,13 @@ it('accepts a qualified scene without a verbatim quote in both episode batches a
     { ...scene, name: '特写' },
   ];
   for (const result of [
-    scriptEpisodeBatchSpec.parseAndValidate(JSON.stringify({ episodes, subjects: invalid }), batch),
+    scriptEpisodeBatchSpec.parseAndValidate(
+      JSON.stringify({
+        episodes,
+        subjects: invalid.map((subject) => ({ ...subject, episodeNumbers: [1] })),
+      }),
+      batch,
+    ),
     scriptPartFactsSpec.parseAndValidate(JSON.stringify({ facts, subjects: invalid }), part),
   ]) {
     expect(result).toMatchObject({
@@ -330,6 +367,77 @@ it('accepts a qualified scene without a verbatim quote in both episode batches a
       ],
     });
   }
+});
+
+it('rejects invalid batch episode numbers and preserves their exact paths in sanitized diagnostics', () => {
+  const input = {
+    project: '归乡',
+    firstEpisodeNumber: 15,
+    episodes: [
+      { title: '归乡', text: '阿青进门。' },
+      { title: '重逢', text: '老魏回来。' },
+    ],
+  };
+  const episodes = batchEpisodes.slice(14, 16);
+  const invalid = [[], 15, [14], [15, 17], [15.5], ['16'], [Number.MAX_SAFE_INTEGER + 1]];
+  const subjects = invalid.map((episodeNumbers, i) => ({
+    ...scriptBlueprint.subjects[0],
+    name: '乘客' + i,
+    episodeNumbers,
+  }));
+  const result = scriptEpisodeBatchSpec.parseAndValidate(
+    JSON.stringify({ episodes, subjects }),
+    input,
+  );
+  if (result.ok) throw new Error('expected invalid episode numbers');
+  const expected = [
+    { path: ['subjects', 0, 'episodeNumbers'], code: 'SUBJECT_EPISODE_REFS_INVALID' },
+    { path: ['subjects', 1, 'episodeNumbers'], code: 'SUBJECT_EPISODE_REFS_INVALID' },
+    { path: ['subjects', 2, 'episodeNumbers', 0], code: 'SUBJECT_EPISODE_REF_INVALID' },
+    { path: ['subjects', 3, 'episodeNumbers', 1], code: 'SUBJECT_EPISODE_REF_INVALID' },
+    { path: ['subjects', 4, 'episodeNumbers', 0], code: 'SUBJECT_EPISODE_REF_INVALID' },
+    { path: ['subjects', 5, 'episodeNumbers', 0], code: 'SUBJECT_EPISODE_REF_INVALID' },
+    { path: ['subjects', 6, 'episodeNumbers', 0], code: 'SUBJECT_EPISODE_REF_INVALID' },
+  ];
+  expect(result.issues).toMatchObject(expected);
+  expect(summarizeModelValidationIssues(result.issues)).toMatchObject(expected);
+});
+
+it('rejects old per-episode names, nested subjects and duplicate same-kind names in a batch', () => {
+  const input = {
+    project: '归乡',
+    firstEpisodeNumber: 1,
+    episodes: [{ title: '归乡', text: '阿青进门。' }],
+  };
+  const subject = scriptBlueprint.subjects[0]!;
+  const flat = { ...subject, episodeNumbers: [1] };
+  expect(
+    scriptEpisodeBatchSpec.parseAndValidate(
+      JSON.stringify({ ...episodeOutlines(1), subjects: [flat] }),
+      input,
+    ),
+  ).toMatchObject({
+    ok: false,
+    issues: ['characters', 'scenes', 'props'].map((field) => ({
+      path: ['episodes', 0, field],
+      code: 'STRUCTURE_FIELD_UNEXPECTED',
+    })),
+  });
+  const episodes = batchEpisodes.slice(0, 1);
+  const result = scriptEpisodeBatchSpec.parseAndValidate(
+    JSON.stringify({ episodes, subjects: [flat, flat, { subject, episodeNumbers: [1] }] }),
+    input,
+  );
+  expect(result).toMatchObject({
+    ok: false,
+    issues: expect.arrayContaining([
+      expect.objectContaining({ path: ['subjects', 1, 'name'], code: 'SUBJECT_DUPLICATE' }),
+      expect.objectContaining({
+        path: ['subjects', 2, 'subject'],
+        code: 'STRUCTURE_FIELD_UNEXPECTED',
+      }),
+    ]),
+  });
 });
 
 it('keeps 68 DOCX episodes byte for byte and merges complete typed rosters in source order despite out-of-order calls', async () => {
@@ -380,7 +488,6 @@ it('keeps 68 DOCX episodes byte for byte and merges complete typed rosters in so
   expect(changed.input).not.toHaveProperty('episodeBatchEnds');
   const ends = [8, 16, 24, 32, 40, 48, 56, 64, 68];
   expect(plan.input).toMatchObject({ episodeBatchEnds: ends });
-  const outlines = episodeOutlines(68).episodes;
   const wave = Promise.withResolvers<void>();
   let active = 0,
     peak = 0;
@@ -402,20 +509,20 @@ it('keeps 68 DOCX episodes byte for byte and merges complete typed rosters in so
     if (start === 0) await new Promise((resolve) => setImmediate(resolve));
     const alias = start === 0 ? 'A　Li' : 'a li';
     const station = start === 0 ? hall : platform;
-    const episodes = outlines.slice(start, end).map((episode) => ({
-      ...episode,
-      characters: ['旅客' + episode.episodeNumber, 'aLi', 'A Li'],
-      scenes: [station],
-      props: ['车 票'],
-    }));
+    const episodes = batchEpisodes.slice(start, end);
+    const episodeNumbers = episodes.map(({ episodeNumber }) => episodeNumber);
     const subjects = [
-      ...episodes.map(({ episodeNumber }) => ({ kind: 'character', name: '旅客' + episodeNumber })),
-      { kind: 'character', name: alias },
-      { kind: 'scene', name: station },
-      { kind: 'prop', name: '车票' },
+      ...episodeNumbers.map((number) => ({
+        kind: 'character',
+        name: '旅客' + number,
+        episodeNumbers: [number],
+      })),
+      { kind: 'character', name: alias, episodeNumbers },
+      { kind: 'scene', name: station, episodeNumbers },
+      { kind: 'prop', name: '车票', episodeNumbers },
     ].map((subject) => ({
       ...subject,
-      displayRole: '',
+      displayRole: subject.name === alias ? (start === 0 ? '主角' : '乘客') : '',
       description: '初见于第' + (start + 1) + '集。',
     }));
     completed.push(start);
@@ -452,7 +559,7 @@ it('keeps 68 DOCX episodes byte for byte and merges complete typed rosters in so
         original
           .map(
             ({ title }, i) =>
-              '第' + (i + 1) + '集 ' + title + '：' + outlines[i]!.keyPlotPoints.join('、'),
+              '第' + (i + 1) + '集 ' + title + '：' + batchEpisodes[i]!.keyPlotPoints.join('、'),
           )
           .join('\n'),
       ),
@@ -460,7 +567,12 @@ it('keeps 68 DOCX episodes byte for byte and merges complete typed rosters in so
     const roster = result.output.subjects;
     expect(roster).toHaveLength(72);
     expect(roster.slice(8, 11).map((s) => s.name)).toEqual(['A　Li', hall, '车票']);
-    expect(roster[8]!.description).toBe('初见于第1集。');
+    expect(roster[8]).toEqual({
+      kind: 'character',
+      name: 'A　Li',
+      displayRole: '主角',
+      description: '初见于第1集。',
+    });
     expect(roster.filter((s) => s.kind === 'scene').map((s) => s.name)).toEqual([hall, platform]);
     const legal = episodeSubjectNames(roster);
     expect(result.output.items).toHaveLength(68);
@@ -477,6 +589,51 @@ it('keeps 68 DOCX episodes byte for byte and merges complete typed rosters in so
         expect(item[field].every((name) => legal[field].has(name))).toBe(true);
     }
     expect(structureFitsBudget(result.output)).toBe(true);
+  } finally {
+    await f.runtime.close();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('expands sparse references in a single synthetic 68-episode batch through design', async () => {
+  const numbers = [1, 15, 40, 68];
+  const text = batchEpisodes
+    .map(
+      ({ episodeNumber, title }) =>
+        `第${episodeNumber}集　${title}\n${numbers.includes(episodeNumber) ? '阿青推门。' : '天亮了。'}`,
+    )
+    .join('\n');
+  // Exercise the runner with one frozen batch. Normal admission splits 68 episodes into nine.
+  const plan: ScriptTaskPlan = {
+    action: 'script_confirm',
+    input: { ...manuscript(text), episodeBatchEnds: [68] },
+  };
+  const f = promptFixture('openai-chat', (request, attempt) =>
+    protocolResponse(
+      request,
+      JSON.stringify(
+        attempt === 1
+          ? {
+              episodes: batchEpisodes,
+              subjects: [{ ...scriptBlueprint.subjects[0], episodeNumbers: [68, 15, 1, 40, 15] }],
+            }
+          : { scriptDesign: scriptBlueprint.scriptDesign },
+      ),
+    ),
+  );
+  try {
+    const { task, snapshot, runner, observations } = scriptExecution(f, plan);
+    const result = await executeScriptTask(task, snapshot, runner);
+    if (result.state !== 'succeeded') throw new Error(JSON.stringify(result));
+    expect(observations).toEqual(['structured', 'structured']);
+    expect(result.output.subjects).toEqual(scriptBlueprint.subjects);
+    expect(result.output.items).toMatchObject(
+      batchEpisodes.map(({ episodeNumber }) => ({
+        characters: numbers.includes(episodeNumber) ? ['阿青'] : [],
+        scenes: [],
+        props: [],
+      })),
+    );
   } finally {
     await f.runtime.close();
     vi.unstubAllGlobals();
@@ -561,8 +718,8 @@ it('finishes more than 200 input chunks on a small window without imposing an in
 });
 
 it.each([
-  ['unknown name', 'failed', 'MODEL_OUTPUT_INVALID'],
-  ['wrong kind', 'failed', 'MODEL_OUTPUT_INVALID'],
+  ['out of range', 'failed', 'MODEL_OUTPUT_INVALID'],
+  ['empty numbers', 'failed', 'MODEL_OUTPUT_INVALID'],
   ['max-tokens', 'failed', 'MODEL_OUTPUT_TRUNCATED'],
   ['incomplete', 'unknown', 'MODEL_STREAM_INTERRUPTED'],
 ] as const)('stops authored extraction before design for %s', async (mode, state, error) => {
@@ -574,13 +731,13 @@ it.each([
     protocolResponse(
       request,
       JSON.stringify({
-        ...episodeOutlines(1),
-        subjects:
-          mode === 'wrong kind'
-            ? [{ ...scriptBlueprint.subjects[0], kind: 'prop', displayRole: '' }]
-            : mode === 'unknown name'
-              ? []
-              : scriptBlueprint.subjects,
+        episodes: batchEpisodes.slice(0, 1),
+        subjects: [
+          {
+            ...scriptBlueprint.subjects[0],
+            episodeNumbers: mode === 'out of range' ? [2] : mode === 'empty numbers' ? [] : [1],
+          },
+        ],
       }),
       false,
       mode === 'max-tokens' || mode === 'incomplete' ? { ending: mode } : {},
@@ -589,8 +746,15 @@ it.each([
   try {
     const { task, snapshot, runner, observations } = scriptExecution(f, plan);
     expect(await executeScriptTask(task, snapshot, runner)).toMatchObject({ state, error });
-    expect(f.requests).toHaveLength(1);
-    expect(observations).toEqual(['structured']);
+    const repairs = error === 'MODEL_OUTPUT_INVALID';
+    expect(observations).toEqual(repairs ? ['structured', 'structured-repair'] : ['structured']);
+    expect(f.requests).toHaveLength(repairs ? 2 : 1);
+    for (const { body } of f.requests)
+      expect(promptMessages(body)[0]).toContain('根字段恰为 episodes 和 subjects');
+    if (repairs)
+      expect(promptMessages(f.requests[1]!.body).at(-1)).toContain(
+        mode === 'out of range' ? 'SUBJECT_EPISODE_REF_INVALID' : 'SUBJECT_EPISODE_REFS_INVALID',
+      );
   } finally {
     await f.runtime.close();
     vi.unstubAllGlobals();
@@ -804,8 +968,8 @@ it('uses a clean generated title for a number-only heading and keeps the exact b
   );
   const replies = [
     {
-      episodes: [{ ...episodeOutlines(1).episodes[0], title: '## 第01集　老牛' }],
-      subjects: scriptBlueprint.subjects,
+      episodes: [{ ...batchEpisodes[0], title: '## 第01集　老牛' }],
+      subjects: [{ ...scriptBlueprint.subjects[0], episodeNumbers: [1] }],
     },
     { scriptDesign: scriptBlueprint.scriptDesign },
   ];
@@ -962,8 +1126,9 @@ it('shortens only the summary when the ordered titles and full plot points excee
   );
   const small = { contextWindow: 3200, maxOutputTokens: 512 };
   const plan = prepareScriptTaskBudget({ action: 'script_confirm', input }, small);
-  const outlines = episodeOutlines(32, '列车', []).episodes.map((outline) => ({
+  const outlines = batchEpisodes.slice(0, titles.length).map((outline) => ({
     ...outline,
+    title: '列车' + outline.episodeNumber,
     keyPlotPoints: ['雨'.repeat(30), '风'.repeat(30)],
   }));
   const f = promptFixture('openai-chat', async (request) => {

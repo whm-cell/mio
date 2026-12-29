@@ -979,7 +979,7 @@ it('extracts a long workbook through frozen source parts without rewriting its e
     f.respond(
       JSON.stringify({
         facts: '阿青循线调查的第' + (index + 1) + '个发现',
-        subjects: [{ ...scriptBlueprint.subjects[0], evidence: '阿青循着线索追查。' }],
+        subjects: scriptBlueprint.subjects,
       }),
     );
   }

@@ -443,13 +443,21 @@ it('rejects a merged roster above 8 MiB without trimming subjects or replacing t
     provider,
   );
   const description = 'a'.repeat(MAX_STRUCTURE_SUBJECT_DESCRIPTION_BYTES);
-  const outlines = episodeOutlines(9, '山门', []).episodes;
+  const outlines = episodeOutlines(9, '山门', []).episodes.map(
+    ({ episodeNumber, title, keyPlotPoints, cliffhanger }) => ({
+      episodeNumber,
+      title,
+      keyPlotPoints,
+      cliffhanger,
+    }),
+  );
   const batches = names.map((list, batch) => ({
     subjects: list.map((name) => ({
       kind: 'character',
       name,
       displayRole: '',
       description,
+      episodeNumbers: [batch * 8 + 1],
     })),
     episodes: outlines.slice(batch * 8, batch * 8 + 8),
   }));

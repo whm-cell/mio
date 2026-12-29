@@ -1,12 +1,8 @@
 import { extractStrictJson } from '../prompts/contracts.ts';
 import type { ParseResult, ValidationIssue } from '../prompts/contracts.ts';
-import {
-  MAX_DRAMA_EPISODES,
-  MAX_SCRIPT_BATCH_EPISODES,
-  MAX_STRUCTURE_SUBJECT_NAME_BYTES,
-} from './script-contracts.ts';
+import { MAX_DRAMA_EPISODES, MAX_SCRIPT_BATCH_EPISODES } from './script-contracts.ts';
 import { plainEpisodeTitle } from './script-dialogue-turn.ts';
-import { parseSubjects } from './structure-spec-blueprint.ts';
+import { parseSubjectFields, subjectFields } from './structure-spec-blueprint.ts';
 import type { StructureItem, StructureSubject } from './script-contracts.ts';
 import { MAX_EPISODE_TEXT_BYTES, MAX_STRUCTURE_BYTES } from './structure-limits.ts';
 import { invalidStructure, modelText, structureIssues } from './structure-spec-fields.ts';
@@ -22,6 +18,8 @@ type SubjectNames = Readonly<Record<NameField, ReadonlySet<string>>>;
 type EpisodeValidation = ReturnType<typeof structureIssues>;
 const detailsFields = ['keyPlotPoints', 'characters', 'scenes', 'props', 'cliffhanger'];
 const outlineFields = ['episodeNumber', 'title', ...detailsFields];
+const batchEpisodeFields = ['episodeNumber', 'title', 'keyPlotPoints', 'cliffhanger'];
+const batchSubjectFields = [...subjectFields, 'episodeNumbers'];
 const longOutlineFields = [...outlineFields, 'endPart'];
 const draftFields = ['title', ...detailsFields, 'text'];
 
@@ -41,7 +39,7 @@ export function episodeSubjectNames(subjects: readonly StructureSubject[]): Subj
 
 function parseNames(
   raw: unknown,
-  legal: ReadonlySet<string> | undefined,
+  legal: ReadonlySet<string>,
   field: NameField,
   validation: EpisodeValidation,
 ): readonly string[] | undefined {
@@ -51,7 +49,7 @@ function parseNames(
       [field],
       'STRUCTURE_SUBJECT_LIST_INVALID',
       `的 ${field} 必须是本类型蓝图主体的名称数组。`,
-      legal && [...legal],
+      [...legal],
     );
     return undefined;
   }
@@ -61,19 +59,7 @@ function parseNames(
   let candidates: readonly string[] | undefined;
   for (const [index, name] of raw.entries()) {
     if (validation.full) return undefined;
-    if (
-      legal === undefined &&
-      (!modelText(name, MAX_STRUCTURE_SUBJECT_NAME_BYTES) || !name.trim())
-    ) {
-      validation.report(
-        [field, index],
-        'STRUCTURE_SUBJECT_LIST_INVALID',
-        '的主体名称须为有效非空文本。',
-      );
-      valid = false;
-      continue;
-    }
-    if (legal && (typeof name !== 'string' || !legal.has(name))) {
+    if (typeof name !== 'string' || !legal.has(name)) {
       validation.report(
         [field, index],
         'STRUCTURE_SUBJECT_UNKNOWN',
@@ -88,7 +74,7 @@ function parseNames(
         [field, index],
         'STRUCTURE_SUBJECT_DUPLICATE',
         `的 ${field} 第 ${index + 1} 项重复，请只保留一次。`,
-        legal && (candidates ??= [...legal]),
+        (candidates ??= [...legal]),
       );
       valid = false;
     }
@@ -164,13 +150,13 @@ function parseCliffhanger(raw: unknown, validation: EpisodeValidation): string |
 
 function parseDetails(
   raw: Record<string, unknown>,
-  legal: SubjectNames | undefined,
+  legal: SubjectNames,
   validation: EpisodeValidation,
 ): EpisodeDetails | undefined {
   const keyPlotPoints = parsePlotPoints(raw.keyPlotPoints, validation);
-  const characters = parseNames(raw.characters, legal?.characters, 'characters', validation);
-  const scenes = parseNames(raw.scenes, legal?.scenes, 'scenes', validation);
-  const props = parseNames(raw.props, legal?.props, 'props', validation);
+  const characters = parseNames(raw.characters, legal.characters, 'characters', validation);
+  const scenes = parseNames(raw.scenes, legal.scenes, 'scenes', validation);
+  const props = parseNames(raw.props, legal.props, 'props', validation);
   const cliffhanger = parseCliffhanger(raw.cliffhanger, validation);
   if (
     keyPlotPoints === undefined ||
@@ -267,9 +253,55 @@ export interface EpisodeBatchInput {
   readonly episodes: readonly Pick<StructureItem, 'title' | 'text'>[];
 }
 
+interface EpisodeBatchSubject {
+  readonly subject: StructureSubject;
+  readonly episodeNumbers: readonly number[];
+}
+
 export interface EpisodeBatch {
-  readonly subjects: readonly StructureSubject[];
-  readonly episodes: readonly EpisodeDraft[];
+  readonly subjects: readonly EpisodeBatchSubject[];
+  readonly episodes: readonly Omit<EpisodeDraft, NameField>[];
+}
+
+function parseBatchSubjects(
+  raw: readonly unknown[],
+  input: EpisodeBatchInput,
+  issues: ValidationIssue[],
+): EpisodeBatchSubject[] {
+  const subjects: EpisodeBatchSubject[] = [];
+  const seen = new Set<string>();
+  const first = input.firstEpisodeNumber;
+  const last = first + input.episodes.length - 1;
+  for (const [index, item] of raw.entries()) {
+    const path = ['subjects', index];
+    const validation = structureIssues(issues, path, `第 ${index + 1} 个主体`);
+    if (validation.full) break;
+    const priorIssues = issues.length;
+    if (!validation.checkFields(item, batchSubjectFields) || issues.length > priorIssues) continue;
+    const report = (field: string, code: string, message: string) => {
+      if (!validation.full) issues.push({ path: [...path, field], code, message });
+    };
+    const subject = parseSubjectFields(item, seen, report);
+    const numbers = item.episodeNumbers;
+    if (!Array.isArray(numbers) || numbers.length === 0) {
+      report('episodeNumbers', 'SUBJECT_EPISODE_REFS_INVALID', '请提供非空的本批出场集号数组。');
+      continue;
+    }
+    const unique = new Set<number>();
+    for (const [pos, number] of numbers.entries()) {
+      if (validation.full) break;
+      if (!Number.isSafeInteger(number) || number < first || number > last)
+        issues.push({
+          path: [...path, 'episodeNumbers', pos],
+          code: 'SUBJECT_EPISODE_REF_INVALID',
+          message: `出场集号须为本批第 ${first} 至 ${last} 集之间的整数。`,
+        });
+      else unique.add(number);
+    }
+    if (subject && issues.length === priorIssues)
+      subjects.push({ subject, episodeNumbers: [...unique].sort((a, b) => a - b) });
+  }
+  return subjects;
 }
 
 export function parseEpisodeBatch(
@@ -282,31 +314,35 @@ export function parseEpisodeBatch(
   const root = structureIssues(issues, [], '本批');
   const value = parsed.value;
   if (!root.checkFields(value, ['episodes', 'subjects'])) return { ok: false, issues };
-  const subjects = parseSubjects(value.subjects);
-  if (!subjects.ok) return subjects;
+  if (!Array.isArray(value.subjects)) return invalidStructure(['subjects'], '必须提供主体数组。');
+  const subjects = parseBatchSubjects(value.subjects, input, issues);
   const list = parseEpisodeList(value.episodes, input.episodes.length, undefined, root);
   if (!list?.countIsValid) return { ok: false, issues };
-  const episodes: EpisodeDraft[] = [];
+  const episodes: Omit<EpisodeDraft, NameField>[] = [];
   for (const [index, item] of list.list.entries()) {
     if (root.full) break;
     const number = input.firstEpisodeNumber + index;
     const validation = structureIssues(issues, ['episodes', index], `第 ${number} 集`);
-    if (!validation.checkFields(item, outlineFields)) continue;
+    if (!validation.checkFields(item, batchEpisodeFields)) continue;
     const title = parseOutlineTitle(item, number, validation);
-    // The authoritative name whitelist spans all batches and is resolved once they have joined.
-    const details = parseDetails(item, undefined, validation);
-    if (title === undefined || !details) continue;
+    const keyPlotPoints = parsePlotPoints(item.keyPlotPoints, validation);
+    const cliffhanger = parseCliffhanger(item.cliffhanger, validation);
+    if (title === undefined || !keyPlotPoints || cliffhanger === undefined) continue;
     const source = input.episodes[index]!;
     const plainTitle = source.title === '' ? plainEpisodeTitle(title) : source.title;
     if (!plainTitle) {
       validation.report(['title'], 'STRUCTURE_TITLE_INVALID', '请提供去掉集号后的纯标题。');
       continue;
     }
-    episodes.push({ ...details, title: plainTitle, text: source.text });
+    episodes.push({
+      title: plainTitle,
+      text: source.text,
+      keyPlotPoints,
+      cliffhanger,
+      summary: keyPlotPoints.join('、'),
+    });
   }
-  return issues.length
-    ? { ok: false, issues }
-    : { ok: true, value: { subjects: subjects.value, episodes } };
+  return issues.length ? { ok: false, issues } : { ok: true, value: { subjects, episodes } };
 }
 
 function parseEndPart(

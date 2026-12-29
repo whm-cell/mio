@@ -97,7 +97,7 @@ function parseDesign(raw: unknown): ParseResult<ScriptDesign> {
   return { ok: true, value: design };
 }
 
-const subjectFields = ['kind', 'name', 'displayRole', 'description'];
+export const subjectFields = ['kind', 'name', 'displayRole', 'description'] as const;
 
 function hasSourceEvidence(source: readonly string[], name: string, evidence: unknown): boolean {
   return (
@@ -107,7 +107,51 @@ function hasSourceEvidence(source: readonly string[], name: string, evidence: un
   );
 }
 
-export function parseSubjects(
+export function parseSubjectFields(
+  subject: Record<string, unknown>,
+  seen: Set<string>,
+  report: (field: string, code: string, message: string) => void,
+  auditSource?: readonly string[],
+): StructureSubject | undefined {
+  const kind = auditSource !== undefined ? 'character' : subject.kind;
+  const { name, displayRole, description } = subject;
+  const validKind = kind === 'character' || kind === 'scene' || kind === 'prop';
+  if (!validKind) report('kind', 'SUBJECT_KIND_INVALID', '类型必须为 character、scene 或 prop。');
+  const validName =
+    modelText(name, MAX_STRUCTURE_SUBJECT_NAME_BYTES) &&
+    useful(name) &&
+    !/^(?:[#*]|\d+[.、]|(?:角色|场景|道具)\s*[:：])/u.test(name.trim());
+  if (!validName) report('name', 'SUBJECT_NAME_INVALID', '请使用干净的主体名称。');
+  else {
+    if (auditSource !== undefined && !hasSourceEvidence(auditSource, name, subject.evidence))
+      report(
+        'evidence',
+        'SUBJECT_EVIDENCE_INVALID',
+        '请引用含该主体名称的当前片段连续原文，逐字保留证据。',
+      );
+    if (kind === 'scene' && isSceneLabel(name))
+      report('name', 'SUBJECT_NAME_INVALID', '场景必须是实际地点，不能是镜头语言或叙事标记。');
+    if (validKind) {
+      const key = kind + ':' + name.trim();
+      if (seen.has(key)) report('name', 'SUBJECT_DUPLICATE', '同类型同名主体必须合并。');
+      seen.add(key);
+    }
+  }
+  const validRole =
+    modelText(displayRole, 400) &&
+    (displayRole === '' || ((!validKind || kind === 'character') && useful(displayRole)));
+  if (!validRole)
+    report('displayRole', 'SUBJECT_FIELD_INVALID', '角色定位须为有效文本，非角色使用空字符串。');
+  const validDescription =
+    modelText(description, MAX_STRUCTURE_SUBJECT_DESCRIPTION_BYTES) && useful(description);
+  if (!validDescription)
+    report('description', 'SUBJECT_FIELD_INVALID', '请提供具体事实，不使用占位或解释性套话。');
+  if (validKind && validName && validRole && validDescription)
+    return { kind, name: name.trim(), displayRole, description };
+  return undefined;
+}
+
+function parseSubjects(
   raw: unknown,
   ...audit: [] | [source: readonly string[], list: 'missingCharacters']
 ): ParseResult<readonly StructureSubject[]> {
@@ -128,41 +172,8 @@ export function parseSubjects(
     const report = (field: string, code: string, message: string) => {
       if (!validation.full) issues.push({ path: [list, index, field], code, message });
     };
-    const kind = list === 'missingCharacters' ? 'character' : subject.kind;
-    const { name, displayRole, description } = subject;
-    const validKind = kind === 'character' || kind === 'scene' || kind === 'prop';
-    if (!validKind) report('kind', 'SUBJECT_KIND_INVALID', '类型必须为 character、scene 或 prop。');
-    const validName =
-      modelText(name, MAX_STRUCTURE_SUBJECT_NAME_BYTES) &&
-      useful(name) &&
-      !/^(?:[#*]|\d+[.、]|(?:角色|场景|道具)\s*[:：])/u.test(name.trim());
-    if (!validName) report('name', 'SUBJECT_NAME_INVALID', '请使用干净的主体名称。');
-    else {
-      if (auditSource !== undefined && !hasSourceEvidence(auditSource, name, subject.evidence))
-        report(
-          'evidence',
-          'SUBJECT_EVIDENCE_INVALID',
-          '请引用含该主体名称的当前片段连续原文，逐字保留证据。',
-        );
-      if (kind === 'scene' && isSceneLabel(name))
-        report('name', 'SUBJECT_NAME_INVALID', '场景必须是实际地点，不能是镜头语言或叙事标记。');
-      if (validKind) {
-        const key = kind + ':' + name.trim();
-        if (seen.has(key)) report('name', 'SUBJECT_DUPLICATE', '同类型同名主体必须合并。');
-        seen.add(key);
-      }
-    }
-    const validRole =
-      modelText(displayRole, 400) &&
-      (displayRole === '' || ((!validKind || kind === 'character') && useful(displayRole)));
-    if (!validRole)
-      report('displayRole', 'SUBJECT_FIELD_INVALID', '角色定位须为有效文本，非角色使用空字符串。');
-    const validDescription =
-      modelText(description, MAX_STRUCTURE_SUBJECT_DESCRIPTION_BYTES) && useful(description);
-    if (!validDescription)
-      report('description', 'SUBJECT_FIELD_INVALID', '请提供具体事实，不使用占位或解释性套话。');
-    if (validKind && validName && validRole && validDescription)
-      subjects.push({ kind, name: name.trim(), displayRole, description });
+    const parsed = parseSubjectFields(subject, seen, report, auditSource);
+    if (parsed) subjects.push(parsed);
   }
   return issues.length ? { ok: false, issues } : { ok: true, value: subjects };
 }

@@ -41,9 +41,13 @@ export const scriptBlueprintCharacterAuditSystem = [
   '只输出严格 JSON 对象，字段为 missingCharacters。未发现遗漏时返回空数组。每项仅含 name、displayRole、description、evidence。evidence 使用含该角色名称的连续原文，逐字引用。角色定位可为空，描述只写原文可确认的行动、身份与关系。',
 ].join('\n');
 
-const episodeFields = [
+const episodeSummaryFields = [
   'keyPlotPoints 优先写两条，允许 1～3 条，每条 2～30 字。按本集的冲突、推进或转折写简短递进的情节，不复制整段正文。',
   'cliffhanger 非空且最多 80 字，写本集结尾的具体悬念或留给下一集的未决事项。没有明确悬念时按剧情自然收束，句末标点随语气。',
+].join('\n');
+
+const episodeFields = [
+  episodeSummaryFields,
   'characters、scenes、props 是按类型列出的名称数组，只填本集实际出场或使用的主体，去重并逐字使用名册里的名称。没有该类主体时填空数组。',
 ].join('\n');
 
@@ -65,9 +69,10 @@ export const scriptOutlinesSystem = [
 export const scriptEpisodeBatchSystem = [
   UNTRUSTED_MATERIAL_DECLARATION,
   '按原稿提取这一批连续分集的大纲和主体名册。不拆集、不改写、不返回正文、设计或分析过程。',
-  '仅输出严格 JSON，根字段恰为 episodes 和 subjects。episodes 与输入逐集对应，保留原 episodeNumber 和顺序。每项仅含 episodeNumber、title、keyPlotPoints、characters、scenes、props、cliffhanger。title 使用不含集号或 Markdown 标记的纯标题，缺少标题时据内容拟题。',
-  episodeFields,
-  'subjects 收录本批全部出场主体，同类同名合并，不得虚构或省略配角。每项仅含 kind、name、displayRole、description。kind 为 character、scene 或 prop。使用原文名称，具体地点保留区分空间的括号，镜头和叙事标记不作场景。非角色的 displayRole 为空字符串。description 写一两句具体事实。',
+  '仅输出严格 JSON，根字段恰为 episodes 和 subjects。episodes 与输入逐集对应，保留原 episodeNumber 和顺序。每项仅含 episodeNumber、title、keyPlotPoints、cliffhanger。title 使用不含集号或 Markdown 标记的纯标题，缺少标题时据内容拟题。',
+  episodeSummaryFields,
+  'subjects 收录本批全部出场主体，同类同名合并，不得虚构或省略配角。每项仅含 kind、name、displayRole、description、episodeNumbers 五个并列字段，不嵌套 subject 对象。kind 为 character、scene 或 prop。使用原文名称，具体地点保留区分空间的括号，镜头和叙事标记不作场景。非角色的 displayRole 为空字符串。description 写一两句具体事实。',
+  'episodeNumbers 是该主体在本批实际出场或使用的整数集号数组。从本批输入的 episodeNumber 中选取至少 1 个，去重后按升序排列。',
 ].join('\n');
 
 export const scriptEpisodeContentSystem = [

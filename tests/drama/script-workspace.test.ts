@@ -2103,9 +2103,10 @@ it('adopts unchanged scene estimates and narration and restores the requested du
     text: reply,
     dialogueSettings: adopted.dialogueSettings,
   });
+  const { episodeNumber, title, keyPlotPoints, cliffhanger } = episodeOutlines(1).episodes[0]!;
   const batch = JSON.stringify({
-    ...episodeOutlines(1),
-    subjects: scriptBlueprint.subjects,
+    episodes: [{ episodeNumber, title, keyPlotPoints, cliffhanger }],
+    subjects: [{ ...scriptBlueprint.subjects[0], episodeNumbers: [1] }],
   });
   const design = JSON.stringify({ scriptDesign: scriptBlueprint.scriptDesign });
   f.respond(batch);
@@ -3150,12 +3151,21 @@ it.each([true, false])(
       const answer = async (request: Request) => {
         const messages = promptMessages(await request.json());
         const first = messages[1]!.includes(firstLine);
+        const { episodeNumber, title, keyPlotPoints, cliffhanger } =
+          outlines.episodes[first ? 0 : 1]!;
+        const repair = messages.at(-1)!.includes('validation_issues');
         const subjects = first
-          ? scriptBlueprint.subjects
-          : [messages.at(-1)!.includes('validation_issues') ? oldWei : extraField];
+          ? [{ ...scriptBlueprint.subjects[0], episodeNumbers: [1] }]
+          : [
+              { ...scriptBlueprint.subjects[0], episodeNumbers: repair ? [2] : [1] },
+              { ...(repair ? oldWei : extraField), episodeNumbers: [2] },
+            ];
         return protocolResponse(
           request,
-          JSON.stringify({ episodes: [outlines.episodes[first ? 0 : 1]], subjects }),
+          JSON.stringify({
+            episodes: [{ episodeNumber, title, keyPlotPoints, cliffhanger }],
+            subjects,
+          }),
         );
       };
       f.modelResponses.push(answer, answer, answer);
@@ -3208,7 +3218,10 @@ it.each([true, false])(
       expect(initial[1]).not.toContain(lastLine);
       const second = batches.filter((messages) => messages[1]!.includes(lastLine));
       expect(second).toHaveLength(2);
+      expect(second[0]!.at(-1)).not.toContain('validation_issues');
       expect(second[1]!.at(-1)).toContain('STRUCTURE_FIELD_UNEXPECTED');
+      expect(second[1]!.at(-1)).toContain('SUBJECT_EPISODE_REF_INVALID');
+      expect(second[1]!.at(-1)).toContain('["subjects",0,"episodeNumbers",0]');
       const summary = calls.at(-1)!;
       expect(summary[0]).toContain('唯一根字段为 scriptDesign');
       expect(summary[1]).toContain(

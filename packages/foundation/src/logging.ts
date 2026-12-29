@@ -99,6 +99,7 @@ const validationFields = new Set([
   'facts',
   'episodes',
   'episodeNumber',
+  'episodeNumbers',
   'title',
   'text',
   'summary',

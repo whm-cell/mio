@@ -262,30 +262,27 @@ async function compileAuthoredEpisodes(
       : { state: 'failed', error: 'PROMPT_RUNTIME_UNAVAILABLE' };
 
   const roster = new Map<string, StructureSubject>();
-  for (const batch of batches) mergeSubjects(roster, batch.subjects);
-  const drafts: EpisodeDraft[] = [];
-  for (const episode of batches.flatMap((batch) => batch.episodes)) {
-    const draft = { ...episode };
-    for (const [field, kind] of [
-      ['characters', 'character'],
-      ['scenes', 'scene'],
-      ['props', 'prop'],
-    ] as const) {
-      const names = new Set<string>();
-      for (const name of episode[field]) {
-        const subject = roster.get(subjectKey(kind, name));
-        if (!subject)
-          return {
-            state: 'failed',
-            error: 'MODEL_OUTPUT_INVALID',
-            errorMessage: `第 ${drafts.length + 1} 集的 ${field} 引用了全剧名册中不存在的同类主体。`,
-          };
-        names.add(subject.name);
-      }
-      draft[field] = [...names];
+  const references = episodes.map(() => ({
+    characters: new Set<string>(),
+    scenes: new Set<string>(),
+    props: new Set<string>(),
+  }));
+  const fieldByKind = { character: 'characters', scene: 'scenes', prop: 'props' } as const;
+  for (const batch of batches) {
+    for (const { subject, episodeNumbers } of batch.subjects) {
+      const key = subjectKey(subject.kind, subject.name);
+      if (!roster.has(key)) roster.set(key, subject);
+      const canonical = roster.get(key)!.name;
+      const field = fieldByKind[subject.kind];
+      for (const number of episodeNumbers) references[number - 1]![field].add(canonical);
     }
-    drafts.push(draft);
   }
+  const drafts: EpisodeDraft[] = batches
+    .flatMap((batch) => batch.episodes)
+    .map((episode, index) => {
+      const { characters, scenes, props } = references[index]!;
+      return { ...episode, characters: [...characters], scenes: [...scenes], props: [...props] };
+    });
   const verifiedSubjects = [...roster.values()];
   const designInput = (text: string) => ({
     sharedContext: formatDataBlock('episode_summaries', text),

@@ -33,7 +33,7 @@
 
 ### 剪辑工程
 
-剪辑随画布文档一起保存。空工程为 `{nodeType:"clip",referenceInputs:[],clip:{sources:[],segments:[]}}`。本人复制画布时保留节点编号、工程和内部引用。公开分享、公开导入和首页示例均移除剪辑节点及关联边，已导出的普通视频沿用普通媒体的可见性规则。
+剪辑随画布文档一起保存。空工程为 `{nodeType:"clip",referenceInputs:[],clip:{sources:[],segments:[]}}`。本人复制画布或项目时保留节点编号、工程和内部引用。分享链接只展示剪辑节点的布局和入边，分享导入和首页示例的公开预览均移除剪辑节点及关联边。已导出的普通视频沿用普通媒体的可见性规则。
 
 - `props.referenceInputs` 按连线顺序存放 `{sourceId,slot,manual?}`。每个来源仅出现一次，槽号为唯一非负整数，启用的入边 `order` 等于数组下标。文本源使用 `prompt`，图像、视频、音频源使用 `reference`。`manual:true` 表示从工作台加入素材箱，初次连接不上轨。
 - `props.clip.sources` 与引用同序，每项为 `{sourceId,key}`。普通媒体用永久资产 UUID，认证素材用本地素材 UUID，文本用 UTF-16 码元顺序的 64 位 FNV-1a 摘要，写成 16 位小写十六进制。尚无有效版本可填 `null`，此时不能有对应片段。版本标识不额外登记资产位置。
@@ -318,6 +318,8 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 成功：200 `{title,document,nodeStates}`。布局保留视口、节点和组位置、数值宽高、父组和连线，并使用本快照内的节点和边标识。节点状态为 `{nodeId,currentResultId,outputs}`，输出为选中批次内仍可公开的 `{resultId,index,text}` 或 `{resultId,index,assetId}`。没有选中结果的媒体节点可以展示直接保存在节点 `props.assetId` 的本人普通媒体。选中的结果无法公开时，该节点公开结果为空。
 
+剪辑节点（含空工程和组内节点）以 `free-canvas-node` 返回，`props.nodeType` 为 `clip`，按已有布局提供坐标、数值尺寸和快照内的父组编号。入边通过 `businessBindings` 给出快照内的来源节点、目标节点和顺序。节点状态为 `{nodeId,currentResultId:null,outputs:[]}`。不返回 `props.clip`、`referenceInputs`、源版本键、轨道或字幕，不授予工程读取、编辑或导出权限。
+
 错误：令牌不存在、已失效，或者源画布无法继续公开时返回 404 `SHARE_NOT_FOUND`。
 
 副作用：只读，返回目前已保存的分享投影。公开媒体来自作者本人持有的普通媒体位置。节点参数、认证素材、上游执行输入和旧批次留在源画布的私有接口中。
@@ -344,7 +346,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 错误：新请求使用失效链接返回 404 `SHARE_NOT_FOUND`。受理后在执行事务中重新核验原令牌，已关闭或轮换的操作以该错误收敛为 `failed`。原请求重放继续返回同一操作 ID。
 
-副作用：以执行时公开的已保存版本为准，为接收者新建项目和画布，复用分享的布局和可见节点输出。接收者通过 [资产批量解析](assets.md#post-apiv1assetsresolve)传入本人接收画布的 `canvasId` 重新签发媒体，完成后源分享撤销不影响该画布或本人复制所得画布的可读性。位置清除后释放相应持有，底层媒体和存储计量沿用原对象。接收者可再次分享自己的普通媒体。授权原件只在接收者的私有画布中使用，匿名快照、匿名签名及再次克隆均隐藏授权原件。
+副作用：以执行时公开的已保存版本为准，为接收者新建项目和画布。导入前移除剪辑节点及关联边，对剩余节点和边独立编号，保留其布局和可见输出。接收者通过 [资产批量解析](assets.md#post-apiv1assetsresolve)传入本人接收画布的 `canvasId` 重新签发媒体，完成后源分享撤销不影响该画布或本人复制所得画布的可读性。位置清除后释放相应持有，底层媒体和存储计量沿用原对象。接收者可再次分享自己的普通媒体。授权原件只在接收者的私有画布中使用，匿名快照、匿名签名及再次克隆均隐藏授权原件。
 
 没有正式结果时，节点顶层 `props.assetId` 仅用于展示。该位置的跨账号授权媒体不会自动成为本节点的参考输入，也不会单独阻止生成。通过启用的上游连线、显式参数或操作支持的嵌套独立槽使用授权媒体，或对授权视频执行抽帧、裁剪时，执行入口在持久入队和上游提交前返回 409 `CANVAS_GRANTED_MEDIA_READ_ONLY`。
 

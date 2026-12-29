@@ -41,11 +41,63 @@ it('upgrades the four-kind constraint in place and preserves existing documents'
   ).rejects.toMatchObject({ code: '23514', constraint: 'mio_canvas_nodes_node_type_check' });
 });
 
-it('keeps private clip edits in owner copies and projects only ordinary nodes into shares and imports', async () => {
+it('shows empty and grouped clip layouts when an existing share is reopened', async () => {
+  const f = await canvasFixture();
+  const { firstCanvasId } = await f.project();
+  const path = 'canvases/' + firstCanvasId;
+  const shared = await f.request(path + '/share', 'PUT', {
+    requestId: randomUUID(),
+    enabled: true,
+  });
+  expect(shared.status).toBe(200);
+  const url = 'canvas-shares/' + (await shared.json()).token;
+  const read = async () => {
+    const response = await f.request(url, 'GET', undefined, '');
+    expect(response.status).toBe(200);
+    return response.json();
+  };
+  expect((await read()).document.records).toEqual([]);
+
+  const clip = { sources: [], segments: [] };
+  const group = {
+    id: 'private-group',
+    type: 'canvasGroup' as const,
+    x: 400,
+    y: 200,
+    props: { groupWidth: 600, groupHeight: 360 },
+  };
+  const size = { width: 320, height: 180 };
+  const position = { x: 25, y: 50 };
+  const saved = await f.request(path, 'PATCH', {
+    requestId: randomUUID(),
+    baseRevision: 0,
+    document: document([
+      node('empty', 'clip', { clip, referenceInputs: [] }),
+      group,
+      { ...node('grouped', 'clip', { clip, parentId: group.id, ...size }), ...position },
+    ]),
+  });
+  expect(saved.status).toBe(200);
+  const snapshot = await read();
+  expect(snapshot.document).toEqual(
+    document([
+      node('item-1', 'clip'),
+      { ...group, id: 'item-2' },
+      { ...node('item-3', 'clip', { parentId: 'item-2', ...size }), ...position },
+    ]),
+  );
+  expect(snapshot.nodeStates).toEqual([
+    { nodeId: 'item-1', currentResultId: null, outputs: [] },
+    { nodeId: 'item-3', currentResultId: null, outputs: [] },
+  ]);
+});
+
+it('shares only the clip layout and incoming edge, keeps owner edits and omits clips from imports', async () => {
   const f = await canvasFixture();
   const { firstCanvasId, projectId } = await f.project();
   const path = 'canvases/' + firstCanvasId;
   const image = await f.asset();
+  const previousImage = await f.asset();
   const video = await f.asset(f.ownerId, 'video/mp4');
   const draft = {
     ...document([
@@ -53,7 +105,7 @@ it('keeps private clip edits in owner copies and projects only ordinary nodes in
       node('edit', 'clip', {
         referenceInputs: [{ sourceId: 'source', slot: 0, manual: true }],
         clip: {
-          sources: [{ sourceId: 'source', key: image }],
+          sources: [{ sourceId: 'source', key: previousImage }],
           segments: [
             {
               id: 'still',
@@ -81,7 +133,7 @@ it('keeps private clip edits in owner copies and projects only ordinary nodes in
       node('final', 'video'),
     ]),
     businessBindings: [
-      { id: 'private', fromId: 'source', toId: 'edit', role: 'reference', enabled: true, order: 0 },
+      { id: 'input', fromId: 'source', toId: 'edit', role: 'reference', enabled: true, order: 0 },
       { id: 'public', fromId: 'prompt', toId: 'source', role: 'prompt', enabled: true, order: 0 },
     ],
   };
@@ -135,6 +187,44 @@ it('keeps private clip edits in owner copies and projects only ordinary nodes in
   expect(snapshot.document).toEqual({
     ...document([
       node('item-1', 'image', { assetId: image }),
+      node('item-2', 'clip'),
+      node('item-3', 'text'),
+      node('item-4', 'video'),
+    ]),
+    businessBindings: [
+      {
+        id: 'edge-1',
+        fromId: 'item-1',
+        toId: 'item-2',
+        role: 'reference',
+        enabled: true,
+        order: 0,
+      },
+      { id: 'edge-2', fromId: 'item-3', toId: 'item-1', role: 'prompt', enabled: true, order: 0 },
+    ],
+  });
+  expect(snapshot.nodeStates).toEqual([
+    { nodeId: 'item-1', currentResultId: null, outputs: [] },
+    { nodeId: 'item-2', currentResultId: null, outputs: [] },
+    { nodeId: 'item-3', currentResultId: null, outputs: [] },
+    {
+      nodeId: 'item-4',
+      currentResultId,
+      outputs: [{ index: 0, resultId: currentResultId, assetId: video }],
+    },
+  ]);
+  expect(JSON.stringify(snapshot)).not.toContain('未发布字幕');
+  expect(JSON.stringify(snapshot)).not.toContain(previousImage);
+  expect((await f.request(url + '/assets/' + previousImage, 'GET', undefined, '')).status).toBe(
+    404,
+  );
+  expect((await f.request(url + '/assets/' + video, 'GET', undefined, 'anonymous')).status).toBe(
+    200,
+  );
+  const imported = await clone(url + '/imports', 'bob');
+  expect(imported.document).toEqual({
+    ...document([
+      node('item-1', 'image', { assetId: image }),
       node('item-2', 'text'),
       node('item-3', 'video'),
     ]),
@@ -142,21 +232,6 @@ it('keeps private clip edits in owner copies and projects only ordinary nodes in
       { id: 'edge-1', fromId: 'item-2', toId: 'item-1', role: 'prompt', enabled: true, order: 0 },
     ],
   });
-  expect(snapshot.nodeStates).toEqual([
-    { nodeId: 'item-1', currentResultId: null, outputs: [] },
-    { nodeId: 'item-2', currentResultId: null, outputs: [] },
-    {
-      nodeId: 'item-3',
-      currentResultId,
-      outputs: [{ index: 0, resultId: currentResultId, assetId: video }],
-    },
-  ]);
-  expect(JSON.stringify(snapshot)).not.toContain('未发布字幕');
-  expect((await f.request(url + '/assets/' + video, 'GET', undefined, 'anonymous')).status).toBe(
-    200,
-  );
-  const imported = await clone(url + '/imports', 'bob');
-  expect(imported.document).toEqual(snapshot.document);
   expect(imported.nodeStates).toMatchObject([
     { nodeId: 'item-1', currentResult: null },
     { nodeId: 'item-2', currentResult: null },

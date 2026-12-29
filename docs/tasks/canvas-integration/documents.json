@@ -10,6 +10,11 @@
       "identity": "docs/tasks/canvas-integration/changes/canvas-generation-latency-debloat/change.md",
       "kind": "change",
       "path": "docs/tasks/canvas-integration/changes/canvas-generation-latency-debloat/change.md"
+    },
+    {
+      "identity": "docs/tasks/canvas-integration/changes/canvas-share-clip-layout/change.md",
+      "kind": "change",
+      "path": "docs/tasks/canvas-integration/changes/canvas-share-clip-layout/change.md"
     }
   ]
 }

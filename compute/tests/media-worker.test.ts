@@ -12,7 +12,7 @@ import { Journal } from '../src/adapters/journal.ts';
 import { Broker } from '../src/adapters/rabbitmq.ts';
 import { runMediaRuntime } from '../src/media-runtime.ts';
 import { MediaWorker, reserveMediaProcesses } from '../src/media-worker.ts';
-import type { MediaStore } from '../src/media-worker.ts';
+import type { MediaStore, MediaUploadRetries } from '../src/media-worker.ts';
 import type { MediaExecutor } from '../src/media-execution.ts';
 import { ResourceSlots } from '../src/resource-slots.ts';
 import { MediaFiles } from '../src/adapters/media-files.ts';
@@ -65,7 +65,8 @@ class Store implements MediaStore {
     }
     return { etag: '"etag"' };
   }
-  async headMedia(key: string) {
+  async headMedia(key: string, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     const value = this.objects.get(key);
     return value ? { sizeBytes: value.length, sha256: hash(value), etag: '"etag"' } : null;
   }
@@ -156,6 +157,58 @@ function fixture(executor: MediaExecutor = execute, failed: (error: unknown) => 
   });
   return { directory, journal, store, events, slots, stop, publisher, worker, command, control };
 }
+
+async function interruptedDerivatives(failure: 'UPLOAD_UNKNOWN' | 'STORAGE_WRITE_REJECTED') {
+  const files = [
+    { name: 'preview.mp4', role: 'preview', contentType: 'video/mp4' },
+    { name: 'poster.jpg', role: 'poster', contentType: 'image/jpeg' },
+    { name: 'seg-720-000.ts', role: 'segment', contentType: 'video/mp2t' },
+    { name: '720.m3u8', role: 'hls', contentType: 'application/vnd.apple.mpegurl' },
+    { name: 'seg-720-001.ts', role: 'segment', contentType: 'video/mp2t' },
+    { name: 'seg-720-002.ts', role: 'segment', contentType: 'video/mp2t' },
+    { name: 'master.m3u8', role: 'hls', contentType: 'application/vnd.apple.mpegurl' },
+  ] as const;
+  const executor = vi.fn<MediaExecutor>(async (_command, ctx) => {
+    for (const file of files) await ctx.write(file.name, file.name);
+    return { files: [...files], data: {} };
+  });
+  const f = fixture(executor);
+  const command: MediaCommand = {
+    ...f.command,
+    operation: 'video.derivatives',
+    parameters: { profile: 'ordinary' },
+  };
+  const put = vi
+    .spyOn(f.store, 'uploadMedia')
+    .mockImplementation(async (_key, _files, _name, _digest, _type, signal) => {
+      if (put.mock.calls.length === 4) throw new Error(failure);
+      await new Promise<void>((resolve) =>
+        signal.addEventListener('abort', () => resolve(), { once: true }),
+      );
+      throw signal.reason;
+    });
+  await f.worker.handle(command, () => {});
+  const before = f.journal.media.get(command.attemptId)!;
+  expect(before).toMatchObject({ phase: 'reconciling', unknownCode: 'UPLOAD_UNKNOWN' });
+  expect(put).toHaveBeenCalledTimes(4);
+  expect(Object.values(before.uploads).map((u) => u.key)).toEqual(
+    put.mock.calls.map(([key]) => key),
+  );
+  put.mockRestore();
+  return { ...f, command, files, before, executor };
+}
+
+async function missingUpload() {
+  const f = fixture();
+  f.store.unknown = true;
+  f.store.saveUnknown = false;
+  await f.worker.handle(f.command, () => {});
+  expect(f.events.at(-1)).toMatchObject({ state: 'reconciling', errorCode: 'UPLOAD_UNKNOWN' });
+  const key = f.store.puts[0]!;
+  const path = join(f.directory, `media-${f.command.attemptId}`, 'audio.wav');
+  return { ...f, key, path };
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -546,17 +599,398 @@ describe('durable media execution', () => {
     expect(events.at(-1)).toMatchObject({ state: 'succeeded', manifest: { key: manifestKey } });
   });
 
-  it('does not repeat an unknown PUT after a negative HEAD, including command redelivery', async () => {
-    const { worker, command, store, events, control } = fixture();
-    store.unknown = true;
-    store.saveUnknown = false;
-    await worker.handle(command, () => {});
-    await worker.control(control('recover'), () => {});
+  it('repairs four missing intents serially, resumes the other three derivatives and publishes the manifest last', async () => {
+    const { worker, command, store, events, journal, directory, files, before, executor } =
+      await interruptedDerivatives('UPLOAD_UNKNOWN');
+    const pending = Object.values(before.uploads);
+    expect(pending.map((u) => u.state)).toEqual(Array(4).fill('intent'));
+    const digest = vi.spyOn(MediaFiles.prototype, 'digest');
+    const head = vi.spyOn(store, 'headMedia');
+    const put = vi.spyOn(store, 'uploadMedia');
+    const verify = vi.spyOn(store, 'verifyMedia');
     await worker.recover();
+    const prefix = mediaObjectPrefix(command.jobId, command.attemptId);
+    expect(store.puts.slice(0, 4)).toEqual(pending.map((u) => u.key));
+    expect(head.mock.calls.slice(0, 8).map(([key]) => key)).toEqual(
+      pending.flatMap((u) => [u.key, u.key]),
+    );
+    for (const [i, upload] of pending.entries()) {
+      expect(head.mock.invocationCallOrder[2 * i]).toBeLessThan(put.mock.invocationCallOrder[i]!);
+      expect(put.mock.invocationCallOrder[i]).toBeLessThan(
+        head.mock.invocationCallOrder[2 * i + 1]!,
+      );
+      expect(put.mock.calls[i]![3]).toEqual({
+        size: upload.digest.size,
+        sha256: upload.digest.sha256,
+        md5: createHash('md5').update(upload.file.name).digest('base64'),
+      });
+    }
+    expect(store.puts.slice(4, 7).sort()).toEqual(
+      files
+        .slice(4)
+        .map((f) => prefix + f.name)
+        .sort(),
+    );
+    expect(store.puts.at(-1)).toBe(prefix + 'manifest.json');
+    expect(digest.mock.calls.map(([name]) => name).sort()).toEqual(
+      [...files.map((file) => file.name), 'manifest.json'].sort(),
+    );
+    expect(
+      parseMediaManifest(store.objects.get(store.puts.at(-1)!)!).files.map((f) => f.name),
+    ).toEqual(files.map((f) => f.name));
+    expect(verify).not.toHaveBeenCalled();
+    expect(events.at(-1)?.state).toBe('succeeded');
+    expect(journal.media.get(command.attemptId)).toMatchObject({
+      phase: 'succeeded',
+      cleaned: true,
+    });
+    expect(existsSync(join(directory, `media-${command.attemptId}`))).toBe(false);
     await worker.handle(command, () => {});
-    expect(store.puts).toHaveLength(1);
-    expect(events.at(-1)).toMatchObject({ state: 'reconciling', errorCode: 'UPLOAD_UNKNOWN' });
+    expect(store.puts).toHaveLength(8);
+    expect(executor).toHaveBeenCalledOnce();
   });
+  it.each(['cancelled', 'failed'] as const)(
+    'settles %s after all absent intents without new writes',
+    async (state) => {
+      const { worker, command, store, events, journal, directory, control, before } =
+        await interruptedDerivatives(
+          state === 'failed' ? 'STORAGE_WRITE_REJECTED' : 'UPLOAD_UNKNOWN',
+        );
+      const intents = Object.values(before.uploads).filter((u) => u.state === 'intent');
+      expect(intents).toHaveLength(state === 'failed' ? 3 : 4);
+      if (state === 'cancelled') journal.media.cancel(control());
+      const head = vi.spyOn(store, 'headMedia');
+      await worker.recover();
+      expect(head.mock.calls.map(([key]) => key)).toEqual(intents.map((u) => u.key));
+      expect(store.puts).toEqual([]);
+      expect(events.at(-1)).toMatchObject(
+        state === 'failed' ? { state, errorCode: 'EXECUTION_FAILED' } : { state },
+      );
+      const after = journal.media.get(command.attemptId)!;
+      expect(Object.values(after.uploads).map((u) => u.state)).toEqual(
+        state === 'failed' ? ['rejected'] : [],
+      );
+      expect(after).toMatchObject({ phase: state, cleaned: true });
+      expect(existsSync(join(directory, `media-${command.attemptId}`))).toBe(false);
+    },
+  );
+  it.each([false, true])(
+    'recovers a manifest intent (already stored: %s) without repeating confirmed files',
+    async (stored) => {
+      const { worker, command, store, journal, events, directory } = fixture();
+      const put = store.uploadMedia.bind(store);
+      const first = vi.spyOn(store, 'uploadMedia').mockImplementation(async (...args) => {
+        if (args[2] === 'manifest.json') {
+          store.unknown = true;
+          store.saveUnknown = stored;
+        }
+        return put(...args);
+      });
+      await worker.handle(command, () => {});
+      first.mockRestore();
+      const attempt = journal.media.get(command.attemptId)!;
+      const manifest = attempt.uploads['manifest.json']!;
+      expect(manifest.state).toBe('intent');
+      expect(attempt.uploads['audio.wav']?.state).toBe('confirmed');
+      // The durable upload digest need not include the Content-MD5 required for a new PUT.
+      manifest.digest = { size: manifest.digest.size, sha256: manifest.digest.sha256 };
+      journal.media.save(attempt);
+      const head = vi.spyOn(store, 'headMedia');
+      const verify = vi.spyOn(store, 'verifyMedia');
+      const repair = vi.spyOn(store, 'uploadMedia');
+      await worker.recover();
+      expect(head.mock.calls.map(([key]) => key)).toEqual(
+        stored ? [manifest.key] : [manifest.key, manifest.key],
+      );
+      expect(verify).toHaveBeenCalledTimes(stored ? 1 : 0);
+      expect(repair).toHaveBeenCalledTimes(stored ? 0 : 1);
+      if (!stored)
+        expect(repair.mock.calls[0]).toEqual([
+          manifest.key,
+          expect.any(MediaFiles),
+          'manifest.json',
+          {
+            ...manifest.digest,
+            md5: createHash('md5').update(store.objects.get(manifest.key)!).digest('base64'),
+          },
+          'application/json',
+          expect.any(AbortSignal),
+        ]);
+      expect(events.at(-1)).toMatchObject({ state: 'succeeded', manifest: { key: manifest.key } });
+      expect(existsSync(join(directory, `media-${command.attemptId}`))).toBe(false);
+    },
+  );
+  it.each([true, false])(
+    'verifies bytes after a late same-key conflict (match: %s)',
+    async (matches) => {
+      const { worker, store, events, key, path, command } = await missingUpload();
+      const bytes = readFileSync(path);
+      const head = vi
+        .spyOn(store, 'headMedia')
+        .mockImplementationOnce(async () => {
+          store.objects.set(key, matches ? bytes : Buffer.alloc(bytes.length));
+          return null;
+        })
+        .mockResolvedValueOnce({ sizeBytes: bytes.length, sha256: hash(bytes), etag: '"late"' });
+      const verify = vi.spyOn(store, 'verifyMedia');
+      const warn = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+      await worker.recover();
+      expect(head.mock.calls.slice(0, 2).map(([k]) => k)).toEqual([key, key]);
+      expect(verify).toHaveBeenCalledExactlyOnceWith(
+        key,
+        '"late"',
+        bytes.length,
+        hash(bytes),
+        expect.any(AbortSignal),
+      );
+      expect(store.puts.filter((k) => k === key)).toHaveLength(2);
+      const logs = warn.mock.calls.filter(([line]) => String(line).includes('MEDIA_UPLOAD_FAILED'));
+      if (matches) {
+        expect(events.at(-1)?.state).toBe('succeeded');
+        expect(logs).toHaveLength(0);
+      } else {
+        expect(events.at(-1)).toMatchObject({ state: 'reconciling', errorCode: 'OUTPUT_MISMATCH' });
+        expect(store.puts).toEqual([key, key]);
+        expect(logs).toHaveLength(1);
+        expect(JSON.parse(String(logs[0]![0]))).toMatchObject({
+          stage: 'verify',
+          errorCode: 'OUTPUT_MISMATCH',
+          jobId: command.jobId,
+          artifact: 'audio.wav',
+        });
+      }
+    },
+  );
+  it('keeps absent intents until every sibling HEAD succeeds and gives cancellation priority', async () => {
+    const { worker, store, journal, command, before, events, control, directory } =
+      await interruptedDerivatives('STORAGE_WRITE_REJECTED');
+    const intents = Object.values(before.uploads).filter((u) => u.state === 'intent');
+    const second = intents[1]!;
+    const head = store.headMedia.bind(store);
+    store.objects.set(second.key, Buffer.from(second.file.name));
+    const scan = vi
+      .spyOn(store, 'headMedia')
+      .mockResolvedValueOnce(null)
+      .mockImplementationOnce(head)
+      .mockRejectedValueOnce(new Error('STORAGE_FAILURE'));
+    await worker.recover();
+    const partial = journal.media.get(command.attemptId)!;
+    expect(partial).toMatchObject({ phase: 'reconciling', unknownCode: 'UPLOAD_UNKNOWN' });
+    expect(intents.map((u) => partial.uploads[u.file.name]!.state)).toEqual([
+      'intent',
+      'confirmed',
+      'intent',
+    ]);
+    expect(existsSync(join(directory, `media-${command.attemptId}`))).toBe(true);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.advanceTimersByTime(60_000);
+    await worker.reconcilePendingUploads();
+    expect(scan).toHaveBeenCalledTimes(3);
+    journal.media.cancel(control());
+    await worker.recover();
+    expect(scan.mock.calls.slice(3).map(([key]) => key)).toEqual([
+      intents[0]!.key,
+      intents[2]!.key,
+    ]);
+    expect(store.puts).toEqual([]);
+    expect(events.at(-1)?.state).toBe('cancelled');
+    expect(existsSync(join(directory, `media-${command.attemptId}`))).toBe(false);
+  });
+  it.each(['during', 'after'])(
+    'settles cancellation %s the local rehash before any repair PUT',
+    async (when) => {
+      const { worker, control, store, events, key, path } = await missingUpload();
+      const digest = MediaFiles.prototype.digest;
+      vi.spyOn(MediaFiles.prototype, 'digest').mockImplementationOnce(async function (
+        this: MediaFiles,
+        name,
+        signal,
+      ) {
+        const reading = digest.call(this, name, signal);
+        if (when === 'during') await worker.control(control(), () => {});
+        const actual = await reading;
+        if (when === 'after') await worker.control(control(), () => {});
+        return actual;
+      });
+      await worker.recover();
+      expect(store.puts).toEqual([key]);
+      expect(events.at(-1)?.state).toBe('cancelled');
+      expect(existsSync(path)).toBe(false);
+    },
+  );
+  it('stops repairing after a refused PUT, checks the other intents and drains the result before cleanup', async () => {
+    const { worker, command, store, journal, events, publisher, directory, before } =
+      await interruptedDerivatives('UPLOAD_UNKNOWN');
+    const head = vi.spyOn(store, 'headMedia');
+    const warn = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const put = vi.spyOn(store, 'uploadMedia').mockRejectedValueOnce(
+      new Error('STORAGE_WRITE_REJECTED', {
+        cause: { statusCode: 403, RequestId: 'deny:put/42', message: 'signature=secret' },
+      }),
+    );
+    publisher.publishMedia.mockRejectedValueOnce(new Error('CONFIRM_FAILED'));
+    await expect(worker.recover()).rejects.toThrow('CONFIRM_FAILED');
+    expect(put).toHaveBeenCalledOnce();
+    expect(head.mock.calls.map(([key]) => key)).toEqual(
+      Object.values(before.uploads).map((u) => u.key),
+    );
+    const first = Object.keys(before.uploads)[0]!;
+    const failed = journal.media.get(command.attemptId)!;
+    expect(failed.phase).toBe('failed');
+    expect(Object.keys(failed.uploads)).toEqual([first]);
+    expect(failed.uploads[first]!.state).toBe('rejected');
+    expect(journal.media.pending(command.attemptId)).toMatchObject({
+      state: 'failed',
+      errorCode: 'EXECUTION_FAILED',
+    });
+    expect(existsSync(join(directory, `media-${command.attemptId}`))).toBe(true);
+    const line = String(
+      warn.mock.calls.find(([value]) => String(value).includes('MEDIA_UPLOAD_FAILED'))![0],
+    );
+    expect(JSON.parse(line)).toMatchObject({
+      stage: 'put',
+      artifact: first,
+      errorCode: 'STORAGE_WRITE_REJECTED',
+      httpStatus: 403,
+      requestId: 'deny:put/42',
+    });
+    expect(line).not.toMatch(/signature|secret|mio\/media/);
+    await worker.recover();
+    expect(events.at(-1)).toMatchObject({ state: 'failed', errorCode: 'EXECUTION_FAILED' });
+    expect(journal.media.pending(command.attemptId)).toBeNull();
+    expect(existsSync(join(directory, `media-${command.attemptId}`))).toBe(false);
+    expect(put).toHaveBeenCalledOnce();
+  });
+  it.each(['changed bytes', 'changed size', 'missing'] as const)(
+    'keeps a missing remote object unresolved on %s locally without a repair PUT',
+    async (change) => {
+      const { worker, command, store, journal, events, key, path } = await missingUpload();
+      if (change === 'missing') rmSync(path);
+      else
+        writeFileSync(
+          path,
+          change === 'changed bytes' ? Buffer.alloc(readFileSync(path).length) : 'changed',
+        );
+      const head = vi.spyOn(store, 'headMedia');
+      await worker.recover();
+      expect(events.at(-1)).toMatchObject({ state: 'reconciling', errorCode: 'OUTPUT_MISMATCH' });
+      expect(journal.media.get(command.attemptId)?.uploads['audio.wav']?.state).toBe('intent');
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.advanceTimersByTime(3_600_000);
+      await worker.reconcilePendingUploads();
+      expect(head).toHaveBeenCalledOnce();
+      expect(store.puts).toEqual([key]);
+    },
+  );
+  it('classifies a missing step output after a valid recovered receipt as a mismatch', async () => {
+    const { worker, command, store, events, directory } = fixture();
+    store.unknown = true;
+    await worker.handle(command, () => {});
+    rmSync(join(directory, `media-${command.attemptId}`, 'audio.wav'));
+    const verify = vi.spyOn(store, 'verifyMedia');
+    await worker.recover();
+    expect(verify).toHaveBeenCalledOnce();
+    expect(events.at(-1)).toMatchObject({ state: 'reconciling', errorCode: 'OUTPUT_MISMATCH' });
+    expect(store.puts).toHaveLength(1);
+  });
+  it('classifies a missing auxiliary output before the first PUT as a mismatch', async () => {
+    const { worker, command, store, events } = fixture(async () => ({
+      files: [{ name: 'lost.m3u8', role: 'hls', contentType: 'application/vnd.apple.mpegurl' }],
+      data: {},
+    }));
+    await worker.handle(command, () => {});
+    expect(events.at(-1)).toMatchObject({ state: 'reconciling', errorCode: 'OUTPUT_MISMATCH' });
+    expect(store.puts).toEqual([]);
+  });
+  it('does not check or repair an upload while an unaccounted process could still write', async () => {
+    const { worker, command, store, journal, key, events } = await missingUpload();
+    const attempt = journal.media.get(command.attemptId)!;
+    Object.assign(attempt.steps.encode!, { state: 'intent', pid: null, processIdentity: null });
+    journal.media.save(attempt);
+    const head = vi.spyOn(store, 'headMedia');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.advanceTimersByTime(60_000);
+    await worker.reconcilePendingUploads();
+    expect(journal.media.get(command.attemptId)?.unknownCode).toBe('UPLOAD_UNKNOWN');
+    await worker.recover();
+    expect(events.at(-1)).toMatchObject({ state: 'reconciling', errorCode: 'PROCESS_UNKNOWN' });
+    expect(head).not.toHaveBeenCalled();
+    expect(store.puts).toEqual([key]);
+  });
+  it('keeps an untyped COS error separate from fatal journal errors and never logs its message', async () => {
+    const { worker, command, store, journal, key } = await missingUpload();
+    const warn = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    vi.spyOn(store, 'headMedia').mockRejectedValueOnce(
+      Object.assign(new Error('private-message'), {
+        code: 503,
+        statusCode: 503,
+        RequestId: 'err-503',
+      }),
+    );
+    await worker.recover();
+    expect(store.puts).toEqual([key]);
+    expect(journal.media.get(command.attemptId)).toMatchObject({
+      phase: 'reconciling',
+      unknownCode: 'UPLOAD_UNKNOWN',
+    });
+    const line = String(
+      warn.mock.calls.find(([value]) => String(value).includes('MEDIA_UPLOAD_FAILED'))![0],
+    );
+    expect(JSON.parse(line)).toMatchObject({
+      stage: 'head',
+      errorCode: 'UPLOAD_UNKNOWN',
+      requestId: 'err-503',
+      httpStatus: 503,
+    });
+    expect(line).not.toContain('private');
+  });
+  it.each(['put', 'head', 'verify'] as const)(
+    'logs only safe diagnostics for a wrapped %s failure',
+    async (stage) => {
+      const { worker, command, store, events, journal, path, key } = await missingUpload();
+      const warn = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+      const cause = Object.assign(new Error('https://bucket.invalid/?signature=private'), {
+        name: 'CosError',
+        code: stage === 'head' ? 'EAI_AGAIN' : 'ETIMEDOUT',
+        statusCode: 503,
+        headers: { 'x-cos-request-id': 'req/a+b=:42', authorization: 'private' },
+        body: 'private-response',
+      });
+      const failure = new Error('STORAGE_FAILURE', { cause });
+      const put = vi.spyOn(store, 'uploadMedia');
+      if (stage === 'put') put.mockRejectedValueOnce(failure);
+      if (stage === 'head') vi.spyOn(store, 'headMedia').mockRejectedValueOnce(failure);
+      if (stage === 'verify') {
+        store.objects.set(key, readFileSync(path));
+        vi.spyOn(store, 'verifyMedia').mockRejectedValueOnce(failure);
+      }
+      await worker.recover();
+      expect(put).toHaveBeenCalledTimes(stage === 'put' ? 1 : 0);
+      expect(events.at(-1)).toMatchObject({ state: 'reconciling', errorCode: 'UPLOAD_UNKNOWN' });
+      expect(journal.media.get(command.attemptId)?.uploads['audio.wav']?.state).toBe('intent');
+      expect(existsSync(path)).toBe(true);
+      const lines = warn.mock.calls
+        .map(([line]) => String(line))
+        .filter((line) => line.includes('MEDIA_UPLOAD_FAILED'));
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0]!)).toEqual({
+        timestamp: expect.any(String),
+        level: 'warn',
+        service: 'worker',
+        component: 'media',
+        event: 'MEDIA_UPLOAD_FAILED',
+        stage,
+        artifact: 'audio.wav',
+        jobId: command.jobId,
+        attemptId: command.attemptId,
+        errorCode: cause.code,
+        errorName: cause.name,
+        httpStatus: 503,
+        requestId: 'req/a+b=:42',
+      });
+      expect(lines[0]).not.toMatch(/bucket|signature|authorization|private|mio\/media|https:/);
+    },
+  );
   it('keeps digest conflicts reconciling, and refuses a changed input snapshot', async () => {
     const { worker, command, store, events, control } = fixture();
     store.unknown = true;
@@ -908,6 +1342,277 @@ describe('durable media execution', () => {
     expect(existsSync(join(directory, `media-${command.attemptId}`))).toBe(false);
     expect(existsSync(join(directory, `media-${unknownCommand.attemptId}`, 'keep.txt'))).toBe(true);
     expect(journal.media.get(unknownCommand.attemptId)?.phase).toBe('reconciling');
+  });
+  it('backs off five times, preserves the cap across a reconnect and resets on explicit recovery', async () => {
+    const { command, control, journal, store, directory, slots, stop, key, path, events } =
+      await missingUpload();
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    const head = vi
+      .spyOn(store, 'headMedia')
+      .mockRejectedValue(
+        Object.assign(new Error('unavailable'), { statusCode: 503, code: 'ServiceUnavailable' }),
+      );
+    const cleanup = vi.spyOn(journal.media, 'cleanupCandidates');
+    const ready = Promise.withResolvers<void>();
+    const disconnect = Promise.withResolvers<void>();
+    const reconnected = Promise.withResolvers<void>();
+    let onControl!: (value: MediaControl, ack: () => void) => Promise<void>;
+    let onCommand!: (value: MediaCommand, ack: () => void) => Promise<void>;
+    let consumers = 0;
+    const broker = {
+      publishMedia: vi.fn(async () => {}),
+      consumeMediaControl: async (handler: typeof onControl) => {
+        onControl = handler;
+      },
+      consumeMedia: async (resource: string, handler: typeof onCommand) => {
+        if (resource === 'encode') onCommand = handler;
+        if (++consumers === 2) ready.resolve();
+        if (consumers === 4) reconnected.resolve();
+      },
+      closed: vi.fn(() => new Promise<void>(() => {})).mockReturnValueOnce(disconnect.promise),
+      close: vi.fn(async () => {}),
+    };
+    const connect = vi.spyOn(Broker, 'connect').mockResolvedValue(broker as unknown as Broker);
+    const runtime = runMediaRuntime(
+      { url: 'amqp://unused', userId: 'b', expectedUserId: 'a', directory },
+      store,
+      journal,
+      execute,
+      stop.signal,
+      slots,
+    );
+    try {
+      await ready.promise;
+      expect(head).toHaveBeenCalledOnce(); // Startup, outside the automatic budget.
+      let calls = 1;
+      for (const delay of [60_000, 120_000, 300_000, 900_000, 1_800_000]) {
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        expect(head).toHaveBeenCalledTimes(calls);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(head).toHaveBeenCalledTimes(++calls);
+        expect(cleanup.mock.invocationCallOrder.at(-1)).toBeLessThan(
+          head.mock.invocationCallOrder.at(-1)!,
+        );
+      }
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(head).toHaveBeenCalledTimes(6);
+      expect(store.puts).toEqual([key]);
+      expect(journal.media.get(command.attemptId)).toMatchObject({
+        phase: 'reconciling',
+        unknownCode: 'UPLOAD_UNKNOWN',
+      });
+      expect(existsSync(path)).toBe(true);
+      expect(broker.publishMedia).not.toHaveBeenCalled();
+      expect(connect).toHaveBeenCalledOnce();
+      expect(broker.close).not.toHaveBeenCalled();
+      // A connection restart must still drain pending events without granting more PUTs.
+      const pending = { ...events.at(-1)!, messageId: randomUUID() };
+      journal.media.transition(journal.media.get(command.attemptId)!, 'reconciling', pending);
+      disconnect.resolve();
+      await reconnected.promise;
+      expect(connect).toHaveBeenCalledTimes(2);
+      expect(consumers).toBe(4);
+      expect(broker.publishMedia).toHaveBeenCalledExactlyOnceWith(pending);
+      expect(journal.media.pending(command.attemptId)).toBeNull();
+      const redelivered = vi.fn();
+      await onCommand(command, redelivered);
+      expect(redelivered).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(head).toHaveBeenCalledTimes(6);
+      const ack = vi.fn();
+      await onControl(control('recover'), ack);
+      expect(ack).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(head).toHaveBeenCalledTimes(7);
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(head).toHaveBeenCalledTimes(7);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(head).toHaveBeenCalledTimes(8);
+      expect(connect).toHaveBeenCalledTimes(2);
+      expect(broker.close).toHaveBeenCalledOnce();
+    } finally {
+      stop.abort();
+      await runtime;
+    }
+    expect(broker.close).toHaveBeenCalledTimes(2);
+  });
+  it.each(['startup HEAD', 'fifth-round manifest PUT'])(
+    'keeps the same schedule when a connection drops during the %s',
+    async (interrupted) => {
+      const { store, command, journal, publisher, directory, slots, control, path } =
+        await missingUpload();
+      const retries: MediaUploadRetries = new Map();
+      const connect = (signal: AbortSignal) =>
+        new MediaWorker(
+          store,
+          publisher,
+          journal,
+          directory,
+          execute,
+          signal,
+          slots,
+          undefined,
+          undefined,
+          retries,
+        );
+      const disconnected = new AbortController();
+      const prior = connect(disconnected.signal);
+      vi.useFakeTimers({ toFake: ['Date'] });
+      const head = vi.spyOn(store, 'headMedia');
+      if (interrupted === 'startup HEAD') {
+        head.mockImplementationOnce(async () => {
+          disconnected.abort();
+          throw new Error('STORAGE_FAILURE');
+        });
+        await expect(prior.recover('connection')).rejects.toThrow('UPLOAD_UNKNOWN');
+      } else {
+        head.mockRejectedValue(new Error('STORAGE_FAILURE'));
+        await prior.recover('connection');
+        for (const delay of [60_000, 120_000, 300_000, 900_000]) {
+          vi.advanceTimersByTime(delay);
+          await prior.reconcilePendingUploads();
+        }
+        expect(head).toHaveBeenCalledTimes(5);
+        head.mockRestore();
+        const upload = store.uploadMedia.bind(store);
+        vi.spyOn(store, 'uploadMedia').mockImplementation(async (...args) => {
+          if (args[2] === 'manifest.json') {
+            disconnected.abort();
+            throw new Error('UPLOAD_UNKNOWN');
+          }
+          return upload(...args);
+        });
+        vi.advanceTimersByTime(1_800_000);
+        await expect(prior.reconcilePendingUploads()).rejects.toThrow('UPLOAD_UNKNOWN');
+        expect(journal.media.get(command.attemptId)?.uploads['manifest.json']?.state).toBe(
+          'intent',
+        );
+      }
+      await prior.close();
+      vi.restoreAllMocks();
+      const check = vi.spyOn(store, 'headMedia');
+      const next = connect(new AbortController().signal);
+      await next.recover('connection');
+      vi.advanceTimersByTime(interrupted === 'startup HEAD' ? 59_999 : 3_600_000);
+      await next.reconcilePendingUploads();
+      expect(check).not.toHaveBeenCalled();
+      expect(existsSync(path)).toBe(true);
+      if (interrupted === 'startup HEAD') {
+        vi.advanceTimersByTime(1);
+        await next.reconcilePendingUploads();
+      } else {
+        await next.control(control('recover'), () => {});
+        await next.recover();
+      }
+      expect(journal.media.get(command.attemptId)).toMatchObject({
+        phase: 'succeeded',
+        cleaned: true,
+      });
+      expect(store.puts).toHaveLength(3);
+      await next.close();
+    },
+  );
+  it('defers a busy local cleanup after publish confirmation without replaying a recovery', async () => {
+    const { worker, journal, command, store, events, path } = await missingUpload();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.advanceTimersByTime(60_000);
+    vi.spyOn(MediaFiles.prototype, 'clean').mockRejectedValueOnce(
+      Object.assign(new Error('busy'), { code: 'EBUSY' }),
+    );
+    await worker.reconcilePendingUploads();
+    expect(events.at(-1)?.state).toBe('succeeded');
+    expect(journal.media.pending(command.attemptId)).toBeNull();
+    expect(journal.media.get(command.attemptId)?.cleaned).not.toBe(true);
+    expect(existsSync(path)).toBe(true);
+    const count = events.length;
+    await worker.cleanupExpired();
+    expect(journal.media.get(command.attemptId)?.cleaned).toBe(true);
+    expect(existsSync(path)).toBe(false);
+    expect(store.puts).toHaveLength(3);
+    expect(events).toHaveLength(count);
+  });
+  it('discards stale schedules and waits a full interval for newly discovered upload intents', async () => {
+    const { worker, journal, command, store, key } = await missingUpload();
+    const original = journal.media.get(command.attemptId)!;
+    const head = vi.spyOn(store, 'headMedia');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    journal.media.save({ ...original, unknownCode: 'OUTPUT_MISMATCH' });
+    await worker.reconcilePendingUploads();
+    vi.advanceTimersByTime(120_000);
+    journal.media.save(original);
+    await worker.reconcilePendingUploads();
+    vi.advanceTimersByTime(59_999);
+    await worker.reconcilePendingUploads();
+    expect(head).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    store.unknown = true;
+    await worker.reconcilePendingUploads();
+    expect(store.puts).toEqual([key, key]);
+    expect(journal.media.get(command.attemptId)?.unknownCode).toBe('UPLOAD_UNKNOWN');
+    vi.advanceTimersByTime(119_999);
+    await worker.reconcilePendingUploads();
+    expect(head).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(1);
+    await worker.reconcilePendingUploads();
+    expect(journal.media.get(command.attemptId)).toMatchObject({
+      phase: 'succeeded',
+      cleaned: true,
+    });
+  });
+  it('recovers after a fresh failure on the first due sweep and serializes a simultaneous redelivery', async () => {
+    const { worker, command, journal, store, key, path } = await missingUpload();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<null>();
+    const head = vi.spyOn(store, 'headMedia').mockImplementationOnce(async () => {
+      entered.resolve();
+      return release.promise;
+    });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.advanceTimersByTime(60_000);
+    await worker.cleanupExpired();
+    expect(head).not.toHaveBeenCalled();
+    const sweep = worker.reconcilePendingUploads();
+    await entered.promise;
+    const ack = vi.fn();
+    const redelivery = worker.handle(command, ack);
+    try {
+      await worker.reconcilePendingUploads();
+      expect(head).toHaveBeenCalledOnce();
+      expect(ack).not.toHaveBeenCalled();
+    } finally {
+      release.resolve(null);
+      await Promise.all([sweep, redelivery]);
+    }
+    expect(ack).toHaveBeenCalledOnce();
+    expect(journal.media.get(command.attemptId)).toMatchObject({
+      phase: 'succeeded',
+      cleaned: true,
+    });
+    expect(store.puts).toEqual([
+      key,
+      key,
+      mediaObjectPrefix(command.jobId, command.attemptId) + 'manifest.json',
+    ]);
+    expect(existsSync(path)).toBe(false);
+    vi.advanceTimersByTime(3_600_000);
+    await worker.reconcilePendingUploads();
+    expect(head).toHaveBeenCalledTimes(3);
+  });
+  it('never schedules a cancelled pending attempt and allows explicit reconciliation to finish it', async () => {
+    const { worker, control, journal, store, key, path, events } = await missingUpload();
+    journal.media.cancel(control());
+    const head = vi.spyOn(store, 'headMedia');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.advanceTimersByTime(60_000);
+    await worker.reconcilePendingUploads();
+    expect(head).not.toHaveBeenCalled();
+    expect(existsSync(path)).toBe(true);
+    await worker.control(control('recover'), () => {});
+    await worker.recover();
+    expect(head).toHaveBeenCalledOnce();
+    expect(events.at(-1)?.state).toBe('cancelled');
+    expect(store.puts).toEqual([key]);
+    expect(existsSync(path)).toBe(false);
   });
   it('starts a conservative retention window for older failed journal entries without failedAt', async () => {
     const { worker, command, journal } = fixture(async () => {

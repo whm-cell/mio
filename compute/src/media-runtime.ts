@@ -5,7 +5,7 @@ import type { Journal } from './adapters/journal.ts';
 import { isJournalFailure } from './adapters/journal.ts';
 import type { MediaExecutor } from './media-execution.ts';
 import { MediaWorker, reserveMediaProcesses } from './media-worker.ts';
-import type { MediaStore } from './media-worker.ts';
+import type { MediaStore, MediaUploadRetries } from './media-worker.ts';
 import type { ResourceSlots } from './resource-slots.ts';
 
 export interface MediaRuntimeConfig {
@@ -27,9 +27,10 @@ export async function runMediaRuntime(
   slots: ResourceSlots,
 ): Promise<void> {
   reserveMediaProcesses(journal.media, slots);
+  const uploadRetries: MediaUploadRetries = new Map();
   while (!stop.aborted) {
     try {
-      await runConnection(config, store, journal, executor, stop, slots);
+      await runConnection(config, store, journal, executor, stop, slots, uploadRetries);
     } catch (error) {
       if (isJournalFailure(error)) throw error;
       if (!stop.aborted) log.error('MEDIA_BROKER_CONNECTION_ERROR');
@@ -45,6 +46,7 @@ async function runConnection(
   executor: MediaExecutor,
   stop: AbortSignal,
   slots: ResourceSlots,
+  uploadRetries: MediaUploadRetries,
 ): Promise<void> {
   const disconnected = new AbortController();
   const round = AbortSignal.any([stop, disconnected.signal]);
@@ -55,7 +57,7 @@ async function runConnection(
   let broker: Broker | undefined;
   let worker: MediaWorker | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
-  let cleanup: Promise<void> | undefined;
+  let maintenance: Promise<void> | undefined;
   let failure: unknown;
   const fail = (error: unknown) => {
     if (!failure || isJournalFailure(error)) failure = error;
@@ -79,6 +81,7 @@ async function runConnection(
       slots,
       fail,
       config.ffmpegThreads,
+      uploadRetries,
     ));
     // Cancellation stays admissible even while encoding/probing waits on a HOLD.
     await Promise.race([
@@ -86,7 +89,7 @@ async function runConnection(
       stopped.promise,
     ]);
     round.throwIfAborted();
-    await current.recover();
+    await current.recover('connection');
     round.throwIfAborted();
     for (const resource of ['encode', 'probe'] as const) {
       await Promise.race([
@@ -96,12 +99,13 @@ async function runConnection(
       round.throwIfAborted();
     }
     timer = setInterval(() => {
-      if (cleanup) return;
-      cleanup = current
+      if (maintenance) return;
+      maintenance = current
         .cleanupExpired()
+        .then(() => current.reconcilePendingUploads())
         .catch(fail)
         .finally(() => {
-          cleanup = undefined;
+          maintenance = undefined;
         });
     }, 60_000);
     timer.unref();
@@ -110,7 +114,7 @@ async function runConnection(
     round.removeEventListener('abort', onStop);
     disconnected.abort();
     if (timer) clearInterval(timer);
-    await cleanup;
+    await maintenance;
     try {
       await worker?.close();
     } finally {

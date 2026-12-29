@@ -224,6 +224,37 @@ it('verifies video and audio through the actual conditional COS response before 
     expect(readFileSync(paths(root, legacyId).input)).toEqual(bytes);
 
     const errorBody = Buffer.from('<Error><Code>Unavailable</Code></Error>'.repeat(16));
+    reply = {
+      status: 503,
+      headers: { 'content-type': 'application/xml', 'x-cos-request-id': 'get-503+/==' },
+      body: errorBody,
+    };
+    await expect(
+      store.verifyMedia(
+        source.stagingKey,
+        source.etag,
+        bytes.length,
+        sha256,
+        AbortSignal.timeout(5000),
+      ),
+    ).rejects.toHaveProperty('cause.headers.x-cos-request-id', 'get-503+/==');
+    reply = {
+      status: 412,
+      headers: { 'content-type': 'application/xml', 'x-cos-request-id': 'get-412' },
+      body: errorBody,
+    };
+    await expect(
+      store.verifyMedia(
+        source.stagingKey,
+        source.etag,
+        bytes.length,
+        sha256,
+        AbortSignal.timeout(5000),
+      ),
+    ).rejects.toMatchObject({
+      message: 'OUTPUT_MISMATCH',
+      cause: { statusCode: 412, headers: { 'x-cos-request-id': 'get-412' } },
+    });
     for (const [status, code] of [
       [404, 'SOURCE_CHANGED'],
       [412, 'SOURCE_CHANGED'],
@@ -277,6 +308,34 @@ it('verifies video and audio through the actual conditional COS response before 
   }
 });
 
+it('preserves SDK diagnostics when a conditional verification fails before a response stream', async () => {
+  const error = {
+    statusCode: 503,
+    code: 'ServiceUnavailable',
+    headers: { 'x-cos-request-id': 'verify-503' },
+  };
+  vi.doMock('cos-nodejs-sdk-v5', () => ({
+    default: class {
+      getObject(_options: unknown, callback: (error: object) => void) {
+        setImmediate(() => callback(error));
+      }
+    },
+  }));
+  const { ObjectStore } = await import('../src/adapters/cos.ts');
+  const store = new ObjectStore({
+    bucket: 'test',
+    region: 'test',
+    secretId: 'id',
+    secretKey: 'key',
+  });
+  const verify = store.verifyMedia('video', '"etag"', 1, 'a'.repeat(64), AbortSignal.timeout(5000));
+  await expect(verify).rejects.toThrow('STORAGE_FAILURE');
+  await expect(verify).rejects.toHaveProperty('cause.code', error.code);
+  await expect(verify).rejects.toHaveProperty('cause.statusCode', error.statusCode);
+  await expect(verify).rejects.toHaveProperty('cause.headers.x-cos-request-id', 'verify-503');
+  await expect(verify).rejects.toHaveProperty('cause.cause', error);
+});
+
 it.each([
   { statusCode: 201, ETag: '"value"' },
   { statusCode: 200 },
@@ -294,43 +353,71 @@ it.each([
     async (options) => {
       for await (const chunk of options.Body as Readable)
         expect(chunk).toEqual(Buffer.from('bytes'));
-      return receipt;
+      return { ...receipt, headers: { 'x-cos-request-id': 'bad-receipt' } };
     },
     async () => ({}),
     () => Readable.from([]),
   );
-  await expect(
-    store.uploadMedia('test', files, 'out', await files.digest('out', signal), 'video/mp4', signal),
-  ).rejects.toThrow('UPLOAD_UNKNOWN');
+  const upload = store.uploadMedia(
+    'test',
+    files,
+    'out',
+    await files.digest('out', signal),
+    'video/mp4',
+    signal,
+  );
+  await expect(upload).rejects.toThrow('UPLOAD_UNKNOWN');
+  await expect(upload).rejects.toHaveProperty('cause.statusCode', receipt.statusCode);
+  await expect(upload).rejects.toHaveProperty('cause.headers.x-cos-request-id', 'bad-receipt');
 });
 
-it('distinguishes a forbidden overwrite from an unknown PUT without a retry', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'mio-media-conflict-'));
-  directories.push(root);
-  const { MediaFiles } = await import('../src/adapters/media-files.ts');
-  const files = new MediaFiles(root, randomUUID());
-  const signal = AbortSignal.timeout(5000);
-  await files.write('output', 'bytes');
-  const put = vi.fn(async () => {
-    throw Object.assign(new Error('conflict'), { statusCode: 409 });
-  });
+it('keeps the COS request ID when a successful HEAD lacks required metadata', async () => {
   const store = await createObjectStore(
-    put,
     async () => ({}),
+    async () => ({ statusCode: 200, RequestId: 'bad-head' }),
     () => Readable.from([]),
   );
-  await expect(
-    store.uploadMedia(
+  const head = store.headMedia('test', AbortSignal.timeout(5000));
+  await expect(head).rejects.toThrow('OBJECT_HEAD_INVALID');
+  await expect(head).rejects.toHaveProperty('cause.RequestId', 'bad-head');
+});
+
+it.each([400, 401, 403, 404, 409])(
+  'preserves the original PUT error for HTTP %i without a retry',
+  async (statusCode) => {
+    const root = mkdtempSync(join(tmpdir(), 'mio-media-conflict-'));
+    directories.push(root);
+    const { MediaFiles } = await import('../src/adapters/media-files.ts');
+    const files = new MediaFiles(root, randomUUID());
+    const signal = AbortSignal.timeout(5000);
+    await files.write('output', 'bytes');
+    const cause = Object.assign(new Error('refused'), {
+      statusCode,
+      headers: { 'x-cos-request-id': 'deny-write' },
+    });
+    const put = vi.fn(async () => {
+      throw cause;
+    });
+    const store = await createObjectStore(
+      put,
+      async () => ({}),
+      () => Readable.from([]),
+    );
+    const upload = store.uploadMedia(
       'existing',
       files,
       'output',
       await files.digest('output', signal),
       'video/mp4',
       signal,
-    ),
-  ).rejects.toThrow('STORAGE_OBJECT_EXISTS');
-  expect(put).toHaveBeenCalledOnce();
-});
+    );
+    await expect(upload).rejects.toThrow(
+      statusCode === 409 ? 'STORAGE_OBJECT_EXISTS' : 'STORAGE_WRITE_REJECTED',
+    );
+    await expect(upload).rejects.toHaveProperty('cause', cause);
+    expect(put).toHaveBeenCalledOnce();
+  },
+);
 
 it('sets private ACL and immutable checksums on both media outputs and the manifest PUT', async () => {
   const root = mkdtempSync(join(tmpdir(), 'mio-media-put-'));

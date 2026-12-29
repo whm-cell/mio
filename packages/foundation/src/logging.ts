@@ -168,6 +168,7 @@ export interface LogContext {
   taskId?: string;
   action?: string;
   stage?: string;
+  artifact?: string;
   validationIssues?: Readonly<
     Partial<Record<'structured' | 'structured-repair', readonly ModelValidationIssue[]>>
   >;
@@ -237,13 +238,27 @@ const videoQueryErrors = new Set([
 ]);
 const videoFailureStatuses = new Set(['failed', 'cancelled', 'canceled', 'expired']);
 
-function safeContext(context: LogContext, event?: string, component?: string): LogContext {
-  const safe: LogContext = {};
+function isLogCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function safeContext(
+  extra: LogContext,
+  event?: string,
+  component?: string,
+  inherited?: LogContext,
+): LogContext {
+  const mediaFailure = component === 'media' && event === 'MEDIA_UPLOAD_FAILED';
+  // The upload failure allowlist also applies to fields inherited from child loggers.
+  const context = mediaFailure ? { ...inherited, ...extra } : extra;
+  const safe: LogContext = mediaFailure ? {} : { ...inherited };
   for (const key of ['requestId', 'jobId', 'attemptId', 'messageId'] as const) {
+    if (mediaFailure && key === 'messageId') continue;
     const value = context[key];
     if (typeof value === 'string' && isUuidV4(value)) safe[key] = value;
   }
   if (
+    mediaFailure ||
     (component === 'conversations' &&
       (event === 'CONVERSATION_ENGINE_FAILED' || event === 'CONVERSATION_HTTP_FAILED')) ||
     (component === 'storage-reconciliation' && event === 'STORAGE_OWNER_RECONCILIATION_UNAVAILABLE')
@@ -251,6 +266,34 @@ function safeContext(context: LogContext, event?: string, component?: string): L
     const { errorName } = context;
     if (typeof errorName === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(errorName))
       safe.errorName = errorName;
+  }
+  if (mediaFailure) {
+    const { stage, artifact, errorCode, requestId, httpStatus } = context;
+    if (stage === 'put' || stage === 'head' || stage === 'verify') safe.stage = stage;
+    if (
+      typeof artifact === 'string' &&
+      artifact.length <= 240 &&
+      /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/.test(artifact) &&
+      !/(?:^|\/)mio\//.test(artifact) &&
+      !/\.myqcloud\.com/i.test(artifact) &&
+      artifact
+        .split('/')
+        .every(
+          (part) =>
+            part && !part.startsWith('.') && !/^[a-z0-9][a-z0-9-]{0,48}-[0-9]{4,20}$/.test(part),
+        )
+    )
+      safe.artifact = artifact;
+    if (typeof errorCode === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(errorCode))
+      safe.errorCode = errorCode;
+    if (
+      typeof requestId === 'string' &&
+      /^[A-Za-z0-9._+/=:-]{1,128}$/.test(requestId) &&
+      !requestId.includes('://')
+    )
+      safe.requestId = requestId;
+    if (isLogCount(httpStatus)) safe.httpStatus = httpStatus;
+    return safe;
   }
   if (component === 'drama' && event === 'MODEL_OUTPUT_INVALID') {
     const { taskId, action, stage, validationIssues } = context;
@@ -359,7 +402,7 @@ function safeContext(context: LogContext, event?: string, component?: string): L
     'totalBytes',
   ] as const) {
     const value = context[key];
-    if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) safe[key] = value;
+    if (isLogCount(value)) safe[key] = value;
   }
   const outcome = context.queryOutcome;
   if (
@@ -387,7 +430,7 @@ export function createLogger(service: string, component: string, sink: LogSink =
     try {
       const safeEvent = /^[A-Z][A-Z0-9_]{0,79}$/.test(event) ? event : 'INVALID_EVENT';
       const written = sink(
-        `${JSON.stringify({ timestamp: utcISOString(), level, service: safeService, component: safeComponent, event: safeEvent, ...context, ...safeContext(extra, safeEvent, safeComponent) })}\n`,
+        `${JSON.stringify({ timestamp: utcISOString(), level, service: safeService, component: safeComponent, event: safeEvent, ...safeContext(extra, safeEvent, safeComponent, context) })}\n`,
         level,
       );
       if (written) void written.catch(() => {});

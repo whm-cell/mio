@@ -223,7 +223,7 @@ export class ObjectStore {
           const failure =
             statusCode === HTTP_STATUS.OK
               ? checkHeaders?.(headers)
-              : Object.assign(new Error('MEDIA_OBJECT_RESPONSE'), { statusCode });
+              : Object.assign(new Error('MEDIA_OBJECT_RESPONSE'), { statusCode, headers });
           if (failure) stream.destroy(failure);
         },
       );
@@ -233,9 +233,11 @@ export class ObjectStore {
         { Bucket: this.#bucket, Region: this.#region, Key: key, IfMatch: etag, Output: stream },
         (error, result) => {
           if (error || result.statusCode !== HTTP_STATUS.OK) {
-            const failure = Object.assign(new Error('MEDIA_OBJECT_RESPONSE'), {
+            const failure = Object.assign(new Error('MEDIA_OBJECT_RESPONSE', { cause: error }), {
               statusCode: error?.statusCode ?? result?.statusCode,
               code: error?.code,
+              headers: error?.headers ?? result?.headers,
+              RequestId: error?.RequestId ?? result?.RequestId,
             });
             stream.destroy(failure);
             reject(failure);
@@ -287,8 +289,9 @@ export class ObjectStore {
       );
       return actual.size === expectedSize && actual.sha256 === expectedSha256;
     } catch (error) {
-      if (error instanceof Error && ['INPUT_CHANGED', 'OBJECT_TOO_LARGE'].includes(error.message))
-        return false;
+      if (error instanceof Error && error.message === 'INPUT_CHANGED')
+        throw new Error('OUTPUT_MISMATCH', { cause: error.cause });
+      if (error instanceof Error && error.message === 'OBJECT_TOO_LARGE') return false;
       throw error;
     }
   }
@@ -303,7 +306,7 @@ export class ObjectStore {
       const size = Number(result.headers?.['content-length']);
       const sha256 = result.headers?.['x-cos-meta-sha256'];
       if (!Number.isSafeInteger(size) || size <= 0 || !result.ETag)
-        throw new Error('OBJECT_HEAD_INVALID');
+        throw new Error('OBJECT_HEAD_INVALID', { cause: result });
       return {
         sizeBytes: size,
         etag: result.ETag,
@@ -433,7 +436,8 @@ export class ObjectStore {
       void settled.then(() => {
         if (this.#pendingUploads.get(key) === settled) this.#pendingUploads.delete(key);
       });
-      const { statusCode, ETag } = await within(() => request, signal);
+      const receipt = await within(() => request, signal);
+      const { statusCode, ETag } = receipt;
       if (
         statusCode !== HTTP_STATUS.OK ||
         typeof ETag !== 'string' ||
@@ -441,7 +445,7 @@ export class ObjectStore {
         ETag.length > 256 ||
         /[\x00-\x20\x7f]/.test(ETag)
       )
-        throw new Error('UPLOAD_UNKNOWN');
+        throw new Error('UPLOAD_UNKNOWN', { cause: receipt });
       return { etag: ETag };
     } finally {
       signal.removeEventListener('abort', abort);

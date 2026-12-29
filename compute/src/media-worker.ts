@@ -1,6 +1,7 @@
 import { MEDIA_VERSION } from '@mio/compute-contracts';
 import { createId } from '@mio/foundation/identifiers';
 import { createLogger } from '@mio/foundation/logging';
+import type { LogContext } from '@mio/foundation/logging';
 import { epochMs } from '@mio/foundation/time';
 import {
   MEDIA_AVAILABLE_OPERATIONS,
@@ -26,6 +27,7 @@ import { isJournalFailure } from './adapters/journal.ts';
 import { mediaIdentity, mediaPlanRevision } from './adapters/media-journal.ts';
 import type {
   MediaAttempt,
+  MediaDigest,
   MediaJournal,
   MediaOutputDigest,
   MediaPhase,
@@ -39,6 +41,7 @@ export type MediaStore = Pick<
   ObjectStore,
   'downloadMedia' | 'uploadMedia' | 'headMedia' | 'verifyMedia'
 >;
+export type MediaUploadRetries = Map<string, { attempts: number; nextAt: number }>;
 export interface MediaPublisher {
   publishMedia(result: MediaResult): Promise<void>;
 }
@@ -46,6 +49,8 @@ const log = createLogger('worker', 'media');
 const MEDIA_DOWNLOAD_CONCURRENCY = 4;
 const MEDIA_UPLOAD_CONCURRENCY = 4;
 const MEDIA_EXECUTION_BUDGET_MS = 60 * 60 * 1000;
+const UPLOAD_RECOVERY_BACKOFF_MS = [60_000, 120_000, 300_000, 900_000, 1_800_000] as const;
+const MAX_UPLOAD_RECOVERIES = UPLOAD_RECOVERY_BACKOFF_MS.length;
 const terminal = (phase: MediaPhase) => ['succeeded', 'failed', 'cancelled'].includes(phase);
 const failures: MediaFailureCode[] = [
   'INPUT_INVALID',
@@ -65,6 +70,72 @@ type Outcome = MediaResult extends infer R
     ? Omit<R, 'version' | 'type' | 'messageId' | 'commandId' | 'jobId' | 'attemptId' | 'attempt'>
     : never
   : never;
+
+function hasUnknownProcess(attempt: MediaAttempt): boolean {
+  return Object.values(attempt.steps).some(
+    (step) =>
+      ['intent', 'running'].includes(step.state) &&
+      !mediaProcessGone(step.pid, step.processIdentity),
+  );
+}
+
+function retryableUpload(attempt: MediaAttempt): boolean {
+  return (
+    attempt.phase === 'reconciling' &&
+    attempt.unknownCode === 'UPLOAD_UNKNOWN' &&
+    !Object.values(attempt.uploads).some((upload) => upload.state === 'rejected') &&
+    !hasUnknownProcess(attempt)
+  );
+}
+
+function sameDigest(actual: MediaDigest, expected: MediaDigest): boolean {
+  return actual.size === expected.size && actual.sha256 === expected.sha256;
+}
+
+function outputDigest(
+  files: MediaFiles,
+  name: string,
+  signal: AbortSignal,
+): Promise<MediaOutputDigest> {
+  return files.digest(name, signal).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') throw new Error('OUTPUT_MISMATCH');
+    throw error;
+  });
+}
+
+function uploadErrorContext(error: unknown): LogContext {
+  type Detail = {
+    code?: string;
+    name?: string;
+    statusCode?: number;
+    headers?: Record<string, string>;
+    RequestId?: string;
+  };
+  const failure = error as (Detail & { cause?: Detail }) | null;
+  // Unclassified storage failures leave the durable intent in UPLOAD_UNKNOWN.
+  const fields: LogContext = { errorCode: 'UPLOAD_UNKNOWN' };
+  if (
+    error instanceof Error &&
+    [
+      'STORAGE_FAILURE',
+      'STORAGE_WRITE_REJECTED',
+      'EXECUTION_TIMEOUT',
+      'OBJECT_HEAD_INVALID',
+      'MEDIA_OBJECT_RESPONSE',
+      'OUTPUT_MISMATCH',
+    ].includes(error.message)
+  )
+    fields.errorCode = error.message;
+  for (const detail of [failure, failure?.cause]) {
+    if (!detail) continue;
+    if (typeof detail.code === 'string') fields.errorCode = detail.code;
+    if (typeof detail.name === 'string') fields.errorName = detail.name;
+    if (typeof detail.statusCode === 'number') fields.httpStatus = detail.statusCode;
+    const requestId = detail.headers?.['x-cos-request-id'] ?? detail.RequestId;
+    if (typeof requestId === 'string') fields.requestId = requestId;
+  }
+  return fields;
+}
 
 // Drain siblings after the first failure so none can write checkpoints after settlement.
 async function transferBatch<T, R>(
@@ -101,15 +172,7 @@ export function reserveMediaProcesses(journal: MediaJournal, slots: ResourceSlot
   for (const attempt of journal.unfinished()) {
     const resource = mediaResourceClass(attempt.command.operation),
       id = attempt.command.attemptId;
-    slots.setHold(
-      resource,
-      id,
-      Object.values(attempt.steps).some(
-        (step) =>
-          ['intent', 'running'].includes(step.state) &&
-          !mediaProcessGone(step.pid, step.processIdentity),
-      ),
-    );
+    slots.setHold(resource, id, hasUnknownProcess(attempt));
   }
 }
 
@@ -139,6 +202,7 @@ export class MediaWorker {
   readonly #executionIds = new Map<string, string>();
   readonly #publishing = new Map<string, Promise<void>>();
   readonly #background = new Map<string, Promise<void>>();
+  readonly #uploadRetries: MediaUploadRetries;
   readonly #ffmpegThreads: number | undefined;
   readonly #failed: (error: unknown) => void;
   #backgroundError: unknown;
@@ -154,6 +218,7 @@ export class MediaWorker {
     slots: ResourceSlots,
     failed: (error: unknown) => void = () => {},
     ffmpegThreads?: number,
+    uploadRetries: MediaUploadRetries = new Map(),
   ) {
     this.#store = store;
     this.#publisher = publisher;
@@ -164,6 +229,7 @@ export class MediaWorker {
     this.#slots = slots;
     this.#failed = failed;
     this.#ffmpegThreads = ffmpegThreads;
+    this.#uploadRetries = uploadRetries;
   }
   #event(attempt: MediaAttempt, outcome: Outcome): MediaResult {
     const command = attempt.command;
@@ -179,6 +245,10 @@ export class MediaWorker {
     });
   }
   #transition(attempt: MediaAttempt, phase: MediaPhase, outcome: Outcome): void {
+    const id = attempt.command.attemptId;
+    if (outcome.state === 'reconciling' && outcome.errorCode === 'UPLOAD_UNKNOWN')
+      this.#trackUpload(id);
+    else this.#uploadRetries.delete(id);
     if (
       phase === 'reconciling' &&
       outcome.state === 'reconciling' &&
@@ -187,8 +257,7 @@ export class MediaWorker {
     )
       return;
     this.#journal.transition(attempt, phase, this.#event(attempt, outcome));
-    const resource = mediaResourceClass(attempt.command.operation),
-      id = attempt.command.attemptId;
+    const resource = mediaResourceClass(attempt.command.operation);
     this.#slots.setHold(
       resource,
       id,
@@ -247,7 +316,7 @@ export class MediaWorker {
       const existing = this.#journal.get(command.attemptId);
       const attempt = this.#journal.accept(command);
       if (!terminal(attempt.phase) && existing && attempt.phase !== 'received') {
-        await this.#recover(attempt);
+        if (!this.#hasUploadSchedule(attempt)) await this.#recover(attempt);
       } else if (!terminal(attempt.phase) && this.#journal.cancelled(command.attemptId)) {
         this.#transition(attempt, 'cancelled', { state: 'cancelled' });
       } else if (
@@ -300,9 +369,8 @@ export class MediaWorker {
       if (control.action === 'cancel') {
         this.#journal.cancel(control);
         this.#active.get(control.attemptId)?.abort(new Error('MEDIA_CANCELLED'));
-      }
-      // Existing journal facts are the durable recovery intent. A crash after ACK is
-      // recovered by the startup scan; no fresh attempt or external side effect is created.
+      } else this.#uploadRetries.delete(control.attemptId);
+      // The startup scan can resume this same attempt even after the control ACK.
       ack();
       if (attempt) this.#scheduleRecovery(control.attemptId);
     } catch (error) {
@@ -328,13 +396,19 @@ export class MediaWorker {
     await Promise.all(this.#background.values());
     if (this.#backgroundError) throw this.#backgroundError;
   }
-  async recover(): Promise<void> {
+  async recover(trigger: 'connection' | 'explicit' = 'explicit'): Promise<void> {
     await Promise.all(this.#background.values());
     if (this.#backgroundError) throw this.#backgroundError;
     // Snapshot only pre-existing attempts. Concurrent live attempts must never be recovered.
     const attempts = this.#journal.recoverable();
     try {
-      for (const attempt of attempts) await this.#recoverOwned(attempt.command.attemptId);
+      for (const attempt of attempts) {
+        const id = attempt.command.attemptId;
+        // Reconnecting must drain the outbox without bypassing a live or exhausted schedule.
+        if (trigger === 'connection' && this.#hasUploadSchedule(attempt)) {
+          if (!this.#active.has(id)) await this.#flush(id);
+        } else await this.#recoverOwned(id);
+      }
     } catch (error) {
       if (isJournalFailure(error)) this.#healthy = false;
       throw error;
@@ -345,6 +419,54 @@ export class MediaWorker {
     try {
       for (const attempt of this.#journal.cleanupCandidates())
         await this.#recoverOwned(attempt.command.attemptId);
+    } catch (error) {
+      if (isJournalFailure(error)) this.#healthy = false;
+      throw error;
+    }
+  }
+  #hasUploadSchedule(attempt: MediaAttempt): boolean {
+    const id = attempt.command.attemptId;
+    return this.#uploadRetries.has(id) && retryableUpload(attempt) && !this.#journal.cancelled(id);
+  }
+  #trackUpload(id: string): void {
+    if (!this.#uploadRetries.has(id))
+      this.#uploadRetries.set(id, {
+        attempts: 0,
+        nextAt: epochMs() + UPLOAD_RECOVERY_BACKOFF_MS[0],
+      });
+  }
+  async reconcilePendingUploads(): Promise<void> {
+    try {
+      // Retain only IDs while waiting for storage, not every attempt's output inventory.
+      const ids = new Set<string>();
+      for (const attempt of this.#journal.unfinished())
+        if (retryableUpload(attempt)) ids.add(attempt.command.attemptId);
+      for (const id of this.#uploadRetries.keys()) if (!ids.has(id)) this.#uploadRetries.delete(id);
+      for (const id of ids) {
+        if (this.#closing || this.#stop.aborted) return;
+        if (this.#active.has(id) || this.#background.has(id)) continue;
+        if (this.#journal.cancelled(id)) {
+          this.#uploadRetries.delete(id);
+          continue;
+        }
+        const retry = this.#uploadRetries.get(id);
+        if (!retry) {
+          this.#trackUpload(id);
+          continue;
+        }
+        if (retry.attempts >= MAX_UPLOAD_RECOVERIES || epochMs() < retry.nextAt) continue;
+        // A redelivery must wait for the same owner, just like an ACKed control recovery.
+        const recovery = this.#recoverOwned(id).finally(() => {
+          this.#background.delete(id);
+          // Count started rounds even when the broker disconnects mid-recovery.
+          if (this.#uploadRetries.get(id) !== retry) return;
+          retry.attempts++;
+          const delay = UPLOAD_RECOVERY_BACKOFF_MS[retry.attempts];
+          if (delay !== undefined) retry.nextAt = epochMs() + delay;
+        });
+        this.#background.set(id, recovery);
+        await recovery;
+      }
     } catch (error) {
       if (isJournalFailure(error)) this.#healthy = false;
       throw error;
@@ -363,11 +485,6 @@ export class MediaWorker {
   }
   async #recover(attempt: MediaAttempt): Promise<void> {
     const id = attempt.command.attemptId;
-    const signal = AbortSignal.any([
-      this.#stop,
-      this.#active.get(id)!.signal,
-      AbortSignal.timeout(MEDIA_EXECUTION_BUDGET_MS),
-    ]);
     if (terminal(attempt.phase)) {
       this.#slots.setHold(mediaResourceClass(attempt.command.operation), id, false);
       await this.#flush(id);
@@ -376,21 +493,16 @@ export class MediaWorker {
     }
     // A disconnected delivery may be durable while still waiting for a slot.
     if (attempt.phase === 'received' && !this.#journal.cancelled(id)) return;
-    const uncertain = Object.values(attempt.steps).filter((step) =>
-      ['intent', 'running'].includes(step.state),
-    );
     const resource = mediaResourceClass(attempt.command.operation);
-    const hasUnknownProcess = uncertain.some(
-      (step) => !mediaProcessGone(step.pid, step.processIdentity),
-    );
-    this.#slots.setHold(resource, id, hasUnknownProcess);
-    if (hasUnknownProcess) {
+    const processUnknown = hasUnknownProcess(attempt);
+    this.#slots.setHold(resource, id, processUnknown);
+    if (processUnknown) {
       this.#transition(attempt, 'reconciling', {
         state: 'reconciling',
         errorCode: 'PROCESS_UNKNOWN',
       });
     } else if (Object.values(attempt.uploads).some((upload) => upload.state === 'intent')) {
-      await this.#recoverOutputs(attempt, signal);
+      await this.#recoverOutputs(attempt);
     } else if (this.#journal.cancelled(id))
       this.#transition(attempt, 'cancelled', { state: 'cancelled' });
     else if (
@@ -398,34 +510,76 @@ export class MediaWorker {
       (['output_ready', 'uploading'].includes(attempt.phase) ||
         attempt.unknownCode === 'UPLOAD_UNKNOWN')
     ) {
-      await this.#recoverOutputs(attempt, signal);
-    } else if (uncertain.length > 0 || attempt.phase !== 'reconciling')
+      await this.#recoverOutputs(attempt);
+    } else if (
+      attempt.phase !== 'reconciling' ||
+      Object.values(attempt.steps).some((step) => ['intent', 'running'].includes(step.state))
+    )
       this.#transition(attempt, 'failed', { state: 'failed', errorCode: 'WORKER_INTERRUPTED' });
     await this.#flush(id);
     await this.#cleanup(attempt);
   }
-  async #recoverOutputs(attempt: MediaAttempt, signal: AbortSignal): Promise<void> {
+  async #recoverOutputs(attempt: MediaAttempt): Promise<void> {
+    const id = attempt.command.attemptId;
+    // A lost connection during the first HEAD must not restart the same scan indefinitely.
+    if (attempt.unknownCode === 'UPLOAD_UNKNOWN') this.#trackUpload(id);
+    const budget = AbortSignal.any([this.#stop, AbortSignal.timeout(MEDIA_EXECUTION_BUDGET_MS)]);
+    const signal = AbortSignal.any([budget, this.#active.get(id)!.signal]);
     let release: (() => void) | undefined;
     const execution = executionIdentity(attempt.command);
     try {
       release = await this.#slots.waitForOutputRecovery(execution.resource, signal, execution);
-      this.#executionIds.set(attempt.command.attemptId, execution.executionId);
+      this.#executionIds.set(id, execution.executionId);
       const uploads = Object.entries(attempt.uploads);
+      let hasRejected = uploads.some(([, upload]) => upload.state === 'rejected');
+      const absentIntents: string[] = [];
+      const rehashed = new Map<string, MediaOutputDigest>();
+      const files = new MediaFiles(this.#directory, id);
       for (const [name, upload] of uploads) {
-        if (upload.state === 'intent') await this.#confirmUpload(attempt, name, signal);
+        if (upload.state !== 'intent') continue;
+        const cancelled = this.#journal.cancelled(id);
+        if (await this.#confirmUpload(attempt, name, cancelled ? budget : signal)) continue;
+        // A 404 is authoritative only after the adapter has drained the same-key PUT.
+        if (cancelled || hasRejected || this.#journal.cancelled(id)) {
+          absentIntents.push(name);
+          continue;
+        }
+        // Finish the local read on cancellation: the 404 is known and no PUT has started.
+        const actual = await outputDigest(files, name, budget);
+        if (!sameDigest(actual, upload.digest)) throw new Error('OUTPUT_MISMATCH');
+        if (this.#journal.cancelled(id)) {
+          absentIntents.push(name);
+          continue;
+        }
+        signal.throwIfAborted();
+        try {
+          await this.#confirmUpload(attempt, name, signal, { files, actual });
+          rehashed.set(name, actual);
+        } catch (error) {
+          // A definitive refusal disables writes for the remainder of this same scan.
+          if (
+            !(error instanceof Error && error.message === 'EXECUTION_FAILED') ||
+            attempt.uploads[name]!.state !== 'rejected'
+          )
+            throw error;
+          hasRejected = true;
+        }
       }
-      if (this.#journal.cancelled(attempt.command.attemptId)) {
-        this.#transition(attempt, 'cancelled', { state: 'cancelled' });
+      const cancelled = this.#journal.cancelled(id);
+      if (cancelled || hasRejected) {
+        // Commit absent intents only with the outcome, never on a partial HEAD scan.
+        for (const name of absentIntents) delete attempt.uploads[name];
+        if (cancelled) this.#transition(attempt, 'cancelled', { state: 'cancelled' });
+        else
+          this.#transition(attempt, 'failed', { state: 'failed', errorCode: 'EXECUTION_FAILED' });
         return;
       }
-      if (uploads.some(([, upload]) => upload.state === 'rejected'))
-        throw new Error('EXECUTION_FAILED');
-      await this.#finish(attempt, signal, true);
+      await this.#finish(attempt, signal, true, rehashed);
     } catch (error) {
       if (this.#stop.aborted) throw error;
       this.#settleError(attempt, error);
     } finally {
-      this.#executionIds.delete(attempt.command.attemptId);
+      this.#executionIds.delete(id);
       release?.();
     }
   }
@@ -439,20 +593,25 @@ export class MediaWorker {
     if (
       attempt.phase === 'failed' &&
       !superseded &&
+      !Object.values(attempt.uploads).some((upload) => upload.state === 'rejected') &&
       attempt.command.attempt < 3 &&
       epochMs() - attempt.failedAt! < 24 * 60 * 60 * 1000
     )
       return;
-    if (
-      Object.values(attempt.steps).some(
-        (step) =>
-          ['intent', 'running'].includes(step.state) &&
-          !mediaProcessGone(step.pid, step.processIdentity),
-      )
-    )
-      return;
+    if (hasUnknownProcess(attempt)) return;
     if (!attempt.cleaned) {
-      await new MediaFiles(this.#directory, attempt.command.attemptId).clean();
+      const { jobId, attemptId } = attempt.command;
+      const files = new MediaFiles(this.#directory, attemptId);
+      try {
+        await files.clean();
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (code !== 'EBUSY' && code !== 'ENOTEMPTY' && code !== 'EPERM' && code !== 'EACCES')
+          throw error;
+        // Leave cleaned unset so the next terminal sweep can retry without a broker reconnect.
+        log.warn('MEDIA_CLEANUP_DEFERRED', { jobId, attemptId });
+        return;
+      }
       attempt.cleaned = true;
       this.#journal.save(attempt);
     }
@@ -560,14 +719,7 @@ export class MediaWorker {
   ): Promise<void> {
     const prior = this.#journal.checkpointSource(attempt.command);
     if (!prior) return;
-    if (
-      Object.values(prior.steps).some(
-        (step) =>
-          ['intent', 'running'].includes(step.state) &&
-          !mediaProcessGone(step.pid, step.processIdentity),
-      )
-    )
-      throw new Error('PROCESS_UNKNOWN');
+    if (hasUnknownProcess(prior)) throw new Error('PROCESS_UNKNOWN');
     const source = new MediaFiles(this.#directory, prior.command.attemptId);
     for (const [name, digest] of Object.entries(prior.inputs)) {
       await files.reuse(source, name, digest, signal);
@@ -597,11 +749,7 @@ export class MediaWorker {
         : error instanceof Error
           ? error.message
           : '';
-    const processUnknown = Object.values(attempt.steps).some(
-      (step) =>
-        ['intent', 'running'].includes(step.state) &&
-        !mediaProcessGone(step.pid, step.processIdentity),
-    );
+    const processUnknown = hasUnknownProcess(attempt);
     if (
       processUnknown ||
       code === 'PROCESS_UNKNOWN' ||
@@ -628,12 +776,13 @@ export class MediaWorker {
           : 'EXECUTION_FAILED',
       });
   }
+  /** Only the recovery HEAD (no PUT source) can report absence to the caller. */
   async #confirmUpload(
     attempt: MediaAttempt,
     name: string,
     signal: AbortSignal,
-    put?: () => Promise<{ etag: string }>,
-  ): Promise<MediaFile> {
+    source?: { files: MediaFiles; actual: MediaOutputDigest },
+  ): Promise<MediaFile | null> {
     const upload = attempt.uploads[name]!;
     const { key, file, digest } = upload;
     const timings: { putMs?: number; headMs?: number; verifyGetMs?: number } = {};
@@ -646,46 +795,76 @@ export class MediaWorker {
       }
     }
     let putEtag: string | undefined;
+    let stage: 'put' | 'head' | 'verify' = 'put';
+    let confirmed: MediaFile;
     try {
-      if (put) {
+      if (source) {
         try {
-          putEtag = (await measure('putMs', put)).etag;
+          const receipt = await measure('putMs', () =>
+            this.#store.uploadMedia(
+              key,
+              source.files,
+              name,
+              source.actual,
+              file.contentType,
+              signal,
+            ),
+          );
+          putEtag = receipt.etag;
         } catch (error) {
-          if (error instanceof Error && error.message === 'STORAGE_WRITE_REJECTED') {
-            upload.state = 'rejected';
-            this.#journal.saveUpload(attempt, name);
-            throw new Error('EXECUTION_FAILED', { cause: error });
-          }
           // A forbidden overwrite leaves an existing object, never a receipt for this PUT.
           if (!(error instanceof Error && error.message === 'STORAGE_OBJECT_EXISTS')) throw error;
         }
       }
+      stage = 'head';
       const object = await measure('headMs', () => this.#store.headMedia(key, signal));
+      if (!object && !source) return null;
       if (!object) throw new Error('UPLOAD_UNKNOWN');
       if (object.sizeBytes !== digest.size || object.sha256 !== digest.sha256)
         throw new Error('OUTPUT_MISMATCH');
       if (putEtag !== undefined) {
         if (object.etag !== putEtag) throw new Error('OUTPUT_MISMATCH');
       } else {
+        stage = 'verify';
         const matches = await measure('verifyGetMs', () =>
           this.#store.verifyMedia(key, object.etag, digest.size, digest.sha256, signal),
         );
         if (!matches) throw new Error('OUTPUT_MISMATCH');
       }
-      signal.throwIfAborted();
-      upload.object = {
+      confirmed = {
         ...file,
         key,
         sizeBytes: digest.size,
         sha256: digest.sha256,
         etag: object.etag,
       };
-      upload.state = 'confirmed';
-      this.#journal.saveUpload(attempt, name);
-      return upload.object;
+    } catch (error) {
+      if (!signal.aborted || signal.reason?.name === 'TimeoutError') {
+        const { jobId, attemptId } = attempt.command;
+        log.warn('MEDIA_UPLOAD_FAILED', {
+          jobId,
+          attemptId,
+          stage,
+          artifact: name,
+          ...uploadErrorContext(error),
+        });
+      }
+      if (stage === 'put' && error instanceof Error && error.message === 'STORAGE_WRITE_REJECTED') {
+        upload.state = 'rejected';
+        this.#journal.saveUpload(attempt, name);
+        throw new Error('EXECUTION_FAILED', { cause: error });
+      }
+      if (error instanceof Error && error.message === 'OUTPUT_MISMATCH') throw error;
+      // Never pass an arbitrary SDK error into the journal failure classifier.
+      throw new Error('UPLOAD_UNKNOWN', { cause: error });
     } finally {
       log.info('MEDIA_UPLOAD_TIMING', timings);
     }
+    signal.throwIfAborted();
+    upload.object = confirmed;
+    upload.state = 'confirmed';
+    this.#journal.saveUpload(attempt, name);
+    return confirmed;
   }
   async #upload(
     attempt: MediaAttempt,
@@ -696,27 +875,26 @@ export class MediaWorker {
   ): Promise<MediaFile> {
     signal.throwIfAborted();
     const key = mediaObjectPrefix(attempt.command.jobId, attempt.command.attemptId) + file.name;
-    const actual = digest ?? (await files.digest(file.name, signal));
+    const actual = digest ?? (await outputDigest(files, file.name, signal));
     const prior = attempt.uploads[file.name];
     if (prior) {
       // Recovery reconciles pending writes and retains durable receipts for confirmed ones.
-      if (
-        !prior.object ||
-        prior.key !== key ||
-        prior.digest.size !== actual.size ||
-        prior.digest.sha256 !== actual.sha256
-      )
+      if (!prior.object || prior.key !== key || !sameDigest(actual, prior.digest))
         throw new Error('OUTPUT_MISMATCH');
       return prior.object;
     }
     signal.throwIfAborted();
+    if (this.#journal.cancelled(attempt.command.attemptId)) throw new Error('MEDIA_CANCELLED');
     attempt.uploads[file.name] = { file, key, digest: actual, state: 'intent', object: null };
     this.#journal.saveUpload(attempt, file.name);
-    return this.#confirmUpload(attempt, file.name, signal, () =>
-      this.#store.uploadMedia(key, files, file.name, actual, file.contentType, signal),
-    );
+    return (await this.#confirmUpload(attempt, file.name, signal, { files, actual }))!;
   }
-  async #finish(attempt: MediaAttempt, signal: AbortSignal, recovering = false): Promise<void> {
+  async #finish(
+    attempt: MediaAttempt,
+    signal: AbortSignal,
+    recovering = false,
+    outputs = new Map<string, MediaOutputDigest>(),
+  ): Promise<void> {
     if (!attempt.result) throw new Error('OUTPUT_MISMATCH');
     const files = new MediaFiles(this.#directory, attempt.command.attemptId);
     const command = attempt.command,
@@ -738,30 +916,29 @@ export class MediaWorker {
       })),
     });
     // Fresh immutable outputs were hashed and synced when the step completed.
-    // After an interruption re-read the disk before trusting any checkpoint.
-    const outputs = new Map<string, MediaOutputDigest>();
+    // Only reuse disk reads from this recovery, never a pre-interruption MD5.
     for (const step of Object.values(attempt.steps))
       for (const [name, digest] of Object.entries(step.outputs)) {
         if (!recovering && 'md5' in digest) {
           outputs.set(name, digest);
           continue;
         }
-        const actual = await files.digest(name, signal);
-        if (actual.size !== digest.size || actual.sha256 !== digest.sha256)
-          throw new Error('OUTPUT_MISMATCH');
+        const actual = outputs.get(name) ?? (await outputDigest(files, name, signal));
+        if (!sameDigest(actual, digest)) throw new Error('OUTPUT_MISMATCH');
         outputs.set(name, actual);
       }
-    attempt.phase = 'uploading';
-    this.#journal.save(attempt);
+    // Keep an existing recovery eligible for its schedule across a disconnect, even
+    // during the manifest PUT. Each new intent and receipt is persisted by saveUpload.
+    if (attempt.unknownCode !== 'UPLOAD_UNKNOWN') {
+      attempt.phase = 'uploading';
+      this.#journal.save(attempt);
+    }
     this.#phase(command.attemptId, 'uploading');
     const uploaded = await transferBatch(
       attempt.result.files,
       MEDIA_UPLOAD_CONCURRENCY,
       signal,
-      async (file, _index, batch) => {
-        if (this.#journal.cancelled(command.attemptId)) throw new Error('MEDIA_CANCELLED');
-        return this.#upload(attempt, files, file, batch, outputs.get(file.name));
-      },
+      (file, _index, batch) => this.#upload(attempt, files, file, batch, outputs.get(file.name)),
     );
     const manifest = parseMediaManifest({
       version: MEDIA_VERSION,
@@ -773,12 +950,12 @@ export class MediaWorker {
       data: attempt.result.data,
     });
     await files.write('manifest.json', JSON.stringify(manifest));
-    if (this.#journal.cancelled(command.attemptId)) throw new Error('MEDIA_CANCELLED');
     const object = await this.#upload(
       attempt,
       files,
       { name: 'manifest.json', role: 'data', contentType: 'application/json' },
       signal,
+      outputs.get('manifest.json'),
     );
     const { key, sizeBytes, sha256, etag } = object;
     if (this.#journal.cancelled(command.attemptId))

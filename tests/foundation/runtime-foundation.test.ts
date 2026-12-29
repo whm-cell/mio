@@ -147,6 +147,115 @@ it('limits upstream request IDs and sync failure labels to their diagnostic even
     ]);
 });
 
+it('allows only media upload diagnostics for the matching component and event', () => {
+  const sink = vi.fn<(line: string) => void>();
+  const log = createLogger('worker', 'media', sink);
+  const event = 'MEDIA_UPLOAD_FAILED';
+  const context = {
+    jobId: createId(),
+    attemptId: createId(),
+    artifact: 'hls/720p/seg-001.ts',
+    errorCode: 'EAI_AGAIN',
+    errorName: 'NetworkError_1',
+    httpStatus: 503,
+    requestId: 'COS_1.a-b+/=:9',
+  };
+  for (const stage of ['put', 'head', 'verify']) {
+    log.warn(event, {
+      ...context,
+      stage,
+      messageId: createId(),
+      totalBytes: 23,
+      body: 'private-body',
+      signature: 'private-signature',
+      error: new Error('private-url'),
+    } as never);
+    expect(JSON.parse(sink.mock.lastCall![0])).toEqual({
+      timestamp: expect.any(String),
+      level: 'warn',
+      service: 'worker',
+      component: 'media',
+      event,
+      ...context,
+      stage,
+    });
+  }
+  const fields = { ...context, stage: 'put' };
+  log.info('MEDIA_UPLOAD_TIMING', fields);
+  createLogger('worker', 'other', sink).warn(event, fields);
+  for (const [line] of sink.mock.calls.slice(-2)) {
+    const entry = JSON.parse(line);
+    for (const key of ['stage', 'artifact', 'errorCode', 'errorName', 'requestId'])
+      expect(entry).not.toHaveProperty(key);
+  }
+  const requestId = createId();
+  log.warn('OTHER_EVENT', { requestId });
+  expect(JSON.parse(sink.mock.lastCall![0])).toHaveProperty('requestId', requestId);
+  const child = log.child({ jobId: context.jobId, messageId: createId(), putMs: 14 });
+  child.warn(event, { stage: 'head', requestId: context.requestId });
+  expect(JSON.parse(sink.mock.lastCall![0])).toEqual({
+    timestamp: expect.any(String),
+    level: 'warn',
+    service: 'worker',
+    component: 'media',
+    event,
+    jobId: context.jobId,
+    stage: 'head',
+    requestId: context.requestId,
+  });
+});
+
+it('drops object keys, buckets, private error text and invalid upload correlations', () => {
+  const sink = vi.fn<(line: string) => void>();
+  const log = createLogger('worker', 'media', sink);
+  for (const artifact of [
+    '',
+    '../secret',
+    'x/../secret',
+    'x/./secret',
+    'x/.hidden',
+    'x//secret',
+    'x/',
+    '/secret',
+    'x'.repeat(241),
+    'x?secret',
+    'https://bucket.invalid/file',
+    'private-1234567890/secret',
+    'private-1234567890.cos.ap-shanghai.myqcloud.com/file',
+    'private-1234567890.cos.ap-shanghai.MYQCLOUD.COM/file',
+    `mio/media/${createId()}/${createId()}/preview.mp4`,
+    `prefix/mio/media/${createId()}/${createId()}/preview.mp4`,
+    ['preview.mp4'],
+  ]) {
+    log.error('MEDIA_UPLOAD_FAILED', {
+      artifact,
+      jobId: 'not-uuid',
+      attemptId: 'secret',
+      stage: 'download',
+      errorCode: 'failed with secret',
+      errorName: 'Bad.Name',
+      httpStatus: -1,
+      requestId: 'https://private.example',
+    } as never);
+  }
+  log.warn('MEDIA_UPLOAD_FAILED', {
+    stage: 'PUT',
+    artifact: '.hidden',
+    errorCode: 'x'.repeat(65),
+    errorName: 'E'.repeat(65),
+    httpStatus: 1.5,
+    requestId: 'a'.repeat(129),
+  });
+  for (const [line] of sink.mock.calls)
+    expect(Object.keys(JSON.parse(line)).sort()).toEqual([
+      'component',
+      'event',
+      'level',
+      'service',
+      'timestamp',
+    ]);
+});
+
 it('limits image fallback scene keys to their diagnostic event and safe values', () => {
   const sink = vi.fn<(line: string) => void>();
   const log = createLogger('app', 'generation-executor', sink);

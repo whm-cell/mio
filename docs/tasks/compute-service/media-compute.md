@@ -66,7 +66,7 @@ RabbitMQ 队列按计算域统一命名，不带代际版本号后缀：命令�
 
 取消仲裁采用确定性先后裁决：A 先持久提交取消意图，再发送独立控制消息至 `mio.compute.media.control`。B 持久化取消标记：尚未开始的任务直接跳过；正在执行的任务执行 kill 并等待进程 reap 后报告 `cancelled`。若 `succeeded` 已在 A 侧提交，迟到的取消保持 `succeeded`；若取消已先提交，晚到的输出仅保留为内部对账材料，不登记为用户结果资产。取消或失败绝不自动删除原件或已登记资产。
 
-确认进程已结束的中断（`WORKER_INTERRUPTED`）、执行超时（`EXECUTION_TIMEOUT`）和瞬时存储故障（`STORAGE_FAILURE`）允许建立新 attempt，自动与手动重试总计最多 3 次，全部沿用原冻结快照；输入错误、未分类执行失败、磁盘不足和取消不自动重跑。条件 GET 返回 412 保留为 `INPUT_CHANGED`；仅网络中断或 408/429/5xx 读取错误才归类为 `STORAGE_FAILURE`，存储权限错误不触发重试。已回收的信号中断保持 `WORKER_INTERRUPTED`，探测阶段不得将其改写为输入错误。`PROCESS_UNKNOWN`、`UPLOAD_UNKNOWN` 与摘要冲突进入 `reconciling`，`recover` 仅核对旧进程、原对象键与已保存本地输出，绝不新建 attempt。进程重启或本地超时不能证明旧副作用已结束，未知状态所需本地文件必须保留。结果事件先持久化、确认 publisher confirm 后标记确认、再执行命令 ACK，A 侧 inbox 幂等去重；步骤启动记录不能替代最终结果确认。
+确认进程已结束的中断（`WORKER_INTERRUPTED`）、执行超时（`EXECUTION_TIMEOUT`）和瞬时存储故障（`STORAGE_FAILURE`）允许建立新 attempt，自动与手动重试总计最多 3 次，全部沿用原冻结快照；输入错误、未分类执行失败、磁盘不足和取消不自动重跑。条件 GET 返回 412 保留为 `INPUT_CHANGED`；仅网络中断或 408/429/5xx 读取错误才归类为 `STORAGE_FAILURE`，存储权限错误不触发重试。已回收的信号中断保持 `WORKER_INTERRUPTED`，探测阶段不得将其改写为输入错误。`PROCESS_UNKNOWN`、`UPLOAD_UNKNOWN` 与摘要冲突进入 `reconciling`，`recover` 核对旧进程、原对象键与已保存本地输出，绝不新建 attempt。`UPLOAD_UNKNOWN` 按[通用媒体协议](protocol.md#通用媒体处理与-worker-观测协议)先 HEAD，命中时条件 GET 全量校验，404 时仅在未取消、无拒绝且本地摘要一致时禁止覆盖地补传原键，取消或拒绝则核清后收束。进程重启或本地超时不能证明旧副作用已结束，未知状态所需本地文件必须保留。结果事件先持久化、确认 publisher confirm 后标记确认、再执行命令 ACK，A 侧 inbox 幂等去重；步骤启动记录不能替代最终结果确认。
 
 ## 字体与独立产物
 

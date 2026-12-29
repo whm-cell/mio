@@ -105,7 +105,17 @@ quorum 的可靠死信转发不能沿用默认 at-most-once：源队列需显式
 
 通用媒体 Worker 启动时读取 `MIO_COMPUTE_FFMPEG_THREADS`，未设置时取 4，值必须为正整数。输入和编码的 `-threads`、`-filter_threads` 与 `-filter_complex_threads` 均使用该值。此配置不参与在线调限，也不限制进程总线程数或 CPU 占用。
 
-B 上传通用媒体产物和 manifest 时携带 `Content-MD5`、`x-cos-meta-sha256` 与禁止覆盖头。首次 PUT 收到 HTTP 200 和有效 ETag 后，用一次 HEAD 核对长度、SHA-256 元数据与该 ETag，三项一致即确认，无需回读。ETag 只关联本次上传的对象。缺少有效回执或核对不符时不得确认。对象已存在或恢复对账时，仍须按 HEAD 的 ETag 条件 GET 全量核验长度与 SHA-256，不能盲目重传。
+B 上传通用媒体产物和最后的 `manifest.json` 时，按 [COS 契约](../../integrations/cos.md)指定 `private` ACL、`Content-MD5`、`x-cos-meta-sha256` 与 `x-cos-forbid-overwrite: true`。首次 PUT 和补传收到 HTTP 200 和有效 ETag 后，用一次 HEAD 核对长度、SHA-256 元数据与该 ETag，三项一致即确认，无需回读。ETag 只关联本次上传的对象。缺少有效回执或核对不符时不得确认。
+
+B 对 `UPLOAD_UNKNOWN` 沿原 attempt 串行核对未确认的上传意图，先等待本进程同键 PUT 结束再 HEAD 原键。
+
+- 对象存在时，核对长度与 SHA-256 元数据，再用 HEAD 的 ETag 作 `If-Match` 条件 GET，全量校验字节长度和 SHA-256。首次上传或补传遇 409 时同样执行 HEAD 和条件 GET。
+- 只有 HEAD 返回 404、未取消且同批无 `rejected` 时才重读本地输出。长度和 SHA-256 须与原意图相符，按重算的 MD5 在 PUT 前再次检查取消和中止信号，禁止覆盖地补传原键。已有确认回执直接复用，未开始的产物继续上传，manifest 始终最后提交。缺失本地输出或摘要冲突进入 `OUTPUT_MISMATCH`。网络故障、5xx、超时或写入仍未知时保留意图与本地文件。
+- PUT 收到 400、401、403 或 404 时持久记录 `rejected`。任务已取消或有明确拒绝时，不再发起 PUT。对其余意图仍核验已有对象，暂存 HEAD 404 的产物名，整批核清后在同一 journal 事务中移除缺失意图并写入终态。取消优先结算为 `cancelled`，否则明确拒绝结算为 `failed(EXECUTION_FAILED)`。中途核验失败保留未决意图。确认发布终态后清理本地目录。
+
+B 进程启动时立即对账。每 60 秒先清理过期终态目录，再检查未取消、无明确拒绝、无未知进程且未被占用的 `reconciling / UPLOAD_UNKNOWN` 任务。按 1、2、5、15、30 分钟退避，到期后的首次维护执行恢复。每个 attempt 最多自动恢复五轮，达到上限保留现场。计数只保存在进程内，MQ 重连和命令重投仍排空待发布事件，不绕过已有退避。显式 `recover` 重置退避并立即对账。单次存储故障不触发 MQ 重连，已发布终态的本地目录暂忙时留待下轮清理。
+
+上传错误事件 `MEDIA_UPLOAD_FAILED` 仅记录任务和尝试 ID、受控相对产物名、阶段（`put`、`head`、`verify`）、错误码与类型、HTTP 状态和请求 ID，不记录完整对象键、URL、签名、凭据或响应正文。条件 GET 的 412 按 `OUTPUT_MISMATCH` 处理并保留可用的请求 ID。`MEDIA_UPLOAD_TIMING` 仍只记录耗时。
 
 `media.encode`、`media.probe`、`media.control` 绑定既有命令交换机，`media.result` 绑定既有结果交换机，目标队列分别为 `mio.compute.media.encode`、`mio.compute.media.probe`、`mio.compute.media.control`、`mio.compute.media.results`。每条队列有专属 `.dlq`，死信沿既有方向的 DLX 可靠转发。`media.probe`、`scenes.detect` 和 `audio.waveform` 使用 probe 槽，其余使用 encode 槽。B 的单路转码和音频检测从同一进程内的 `total`、`encode`、`probe` 计数准入，占用保持至收尾，默认与最低部署硬上限为 `2/1/1`。各分类与总上限分别约束。
 

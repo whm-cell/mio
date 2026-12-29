@@ -7,6 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import sharp from 'sharp';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { startCanvasExecutions } from '../../src/canvas/execution-worker.ts';
+import { OUTPAINT_DEFAULT_INSTRUCTION } from '../../src/generations/image/contracts.ts';
 import { createPromptRuntime } from '../../src/prompts/runner.ts';
 import type { PromptRuntime } from '../../src/prompts/runner.ts';
 import type { PromptModelCaller } from '../../src/prompts/contracts.ts';
@@ -249,133 +250,182 @@ it('upscales only the explicit source while freezing the linked text and output 
   }
 });
 
-it('preflights outpaint and dispatches only the explicit source and frozen pixel geometry', async () => {
+async function outpaintFixture() {
   const f = await generationFixture();
-  let api: Awaited<ReturnType<typeof serveCanvas>> | undefined;
-  try {
-    const images = await f.start();
-    api = await serveCanvas(
-      f.database.url,
-      f.actor,
-      randomUUID(),
-      false,
-      undefined,
-      images,
-      f.objects,
-      undefined,
-      undefined,
-      f.provider,
-    );
-    const { firstCanvasId } = await api.project();
-    const path = 'canvases/' + firstCanvasId;
-    const [source, slot] = await Promise.all([f.addImageSource(), f.addImageSource()]);
-    await f.pool.query("UPDATE mio_assets SET staging_key='mio/staging/'||id WHERE owner_id=$1", [
-      f.actor.userId,
-    ]);
-    const updated = await api.request(path, 'PATCH', {
-      requestId: randomUUID(),
-      baseRevision: 0,
-      document: {
-        ...document([
-          node('expand', 'image', { references: [{ assetId: slot.assetId }] }),
-          node('linked', 'image'),
-        ]),
-        businessBindings: [bound('linked', 'expand', 'reference', 0)],
-      },
+  onTestFinished(f.close);
+  const api = await serveCanvas(
+    f.database.url,
+    f.actor,
+    randomUUID(),
+    false,
+    undefined,
+    await f.start(),
+    f.objects,
+    undefined,
+    undefined,
+    f.provider,
+  );
+  const { firstCanvasId } = await api.project();
+  const path = 'canvases/' + firstCanvasId;
+  const [source, slot] = await Promise.all([f.addImageSource(), f.addImageSource()]);
+  await f.pool.query("UPDATE mio_assets SET staging_key='mio/staging/'||id WHERE owner_id=$1", [
+    f.actor.userId,
+  ]);
+  const updated = await api.request(path, 'PATCH', {
+    requestId: randomUUID(),
+    baseRevision: 0,
+    document: {
+      ...document([
+        node('expand', 'image', { references: [{ assetId: slot.assetId }] }),
+        node('linked', 'image'),
+        node('ready', 'text'),
+        node('pending', 'text'),
+      ]),
+      businessBindings: [
+        bound('linked', 'expand', 'reference', 0),
+        bound('ready', 'expand', 'prompt', 1),
+        bound('pending', 'expand', 'prompt', 2),
+      ],
+    },
+  });
+  expect(updated.status, await updated.clone().text()).toBe(200);
+  const text = await api.request(path + '/nodes/ready/results', 'POST', {
+    requestId: randomUUID(),
+    expectedOutputVersion: 0,
+    text: '不应拼入扩图的上游文案',
+  });
+  expect(text.status, await text.clone().text()).toBe(201);
+  const sceneKey = 'image.outpaint';
+  const geometry = { left: 3, top: 0, right: 0, bottom: 1 };
+  const body = {
+    requestId: randomUUID(),
+    nodeId: 'expand',
+    baseRevision: 1,
+    expectedOutputVersion: 0,
+    operation: sceneKey,
+    parameters: { imageAssetId: source.assetId, geometry },
+  };
+  const submit = (payload: object) => api.request(path + '/executions', 'POST', payload);
+  return { f, api, firstCanvasId, path, body, submit };
+}
+
+it('rejects malformed outpaint requests and checks scene availability before enqueueing', async () => {
+  const { f, body, submit } = await outpaintFixture();
+  const { imageAssetId, geometry } = body.parameters;
+  for (const invalid of [
+    { ...body, modelRef: null },
+    { ...body, modelRef: f.modelRef },
+    ...[
+      { imageAssetId: undefined },
+      { imageAssetId: 'bad' },
+      { imageAssetIds: [imageAssetId] },
+      { geometry: undefined },
+      { geometry: { ...geometry, left: -1 } },
+      { geometry: { ...geometry, left: 0, bottom: 0 } },
+      { size: '2K' },
+      { maskAssetId: imageAssetId },
+    ].map((extra) => ({ ...body, parameters: { ...body.parameters, ...extra } })),
+  ]) {
+    const rejected = await submit(invalid);
+    expect(rejected.status).toBe(400);
+    expect(await rejected.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
+  }
+  for (const prompt of [123, null, '提示\0词', '\ud800']) {
+    const response = await submit({ ...body, parameters: { ...body.parameters, prompt } });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      error: { code: 'BODY_INVALID', message: 'BODY_INVALID' },
     });
-    expect(updated.status, await updated.clone().text()).toBe(200);
-    const sceneKey = 'image.outpaint';
-    const route = makeKlingExpandRoute('canvas-expand-private');
-    const geometry = { left: 3, top: 0, right: 0, bottom: 1 };
-    const body = {
-      requestId: randomUUID(),
-      nodeId: 'expand',
-      baseRevision: 1,
-      expectedOutputVersion: 0,
-      operation: sceneKey,
-      parameters: { imageAssetId: source.assetId, geometry, prompt: '延伸背景' },
-    };
-    const submit = (payload: object) => api!.request(path + '/executions', 'POST', payload);
-    for (const invalid of [
-      { ...body, modelRef: null },
-      { ...body, modelRef: f.modelRef },
-      ...[
-        { prompt: undefined },
-        { prompt: '   ' },
-        { imageAssetId: undefined },
-        { imageAssetIds: [source.assetId] },
-        { geometry: { ...geometry, left: -1 } },
-        { geometry: { ...geometry, left: 0, bottom: 0 } },
-        { size: '2K' },
-        { maskAssetId: source.assetId },
-      ].map((extra) => ({ ...body, parameters: { ...body.parameters, ...extra } })),
-    ]) {
-      const rejected = await submit(invalid);
-      expect(rejected.status).toBe(400);
-      expect(await rejected.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
-    }
-    for (const [prompt, message] of [
-      [undefined, '请输入图片提示词'],
-      ['  ', '请输入图片提示词'],
-      [123, 'BODY_INVALID'],
-    ] as const) {
-      const response = await submit({ ...body, parameters: { ...body.parameters, prompt } });
-      expect(await response.json()).toMatchObject({ error: { code: 'BODY_INVALID', message } });
-    }
-    const oversized = await submit({
-      ...body,
-      parameters: { ...body.parameters, prompt: '图'.repeat(32001) },
-    });
+  }
+  for (const prompt of ['x'.repeat(8192), '图'.repeat(32001)]) {
+    const oversized = await submit({ ...body, parameters: { ...body.parameters, prompt } });
+    expect(oversized.status).toBe(413);
     expect(await oversized.json()).toMatchObject({
       error: { code: 'BODY_TOO_LARGE', message: 'BODY_TOO_LARGE' },
     });
-    for (const [geometryInput, message] of [
-      [{ ...geometry, left: -1 }, '当前图片模型不支持扩图或扩图边距设置无效'],
-      [{ ...geometry, top: 'bad' }, 'BODY_INVALID'],
-    ] as const) {
-      const invalidGeometry = await submit({
-        ...body,
-        parameters: { ...body.parameters, geometry: geometryInput },
-      });
-      expect(await invalidGeometry.json()).toMatchObject({
-        error: { code: 'BODY_INVALID', message },
-      });
-    }
-    const unavailable = await submit(body);
-    expect(unavailable.status).toBe(409);
-    expect(await unavailable.json()).toMatchObject({ error: { code: 'SCENE_NOT_ENABLED' } });
-    expect((await f.pool.query('SELECT id FROM mio_canvas_executions')).rows).toEqual([]);
+  }
+  for (const [geometryInput, message] of [
+    [{ ...geometry, left: -1 }, '当前图片模型不支持扩图或扩图边距设置无效'],
+    [{ ...geometry, top: 'bad' }, 'BODY_INVALID'],
+  ] as const) {
+    const invalidGeometry = await submit({
+      ...body,
+      parameters: { ...body.parameters, geometry: geometryInput },
+    });
+    expect(invalidGeometry.status).toBe(400);
+    expect(await invalidGeometry.json()).toMatchObject({
+      error: { code: 'BODY_INVALID', message },
+    });
+  }
+  const unavailable = await submit(body);
+  expect(unavailable.status).toBe(409);
+  expect(await unavailable.json()).toMatchObject({ error: { code: 'SCENE_NOT_ENABLED' } });
+  expect((await f.pool.query('SELECT id FROM mio_canvas_executions')).rows).toEqual([]);
+});
+
+it.each([
+  [{}, OUTPAINT_DEFAULT_INSTRUCTION],
+  [{ prompt: '' }, OUTPAINT_DEFAULT_INSTRUCTION],
+  [{ prompt: '   ' }, OUTPAINT_DEFAULT_INSTRUCTION],
+  [{ prompt: '  延伸背景  ' }, '  延伸背景  '],
+] as const)(
+  'isolates outpaint from upstream results and preserves the prompt for %j',
+  async (input, expectedPrompt) => {
+    const { f, api, firstCanvasId, path, body: base, submit } = await outpaintFixture();
+    const body = { ...base, parameters: { ...base.parameters, ...input } };
+    const sceneKey = body.operation;
+    const route = makeKlingExpandRoute('canvas-expand-private');
     await bindImageSceneFixture(f.pool, f.provider, sceneKey, [route]);
 
     const response = await submit(body);
     expect(response.status, await response.clone().text()).toBe(202);
     const accepted = await response.json();
-    expect(accepted).toMatchObject({ operation: sceneKey, usedInputs: [] });
+    expect(accepted).toMatchObject({ operation: sceneKey, usedInputs: [], displayPrompt: null });
+    const routeTarget = { kind: 'scene', sceneKey };
+    expect(
+      (
+        await f.pool.query('SELECT fingerprint FROM mio_canvas_requests WHERE request_id=$1', [
+          body.requestId,
+        ])
+      ).rows,
+    ).toEqual([{ fingerprint: sha256Utf8(canonicalMedia({ ...body, routeTarget })) }]);
     const execution = async () =>
-      (await api!.request(path + '/executions/' + accepted.executionId)).json();
+      (await api.request(path + '/executions/' + accepted.executionId)).json();
     await expect.poll(execution, { timeout: 7000 }).toMatchObject({
       status: 'succeeded',
+      displayPrompt: null,
+      usedInputs: [],
       outputs: [{ index: 0, assetId: expect.any(String) }],
     });
+    expect(await (await api.request(path + '/nodes/expand/results')).json()).toMatchObject({
+      batches: [{ batchId: accepted.executionId, usedInputs: [] }],
+    });
+    expect(
+      (
+        await f.pool.query('SELECT display_prompt FROM mio_asset_history WHERE context_id=$1', [
+          firstCanvasId,
+        ])
+      ).rows,
+    ).toEqual([{ display_prompt: null }]);
     expect(f.asyncTransport.submit).toHaveBeenCalledOnce();
     expect(f.asyncTransport.submit.mock.calls[0]![0]).toEqual({
       model: route.rawModelId,
       operation: 'outpaint',
       async: true,
-      geometry,
-      prompt: body.parameters.prompt,
-      images: [expect.objectContaining({ assetId: source.assetId })],
+      geometry: body.parameters.geometry,
+      prompt: expectedPrompt,
+      images: [expect.objectContaining({ assetId: body.parameters.imageAssetId })],
     });
     await f.pool.query('UPDATE mio_provider_scene_bindings SET enabled=false WHERE scene_key=$1', [
       sceneKey,
     ]);
-    expect(await (await submit(body)).json()).toEqual(accepted);
+    const replay = await submit(body);
+    expect(replay.status).toBe(202);
+    expect(await replay.json()).toEqual(accepted);
     expect(f.asyncTransport.submit).toHaveBeenCalledOnce();
-  } finally {
-    await api?.stopExecutions();
-    await f.close();
-  }
-}, 15000);
+  },
+  15000,
+);
 
 it('never reuses a displayed or selected output on redraw and sends the selected history only downstream', async () => {
   const f = await generationFixture('doubao-seedream-5.0-lite');

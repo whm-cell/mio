@@ -10,7 +10,10 @@ import {
 } from '../asset-library/references.ts';
 import { releaseReservedVideoMaterials } from '../materials/video-references.ts';
 import type { ChatRuntimeSnapshot } from '../providers/contracts.ts';
-import { ERASE_EDIT_INSTRUCTION } from '../generations/image/contracts.ts';
+import {
+  ERASE_EDIT_INSTRUCTION,
+  OUTPAINT_DEFAULT_INSTRUCTION,
+} from '../generations/image/contracts.ts';
 import { imageRecoverableSQL, queryDeadline } from '../generations/image/recovery.ts';
 import { transaction } from '../generations/transaction.ts';
 import { CanvasError, invalidBody } from './contracts.ts';
@@ -247,6 +250,7 @@ export async function createExecution(
     operation === 'video.extract_frame' || operation === 'video.trim' || 'sceneKey' in input;
   const sources =
     operation === 'image.transform' ||
+    operation === 'image.outpaint' ||
     mediaEdit ||
     operation === 'clip.render' ||
     isExplicitMaskedImageEdit(input)
@@ -258,7 +262,7 @@ export async function createExecution(
           input.nodeId,
           operation === 'video.generate',
           operation !== 'video.generate',
-          operation === 'image.smart_upscale' || operation === 'image.outpaint',
+          operation === 'image.smart_upscale',
         );
   let usedInputs = sources.map(usedInput);
   if (mediaEdit) {
@@ -316,10 +320,17 @@ export async function createExecution(
       store.materialsInstalled,
     );
     const generate = image.operation === 'image.generate';
-    const { displayPrompt, providerPrompt } = canvasMediaPrompts(image.displayPrompt, sources);
+    const prompts = canvasMediaPrompts(image.displayPrompt, sources);
+    let providerPrompt = prompts.providerPrompt;
+    if (image.operation === 'image.erase') providerPrompt = ERASE_EDIT_INSTRUCTION;
+    else if (image.operation === 'image.outpaint') {
+      providerPrompt = image.displayPrompt?.trim()
+        ? image.displayPrompt
+        : OUTPAINT_DEFAULT_INSTRUCTION;
+    }
     prepared = {
       ...image,
-      providerPrompt: image.operation === 'image.erase' ? ERASE_EDIT_INSTRUCTION : providerPrompt,
+      providerPrompt,
       history: {
         ...canvasGenerationHistory(
           canvas,
@@ -327,7 +338,7 @@ export async function createExecution(
           usedInputs,
           generate ? '画布生图' : '画布图片编辑',
         ),
-        displayPrompt: generate ? displayPrompt : null,
+        displayPrompt: generate ? prompts.displayPrompt : null,
       },
     };
   }

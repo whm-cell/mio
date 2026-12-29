@@ -429,7 +429,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 - `image.edit` 使用参考图编辑。蒙版重绘的 `n` 最多为 8，超限时图片准入以 `IMAGE_INPUT_INVALID` 拒绝，不提交生图。传 `maskAssetId` 引用本人 PNG 蒙版时，使用[平台局部涂抹重绘](../providers.md#局部涂抹重绘)，须省略 `modelRef`，传 null 同样返回 400 `BODY_INVALID`。
   - 同时传入 `maskAssetId` 和显式源图（`imageAssetId` 或非空 `imageAssetIds`）时，只使用指定的源图、蒙版和请求中的 `prompt`，不读取启用的直接上游连线（图片和文本）或本节点保存的独立参考槽。此时省略 `prompt` 或只传空白返回 400 `BODY_INVALID`，执行和结果批次的 `usedInputs` 均为 `[]`。
   - 未显式指定源图或未传蒙版时，沿用[图片节点执行](#图片节点执行)的合并规则。
-- `image.outpaint` 提交 `parameters: {imageAssetId,geometry,prompt}`。`imageAssetId` 指定唯一的本人原图，图像连线与独立槽省略。`geometry` 含 `left,top,right,bottom` 四个非负安全整数，单位为像素，至少一边大于零。`prompt` 必须非空并符合图片提示词长度限制。传入 `modelRef`（含 null）或其他参数返回 400 `BODY_INVALID`。[扩图](../providers.md#扩图)
+- `image.outpaint` 提交 `parameters: {imageAssetId,geometry,prompt?}`。`imageAssetId` 指定唯一的本人原图，忽略上游图片、文本连线和本节点独立槽。执行和结果批次的 `usedInputs` 均为 `[]`。`geometry` 含 `left,top,right,bottom` 四个非负安全整数，单位为像素，至少一边大于零。省略 `prompt`、传空字符串或纯空白时，使用与创作对话框相同的自然扩图默认指令，不回显该指令。提示词含非空白字符时原样使用。传入的 `prompt` 须符合图片提示词长度与文本合法性要求。执行视图和历史的 `displayPrompt` 均为 `null`。传入 `modelRef`（含 null）或其他参数返回 400 `BODY_INVALID`。[扩图](../providers.md#扩图)
 - `image.smart_upscale` 提交 `parameters: {imageAssetId,size,prompt?,aspectRatio?}`。指定本人图片为唯一参考图，`size` 取 `2K`、`3K` 或 `4K`。提示词由 `prompt` 或已选上游文本提供，图像连线和独立槽省略。传入 `modelRef`（含 null）或其他参数返回 400 `BODY_INVALID`。[智能超清](../providers.md#智能超清)
 - `image.transform` 登记浏览器裁剪或翻转的已确认私有 PNG。输入 `parameters: {sourceAssetId,assetId}`，二者为不同的本人资产。省略 `modelRef`。
 - `video.generate` 在视频节点生成。提供 `modelRef`、`expectedCapabilitiesVersion` 及原生视频模式参数。上游正文可提供 `prompt`，详情见下文。

@@ -33,8 +33,8 @@ import {
 } from './document.ts';
 import {
   IMAGE_GEOMETRY_EDGES,
+  IMAGE_MAX_PROMPT_CHARACTERS,
   diagnoseImageGeometry,
-  imagePromptWithinBudget,
   DUPLICATE_IMAGE_REFERENCE_MESSAGE,
   SMART_UPSCALE_SIZES,
   isSmartUpscaleSize,
@@ -415,15 +415,20 @@ function executionInput(body: Body): ExecutionInput {
     const { imageAssetId, geometry, prompt, ...other } = parameters;
     if (Object.hasOwn(body, 'modelRef') || Object.keys(other).length > 0) invalidBody();
     if (!validImageGeometry(geometry)) invalidBody(diagnoseImageGeometry(geometry) ?? undefined);
-    if (prompt === undefined) invalidBody('请输入图片提示词');
-    if (!isStorableText(prompt)) invalidBody();
-    if (!imagePromptWithinBudget(prompt))
-      invalidBody(prompt.trim() ? undefined : '请输入图片提示词');
+    if (
+      prompt !== undefined &&
+      (!isStorableText(prompt) || prompt.length > IMAGE_MAX_PROMPT_CHARACTERS)
+    )
+      invalidBody();
     return {
       ...identity,
       operation: body.operation,
       routeTarget: { kind: 'scene', sceneKey: body.operation },
-      parameters: { imageAssetId: uuid(imageAssetId), geometry, prompt },
+      parameters: {
+        imageAssetId: uuid(imageAssetId),
+        geometry,
+        ...(prompt === undefined ? {} : { prompt }),
+      },
     };
   }
   if (

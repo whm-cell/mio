@@ -162,10 +162,10 @@ export async function prepareImage(
   if (sources.some((source) => source.materialId !== null))
     throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_IMAGE_REFERENCE_UNSUPPORTED');
   const erase = input.operation === 'image.erase';
+  const outpaint = input.operation === 'image.outpaint';
   const operation = erase || input.operation === 'image.edit' ? 'edit' : 'generate';
   const { imageAssetId, imageAssetIds, maskAssetId, prompt, ...options } = input.parameters;
-  const dedicatedScene =
-    input.operation === 'image.smart_upscale' || input.operation === 'image.outpaint';
+  const dedicatedScene = input.operation === 'image.smart_upscale' || outpaint;
   const explicitSourceOnly = dedicatedScene || isExplicitMaskedImageEdit(input);
   const savedInputs =
     input.operation === 'image.edit' && !explicitSourceOnly
@@ -212,7 +212,7 @@ export async function prepareImage(
           ...explicit,
         ]),
       ];
-  if (!erase && !prompt?.trim() && !sources.some((source) => source.text?.trim()))
+  if (!erase && !outpaint && !prompt?.trim() && !sources.some((source) => source.text?.trim()))
     invalidBody('请填写图片提示词或连接包含文本的上游节点');
   const inputAssetIds = maskAssetId === undefined ? references : [...references, maskAssetId];
   return {

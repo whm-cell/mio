@@ -4,7 +4,10 @@ import type { AssetLibraryService } from '../asset-library/service.ts';
 import type { AudioJobService } from '../audio/jobs/service.ts';
 import type { createMediaService } from '../compute/media/service.ts';
 import type { MediaBusinessRequest } from '../compute/media/model.ts';
-import { ERASE_EDIT_INSTRUCTION } from '../generations/image/contracts.ts';
+import {
+  ERASE_EDIT_INSTRUCTION,
+  OUTPAINT_DEFAULT_INSTRUCTION,
+} from '../generations/image/contracts.ts';
 import type { GenerationService } from '../generations/image/service.ts';
 import type { createVideoGenerationService } from '../generations/video/service.ts';
 import { canRecoverResult } from '../generations/video/store.ts';
@@ -284,7 +287,7 @@ export async function createCreationService(
             : operation === 'image.upscale'
               ? '放大原图并增强清晰度，保留原始内容。'
               : editPrompt === ''
-                ? '自然延展画面，保持原图内容与风格。'
+                ? OUTPAINT_DEFAULT_INSTRUCTION
                 : editPrompt;
         const sceneKey =
           operation === 'image.upscale'

@@ -23,6 +23,7 @@ export type ImageOperation = (typeof IMAGE_OPERATIONS)[number];
 
 /** Admission placeholder only. Erasure always submits the frozen visual instruction. */
 export const ERASE_EDIT_INSTRUCTION = '自然消除蒙版选区内的内容，根据周围环境补全背景。';
+export const OUTPAINT_DEFAULT_INSTRUCTION = '自然延展画面，保持原图内容与风格。';
 
 export const IMAGE_GEOMETRY_EDGES = ['left', 'top', 'right', 'bottom'] as const;
 export type ImageGeometryEdge = (typeof IMAGE_GEOMETRY_EDGES)[number];

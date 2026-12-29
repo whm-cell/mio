@@ -8,10 +8,14 @@ import type {
   ImageTaskCredentialTarget,
 } from '../../providers/contracts.ts';
 import type { ProviderService } from '../../providers/service.ts';
-import { isRetryableSceneFailure } from '../../providers/scene-routing.ts';
+import {
+  isRetryableSceneFailure,
+  MASKED_EDIT_ONELINK_MESSAGE,
+} from '../../providers/scene-routing.ts';
 import { readGenerationReferences } from '../reference-reads.ts';
 import {
   IMAGE_REFERENCE_UNSUPPORTED_MESSAGE,
+  IMAGE_MAX_MASKED_RESULTS,
   diagnoseImageReferenceBudget,
   isImageDriver,
 } from './contracts.ts';
@@ -26,6 +30,7 @@ import {
   withPublicHttps,
 } from '../../integrations/outbound/http.ts';
 import {
+  base64ImageResult,
   matchesImageSignature,
   SYNC_JSON_BODY_LIMIT,
 } from '../../integrations/onelink/shared/index.ts';
@@ -43,42 +48,13 @@ import type {
 } from './execution.ts';
 import type { GenerationStore } from './store.ts';
 import type { GenerationFiles } from './files.ts';
-import { compositeInpaint, inpaintWeights, prepareInpaint } from './mask.ts';
-import type { InpaintContext } from './mask.ts';
-import { ERASE_VISION_SCENE, identifyEraseTarget } from './erase-vision.ts';
+import { imageInputsWithMask } from './execution.ts';
+import { maskedEditPreviews } from './mask.ts';
+import { MASK_VISION_SCENE, compileMaskedEdit } from './erase-vision.ts';
 import { materializeAsyncGeneration, materializeGeneration } from './materialize.ts';
 import type { AsyncImageMetrics } from './materialize.ts';
 
 const log = createLogger('app', 'generation-executor');
-const MAX_IMAGE_BYTES = 128 * 1024 * 1024;
-
-async function readInpaintResult(image: ImageResult): Promise<Buffer | null> {
-  if ('base64' in image) {
-    if (image.base64.length > 4 * Math.ceil(MAX_IMAGE_BYTES / 3)) return null;
-    const bytes = Buffer.from(image.base64, 'base64');
-    return bytes.length <= MAX_IMAGE_BYTES ? bytes : null;
-  }
-  let complete: Buffer | null = null;
-  try {
-    await image.download(async (response) => {
-      if (!response.ok || !response.body) {
-        await response.body?.cancel().catch(() => {});
-        throw new Error('IMAGE_DOWNLOAD_FAILED');
-      }
-      const chunks: Uint8Array[] = [];
-      let size = 0;
-      for await (const chunk of response.body) {
-        size += chunk.byteLength;
-        if (size > MAX_IMAGE_BYTES) return;
-        chunks.push(chunk);
-      }
-      complete = Buffer.concat(chunks, size);
-    });
-  } catch {
-    if (!complete) throw new Error('IMAGE_DOWNLOAD_FAILED');
-  }
-  return complete;
-}
 
 export interface GenerationTransports {
   transport?: typeof fetch;
@@ -161,56 +137,9 @@ export function createGenerationRunner(
       await store.terminal(row, 'materialization_failed', 'IMAGE_STORAGE_UNAVAILABLE', null);
     }
   };
-  const returned = async (
-    row: GenerationExecution,
-    images: (ImageResult | null)[],
-    inpaint?: InpaintContext,
-  ) => {
+  const returned = async (row: GenerationExecution, images: (ImageResult | null)[]) => {
     let stored;
     try {
-      if (inpaint) {
-        const expected = row.command.input.n ?? 1;
-        const weight = await inpaintWeights(inpaint);
-        const outputs: (ImageResult | null)[] = [];
-        // Keep sparse receipt indices for ordinary batches. Extra gateway layers
-        // do not consume a slot or force a download after we have enough results.
-        const extra = images.length > expected;
-        for (const image of images) {
-          if (outputs.length === expected) break;
-          if (!image) {
-            if (!extra) outputs.push(null);
-            continue;
-          }
-          let bytes;
-          try {
-            bytes = await readInpaintResult(image);
-          } catch (error) {
-            if (
-              outputs.length === 0 ||
-              !(error instanceof Error) ||
-              error.message !== 'IMAGE_DOWNLOAD_FAILED'
-            )
-              throw error;
-            // Let receive persist the composite prefix and stop at the same failure without another GET.
-            outputs.push({ download: () => Promise.reject(error) });
-            break;
-          }
-          // Re-encoding must not turn an unsupported upstream container into a valid PNG.
-          const png =
-            bytes &&
-            (['image/png', 'image/jpeg', 'image/webp'] as const).some((type) =>
-              matchesImageSignature(bytes, type),
-            ) &&
-            (await compositeInpaint(inpaint, weight, bytes).catch(() => null));
-          if (png) outputs.push({ base64: png.toString('base64'), format: 'png' });
-          else if (png !== undefined && !extra) outputs.push(null);
-        }
-        if (!outputs.some(Boolean)) {
-          await store.terminal(row, 'failed', 'IMAGE_OUTPUT_INVALID', null);
-          return;
-        }
-        images = outputs;
-      }
       stored = await files.receive(
         row.id,
         row.command.messageId,
@@ -290,14 +219,79 @@ export function createGenerationRunner(
       return value;
     };
   };
-  const resolveErase = async (
+  const resolveMaskedEdit = async (
     row: GenerationExecution,
     providers: ImageExecutionProvider,
-    context: InpaintContext,
+    maskMode: 'erase' | 'inpaint',
+    source: Uint8Array,
+    mask: Uint8Array,
     signal: AbortSignal,
   ) => {
-    // An interrupted dispatch without a frozen instruction cannot be replayed safely.
-    if (row.admitted.eraseVisionObservations) {
+    if (!transports.prompts) {
+      await store.terminal(row, 'failed', 'PROMPT_RUNTIME_UNAVAILABLE', '视觉理解服务不可用');
+      return;
+    }
+    const images = await maskedEditPreviews(source, mask);
+    if (!images) {
+      await store.terminal(
+        row,
+        'rejected',
+        'IMAGE_INPUT_INVALID',
+        '编辑蒙版或原图尺寸无效，请重新绘制蒙版后重试',
+      );
+      return;
+    }
+    let vision;
+    try {
+      const snapshots = await providers.snapshotSceneChat(
+        { userId: row.owner_id },
+        MASK_VISION_SCENE,
+      );
+      vision = await compileMaskedEdit(
+        { images, maskMode, prompt: row.command.input.prompt },
+        snapshots,
+        transports.prompts,
+        {
+          ownerId: row.owner_id,
+          evidence: 'image-' + maskMode + ':' + row.id,
+          signal,
+          begin: () => store.beginMaskVision(row),
+          observe: (modelId, observation) => store.observeMaskVision(row, modelId, observation),
+        },
+      );
+    } catch (error) {
+      // Do not let the ready-job pump turn a failed dispatch into another VLM call.
+      const code = error instanceof HttpError ? error.code : 'MODEL_STREAM_INTERRUPTED';
+      log.error('IMAGE_MASK_VISION_FAILED', { jobId: row.id, errorCode: code });
+      await store.terminal(row, 'failed', code, '视觉理解失败，未提交生图');
+      return;
+    }
+    if (vision.kind === 'ambiguous') {
+      await store.terminal(
+        row,
+        'rejected',
+        'IMAGE_INPUT_INVALID',
+        maskMode === 'erase'
+          ? '未能识别要消除的目标，请完整涂抹要消除的物体后重试'
+          : '未能确定局部重绘位置，请重新涂抹目标后重试',
+      );
+      return;
+    }
+    if (vision.kind === 'failed') {
+      await store.terminal(row, 'failed', vision.code, '视觉理解失败，未提交生图');
+      return;
+    }
+    if (await store.saveMaskPrompt(row, vision.editInstruction)) return vision.editInstruction;
+  };
+  const submit = async (row: GenerationExecution, outbound: typeof fetch) => {
+    const { input, sceneRouting: scene } = row.command;
+    const masked = scene?.sceneKey === 'image.inpaint' ? scene : undefined;
+    // Interrupted vision must terminate even if the credential or source has since expired.
+    if (
+      masked &&
+      masked.resolvedErasePrompt === undefined &&
+      row.admitted.eraseVisionObservations
+    ) {
       await store.terminal(
         row,
         'failed',
@@ -306,49 +300,9 @@ export function createGenerationRunner(
       );
       return;
     }
-    if (!transports.prompts) {
-      await store.terminal(row, 'failed', 'PROMPT_RUNTIME_UNAVAILABLE', '视觉理解服务不可用');
-      return;
-    }
-    let vision;
-    try {
-      const snapshots = await providers.snapshotSceneChat(
-        { userId: row.owner_id },
-        ERASE_VISION_SCENE,
-      );
-      vision = await identifyEraseTarget(context, snapshots, transports.prompts, {
-        ownerId: row.owner_id,
-        evidence: 'image-erase:' + row.id,
-        signal,
-        begin: () => store.beginEraseVision(row),
-        observe: (modelId, observation) => store.observeEraseVision(row, modelId, observation),
-      });
-    } catch (error) {
-      // Do not let the ready-job pump turn a failed dispatch into another VLM call.
-      const code = error instanceof HttpError ? error.code : 'MODEL_STREAM_INTERRUPTED';
-      log.error('IMAGE_ERASE_VISION_FAILED', { jobId: row.id, errorCode: code });
-      await store.terminal(row, 'failed', code, '消除笔视觉理解失败，未提交生图');
-      return;
-    }
-    if (vision.kind === 'ambiguous') {
-      await store.terminal(
-        row,
-        'rejected',
-        'IMAGE_INPUT_INVALID',
-        '未能识别要消除的目标，请完整涂抹要消除的物体后重试',
-      );
-      return;
-    }
-    if (vision.kind === 'failed') {
-      await store.terminal(row, 'failed', vision.code, '消除笔视觉理解失败，未提交生图');
-      return;
-    }
-    if (await store.saveErasePrompt(row, vision.editInstruction)) return vision.editInstruction;
-  };
-  const submit = async (row: GenerationExecution, outbound: typeof fetch) => {
-    const input = row.command.input;
+    const references = imageInputsWithMask(row.command);
     // A pre-upgrade frozen command still needs the actual COS read budget.
-    const budgetError = diagnoseImageReferenceBudget(input);
+    const budgetError = diagnoseImageReferenceBudget(references);
     if (budgetError) {
       await store.terminal(row, 'rejected', 'IMAGE_REFERENCE_LIMIT', budgetError);
       return;
@@ -361,7 +315,9 @@ export function createGenerationRunner(
     const reader = read();
     const bounded = AbortSignal.any([stop, AbortSignal.timeout(180_000)]);
     const refs = input.images ?? (input.image ? [input.image] : []);
-    const sources = input.mask ? [...refs, input.mask] : refs;
+    const { mask } = references;
+    const sources = masked ? refs.slice(0, 1) : [...refs];
+    if (mask && masked?.resolvedErasePrompt === undefined) sources.push(mask);
     // Some historical commands included references that OpenAI Generate could never send.
     if (
       row.command.route.driver === 'openai-images' &&
@@ -391,37 +347,43 @@ export function createGenerationRunner(
       return;
     }
     let upstreamInput = input;
-    let upstreamReader = reader;
-    let inpaint: InpaintContext | undefined;
-    const scene = row.command.sceneRouting;
-    if (scene?.sceneKey === 'image.inpaint' && refs.length === 1 && input.mask) {
-      const prepared = await prepareInpaint(
-        await reader(refs[0]!, bounded),
-        await reader(input.mask, bounded),
-        input.prompt,
-        row.command.source === 'workbench',
-        scene.maskMode,
-      ).catch(() => null);
-      if (!prepared) {
+    if (masked) {
+      // Old ready rows may predate the single-image, synchronous OneLink contract.
+      const original = refs[0];
+      if (row.admitted.endpoint) {
         await store.terminal(
           row,
           'rejected',
-          'IMAGE_INPUT_INVALID',
-          '编辑蒙版或原图尺寸无效，请重新绘制蒙版后重试',
+          'SCENE_CUSTOM_PROVIDER_UNSUPPORTED',
+          MASKED_EDIT_ONELINK_MESSAGE,
         );
         return;
       }
-      inpaint = prepared.context;
-      // A shared asset can play both roles. Only the mask reference gets the normalized bytes.
-      const mask = { ...input.mask };
-      if (inpaint.isErase) {
-        const prompt =
-          scene.resolvedErasePrompt ?? (await resolveErase(row, providers, inpaint, bounded));
+      if (!original || !mask || input.async || (input.n ?? 1) > IMAGE_MAX_MASKED_RESULTS) {
+        await store.terminal(row, 'rejected', 'IMAGE_INPUT_INVALID', null);
+        return;
+      }
+      const maskMode = masked.maskMode ?? 'inpaint';
+      let prompt = masked.resolvedErasePrompt;
+      if (prompt === undefined) {
+        prompt = await resolveMaskedEdit(
+          row,
+          providers,
+          maskMode,
+          await reader(original, bounded),
+          await reader(mask, bounded),
+          bounded,
+        );
         if (prompt === undefined) return;
-        upstreamInput = { ...input, mask, prompt };
-      } else upstreamInput = { ...input, mask, prompt: prepared.prompt, input_fidelity: 'high' };
-      upstreamReader = async (ref, signal) =>
-        ref === mask ? prepared.maskPng : reader(ref, signal);
+      }
+      // Keep the original request for replay/history. Never spread legacy multipart options.
+      upstreamInput = {
+        operation: 'edit',
+        model: input.model,
+        image: original,
+        prompt,
+        ...(maskMode === 'erase' ? { n: 1 } : input.n === undefined ? {} : { n: input.n }),
+      };
     }
     if (row.command.expiresAt <= epochMs() || stop.aborted) {
       await store.terminal(row, 'rejected', 'IMAGE_CREDENTIAL_UNAVAILABLE', null);
@@ -452,7 +414,7 @@ export function createGenerationRunner(
     const transport = transports.transport ? outbound : singleUseSubmissionFetch(outbound);
     let sent = false;
     let httpStatus: number | undefined;
-    const driver = protocol(row, upstreamReader, async (url, options) => {
+    const driver = protocol(row, reader, async (url, options) => {
       if (row.command.expiresAt <= epochMs() || stop.aborted) throw new Error('IMAGE_DEADLINE');
       sent = true;
       const response = await transport(url, options);
@@ -461,9 +423,19 @@ export function createGenerationRunner(
     });
     const result = input.async
       ? await driver.submitAsync(upstreamInput, key, bounded)
-      : await driver.submit(upstreamInput, key, bounded, upstreamReader);
-    if (result.state === 'returned') await returned(row, result.images, inpaint);
-    else if (result.state === 'submitted') await store.submitted(row, result.upstreamTaskId);
+      : await driver.submit(upstreamInput, key, bounded, reader);
+    if (result.state === 'returned') {
+      // The semantic request omits output_format. Use the returned container, even if
+      // the saved user options requested a different format. Never re-encode its bytes.
+      const images = masked
+        ? result.images.map((image) =>
+            image && 'base64' in image
+              ? base64ImageResult(image.base64, upstreamInput, row.command.route)
+              : image,
+          )
+        : result.images;
+      await returned(row, images);
+    } else if (result.state === 'submitted') await store.submitted(row, result.upstreamTaskId);
     else {
       const expiredBeforeSend = !sent && (row.command.expiresAt <= epochMs() || stop.aborted);
       const errorCode = expiredBeforeSend ? 'IMAGE_CREDENTIAL_UNAVAILABLE' : result.code;

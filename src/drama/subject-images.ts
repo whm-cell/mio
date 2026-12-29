@@ -13,7 +13,7 @@ import { syncDramaReferences } from './references.ts';
 import { markHistorySourceDeleted } from '../asset-library/history.ts';
 import type { GenerationService } from '../generations/image/service.ts';
 import {
-  assertEraseVisionAvailable,
+  assertMaskVisionAvailable,
   preflightBusinessImageRoute,
 } from '../generations/image/admission.ts';
 import { assertSceneRouteAvailable } from '../providers/service.ts';
@@ -168,9 +168,11 @@ export class SubjectImageStore {
           ).rows[0];
           if (source === undefined)
             throw new DramaError(HTTP_STATUS.NOT_FOUND, 'CANDIDATE_NOT_FOUND');
-          if (input.operation === 'erase') await assertEraseVisionAvailable(providers, ownerId);
-          if (input.routeTarget.kind === 'scene')
+          if (input.routeTarget.kind === 'scene') {
+            if (input.routeTarget.sceneKey === 'image.inpaint')
+              await assertMaskVisionAvailable(providers, ownerId);
             await assertSceneRouteAvailable(providers, ownerId, input.routeTarget.sceneKey);
+          }
           return this.insert(client, ownerId, project.id, id, input, 'subject_edit', [
             {
               subjectId: id,

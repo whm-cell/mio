@@ -21,9 +21,7 @@ import { videoRouteRuntimeAvailable } from './onelink/video-route.ts';
 import { resolveVoiceRoute } from './onelink/voices.ts';
 
 export const MAX_SCENE_FALLBACK_MODELS = 5;
-
-// These drivers encode the PNG mask as a multipart field.
-const NATIVE_PNG_MASK_IMAGE_DRIVERS: ReadonlySet<string> = new Set(['openai-images']);
+export const MASKED_EDIT_ONELINK_MESSAGE = '局部重绘和消除笔当前仅支持 OneLink 平台模型';
 
 export type DynamicSceneDomain = 'image' | 'chat' | 'video' | 'voice';
 export type DynamicSceneConsumerStatus = 'active' | 'pending_consumer';
@@ -53,7 +51,7 @@ export const DYNAMIC_SCENE_REGISTRY: readonly DynamicSceneDefinition[] = [
     domain: 'image',
     requiredOperation: 'image.generate',
     consumerStatus: 'active',
-    description: '带 PNG 遮罩的局部重绘专用模型与降级链',
+    description: '局部重绘与消除笔的单图语义编辑模型及降级链',
   },
   {
     sceneKey: 'image.outpaint',
@@ -193,14 +191,7 @@ export function imageRouteSupportsScene(
       (!requiresAsync || hasDefaultRouteAsyncTransport(driver))
     );
   if (scene.sceneKey === 'image.inpaint')
-    return (
-      NATIVE_PNG_MASK_IMAGE_DRIVERS.has(driver) &&
-      !requiresAsync &&
-      paramSpec.supportedOperations.includes('edit') &&
-      paramSpec.allowMaskPng === true &&
-      paramSpec.maxReferenceImages >= 1 &&
-      Boolean(editPath)
-    );
+    return providerKind === 'onelink' && driver === 'openai-images' && !requiresAsync;
   return true;
 }
 

@@ -220,19 +220,56 @@ it('persistently freezes the custom model, card, multipart endpoint and encrypte
   expect(f.oneLinkWire).not.toHaveBeenCalled();
 });
 
+it('refuses both visual edits before accepting a job or calling the custom image default', async () => {
+  const f = await fixture();
+  const wire = await imageSupplier(() => ({ status: 400, json: {} }));
+  await f.policy(true, true);
+  await f.bridge.settings(f.actor, (await f.bridge.get(f.actor))!.revision, { enabled: false });
+  await bindImageSceneFixture(f.pool, f.provider, 'image.inpaint', [
+    findFixtureRoute('gpt-image-2', 'image.generate'),
+  ]);
+  const { card, model } = await f.addModel('openai-images', wire.baseUrl + '/v1', 'fixture-edit');
+  await f.custom.patchModel(f.owner, card.id, model.modelKey, { isDefault: true });
+  const service = await f.start();
+  const { assetId } = await f.addImageSource();
+  for (const maskMode of ['erase', 'inpaint'] as const) {
+    const requestId = randomUUID();
+    await expect(
+      service.createBusinessImage(
+        f.actor,
+        requestId,
+        { kind: 'scene', sceneKey: 'image.inpaint' },
+        { prompt: '换成一把木椅', imageAssetId: assetId, maskAssetId: assetId, maskMode },
+        {
+          displayPrompt: null,
+          context: {
+            contextType: 'drama_subject',
+            projectId: randomUUID(),
+            contextId: randomUUID(),
+          },
+          sourceLabel: '局部重绘',
+          sourceSnapshot: { name: 'fixture' },
+        },
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED',
+      publicMessage: expect.stringContaining('局部重绘和消除笔当前仅支持 OneLink'),
+    });
+    expect(await service.findImage(f.actor, requestId)).toBeNull();
+  }
+  expect(wire.requests).toEqual([]);
+  expect(f.oneLinkWire).not.toHaveBeenCalled();
+});
+
 it.each([
-  ['image.inpaint', 'jpeg', '2496x1664'],
   ['image.smart_upscale', 'webp', '3456x2304'],
   ['image.outpaint', 'png', null],
 ] as const)(
   'submits %s once to custom OpenAI and materializes the %s response',
   async (sceneKey, format, size) => {
     const f = await fixture();
-    const inpaint = sceneKey === 'image.inpaint';
-    const result = await (inpaint ? sharp(f.bytes).removeAlpha().negate() : sharp(f.bytes))
-      .resize(12, 8)
-      .toFormat(format)
-      .toBuffer();
+    const result = await sharp(f.bytes).resize(12, 8).toFormat(format).toBuffer();
     const wire = await imageSupplier(() => ({
       json: { data: [{ b64_json: result.toString('base64'), url: outputUrl }] },
     }));
@@ -241,57 +278,25 @@ it.each([
     const platform =
       sceneKey === 'image.outpaint'
         ? makeKlingExpandRoute('platform/expand')
-        : findFixtureRoute(
-            sceneKey === 'image.inpaint' ? 'gpt-image-2' : 'doubao-seedream-4.5',
-            'image.generate',
-          );
+        : findFixtureRoute('doubao-seedream-4.5', 'image.generate');
     await bindImageSceneFixture(f.pool, f.provider, sceneKey, [platform]);
     const { card, model } = await f.addModel('openai-images', wire.baseUrl + '/v1', 'fixture-edit');
     await f.custom.patchModel(f.owner, card.id, model.modelKey, { isDefault: true });
     const service = await f.start();
     const { assetId: imageAssetId } = await f.addImageSource();
-    const mask = inpaint
-      ? await sharp(Buffer.from([1, 2, 3, 255, 4, 5, 6, 0, 7, 8, 9, 255]), {
-          raw: { width: 3, height: 1, channels: 4 },
-        })
-          .png()
-          .toBuffer()
-      : undefined;
     const target = { kind: 'scene', sceneKey } as const;
     const geometry = { left: 1, top: 0, right: 2, bottom: 0 };
     const parameters = { prompt: sceneKey, imageAssetId };
-    const { jobId } = mask
-      ? await service.createBusinessImage(
-          f.actor,
-          randomUUID(),
-          target,
-          {
-            ...parameters,
-            maskAssetId: (await f.addImageSource(mask)).assetId,
-            size: '2K',
-            aspect_ratio: '3:2',
-          },
-          {
-            displayPrompt: null,
-            context: {
-              contextType: 'drama_subject',
-              projectId: randomUUID(),
-              contextId: randomUUID(),
-            },
-            sourceLabel: '局部重绘',
-            sourceSnapshot: { name: 'fixture' },
-          },
-        )
-      : await service.createImage(
-          f.actor,
-          randomUUID(),
-          target,
-          {
-            ...parameters,
-            ...(sceneKey === 'image.outpaint' ? { geometry } : { size: '4K', aspect_ratio: '3:2' }),
-          },
-          'workbench',
-        );
+    const { jobId } = await service.createImage(
+      f.actor,
+      randomUUID(),
+      target,
+      {
+        ...parameters,
+        ...(sceneKey === 'image.outpaint' ? { geometry } : { size: '4K', aspect_ratio: '3:2' }),
+      },
+      'workbench',
+    );
     const job = await vi.waitFor(async () => {
       const current = await service.getImage(f.actor, jobId);
       expect(current).toMatchObject({ status: 'completed', assetIds: [expect.any(String)] });
@@ -309,22 +314,12 @@ it.each([
     }).formData();
     expect(form.has('response_format')).toBe(false);
     expect(form.get('model')).toBe('shared-image-id');
-    expect(form.get('prompt')).toBe(
-      inpaint
-        ? sceneKey +
-            '\r\n\r\n严格仅在蒙版透明区域内执行上述修改，使修改内容在尺寸、透视、光影与材质上和原图自然协调；蒙版外的所有区域（包括画面的其他人物、视角与背景）必须与原图保持完全一致，不得改动。'
-        : sceneKey,
-    );
-    expect(form.get('input_fidelity')).toBe(inpaint ? 'high' : null);
+    expect(form.get('prompt')).toBe(sceneKey);
+    expect(form.has('input_fidelity')).toBe(false);
     expect(form.get('size')).toBe(size);
     expect(form.has('aspect_ratio')).toBe(false);
     expect(Buffer.from(await (form.get('image') as File).arrayBuffer())).toEqual(f.bytes);
-    if (inpaint) {
-      expect(form.get('mask')).toMatchObject({ type: 'image/png', name: 'mask.png' });
-      const sent = Buffer.from(await (form.get('mask') as File).arrayBuffer());
-      const row = Buffer.from([0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255]);
-      expect(await sharp(sent).raw().toBuffer()).toEqual(Buffer.concat([row, row]));
-    } else expect(form.has('mask')).toBe(false);
+    expect(form.has('mask')).toBe(false);
     if (sceneKey === 'image.outpaint')
       expect(JSON.parse(String(form.get('geometry')))).toEqual(geometry);
     else expect(form.has('geometry')).toBe(false);
@@ -333,8 +328,8 @@ it.each([
        JOIN mio_asset_history h ON h.asset_id=a.id WHERE a.id=$1 AND h.business_task_id=$2`,
       [job.assetIds[0], jobId],
     );
-    const outputFormat = inpaint ? 'png' : format;
-    const dimensions = inpaint ? { width: 3, height: 2 } : { width: 12, height: 8 };
+    const outputFormat = format;
+    const dimensions = { width: 12, height: 8 };
     expect(rows).toEqual([
       {
         raw_key: expect.stringMatching(new RegExp('[.]' + outputFormat + '$')),
@@ -343,15 +338,8 @@ it.each([
       },
     ]);
     const stored = f.stored.get(rows[0]!.raw_key)!.bytes;
-    const { data, info } = await sharp(stored).raw().toBuffer({ resolveWithObject: true });
-    expect(info).toMatchObject(dimensions);
-    if (inpaint) {
-      expect((await sharp(stored).metadata()).format).toBe('png');
-      const expected = await sharp(f.bytes).raw().toBuffer();
-      const edit = await sharp(result).resize(3, 2).ensureAlpha().raw().toBuffer();
-      for (const offset of [4, 16]) edit.copy(expected, offset, offset, offset + 4);
-      expect(data).toEqual(expected);
-    } else expect(stored).toEqual(result);
+    expect(await sharp(stored).metadata()).toMatchObject(dimensions);
+    expect(stored).toEqual(result);
     expect(f.downloaded).not.toHaveBeenCalled();
     expect(f.oneLinkWire).not.toHaveBeenCalled();
   },

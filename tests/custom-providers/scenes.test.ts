@@ -1,6 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
-import sharp from 'sharp';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { adminSchemaSQL } from '../../src/admin/schema.ts';
 import { createAdminStore } from '../../src/admin/store.ts';
@@ -13,10 +12,7 @@ import { createCustomProviderHandler } from '../../src/custom-providers/http.ts'
 import { createCustomProviderStore } from '../../src/custom-providers/storage/index.ts';
 import { writeCustomProviderPolicy } from '../../src/custom-providers/storage/policy.ts';
 import { customProviderSchemaSQL } from '../../src/custom-providers/storage/schema.ts';
-import type {
-  GenerationExecution,
-  ImageBusinessHistory,
-} from '../../src/generations/image/execution.ts';
+import type { GenerationExecution } from '../../src/generations/image/execution.ts';
 import type { withPublicHttps } from '../../src/integrations/outbound/http.ts';
 import type { ModelRouteInput, ProviderPrincipal } from '../../src/providers/contracts.ts';
 import { findDynamicSceneDefinition } from '../../src/providers/scene-routing.ts';
@@ -206,7 +202,13 @@ async function unavailable(
   status = 409,
 ) {
   expect(await f.bridge.resolveSceneRouteCandidates(actor, scene)).toEqual({ ok: false, code });
-  await expect(f.bridge.snapshotSceneImage(actor, scene)).rejects.toMatchObject({ status, code });
+  await expect(f.bridge.snapshotSceneImage(actor, scene)).rejects.toMatchObject({
+    status,
+    code,
+    ...(scene === inpaint && code === 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED'
+      ? { publicMessage: '局部重绘和消除笔当前仅支持 OneLink 平台模型' }
+      : {}),
+  });
   expect((await f.bridge.models(actor)).scenes[scene]).toEqual({ available: false, reason: code });
 }
 
@@ -350,6 +352,7 @@ it.each([upscale, inpaint, expand])(
   'blocks missing and disabled %s bindings even with an eligible same-name custom model',
   async (sceneKey) => {
     const f = await fixture();
+    const reason = sceneKey === inpaint ? 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED' : 'SCENE_NOT_ENABLED';
     await f.setPolicy(true);
     await f.setOneLinkEnabled(false);
     const card = await f.card('Eligible scene card', 0);
@@ -363,10 +366,10 @@ it.each([upscale, inpaint, expand])(
       operation: sceneKey === expand ? 'image.outpaint' : 'image.generate',
       isDefault: sceneKey !== expand,
     });
-    await unavailable(f, sceneKey, 'SCENE_NOT_ENABLED');
+    await unavailable(f, sceneKey, reason);
     expect((await sceneCatalog(f))[sceneKey]).toEqual({
       available: false,
-      reason: 'SCENE_NOT_ENABLED',
+      reason,
     });
     const route =
       sceneKey === expand
@@ -379,12 +382,13 @@ it.each([upscale, inpaint, expand])(
             rawModelId: 'catalog/eligible',
           };
     const binding = await f.bind(sceneKey, [route]);
-    expect((await resolved(f, sceneKey)).providerConfigId).toBe(card.id);
+    if (sceneKey === inpaint) await unavailable(f, sceneKey, reason);
+    else expect((await resolved(f, sceneKey)).providerConfigId).toBe(card.id);
     await f.setBinding(sceneKey, 'catalog/eligible', [], binding.revision, false);
-    await unavailable(f, sceneKey, 'SCENE_NOT_ENABLED');
+    await unavailable(f, sceneKey, reason);
     expect((await sceneCatalog(f))[sceneKey]).toEqual({
       available: false,
-      reason: 'SCENE_NOT_ENABLED',
+      reason,
     });
     await f.setPolicy(false);
     await unavailable(f, sceneKey, 'PROVIDER_DISABLED');
@@ -428,28 +432,27 @@ it.each([true, false])(
     const replacement = await f.model(later.id, 'user/another-name');
 
     const selected = async () => {
-      for (const scene of [inpaint, upscale]) {
-        const snapshot = await resolved(f, scene);
-        expect(snapshot.providerConfigId).toBe(older.id);
-        expect(
-          snapshot.candidates.map(({ modelRef, priority, isFallback }) => [
-            modelRef,
-            priority,
-            isFallback,
-          ]),
-        ).toEqual([[current.modelRef, 0, false]]);
-        expect(f.bridge.openImageSnapshot(f.owner, snapshot)).toBe('default-scene-key');
-        expect((await sceneCatalog(f))[scene]).toMatchObject({
-          available: true,
-          resolvedSource: {
-            providerKind: 'custom',
-            providerName: older.displayName,
-            modelName: current.displayName,
-          },
-        });
-      }
+      const snapshot = await resolved(f, upscale);
+      expect(snapshot.providerConfigId).toBe(older.id);
+      expect(
+        snapshot.candidates.map(({ modelRef, priority, isFallback }) => [
+          modelRef,
+          priority,
+          isFallback,
+        ]),
+      ).toEqual([[current.modelRef, 0, false]]);
+      expect(f.bridge.openImageSnapshot(f.owner, snapshot)).toBe('default-scene-key');
+      expect((await sceneCatalog(f))[upscale]).toMatchObject({
+        available: true,
+        resolvedSource: {
+          providerKind: 'custom',
+          providerName: older.displayName,
+          modelName: current.displayName,
+        },
+      });
     };
     await f.setOneLinkEnabled(false);
+    await unavailable(f, inpaint, 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED');
     await selected();
     await f.setOneLinkEnabled(true);
     const refresh = await f.providerStore.beginRefresh(f.owner);
@@ -469,11 +472,10 @@ it.each([true, false])(
     );
     await selected();
     await f.custom.patchModel(f.owner, later.id, replacement.modelKey, { isDefault: true });
-    for (const scene of [inpaint, upscale]) {
-      const next = await resolved(f, scene);
-      expect(next.providerConfigId).toBe(later.id);
-      expect(next.candidates.map(({ modelRef }) => modelRef)).toEqual([replacement.modelRef]);
-    }
+    await unavailable(f, inpaint, 'PROVIDER_AUTH_REJECTED');
+    const next = await resolved(f, upscale);
+    expect(next.providerConfigId).toBe(later.id);
+    expect(next.candidates.map(({ modelRef }) => modelRef)).toEqual([replacement.modelRef]);
     await f.custom.patchProvider(f.owner, later.id, later.revision, { enabled: false });
     await selected();
     await f.setPolicy(false);
@@ -541,7 +543,7 @@ it('filters each scene by its native image capabilities and executes the native 
   const scaleSnapshot = await resolved(f, upscale);
   await unavailable(f, inpaint, 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED');
   await f.custom.patchModel(f.owner, right.id, mask.modelKey, { isDefault: true });
-  const maskSnapshot = await resolved(f, inpaint);
+  await unavailable(f, inpaint, 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED');
   const expansionSnapshot = await resolved(f, expand);
   expect(expansionSnapshot.candidates).toHaveLength(1);
   expect(expansionSnapshot.candidates[0]).toMatchObject({ priority: 0, isFallback: false });
@@ -550,12 +552,6 @@ it('filters each scene by its native image capabilities and executes the native 
     {
       modelRef: scale.modelRef,
       route: { paramSpec: { allowedSizes: ['1080p', '2K', '4K'], allowGenerateReferences: true } },
-    },
-  ]);
-  expect(maskSnapshot?.candidates).toMatchObject([
-    {
-      modelRef: mask.modelRef,
-      capabilityMetadata: { image: { mask: { format: 'png' } } },
     },
   ]);
   expect(expansionSnapshot?.candidates).toMatchObject([
@@ -670,133 +666,25 @@ it('filters each scene by its native image capabilities and executes the native 
   expect(f.oneLinkWire).not.toHaveBeenCalled();
 });
 
-it('keeps a custom inpaint rejection on its single default without trying other models or cards', async () => {
+it('projects and denies both OneLink-only scenes even with a custom OpenAI mask default', async () => {
   const f = await fixture();
-  const maskBytes = await sharp({
-    create: { width: 3, height: 2, channels: 4, background: '#00000000' },
-  })
-    .png()
-    .toBuffer();
-  const scope =
-    '\r\n\r\n严格仅在蒙版透明区域内执行上述修改，使修改内容在尺寸、透视、光影与材质上和原图自然协调；蒙版外的所有区域（包括画面的其他人物、视角与背景）必须与原图保持完全一致，不得改动。';
-  const observed: unknown[] = [];
-  const { baseUrl } = await imageSupplier(async (request) => {
-    const multipart = await new Response(request.body, {
-      headers: { 'Content-Type': request.headers['content-type'] ?? '' },
-    }).formData();
-    const model = multipart.get('model');
-    const mask = multipart.get('mask');
-    const prompt = multipart.get('prompt');
-    observed.push({
-      method: request.method,
-      path: request.path,
-      auth: request.headers.authorization,
-      model,
-      prompt,
-      fidelity: multipart.get('input_fidelity'),
-      mask:
-        mask instanceof File
-          ? {
-              type: mask.type,
-              pixels: await sharp(Buffer.from(await mask.arrayBuffer()))
-                .raw()
-                .toBuffer(),
-            }
-          : null,
-    });
-    if (prompt === 'single rejected' + scope)
-      return { status: 429, json: { error: { message: 'fixture rate limit' } } };
-    return { json: { data: [{ b64_json: f.bytes.toString('base64') }] } };
-  });
   await f.setPolicy(true, true);
   await f.setOneLinkEnabled(false);
-  const route = findFixtureRoute('gpt-image-2', 'image.generate');
-  const ids = ['platform/main', 'platform/backup', 'mirror/backup', 'platform/third'];
-  await f.bind(
-    inpaint,
-    ids.map((rawModelId) => ({ ...route, rawModelId })),
-  );
-
-  const cardA = await f.card('Card A', 0, { baseUrl: baseUrl + '/a/v1', apiKey: 'card-a-key' });
-  const main = await f.model(cardA.id, 'card-a/main', { isDefault: true });
-  await f.model(cardA.id, 'card-a/backup');
-  const cardB = await f.card('Card B', 1, { baseUrl: baseUrl + '/b/v1', apiKey: 'card-b-key' });
-  await f.model(cardB.id, 'platform/third');
-  const selected = await resolved(f, inpaint);
-  expect(selected.providerConfigId).toBe(cardA.id);
-  expect(selected.candidates.map(({ modelRef, priority }) => [modelRef, priority])).toEqual([
-    [main.modelRef, 0],
-  ]);
-
-  const service = await f.start();
-  const source = await f.addImageSource();
-  const mask = await f.addImageSource(maskBytes);
-  const history: ImageBusinessHistory = {
-    displayPrompt: null,
-    context: { contextType: 'drama_subject', projectId: randomUUID(), contextId: randomUUID() },
-    sourceLabel: '局部重绘',
-    sourceSnapshot: { name: 'fixture masked scene' },
-  };
-  const submit = (prompt: string, requestId = randomUUID()) =>
-    service.createBusinessImage(
-      f.actor,
-      requestId,
-      { kind: 'scene', sceneKey: inpaint },
-      {
-        prompt,
-        imageAssetId: source.assetId,
-        maskAssetId: mask.assetId,
-        size: '2K',
-        aspect_ratio: '1:1',
-      },
-      history,
-    );
-  const first = await submit('successful default');
-  await vi.waitFor(async () => {
-    expect(await service.getImage(f.actor, first.jobId)).toMatchObject({
-      status: 'completed',
-      assetIds: [expect.any(String)],
+  await f.bind(inpaint, [findFixtureRoute('gpt-image-2', 'image.generate')]);
+  const card = await f.card('Image default', 0);
+  await f.model(card.id, 'gpt-image-2', { driver: 'openai-images', isDefault: true });
+  const catalog = await sceneCatalog(f);
+  for (const scene of [inpaint, 'chat.vision_understand']) {
+    expect(catalog[scene]).toEqual({
+      available: false,
+      reason: 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED',
     });
-  });
-  const { rows } = await f.pool.query<Pick<GenerationExecution, 'admitted' | 'command'>>(
-    'SELECT admitted,command FROM mio_image_jobs WHERE id=$1',
-    [first.jobId],
-  );
-  expect(rows[0]?.admitted).toMatchObject({
-    providerKind: 'custom',
-    providerConfigId: cardA.id,
-    modelRef: main.modelRef,
-    endpoint: { baseUrl: cardA.baseUrl, authMode: 'bearer', allowLoopback: true },
-  });
-  expect(rows[0]?.command.sceneRouting?.candidates.map(({ modelRef }) => modelRef)).toEqual([
-    main.modelRef,
-  ]);
-  expect(rows[0]?.command.sceneRouting?.candidateIndex).toBe(0);
-  expect(JSON.stringify(first)).not.toMatch(/ciphertext|endpoint|card-a-key/);
-
-  const requestId = randomUUID();
-  const exhausted = await submit('single rejected', requestId);
-  await vi.waitFor(async () => {
-    expect(await service.getImage(f.actor, exhausted.jobId)).toMatchObject({
-      status: 'rejected',
-      errorCode: 'IMAGE_LIMITED',
+    expect(await f.bridge.resolveSceneRouteCandidates(f.actor, scene)).toEqual({
+      ok: false,
+      code: 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED',
     });
-  });
-  expect(await submit('single rejected', requestId)).toMatchObject({
-    jobId: exhausted.jobId,
-    status: 'rejected',
-  });
-  expect(observed).toEqual(
-    ['successful default', 'single rejected'].map((prompt) => ({
-      method: 'POST',
-      path: '/a/v1/images/edits',
-      auth: 'Bearer card-a-key',
-      mask: { type: 'image/png', pixels: Buffer.alloc(3 * 2 * 4, Buffer.from([255, 255, 255, 0])) },
-      model: 'card-a/main',
-      prompt: prompt + scope,
-      fidelity: 'high',
-    })),
-  );
+  }
+  await unavailable(f, inpaint, 'SCENE_CUSTOM_PROVIDER_UNSUPPORTED');
   expect(f.oneLinkWire).not.toHaveBeenCalled();
 });
 

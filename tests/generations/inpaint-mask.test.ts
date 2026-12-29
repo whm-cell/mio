@@ -2,15 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { crc32 } from 'node:zlib';
 import sharp from 'sharp';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import {
-  compositeInpaint,
-  inpaintWeights,
-  prepareInpaint,
-} from '../../src/generations/image/mask.ts';
+import { maskedEditPreviews } from '../../src/generations/image/mask.ts';
+import { createPromptRuntime } from '../../src/prompts/runner.ts';
+import type { PromptModelCaller } from '../../src/prompts/contracts.ts';
 import type { GenerationTransports } from '../../src/generations/image/runner.ts';
 import {
   bindImageSceneFixture,
   findFixtureRoute,
+  makeChatRouteFixture,
 } from '../providers/fixtures/onelink-routes-fixture.ts';
 import { generationFixture } from './fixture.ts';
 
@@ -23,121 +22,36 @@ function maskPng(width: number, height: number, alpha: (x: number, y: number) =>
     .toBuffer();
 }
 
-it('maps a preview to the EXIF-oriented source by nearest neighbor and splits alpha at 128', async () => {
+it('maps a preview to the EXIF-oriented source and expands only alpha below 128', async () => {
   const original = await sharp({
-    create: { width: 8, height: 6, channels: 3, background: '#123456' },
+    create: { width: 120, height: 90, channels: 3, background: '#123456' },
   })
     .withMetadata({ orientation: 6 })
     .png()
     .toBuffer();
   const alpha = [127, 128, 255, 0, 254, 126];
-  const preview = await maskPng(3, 2, (x, y) => alpha[y * 3 + x]!);
-  const prepared = (await prepareInpaint(original, preview, '换色'))!;
-  expect(prepared.context).toMatchObject({ width: 6, height: 8, hasAlpha: false });
-  const { data, info } = await sharp(prepared.maskPng).raw().toBuffer({ resolveWithObject: true });
-  expect(info).toMatchObject({ width: 6, height: 8, channels: 4 });
-  for (let y = 0; y < 8; y++) {
-    for (let x = 0; x < 6; x++) {
-      const edit = alpha[Math.floor(y / 4) * 3 + Math.floor(x / 2)]! < 128;
-      const i = y * 6 + x;
-      expect(data.readUInt32BE(4 * i)).toBe(edit ? 0xffffff00 : 0x000000ff);
-      expect(prepared.context.editable[i]).toBe(edit ? 255 : 0);
-    }
+  const mask = await maskPng(3, 2, (x, y) => alpha[y * 3 + x]!);
+  const previews = (await maskedEditPreviews(original, mask))!;
+  expect(previews).toHaveLength(2);
+  const [plain, marked] = await Promise.all(
+    previews.map(async (image) => {
+      expect(image).toMatchObject({ mediaType: 'image/jpeg', width: 90, height: 120 });
+      return sharp(image.data).raw().toBuffer();
+    }),
+  );
+  for (const [index, a] of alpha.entries()) {
+    const pixel = ((Math.floor(index / 3) * 60 + 30) * 90 + (index % 3) * 30 + 15) * 3;
+    const delta = marked![pixel]! - plain![pixel]!;
+    if (a < 128) expect(delta).toBeGreaterThan(60);
+    else expect(Math.abs(delta)).toBeLessThan(5);
   }
+  // The outline extends two pixels past the first 30px cell.
+  expect(marked![(30 * 90 + 31) * 3]).toBeGreaterThan(210);
+  expect(marked![(30 * 90 + 35) * 3]).toBeLessThan(40);
 });
 
-it.each([3, 4] as const)(
-  'preserves every outside byte with %i channels and feathers only inside',
-  async (channels) => {
-    const width = 40;
-    const height = 32;
-    const source = Buffer.alloc(width * height * channels);
-    for (let i = 0; i < source.length; i++) source[i] = i % 251;
-    if (channels === 4) source[3] = 0;
-    const original = await sharp(source, { raw: { width, height, channels } }).png().toBuffer();
-    const stroke = (x: number, y: number) => x === 35 && y >= 9 && y <= 18;
-    const rectangle = (x: number, y: number) => x >= 6 && x < 26 && y >= 6 && y < 26;
-    const mask = await maskPng(width, height, (x, y) =>
-      stroke(x, y) || rectangle(x, y) ? 0 : 255,
-    );
-    const { context } = (await prepareInpaint(original, mask, '修改'))!;
-    const weight = await inpaintWeights(context);
-    const blurred = await sharp(context.editable, { raw: { width, height, channels: 1 } })
-      .blur(2)
-      .greyscale()
-      .raw()
-      .toBuffer();
-    const edge = 16 * width + 6;
-    expect(weight[edge]).toBeGreaterThan(0);
-    expect(weight[edge]).toBeLessThan(weight[edge + 1]!);
-    expect(weight[edge + 1]).toBeLessThan(255);
-    expect(weight[edge + 2]).toBe(255);
-    const edited = await sharp({
-      create: {
-        width: width + 1,
-        height: height - 1,
-        channels: channels === 3 ? 4 : 3,
-        background: '#fedcba',
-      },
-    })
-      .png()
-      .toBuffer();
-    const output = await compositeInpaint(context, weight, edited);
-    const { data, info } = await sharp(output).raw().toBuffer({ resolveWithObject: true });
-    expect(info).toMatchObject({ width, height, channels });
-    const color = [254, 220, 186, 255];
-    const expected = Buffer.from(source);
-    for (let i = 0; i < width * height; i++) {
-      const x = i % width;
-      const y = Math.floor(i / width);
-      if (!rectangle(x, y) && !stroke(x, y)) continue;
-      const core = x >= 8 && x < 24 && y >= 8 && y < 24;
-      const w = core || stroke(x, y) ? 255 : blurred[i]!;
-      for (let c = 0; c < channels; c++) {
-        const j = i * channels + c;
-        expected[j] = Math.round((w * color[c]! + (255 - w) * source[j]!) / 255);
-      }
-    }
-    expect(data).toEqual(expected);
-    expect(context.source).toEqual(source);
-  },
-);
-
-it.each([1, 2] as const)(
-  'expands a %i-channel grayscale source and aligns the returned alpha',
-  async (channels) => {
-    const gray = (samples: number[], count: 1 | 2) =>
-      sharp(Buffer.from(samples), { raw: { width: 2, height: 1, channels: count } })
-        .toColourspace('b-w')
-        .png()
-        .toBuffer();
-    const original = channels === 1 ? await gray([40, 60], 1) : await gray([40, 17, 60, 0], 2);
-    const edited = channels === 1 ? await gray([10, 100, 210, 180], 2) : await gray([10, 210], 1);
-    expect((await sharp(original).metadata()).channels).toBe(channels);
-    const mask = await maskPng(2, 1, (x) => (x === 1 ? 0 : 255));
-    const { context } = (await prepareInpaint(original, mask, '重绘'))!;
-    const output = await compositeInpaint(context, await inpaintWeights(context), edited);
-    const { data, info } = await sharp(output).raw().toBuffer({ resolveWithObject: true });
-    expect(info.channels).toBe(channels + 2);
-    expect([...data]).toEqual(
-      channels === 1 ? [40, 40, 40, 210, 210, 210] : [40, 40, 40, 17, 210, 210, 210, 255],
-    );
-  },
-);
-
-it('rotates the returned image before compositing, including its alpha', async () => {
-  const original = await maskPng(1, 2, () => 255);
-  const { context } = (await prepareInpaint(original, await maskPng(1, 2, () => 0), '重绘'))!;
-  const pixels = Buffer.from([8, 16, 24, 0, 32, 48, 64, 120]);
-  const edited = await sharp(pixels, { raw: { width: 2, height: 1, channels: 4 } })
-    .withMetadata({ orientation: 6 })
-    .png()
-    .toBuffer();
-  const output = await compositeInpaint(context, await inpaintWeights(context), edited);
-  expect(await sharp(output).raw().toBuffer()).toEqual(pixels);
-});
-
-const prompt = '蒙版处换为女性';
+const prompt = '换成一把木椅';
+const instruction = '将左侧整盆绿植替换为一把木椅。';
 
 async function inpaintFixture(download?: GenerationTransports['download']) {
   const f = await generationFixture();
@@ -146,7 +60,32 @@ async function inpaintFixture(download?: GenerationTransports['download']) {
   await bindImageSceneFixture(f.pool, f.provider, target.sceneKey, [
     { ...findFixtureRoute('gpt-image-2', 'image.generate'), rawModelId: 'fixture-masked' },
   ]);
-  const service = await f.start({ transport: f.transport, ...(download ? { download } : {}) });
+  await bindImageSceneFixture(f.pool, f.provider, 'chat.vision_understand', [
+    {
+      ...makeChatRouteFixture('anchor-model', 'openai'),
+      capabilityMetadata: {
+        inputModalities: ['text', 'image'],
+        maxOutputTokens: 1024,
+        allowedInputImageTypes: ['image/jpeg'],
+      },
+    },
+  ]);
+  const vision = vi.fn<PromptModelCaller>(async ({ observe }) => {
+    const observation = { status: 200, finish: 'stop' };
+    await observe(observation);
+    return {
+      status: 'succeeded',
+      observation,
+      text: JSON.stringify({ ambiguous: false, edit_instruction: instruction }),
+    };
+  });
+  const prompts = createPromptRuntime({ callModel: vision, recordVerification: async () => {} });
+  onTestFinished(() => prompts.close());
+  const service = await f.start({
+    transport: f.transport,
+    prompts,
+    ...(download ? { download } : {}),
+  });
   const edit = async (sourceBytes: typeof f.bytes, maskBytes: typeof f.bytes, n = 1) => {
     const source = await f.addImageSource(sourceBytes);
     const mask = await f.addImageSource(maskBytes);
@@ -164,11 +103,11 @@ async function inpaintFixture(download?: GenerationTransports['download']) {
     );
     return { jobId, mask, view: () => f.service.getImage(f.actor, jobId) };
   };
-  return { f, edit };
+  return { f, edit, vision };
 }
 
-it('checks a full-size workbench selection before admission and composites in display coordinates', async () => {
-  const { f } = await inpaintFixture();
+it('checks EXIF-oriented workbench inputs and transfers both holders to history on completion', async () => {
+  const { f, vision } = await inpaintFixture();
   const source = await f.addImageSource(
     await sharp(f.bytes).withMetadata({ orientation: 6 }).png().toBuffer(),
   );
@@ -178,8 +117,8 @@ it('checks a full-size workbench selection before admission and composites in di
       f.actor,
       randomUUID(),
       target,
-      { prompt: '消除选区并填充背景', imageAssetId: source.assetId, maskAssetId },
-      { editPrompt: '' },
+      { prompt, imageAssetId: source.assetId, maskAssetId },
+      { editPrompt: prompt },
     );
   const invalid = [
     [await maskPng(3, 2, () => 0), '蒙版与原图尺寸不符'],
@@ -211,42 +150,72 @@ it('checks a full-size workbench selection before admission and composites in di
       .png()
       .toBuffer(),
   );
-  const red = await sharp({ create: { width: 2, height: 3, channels: 3, background: '#ff0000' } })
+  const red = await sharp({ create: { width: 19, height: 21, channels: 3, background: '#ff0000' } })
     .png()
     .toBuffer();
-  f.transport.mockResolvedValueOnce(
-    Response.json({ data: [{ b64_json: red.toString('base64') }] }),
-  );
+  const release = Promise.withResolvers<void>();
+  f.transport.mockImplementationOnce(async () => {
+    await release.promise;
+    return Response.json({ data: [{ b64_json: red.toString('base64') }] });
+  });
   const { jobId } = await submit(mask.assetId);
+  const held = async (kind: string, id: string) =>
+    (
+      await f.pool.query(
+        'SELECT asset_id FROM mio_asset_holders WHERE holder_type=$1 AND holder_id=$2 ORDER BY asset_id',
+        [kind, id],
+      )
+    ).rows.map((row) => row.asset_id);
+  const ids = [source.assetId, mask.assetId].sort();
+  try {
+    await vi.waitFor(() => expect(f.transport).toHaveBeenCalledOnce());
+    expect(await held('image_input', jobId)).toEqual(ids);
+    const job = (await f.pool.query('SELECT command FROM mio_image_jobs WHERE id=$1', [jobId]))
+      .rows[0].command;
+    expect(job.input).not.toHaveProperty('mask');
+    expect(job.sceneRouting).toMatchObject({
+      maskMode: 'inpaint',
+      mask: { assetId: mask.assetId },
+      resolvedErasePrompt: instruction,
+    });
+  } finally {
+    release.resolve();
+  }
   await expect
     .poll(() => f.service.getImage(f.actor, jobId), { timeout: 6000 })
     .toMatchObject({ status: 'completed' });
+  expect(vision).toHaveBeenCalledOnce();
+  expect(vision.mock.calls[0]![0].input.images).toMatchObject([
+    { width: 2, height: 3 },
+    { width: 2, height: 3 },
+  ]);
+  expect(await held('image_input', jobId)).toEqual([]);
   const form = f.transport.mock.calls[0]![1]!.body as FormData;
-  const sent = Buffer.from(await (form.get('mask') as File).arrayBuffer());
-  expect(await sharp(sent).extractChannel('alpha').raw().toBuffer()).toEqual(
-    Buffer.from([255, 0, 255, 255, 255, 255]),
-  );
+  expect(form.get('prompt')).toBe(instruction);
+  expect(form.has('mask')).toBe(false);
+  expect(form.has('input_fidelity')).toBe(false);
+  expect(form.has('size')).toBe(false);
   const { rows } = await f.pool.query(
-    `SELECT h.source_snapshot,h.display_prompt,h.width,h.height,a.raw_key FROM mio_asset_history h
+    `SELECT h.id,h.source_snapshot,h.display_prompt,h.width,h.height,a.raw_key,a.size_bytes FROM mio_asset_history h
        JOIN mio_assets a ON a.id=h.asset_id WHERE h.business_task_id=$1 AND h.context_type='workbench'`,
     [jobId],
   );
   expect(rows).toMatchObject([
     {
-      source_snapshot: { sceneKey: target.sceneKey, parameters: { prompt: '' } },
+      source_snapshot: { sceneKey: target.sceneKey, parameters: { prompt } },
       display_prompt: null,
-      width: 2,
-      height: 3,
+      width: 19,
+      height: 21,
     },
   ]);
-  const pixels = await sharp(f.stored.get(rows[0].raw_key)!.bytes).raw().toBuffer();
-  const expected = await sharp(f.bytes).raw().toBuffer();
-  expected.writeUInt32BE(0xff0000ff, 4);
-  expect(pixels).toEqual(expected);
+  expect(await held('history_input', rows[0].id)).toEqual(ids);
+  expect(Number(rows[0].size_bytes)).toBe(red.length);
+  expect(f.stored.get(rows[0].raw_key)!.bytes).toEqual(red);
+  expect(JSON.stringify(rows)).not.toContain(instruction);
 });
 
 it('rejects empty, corrupt and over-limit inputs before submitting or sending anything', async () => {
-  const { f, edit } = await inpaintFixture();
+  const { f, edit, vision } = await inpaintFixture();
   const submitting = vi.spyOn(f.store, 'submitting');
   const corrupt = f.bytes.subarray(0, 16);
   const large = Buffer.from(f.bytes);
@@ -270,11 +239,12 @@ it('rejects empty, corrupt and over-limit inputs before submitting or sending an
       .toMatchObject({ status: 'rejected', errorCode: 'IMAGE_INPUT_INVALID' });
   }
   expect(submitting).not.toHaveBeenCalled();
+  expect(vision).not.toHaveBeenCalled();
   expect(f.transport).not.toHaveBeenCalled();
   expect(f.objects.putImage).not.toHaveBeenCalled();
 });
 
-it('recovers a composite receipt from base64 and bounded downloads with sparse invalid indices', async () => {
+it('recovers an unmodified receipt from base64 and bounded downloads with sparse invalid indices', async () => {
   const cancel = vi.fn();
   const chunk = new Uint8Array(1024 * 1024);
   const edited = await sharp({
@@ -332,123 +302,78 @@ it('recovers a composite receipt from base64 and bounded downloads with sparse i
   expect(f.objects.readImage).toHaveBeenCalledTimes(2);
   expect(f.stored.get(job.mask.key)!.bytes).toEqual(preview);
   const form = f.transport.mock.calls[0]![1]?.body as FormData;
-  expect(form.get('prompt')).toBe(
-    prompt +
-      '\n\n严格仅在蒙版透明区域内执行上述修改，使修改内容在尺寸、透视、光影与材质上和原图自然协调；蒙版外的所有区域（包括画面的其他人物、视角与背景）必须与原图保持完全一致，不得改动。',
-  );
-  expect(form.get('input_fidelity')).toBe('high');
-  const sent = Buffer.from(await (form.get('mask') as File).arrayBuffer());
-  const row = Buffer.from([0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255]);
-  expect(await sharp(sent).raw().toBuffer()).toEqual(Buffer.concat([row, row]));
+  expect(form.get('prompt')).toBe(instruction);
+  expect(form.get('n')).toBe('5');
+  expect(form.has('mask')).toBe(false);
+  expect(form.has('input_fidelity')).toBe(false);
   const {
     rows: [stored],
   } = await f.pool.query('SELECT command FROM mio_image_jobs WHERE id=$1', [job.jobId]);
   expect(stored.command.input.prompt).toBe(prompt);
   expect(stored.command.input).not.toHaveProperty('input_fidelity');
   const { checkpoint } = (await f.files.load(job.jobId, stored.command.messageId, 5))!;
-  expect(checkpoint.invalidIndices).toEqual([1, 3, 4]);
-  expect(checkpoint.images.map(({ index }) => index)).toEqual([0, 2]);
-  const expected = Buffer.from([119, 153, 187, 255, 229, 64, 40, 255, 119, 153, 187, 255]);
+  // The bounded download is rejected on receive, damaged base64 during materialization.
+  expect(checkpoint.invalidIndices).toEqual([3, 1, 4]);
+  expect(checkpoint.images.map(({ index }) => index)).toEqual([0, 1, 2, 4]);
+  expect(Object.keys(checkpoint.outputs)).toEqual(['0', '2']);
   for (const image of checkpoint.images) {
     const png = await f.files.read(job.jobId, image);
     expect(image.format).toBe('png');
-    expect(await sharp(png).raw().toBuffer()).toEqual(Buffer.concat([expected, expected]));
+    if (image.index === 1) {
+      expect(png).toEqual(damaged);
+      continue;
+    }
+    if (image.index === 4) {
+      expect(png.toString()).toBe('<svg xmlns="http://www.w3.org/2000/svg" width="3" height="2"/>');
+      continue;
+    }
+    expect(png).toEqual(edited);
     expect(f.stored.get(checkpoint.outputs[image.index]!.key)!.bytes).toEqual(png);
   }
 });
 
-it('uses the very same hard 5px expansion for the edit and feathered composite, without clearing the source', async () => {
-  const width = 802;
-  const height = 768;
-  const original = await sharp({ create: { width, height, channels: 3, background: '#123456' } })
-    .png()
-    .toBuffer();
-  const selection = await maskPng(width, height, (x, y) =>
-    (x >= 25 && x <= 44 && y >= 27 && y <= 40) || (x === 100 && y === 2) ? 0 : 255,
+it('persists a semantic JPEG response in its original format without rescaling', async () => {
+  const { f, edit } = await inpaintFixture();
+  const jpeg = await sharp(f.bytes).resize(33, 19, { fit: 'fill' }).jpeg().toBuffer();
+  f.transport.mockResolvedValueOnce(
+    Response.json({ data: [{ b64_json: jpeg.toString('base64') }] }),
   );
-  const { context, maskPng: sent } = (await prepareInpaint(
-    original,
-    selection,
-    'placeholder',
-    true,
-    'erase',
-  ))!;
-  const weights = await inpaintWeights(context);
-  const mask = await sharp(sent).raw().toBuffer();
-  const changed = await sharp({ create: { width, height, channels: 3, background: '#ffffff' } })
-    .png()
-    .toBuffer();
-  const output = await sharp(await compositeInpaint(context, weights, changed))
-    .raw()
-    .toBuffer();
-  const expected = Buffer.from(context.source);
-  let mismatches = 0;
-  for (let i = 0; i < weights.length; i++) {
-    const x = i % width,
-      y = Math.floor(i / width);
-    const selected = (x >= 20 && x <= 49 && y >= 22 && y <= 45) || (x >= 95 && x <= 105 && y <= 7);
-    if (mask.readUInt32BE(i * 4) !== (selected ? 0xffffff00 : 0x000000ff)) mismatches++;
-    if (!selected && weights[i] !== 0) mismatches++;
-    if (selected)
-      for (let c = 0; c < 3; c++) {
-        const j = 3 * i + c;
-        expected[j] = Math.round((weights[i]! * 255 + (255 - weights[i]!) * expected[j]!) / 255);
-      }
-  }
-  expect(mismatches).toBe(0);
-  expect(weights[30 * width + 20]).toBeGreaterThan(0);
-  expect(weights[30 * width + 20]).toBeLessThan(255);
-  expect(weights[30 * width + 25]).toBe(255);
-  expect(weights[2 * width + 100]).toBe(255);
-  expect(output.equals(expected)).toBe(true);
-  expect(context.source.equals(await sharp(original).raw().toBuffer())).toBe(true);
+  const job = await edit(f.bytes, await maskPng(3, 2, () => 0));
+  await expect.poll(job.view).toMatchObject({ status: 'completed' });
+  const { rows } = await f.pool.query(
+    `SELECT a.raw_key,a.content_type,h.width,h.height FROM mio_asset_history h
+       JOIN mio_assets a ON a.id=h.asset_id WHERE h.business_task_id=$1`,
+    [job.jobId],
+  );
+  expect(rows).toMatchObject([{ content_type: 'image/jpeg', width: 33, height: 19 }]);
+  expect(f.stored.get(rows[0].raw_key)!.bytes).toEqual(jpeg);
 });
 
-it.each([false, true])(
-  'skips mask echoes and stops at the first complete edit with source alpha=%s',
-  async (alpha) => {
-    const download = vi.fn();
-    const { f, edit } = await inpaintFixture(async (url) => {
-      download(url);
-      throw new Error('unexpected download');
+it('stops before the image POST when the local edit position is ambiguous or malformed', async () => {
+  const { f, edit, vision } = await inpaintFixture();
+  for (const [text, status, errorCode] of [
+    ['{"ambiguous":true}', 'rejected', 'IMAGE_INPUT_INVALID'],
+    ['{"ambiguous":false,"edit_instruction":""}', 'failed', 'MODEL_OUTPUT_INVALID'],
+  ] as const) {
+    vision.mockImplementationOnce(async ({ observe }) => {
+      const observation = { status: 200, finish: 'stop' };
+      await observe(observation);
+      return { status: 'succeeded', text, observation };
     });
-    const original = alpha ? f.bytes : await sharp(f.bytes).removeAlpha().png().toBuffer();
-    const echo = await maskPng(3, 2, (x) => (x === 1 ? 0 : 255));
-    const edited = await sharp({
-      create: { width: 3, height: 2, channels: 4, background: '#ff0000' },
-    })
-      .png()
-      .toBuffer();
-    const layer = { b64_json: echo.toString('base64') };
-    f.transport
-      .mockResolvedValueOnce(
-        Response.json({
-          data: [
-            layer,
-            { b64_json: edited.toString('base64') },
-            { url: 'https://fixture.invalid/unused' },
-          ],
-        }),
-      )
-      .mockResolvedValueOnce(Response.json({ data: [layer, layer] }));
-    const good = await edit(original, echo);
-    await expect.poll(good.view).toMatchObject({ status: 'completed', outputs: [{ index: 0 }] });
-    const saved = vi.mocked(f.objects.putImage!).mock.calls[0]![1];
-    const line = Buffer.from(
-      alpha
-        ? [119, 153, 187, 255, 255, 0, 0, 255, 119, 153, 187, 255]
-        : [119, 153, 187, 255, 0, 0, 119, 153, 187],
-    );
-    expect(await sharp(saved).raw().toBuffer()).toEqual(Buffer.concat([line, line]));
-    const bad = await edit(original, echo);
-    await expect
-      .poll(bad.view)
-      .toMatchObject({ status: 'failed', errorCode: 'IMAGE_OUTPUT_INVALID', outputs: [] });
-    expect(download).not.toHaveBeenCalled();
-    expect(f.transport).toHaveBeenCalledTimes(2);
-    expect(f.objects.putImage).toHaveBeenCalledTimes(2);
-  },
-);
+    const job = await edit(f.bytes, await maskPng(3, 2, () => 0));
+    await expect.poll(job.view).toMatchObject({ status, errorCode, outputs: [] });
+    expect(
+      (
+        await f.pool.query(
+          "SELECT 1 FROM mio_asset_holders WHERE holder_id=$1 AND holder_type='image_input'",
+          [job.jobId],
+        )
+      ).rows,
+    ).toEqual([]);
+  }
+  expect(vision).toHaveBeenCalledTimes(2);
+  expect(f.transport).not.toHaveBeenCalled();
+});
 
 it('reports an unavailable download without publishing any image or resubmitting', async () => {
   const { f, edit } = await inpaintFixture(async (_url, _signal, consume) =>
@@ -465,7 +390,7 @@ it('reports an unavailable download without publishing any image or resubmitting
   expect(f.transport).toHaveBeenCalledOnce();
 });
 
-it('retains the earlier composite when a later download fails without re-fetching it', async () => {
+it('retains the earlier original output when a later download fails without re-fetching it', async () => {
   const downloads: string[] = [];
   const { f, edit } = await inpaintFixture(async (url, _signal, consume) => {
     downloads.push(url.pathname);
@@ -498,8 +423,7 @@ it('retains the earlier composite when a later download fails without re-fetchin
     invalidIndices: [],
   });
   const saved = await f.files.read(job.jobId, checkpoint.images[0]!);
-  const row = Buffer.from([119, 153, 187, 255, 255, 0, 0, 255, 119, 153, 187, 255]);
-  expect(await sharp(saved).raw().toBuffer()).toEqual(Buffer.concat([row, row]));
+  expect(saved).toEqual(red);
   expect(downloads).toEqual(['/failing']);
   expect(f.transport).toHaveBeenCalledOnce();
   expect(f.objects.putImage).toHaveBeenCalledTimes(2);

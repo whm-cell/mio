@@ -282,10 +282,7 @@ export function parseEpisodeBatch(
   const root = structureIssues(issues, [], '本批');
   const value = parsed.value;
   if (!root.checkFields(value, ['episodes', 'subjects'])) return { ok: false, issues };
-  const subjects = parseSubjects(
-    value.subjects,
-    input.episodes.flatMap(({ title, text }) => [title, text]),
-  );
+  const subjects = parseSubjects(value.subjects);
   if (!subjects.ok) return subjects;
   const list = parseEpisodeList(value.episodes, input.episodes.length, undefined, root);
   if (!list?.countIsValid) return { ok: false, issues };

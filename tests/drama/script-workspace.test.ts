@@ -2105,7 +2105,7 @@ it('adopts unchanged scene estimates and narration and restores the requested du
   });
   const batch = JSON.stringify({
     ...episodeOutlines(1),
-    subjects: [{ ...scriptBlueprint.subjects[0], evidence: '阿青从看台捡起信。' }],
+    subjects: scriptBlueprint.subjects,
   });
   const design = JSON.stringify({ scriptDesign: scriptBlueprint.scriptDesign });
   f.respond(batch);
@@ -2739,9 +2739,7 @@ it('keeps all 54 verified subjects when a long blueprint refresh must retain one
     displayRole: '乘客',
     description: '乘车前往山城。',
   }));
-  const parts = [passengers.slice(0, 27), passengers.slice(27)].map((group) =>
-    group.map((subject) => ({ ...subject, evidence: subject.name + '上车。' })),
-  );
+  const parts = [passengers.slice(0, 27), passengers.slice(27)];
   const saved = await json<ScriptWorkspaceRow & { structure: ScriptStructure }>(
     await call(
       path,
@@ -2752,7 +2750,7 @@ it('keeps all 54 verified subjects when a long blueprint refresh must retain one
           op: 'update',
           itemId,
           changes: {
-            text: parts[index]!.map(({ evidence }) => evidence)
+            text: parts[index]!.map(({ name }) => name + '上车。')
               .join('')
               .padEnd(18_000, '雨'),
           },
@@ -3143,19 +3141,18 @@ it.each([true, false])(
       description: '在故事最后归还钥匙的人。',
     };
     const invented = { ...oldWei, name: '白衣祭司' };
-    const earlyEvidence = '首个事实：阿青拿到一把铜钥匙。';
-    const lateEvidence = '最后事实：老魏交还了铜钥匙。';
+    const firstLine = '首个事实：阿青拿到一把铜钥匙。';
+    const lastLine = '最后事实：老魏交还了铜钥匙。';
+    const extraField = { ...oldWei, evidence: lastLine };
     const outlines = episodeOutlines(2);
     outlines.episodes[1]!.characters = ['阿青', '老魏'];
     if (titled) {
       const answer = async (request: Request) => {
         const messages = promptMessages(await request.json());
-        const first = messages[1]!.includes(earlyEvidence);
+        const first = messages[1]!.includes(firstLine);
         const subjects = first
-          ? [{ ...scriptBlueprint.subjects[0], evidence: earlyEvidence }]
-          : [{ ...oldWei, evidence: lateEvidence }];
-        if (!first && !messages.at(-1)!.includes('validation_issues'))
-          subjects.push({ ...scriptBlueprint.subjects[0]!, evidence: earlyEvidence });
+          ? scriptBlueprint.subjects
+          : [messages.at(-1)!.includes('validation_issues') ? oldWei : extraField];
         return protocolResponse(
           request,
           JSON.stringify({ episodes: [outlines.episodes[first ? 0 : 1]], subjects }),
@@ -3173,19 +3170,12 @@ it.each([true, false])(
           : final
             ? '最后片段老魏交还铜钥匙。'
             : '阿青沿着铁轨查访。';
-        const subjects = originalPart.includes(earlyEvidence)
-          ? [{ ...scriptBlueprint.subjects[0]!, evidence: earlyEvidence }]
-          : [];
+        const subjects = originalPart.includes(firstLine) ? [...scriptBlueprint.subjects] : [];
         if (final) {
-          expect(originalPart).toContain(lateEvidence);
-          expect(originalPart).not.toContain(earlyEvidence);
-          subjects.push({ ...oldWei, evidence: lateEvidence });
-          f.respond(
-            JSON.stringify({
-              facts,
-              subjects: [...subjects, { ...scriptBlueprint.subjects[0], evidence: earlyEvidence }],
-            }),
-          );
+          expect(originalPart).toContain(lastLine);
+          expect(originalPart).not.toContain(firstLine);
+          f.respond(JSON.stringify({ facts, subjects: [...subjects, extraField] }));
+          subjects.push(oldWei);
         }
         f.respond(JSON.stringify({ facts, subjects }));
       }
@@ -3213,12 +3203,12 @@ it.each([true, false])(
       expect(batches.every(([system]) => system!.includes('根字段恰为 episodes 和 subjects'))).toBe(
         true,
       );
-      const initial = batches.find((messages) => messages[1]!.includes(earlyEvidence))!;
+      const initial = batches.find((messages) => messages[1]!.includes(firstLine))!;
       expect(initial[1]).toContain('场前序幕');
-      expect(initial[1]).not.toContain(lateEvidence);
-      const second = batches.filter((messages) => messages[1]!.includes(lateEvidence));
+      expect(initial[1]).not.toContain(lastLine);
+      const second = batches.filter((messages) => messages[1]!.includes(lastLine));
       expect(second).toHaveLength(2);
-      expect(second[1]!.at(-1)).toContain('当前片段连续原文');
+      expect(second[1]!.at(-1)).toContain('STRUCTURE_FIELD_UNEXPECTED');
       const summary = calls.at(-1)!;
       expect(summary[0]).toContain('唯一根字段为 scriptDesign');
       expect(summary[1]).toContain(
@@ -3234,7 +3224,7 @@ it.each([true, false])(
         .join('\n');
       expect(allParts).toContain('首个事实');
       expect(calls[partEnds.length - 1]![1]).toContain('最后事实');
-      expect(calls[partEnds.length]!.at(-1)).toContain('当前片段连续原文');
+      expect(calls[partEnds.length]!.at(-1)).toContain('STRUCTURE_FIELD_UNEXPECTED');
       expect(calls[partEnds.length + 1]![1]).toContain('第一片段阿青拿到铜钥匙');
       expect(calls[partEnds.length + 1]![1]).toContain('最后片段老魏交还铜钥匙');
       expect(calls[partEnds.length + 2]!.at(-1)).toContain('请仅提供 scriptDesign');

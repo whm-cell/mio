@@ -67,8 +67,7 @@ export const scriptEpisodeBatchSystem = [
   '按原稿提取这一批连续分集的大纲和主体名册。不拆集、不改写、不返回正文、设计或分析过程。',
   '仅输出严格 JSON，根字段恰为 episodes 和 subjects。episodes 与输入逐集对应，保留原 episodeNumber 和顺序。每项仅含 episodeNumber、title、keyPlotPoints、characters、scenes、props、cliffhanger。title 使用不含集号或 Markdown 标记的纯标题，缺少标题时据内容拟题。',
   episodeFields,
-  'subjects 收录本批全部出场主体，同类同名合并。每项仅含 kind、name、displayRole、description、evidence。kind 为 character、scene 或 prop。使用原文名称，具体地点保留区分空间的括号，镜头和叙事标记不作场景。非角色的 displayRole 为空字符串。description 写一两句具体事实。',
-  'evidence 从本批对应分集逐字引用含 name 的连续原文，最多 900 UTF-8 字节。不得虚构或省略配角。',
+  'subjects 收录本批全部出场主体，同类同名合并，不得虚构或省略配角。每项仅含 kind、name、displayRole、description。kind 为 character、scene 或 prop。使用原文名称，具体地点保留区分空间的括号，镜头和叙事标记不作场景。非角色的 displayRole 为空字符串。description 写一两句具体事实。',
 ].join('\n');
 
 export const scriptEpisodeContentSystem = [
@@ -92,8 +91,8 @@ export const episodeRegenerateSystem = [
 export const scriptPartFactsSystem = [
   UNTRUSTED_MATERIAL_DECLARATION,
   '你负责核对长篇剧本中的一个连续原文片段。提取片段中的行动、因果、转折、集尾停点及可确认的人物和主体。记录片段开始和最后发生的关键事，保留只在片段末尾出现的事实。',
-  '只输出严格 JSON，根字段 facts 和 subjects。facts 在 1800 UTF-8 字节内按原文顺序写清剧情，拒绝堆砌套话或接写。subjects 收录有稳定身份或实际作用的主体，每项为 kind、name、displayRole、description、evidence。kind 为 character、scene 或 prop。非角色的 displayRole 为空字符串。',
-  '每项 evidence 引用当前片段中包含主体原有 name 的连续原文，逐字保留，不超过 900 UTF-8 字节。当前片段没有依据的主体不收录。',
+  '只输出严格 JSON，根字段 facts 和 subjects。facts 在 1800 UTF-8 字节内按原文顺序写清剧情，拒绝堆砌套话或接写。',
+  'subjects 收录有稳定身份或实际作用的主体，当前片段没有依据的主体不收录。每项仅含 kind、name、displayRole、description。kind 为 character、scene 或 prop。非角色的 displayRole 为空字符串。',
 ].join('\n');
 
 export const longScriptOutlinesSystem = [

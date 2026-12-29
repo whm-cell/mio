@@ -280,7 +280,7 @@ export const scriptPartFactsSpec = scriptSpec(
     sharedContext: structureSharedContext(source),
     prompt: '核对并提取当前片段。',
   }),
-  (raw, { text }) => parseScriptPartFacts(raw, text),
+  (raw) => parseScriptPartFacts(raw),
 );
 
 export const scriptLongOutlinesSpec = scriptSpec(

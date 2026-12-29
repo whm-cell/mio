@@ -109,9 +109,9 @@ function hasSourceEvidence(source: readonly string[], name: string, evidence: un
 
 export function parseSubjects(
   raw: unknown,
-  source?: readonly string[],
-  list: 'subjects' | 'missingCharacters' = 'subjects',
+  ...audit: [] | [source: readonly string[], list: 'missingCharacters']
 ): ParseResult<readonly StructureSubject[]> {
+  const [auditSource, list = 'subjects'] = audit;
   if (!Array.isArray(raw)) return invalidStructure([list], '必须提供主体数组。');
   const subjects: StructureSubject[] = [];
   const issues: ValidationIssue[] = [];
@@ -119,9 +119,7 @@ export function parseSubjects(
   const fields =
     list === 'missingCharacters'
       ? ['name', 'displayRole', 'description', 'evidence']
-      : source === undefined
-        ? subjectFields
-        : [...subjectFields, 'evidence'];
+      : subjectFields;
   for (const [index, subject] of raw.entries()) {
     const validation = structureIssues(issues, [list, index], `第 ${index + 1} 个主体`);
     if (validation.full) break;
@@ -140,7 +138,7 @@ export function parseSubjects(
       !/^(?:[#*]|\d+[.、]|(?:角色|场景|道具)\s*[:：])/u.test(name.trim());
     if (!validName) report('name', 'SUBJECT_NAME_INVALID', '请使用干净的主体名称。');
     else {
-      if (source !== undefined && !hasSourceEvidence(source, name, subject.evidence))
+      if (auditSource !== undefined && !hasSourceEvidence(auditSource, name, subject.evidence))
         report(
           'evidence',
           'SUBJECT_EVIDENCE_INVALID',
@@ -200,10 +198,7 @@ export function parseBlueprintCharacterAudit(
   return parseSubjects(parsed.value.missingCharacters, [script], 'missingCharacters');
 }
 
-export function parseScriptPartFacts(
-  raw: string,
-  source: string,
-): ParseResult<{
+export function parseScriptPartFacts(raw: string): ParseResult<{
   readonly facts: string;
   readonly subjects: readonly StructureSubject[];
 }> {
@@ -215,7 +210,7 @@ export function parseScriptPartFacts(
     !useful(parsed.value.facts)
   )
     return invalidStructure(['facts'], '请给出用于全剧分集的关键事实，最多 1800 UTF-8 字节。');
-  const subjects = parseSubjects(parsed.value.subjects, [source]);
+  const subjects = parseSubjects(parsed.value.subjects);
   return subjects.ok
     ? { ok: true, value: { facts: parsed.value.facts, subjects: subjects.value } }
     : subjects;

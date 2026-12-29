@@ -448,7 +448,6 @@ it('rejects a merged roster above 8 MiB without trimming subjects or replacing t
     subjects: list.map((name) => ({
       kind: 'character',
       name,
-      evidence: name,
       displayRole: '',
       description,
     })),

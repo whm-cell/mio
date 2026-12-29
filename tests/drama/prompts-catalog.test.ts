@@ -15,7 +15,9 @@ import { estimateTokens, remainingPromptTokens } from '../../src/prompts/budget.
 import {
   episodeRegenerateSpec,
   scriptDesignSpec,
+  scriptEpisodeBatchSpec,
   scriptLongOutlinesSpec,
+  scriptPartFactsSpec,
   structureBlueprintSpec,
   structureEpisodeContentSpec,
   structureOutlinesSpec,
@@ -280,6 +282,56 @@ function scriptExecution(
   return { task, runner, snapshot, observations };
 }
 
+it('accepts a qualified scene without a verbatim quote in both episode batches and part facts', () => {
+  const text = '【00:00-00:40】　日·内·茅屋\n阿青进门。';
+  const part = { project: '归乡', text };
+  const batch = {
+    project: part.project,
+    firstEpisodeNumber: 1,
+    episodes: [{ title: '归乡', text }],
+  };
+  const scene = {
+    kind: 'scene',
+    name: '茅屋（内）',
+    displayRole: '',
+    description: '阿青进门的屋内。',
+  };
+  const subjects = [...scriptBlueprint.subjects, scene];
+  const episodes = [{ ...episodeOutlines(1).episodes[0], scenes: [scene.name] }];
+  const facts = '阿青走进茅屋。';
+  expect(
+    scriptEpisodeBatchSpec.parseAndValidate(JSON.stringify({ episodes, subjects }), batch),
+  ).toMatchObject({ ok: true, value: { subjects, episodes: [{ text, scenes: [scene.name] }] } });
+  expect(scriptPartFactsSpec.parseAndValidate(JSON.stringify({ facts, subjects }), part)).toEqual({
+    ok: true,
+    value: { facts, subjects },
+  });
+  for (const { system } of [
+    scriptEpisodeBatchSpec.buildInput(batch),
+    scriptPartFactsSpec.buildInput(part),
+  ]) {
+    expect(system).toContain('kind、name、displayRole、description');
+    expect(system).not.toContain('evidence');
+  }
+
+  const invalid = [
+    { ...scene, name: '茅屋', evidence: '茅屋' },
+    { ...scene, name: '特写' },
+  ];
+  for (const result of [
+    scriptEpisodeBatchSpec.parseAndValidate(JSON.stringify({ episodes, subjects: invalid }), batch),
+    scriptPartFactsSpec.parseAndValidate(JSON.stringify({ facts, subjects: invalid }), part),
+  ]) {
+    expect(result).toMatchObject({
+      ok: false,
+      issues: [
+        { path: ['subjects', 0, 'evidence'], code: 'STRUCTURE_FIELD_UNEXPECTED' },
+        { path: ['subjects', 1, 'name'], code: 'SUBJECT_NAME_INVALID' },
+      ],
+    });
+  }
+});
+
 it('keeps 68 DOCX episodes byte for byte and merges complete typed rosters in source order despite out-of-order calls', async () => {
   const hall = '火车站（候车厅）';
   const platform = '火车站（站台）';
@@ -363,7 +415,6 @@ it('keeps 68 DOCX episodes byte for byte and merges complete typed rosters in so
       { kind: 'prop', name: '车票' },
     ].map((subject) => ({
       ...subject,
-      evidence: subject.name,
       displayRole: '',
       description: '初见于第' + (start + 1) + '集。',
     }));
@@ -526,8 +577,10 @@ it.each([
         ...episodeOutlines(1),
         subjects:
           mode === 'wrong kind'
-            ? [{ ...scriptBlueprint.subjects[0], kind: 'prop', displayRole: '', evidence: '阿青' }]
-            : [],
+            ? [{ ...scriptBlueprint.subjects[0], kind: 'prop', displayRole: '' }]
+            : mode === 'unknown name'
+              ? []
+              : scriptBlueprint.subjects,
       }),
       false,
       mode === 'max-tokens' || mode === 'incomplete' ? { ending: mode } : {},
@@ -594,13 +647,7 @@ it('generates ordered local outline ranges for 68 requested episodes from untitl
   expect(plan.input).toMatchObject({ sourcePartEnds: parts.map((_, i) => (i + 1) * 500) });
   const facts = parts.map((_, i) => ({
     facts: '旅客' + (i + 1) + '乘车。',
-    subjects: [
-      {
-        ...scriptBlueprint.subjects[0],
-        name: '旅客' + (i + 1),
-        evidence: '旅客' + (i + 1) + '抵达车站。',
-      },
-    ],
+    subjects: [{ ...scriptBlueprint.subjects[0], name: '旅客' + (i + 1) }],
   }));
   const counts = [8, 8, 8, 8, 8, 8, 8, 8, 4];
   const outlines = counts.map((count, batch) => ({
@@ -758,7 +805,7 @@ it('uses a clean generated title for a number-only heading and keeps the exact b
   const replies = [
     {
       episodes: [{ ...episodeOutlines(1).episodes[0], title: '## 第01集　老牛' }],
-      subjects: [{ ...scriptBlueprint.subjects[0], evidence: '阿青' }],
+      subjects: scriptBlueprint.subjects,
     },
     { scriptDesign: scriptBlueprint.scriptDesign },
   ];
@@ -980,12 +1027,7 @@ it('preserves the entire verified cast and repairs oversized boundaries of a lon
   const ends = Array.from({ length: 20 }, (_, index) => (index + 1) * 15_000);
   const factsFor = (part: string, index: number) => ({
     facts: '列车驶过第' + (index + 1) + '站。',
-    subjects: people
-      .filter(({ name }) => part.includes(name + '上车。'))
-      .map((subject) => ({
-        ...subject,
-        evidence: subject.name + '上车。',
-      })),
+    subjects: people.filter(({ name }) => part.includes(name + '上车。')),
   });
   const replies = [
     ...ends.map((end, i) => factsFor(text.slice(end - 15_000, end), i)),

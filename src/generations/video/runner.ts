@@ -562,6 +562,7 @@ export function createVideoRunner(
       }
       try {
         let prep = row.material_prep;
+        const reusedPinnedPrep = Boolean(prep && prep.supplierId !== null);
         if (!prep || prep.supplierId === null) {
           const suppliers = await transports.materials.keySuppliers(key, bounded);
           const modelId = row.route_snapshot.modelId;
@@ -586,8 +587,8 @@ export function createVideoRunner(
             throw new MaterialError(409, 'MATERIAL_MODEL_SUPPLIER_MISMATCH');
           prep = {
             supplierId: suppliers.assetSupplierId,
-            deadlineAt: new Date(prepWindowDeadline).toISOString(),
-            healedMaterialIds: [],
+            deadlineAt: row.material_prep?.deadlineAt ?? new Date(prepWindowDeadline).toISOString(),
+            healedMaterialIds: row.material_prep?.healedMaterialIds ?? [],
           };
           if (!(await store.saveMaterialPrep(row, prep))) return;
         }
@@ -621,9 +622,11 @@ export function createVideoRunner(
           } else await store.release(row, 3000);
           return;
         }
-        const currentSuppliers = await transports.materials.keySuppliers(key, bounded);
-        if (currentSuppliers.assetSupplierId !== prep.supplierId)
-          throw new MaterialError(409, 'MATERIAL_SUPPLIER_CHANGED');
+        if (reusedPinnedPrep) {
+          const currentSuppliers = await transports.materials.keySuppliers(key, bounded);
+          if (currentSuppliers.assetSupplierId !== prep.supplierId)
+            throw new MaterialError(409, 'MATERIAL_SUPPLIER_CHANGED');
+        }
       } catch (error) {
         const retryAfter = error instanceof MaterialUpstreamError ? error.retryAfterMs : undefined;
         let prep = row.material_prep;

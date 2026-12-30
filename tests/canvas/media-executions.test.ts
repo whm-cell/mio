@@ -364,14 +364,14 @@ it('freezes exact narration and ordered typed video inputs, resumes only known a
   const materialId = randomUUID();
   await f.pool.query(
     `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,
-      upstream_scope,group_type,name,auth_status,state)
-      VALUES($1,$2,'onelink',$3,'onelink-volc-ark','aigc','组','not_applicable','ready')`,
+      group_type,name,auth_status,state)
+      VALUES($1,$2,'onelink',$3,'aigc','组','not_applicable','ready')`,
     [group, f.ownerId, randomUUID()],
   );
   await f.pool.query(
-    `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,upstream_asset_id,
+    `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,
       asset_type,name,state,registration_credential_version)
-      VALUES($1,$2,'onelink',$3,'fixture-remote-id','image','素材','active',1)`,
+      VALUES($1,$2,'onelink',$3,'image','素材','active',1)`,
     [materialId, f.ownerId, group],
   );
   await result('cert', { materialId });

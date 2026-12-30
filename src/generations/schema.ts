@@ -101,7 +101,7 @@ ALTER TABLE mio_video_executions DROP CONSTRAINT IF EXISTS mio_video_executions_
 ALTER TABLE mio_video_executions ADD CONSTRAINT mio_video_executions_material_prep_check CHECK(
   material_prep IS NULL OR (
     jsonb_typeof(material_prep)='object' AND
-    jsonb_typeof(material_prep->'supplierId')='string' AND
+    jsonb_typeof(material_prep->'supplierId') IN ('string','null') AND
     jsonb_typeof(material_prep->'deadlineAt')='string' AND
     jsonb_typeof(material_prep->'healedMaterialIds')='array'
   )

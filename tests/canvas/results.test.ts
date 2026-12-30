@@ -161,8 +161,8 @@ it('resolves bound certification materials and preserves manual text without cre
   const group = randomUUID();
   await f.pool.query(
     `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,
-      upstream_scope,group_type,name,auth_status,state)
-      VALUES($1,$2,'onelink',$3,'onelink-volc-ark','aigc','组','not_applicable','ready')`,
+      group_type,name,auth_status,state)
+      VALUES($1,$2,'onelink',$3,'aigc','组','not_applicable','ready')`,
     [group, f.ownerId, randomUUID()],
   );
   const history = await f.history();
@@ -170,14 +170,13 @@ it('resolves bound certification materials and preserves manual text without cre
   for (const [index, materialId] of materialIds.entries()) {
     await f.pool.query(
       `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,source_asset_id,
-       upstream_asset_id,asset_type,name,state,registration_credential_version)
-       VALUES($1,$2,'onelink',$3,$4,$5,'image','图片',$6,1)`,
+       asset_type,name,state,registration_credential_version)
+       VALUES($1,$2,'onelink',$3,$4,'image','图片',$5,1)`,
       [
         materialId,
         f.ownerId,
         group,
         index === 0 ? history.input.assetId : null,
-        'fixture-supplier-' + materialId,
         index === 2 ? 'rejected' : 'active',
       ],
     );
@@ -253,14 +252,14 @@ it('binds and copies video material results only on matching video nodes', async
   const materialId = randomUUID();
   await f.pool.query(
     `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,
-      upstream_scope,group_type,name,auth_status,state)
-      VALUES($1,$2,'onelink',$3,'onelink-volc-ark','aigc','Video group','not_applicable','ready')`,
+      group_type,name,auth_status,state)
+      VALUES($1,$2,'onelink',$3,'aigc','Video group','not_applicable','ready')`,
     [groupId, f.ownerId, randomUUID()],
   );
   await f.pool.query(
-    `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,upstream_asset_id,asset_type,
+    `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,asset_type,
       name,state,registration_credential_version)
-      VALUES($1,$2,'onelink',$3,'asset-20261130000000-Copy1','video','Clip','active',1)`,
+      VALUES($1,$2,'onelink',$3,'video','Clip','active',1)`,
     [materialId, f.ownerId, groupId],
   );
   expect(

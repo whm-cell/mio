@@ -156,12 +156,12 @@ it('rolls back the whole document on a claimed material source and releases only
   const materialId = randomUUID();
   await f.pool.query(
     `WITH groups AS (
-      INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,group_type,name,auth_status,state)
-      VALUES($1,$2,'onelink',$3,'onelink-volc-ark','aigc','素材分组','not_applicable','ready')
+      INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,group_type,name,auth_status,state)
+      VALUES($1,$2,'onelink',$3,'aigc','素材分组','not_applicable','ready')
       RETURNING id,owner_id
     )
-    INSERT INTO mio_materials(id,owner_id,provider_type,group_id,source_asset_id,upstream_asset_id,asset_type,name,state,registration_credential_version)
-    SELECT $4,owner_id,'onelink',id,$5,'asset-claimed-source','image','素材','active',1 FROM groups`,
+    INSERT INTO mio_materials(id,owner_id,provider_type,group_id,source_asset_id,asset_type,name,state,registration_credential_version)
+    SELECT $4,owner_id,'onelink',id,$5,'image','素材','active',1 FROM groups`,
     [randomUUID(), f.ownerId, randomUUID(), materialId, source],
   );
   const initial = document([

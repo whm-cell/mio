@@ -118,14 +118,13 @@ async function loadNativeHolders(pool: Pool, owner: string, ids: Direct) {
   );
   await pool.query(
     `WITH group_row AS (
-      INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,
-        upstream_group_id,group_type,name,auth_status,state)
-      VALUES(gen_random_uuid(),$1,'onelink',gen_random_uuid(),'onelink-volc-ark','dry-run-group','aigc','fixture','not_applicable','ready')
+      INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,group_type,name,auth_status,state)
+      VALUES(gen_random_uuid(),$1,'onelink',gen_random_uuid(),'aigc','fixture','not_applicable','ready')
       RETURNING id
     )
-    INSERT INTO mio_materials(id,owner_id,provider_type,group_id,source_asset_id,upstream_asset_id,
+    INSERT INTO mio_materials(id,owner_id,provider_type,group_id,source_asset_id,
       asset_type,name,state,registration_credential_version)
-    SELECT gen_random_uuid(),$1,'onelink',id,$2,'dry-run-material','image','fixture','active',1 FROM group_row`,
+    SELECT gen_random_uuid(),$1,'onelink',id,$2,'image','fixture','active',1 FROM group_row`,
     [owner, ids.material],
   );
   await pool.query(

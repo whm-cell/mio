@@ -238,8 +238,16 @@ test('loads old drama and certified media through their native read stores', asy
   });
   expect(await materials.ownedMaterial(ownerId, materialId)).toMatchObject({
     source_asset_id: cover.storageObjectId,
-    upstream_asset_id: 'still-fixture',
   });
+  const materialBinding = await target.targets.media.query(
+    `SELECT upstream_asset_id
+       FROM mio_material_asset_bindings
+      WHERE owner_id=$1 AND material_id=$2
+        AND supplier_id='onelink-volc-ark'
+        AND state NOT IN ('invalidated','deleted')`,
+    [ownerId, materialId],
+  );
+  expect(materialBinding.rows).toEqual([{ upstream_asset_id: 'still-fixture' }]);
   const archive = await target.targets.media.query(
     "SELECT payload FROM mio_legacy_migration_archive WHERE kind='material_video'",
   );

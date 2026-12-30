@@ -78,10 +78,10 @@ export function importMaterial(client: PoolClient, item: Material, ownerId: stri
       await client.query(
         `INSERT INTO mio_material_asset_bindings(
           id,owner_id,provider_type,material_id,group_binding_id,supplier_id,
-          upstream_asset_id,upstream_status,state,last_synced_at)
-         SELECT $1,$2,'onelink',$3,gb.id,$4,$5,$6,$7,COALESCE($8,now())
+          upstream_asset_id,upstream_status,state)
+         SELECT $1,$2,'onelink',$3,gb.id,$4,$5,$6,$7
          FROM mio_material_group_bindings gb
-         WHERE gb.owner_id=$2 AND gb.group_id=$9 AND gb.supplier_id=$4`,
+         WHERE gb.owner_id=$2 AND gb.group_id=$8 AND gb.supplier_id=$4`,
         [
           createId(),
           ownerId,
@@ -90,7 +90,6 @@ export function importMaterial(client: PoolClient, item: Material, ownerId: stri
           item.upstreamAssetId,
           item.upstreamStatus,
           item.state,
-          item.updatedAt,
           item.groupId,
         ],
       );

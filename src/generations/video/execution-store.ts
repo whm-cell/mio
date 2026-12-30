@@ -327,7 +327,8 @@ export class VideoExecutionStore {
       `UPDATE mio_video_executions SET material_prep=$3::jsonb,updated_at=now()
        WHERE job_id=$1 AND claim_id=$2 AND phase='ready'
          AND (material_prep IS NULL OR
-           (material_prep->>'supplierId' IS NOT DISTINCT FROM $4::text AND material_prep->>'deadlineAt'=$5))`,
+           ((material_prep->>'supplierId' IS NULL OR material_prep->>'supplierId'=$4::text)
+            AND material_prep->>'deadlineAt'=$5))`,
       [row.id, row.claim_id, JSON.stringify(prep), prep.supplierId, prep.deadlineAt],
     );
     if (result.rowCount) row.material_prep = prep;

@@ -42,12 +42,12 @@ it('shares an explicit current projection and signs exactly the media it exposes
   const materialId = randomUUID();
   await f.pool.query(
     `WITH groups AS (
-      INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,group_type,name,auth_status,state)
-      VALUES($1,$2,'onelink',$3,'onelink-volc-ark','aigc','认证私有分组','not_applicable','ready')
+      INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,group_type,name,auth_status,state)
+      VALUES($1,$2,'onelink',$3,'aigc','认证私有分组','not_applicable','ready')
       RETURNING id,owner_id
     )
-    INSERT INTO mio_materials(id,owner_id,provider_type,group_id,source_asset_id,upstream_asset_id,asset_type,name,state,registration_credential_version)
-    SELECT $4,owner_id,'onelink',id,$5,'supplier_asset_id_private_value','image','内部素材','active',1 FROM groups`,
+    INSERT INTO mio_materials(id,owner_id,provider_type,group_id,source_asset_id,asset_type,name,state,registration_credential_version)
+    SELECT $4,owner_id,'onelink',id,$5,'image','内部素材','active',1 FROM groups`,
     [groupId, f.ownerId, randomUUID(), materialId, materialSource],
   );
   const draw = {

@@ -579,6 +579,18 @@ export class ConversationStore {
     if (!row) throw new ConversationError(HTTP_STATUS.NOT_FOUND, 'REQUEST_NOT_FOUND');
     return receipt(row);
   }
+  async latestCompletedRequestId(actor: Principal, id: string): Promise<string | null> {
+    await this.owned(actor, id);
+    const row = (
+      await this.pool.query<{ request_id: string }>(
+        `SELECT request_id FROM mio_conversation_requests
+         WHERE conversation_id=$1 AND status='completed' AND input_message_id IS NOT NULL
+         ORDER BY created_at DESC, request_id DESC LIMIT 1`,
+        [id],
+      )
+    ).rows[0];
+    return row?.request_id ?? null;
+  }
   /** Internal request correlation; never included in public receipts or snapshots. */
   async turnInput(actor: Principal, id: string, requestId: string) {
     const row = await this.owned(actor, id);

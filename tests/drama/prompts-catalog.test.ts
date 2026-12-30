@@ -566,7 +566,7 @@ it('keeps 68 DOCX episodes byte for byte and merges complete typed rosters in so
   };
   const authored = original.map(({ title, body }, i) => ({
     title,
-    text: (i === 0 ? '开场序幕\n' : '') + body + (i === 67 ? '' : '\n'),
+    text: body + (i === 67 ? '' : '\n'),
   }));
   expect(orderedScriptEpisodes(text)).toEqual(authored);
   expect(titledLongEpisodes(input)).toEqual(authored);
@@ -575,8 +575,12 @@ it('keeps 68 DOCX episodes byte for byte and merges complete typed rosters in so
     { action: 'script_confirm', input: { ...input, instruction: '调整冲突节奏' } },
     largeWindow,
   );
-  const boundaries = Array.from(text.matchAll(/^第\d+集　/gmu), (m) => m.index).slice(1);
-  expect(changed.input).toMatchObject({ sourcePartEnds: [...boundaries, text.length] });
+  const firstHeading = text.indexOf('第01集');
+  const boundaries = Array.from(text.matchAll(/^第\d+集　/gmu), (m) => m.index)
+    .slice(1)
+    .map((offset) => offset - firstHeading);
+  boundaries.push(text.length - firstHeading);
+  expect(changed.input).toMatchObject({ sourcePartEnds: boundaries });
   expect(changed.input).not.toHaveProperty('episodeBatchEnds');
   const ends = [8, 16, 24, 32, 40, 48, 56, 64, 68];
   expect(plan.input).toMatchObject({ episodeBatchEnds: ends });
@@ -658,7 +662,9 @@ it('keeps 68 DOCX episodes byte for byte and merges complete typed rosters in so
               '第' + (i + 1) + '集 ' + title + '：' + batchEpisodes[i]!.keyPlotPoints.join('、'),
           )
           .join('\n'),
-      ),
+      ) +
+        '\n' +
+        formatDataBlock('script_preamble', '开场序幕'),
     );
     const roster = result.output.subjects;
     expect(roster).toHaveLength(72);
@@ -689,6 +695,30 @@ it('keeps 68 DOCX episodes byte for byte and merges complete typed rosters in so
     await f.runtime.close();
     vi.unstubAllGlobals();
   }
+});
+
+it('keeps budgeted episode offsets aligned after removing a manuscript preamble', () => {
+  const preamble =
+    '《山城来信》\n【故事梗概】阿青在封锁前寻找失踪的父亲。\n【格式说明】每集保留场次标题。\n';
+  const episodes = Array.from(
+    { length: 7 },
+    (_, index) =>
+      `## 第${index + 1}集：${index === 0 ? '门前' : '回声' + index}\n` +
+      (index === 0 ? '阿青在山门前捡到一把铜钥匙。' : '阿青沿着铁路线寻找钥匙的主人。') +
+      (index % 2 === 0 ? '石' : '沙').repeat(6000),
+  );
+  const text = preamble + episodes.join('\n');
+  const input = manuscript(text, null, '');
+  const plan = prepareScriptTaskBudget(
+    { action: 'script_confirm', input: { ...input, instruction: '调整冲突节奏' } },
+    { contextWindow: 3200, maxOutputTokens: 512 },
+  );
+  expect(plan.action).toBe('script_confirm');
+  if (plan.action !== 'script_confirm') throw new Error('expected script_confirm plan');
+  expect(plan.input.text).toBe(text.slice(text.indexOf('## 第1集')));
+  expect(plan.input.text).not.toContain('故事梗概');
+  expect(plan.input.sourcePartEnds?.at(-1)).toBe(plan.input.text.length);
+  expect(orderedScriptEpisodes(text)[0]!.text).not.toContain('故事梗概');
 });
 
 it('expands sparse references in a single synthetic 68-episode batch through design', async () => {

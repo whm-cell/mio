@@ -57,6 +57,58 @@ it('admits 4 MiB JSON only for the manuscript, retaining episode and structure b
   }
 });
 
+it('parses optional adoption mode and rejects unknown values before dispatch', async () => {
+  const origin = 'https://client.example';
+  const actor = { userId: randomUUID(), sessionId: randomUUID() };
+  const adopt = vi.fn(async (_actor: typeof actor, _id: string, input: unknown) => input);
+  const handler = createDramaHandler({ adopt } as unknown as DramaService, async () => actor, [
+    origin,
+  ]);
+  const server = createServer(handler);
+  const address = await listenLoopback(server);
+  const url =
+    'http://127.0.0.1:' +
+    address.port +
+    '/api/v1/drama-projects/' +
+    randomUUID() +
+    '/script/adoptions';
+  const headers = { origin, cookie: 'session=owner', 'content-type': 'application/json' };
+  const base = {
+    requestId: randomUUID(),
+    baseRevision: 1,
+    conversationId: randomUUID(),
+    turnRequestId: 'turn-1',
+  };
+  try {
+    const automatic = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(base),
+    });
+    expect(automatic.status).toBe(201);
+    expect(await automatic.json()).toMatchObject({ mode: 'auto' });
+    const replace = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ...base, requestId: randomUUID(), mode: 'replace' }),
+    });
+    expect(replace.status).toBe(201);
+    expect(await replace.json()).toMatchObject({ mode: 'replace' });
+    const invalid = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ ...base, requestId: randomUUID(), mode: 'overwrite' }),
+    });
+    expect(invalid.status).toBe(400);
+    expect(await invalid.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
+    expect(adopt).toHaveBeenCalledTimes(2);
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
+  }
+});
+
 it('validates a candidates batch before dispatch and caps distinct shot IDs at 100', async () => {
   const origin = 'https://client.example';
   const actor = { userId: randomUUID(), sessionId: randomUUID() };

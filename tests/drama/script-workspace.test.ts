@@ -1540,7 +1540,7 @@ it('rejects a final edited structure over 8 MiB without saving any revision', as
   const { data } = await json<ActiveStructure>(await call(`${path}/structure`));
   const ids = data.items.map(({ itemId }) => itemId);
   const revision = await bulkDraft(p.id, 3, ids.slice(1), 254 * 1024);
-  const before = await json(await call(path));
+  const before = await json<WorkspaceRow>(await call(path));
   const revisions = await json(await call(`${path}/revisions`));
   await error(
     await call(
@@ -1669,7 +1669,10 @@ it('rejects completed turns without body text and leaves the draft, structure an
       409,
       'CONVERSATION_TURN_UNAVAILABLE',
     );
-    expect(await json(await call(path))).toEqual(before);
+    expect(await json(await call(path))).toEqual({
+      ...before,
+      latestCompletedTurnRequestId: turnRequestId,
+    });
     expect(await json(await call(`${path}/revisions`))).toEqual(revisions);
   }
   expect((await f.pool.query('SELECT count(*) FROM mio_asset_history')).rows[0]!.count).toBe(
@@ -2285,7 +2288,7 @@ it('rejects a scene change that pushes one episode over 256 KiB without changing
       'PATCH',
     ),
   );
-  const before = await json(await call(path));
+  const before = await json<WorkspaceRow>(await call(path));
   const turnRequestId = await completedScriptTurn(
     conversationId,
     '只改第1集第2场',
@@ -2301,7 +2304,10 @@ it('rejects a scene change that pushes one episode over 256 KiB without changing
     413,
     'STRUCTURE_TOO_LARGE',
   );
-  expect(await json(await call(path))).toEqual(before);
+  expect(await json(await call(path))).toEqual({
+    ...before,
+    latestCompletedTurnRequestId: turnRequestId,
+  });
 });
 
 it('requires all configured episodes and keeps an interrupted model turn out of manuscript history', async () => {
@@ -3275,7 +3281,7 @@ it.each([true, false])(
         true,
       );
       const initial = batches.find((messages) => messages[1]!.includes(firstLine))!;
-      expect(initial[1]).toContain('场前序幕');
+      expect(initial[1]).not.toContain('场前序幕');
       expect(initial[1]).not.toContain(lastLine);
       const second = batches.filter((messages) => messages[1]!.includes(lastLine));
       expect(second).toHaveLength(2);
@@ -3288,6 +3294,7 @@ it.each([true, false])(
       expect(summary[1]).toContain(
         '第1集 门前拾物：沿途查证、发现线索1\n第2集 故事终点：沿途查证、发现线索2',
       );
+      expect(summary[1]).toContain('场前序幕');
       expect(summary[1]).not.toContain('石石石');
       expect(summary[1]).not.toContain('老魏');
     } else {
@@ -3315,7 +3322,7 @@ it.each([true, false])(
     expect(data.items.every((item) => !Object.hasOwn(item, 'episodeNumber'))).toBe(true);
     if (titled) {
       expect(data.items.map((item) => item.title)).toEqual(titles);
-      expect(data.items.map((item) => item.text)).toEqual([prologue + bodies[0], bodies[1]]);
+      expect(data.items.map((item) => item.text)).toEqual(bodies);
     } else expect(data.items.map((item) => item.text).join('')).toBe(source);
   },
 );
@@ -3365,6 +3372,178 @@ it('preserves an episode refusal without persisting private response fields and 
     errorCode: null,
     errorMessage: null,
   });
+});
+
+it('explicitly replaces a completed draft while keeping automatic adoption discussion-safe', async () => {
+  const p = await project('');
+  const path = base(p.id) + '/script';
+  const { conversationId } = await json<{ conversationId: string }>(
+    await call(path + '/dialogue', { modelRef: chat.modelRef }),
+    201,
+  );
+  const firstTurnRequestId = await completedScriptTurn(
+    conversationId,
+    '写一个三集故事',
+    [
+      '## 第1集：旧信\n阿青在山门捡到旧信。',
+      '## 第2集：追踪\n阿青沿铁路线追踪寄信人。',
+      '## 第3集：回家\n阿青带着答案回到山城。',
+    ].join('\n\n'),
+  );
+  const first = await json<ScriptWorkspaceRow & { applied: boolean }>(
+    await call(path + '/adoptions', {
+      requestId: randomUUID(),
+      baseRevision: 3,
+      conversationId,
+      turnRequestId: firstTurnRequestId,
+    }),
+    201,
+  );
+  expect(first.applied).toBe(true);
+  const current = await json<WorkspaceRow & { latestCompletedTurnRequestId: string | null }>(
+    await call(path),
+  );
+  expect(current.latestCompletedTurnRequestId).toBe(firstTurnRequestId);
+
+  const replacement = '## 第1集：新雪\n阿青在雪夜救下一只迷路的小狗。';
+  const replacementTurnRequestId = await completedScriptTurn(
+    conversationId,
+    '换个故事',
+    replacement,
+  );
+  const automatic = await json<ScriptWorkspaceRow & { applied: boolean }>(
+    await call(path + '/adoptions', {
+      requestId: randomUUID(),
+      baseRevision: current.revision,
+      conversationId,
+      turnRequestId: replacementTurnRequestId,
+    }),
+    201,
+  );
+  expect(automatic).toMatchObject({ applied: false, revision: current.revision });
+  expect(automatic.text).toBe(current.text);
+
+  const replaced = await json<ScriptWorkspaceRow & { applied: boolean }>(
+    await call(path + '/adoptions', {
+      requestId: randomUUID(),
+      baseRevision: current.revision,
+      conversationId,
+      turnRequestId: replacementTurnRequestId,
+      mode: 'replace',
+    }),
+    201,
+  );
+  expect(replaced).toMatchObject({
+    applied: true,
+    revision: current.revision + 1,
+    text: replacement,
+    stage: 'dialogue',
+    dialogueSettings: { episodeCount: null },
+  });
+  expect((await json<WorkspaceRow & { structure: null }>(await call(path))).structure).toBeNull();
+
+  const idempotent = await json<ScriptWorkspaceRow & { applied: boolean }>(
+    await call(path + '/adoptions', {
+      requestId: randomUUID(),
+      baseRevision: replaced.revision,
+      conversationId,
+      turnRequestId: replacementTurnRequestId,
+      mode: 'replace',
+    }),
+    201,
+  );
+  expect(idempotent).toMatchObject({ applied: true, revision: replaced.revision });
+  expect(
+    await json<WorkspaceRow & { latestCompletedTurnRequestId: string | null }>(await call(path)),
+  ).toMatchObject({ latestCompletedTurnRequestId: replacementTurnRequestId });
+});
+
+it('rejects explicit replacement for discussion and truncated turns before saving', async () => {
+  const p = await project('');
+  const path = base(p.id) + '/script';
+  const { conversationId } = await json<{ conversationId: string }>(
+    await call(path + '/dialogue', { modelRef: chat.modelRef }),
+    201,
+  );
+  const discussion = await completedScriptTurn(
+    conversationId,
+    '你觉得这个故事怎么样？',
+    '可以先讨论人物关系。',
+  );
+  const initial = await json<WorkspaceRow>(await call(path));
+  await error(
+    await call(path + '/adoptions', {
+      requestId: randomUUID(),
+      baseRevision: initial.revision,
+      conversationId,
+      turnRequestId: discussion,
+      mode: 'replace',
+    }),
+    409,
+    'SCRIPT_DRAFT_REQUIRED',
+  );
+  const truncated = await completedScriptTurn(
+    conversationId,
+    '换个故事',
+    '## 第1集：截断\n新故事正文',
+    'max-tokens',
+  );
+  await error(
+    await call(path + '/adoptions', {
+      requestId: randomUUID(),
+      baseRevision: initial.revision,
+      conversationId,
+      turnRequestId: truncated,
+      mode: 'replace',
+    }),
+    409,
+    'SCRIPT_TURN_TRUNCATED',
+  );
+});
+
+it('honors an explicit replacement episode count even when it matches the inherited count', async () => {
+  const p = await project('');
+  const path = base(p.id) + '/script';
+  const { conversationId } = await json<{ conversationId: string }>(
+    await call(path + '/dialogue', { modelRef: chat.modelRef }),
+    201,
+  );
+  const firstTurnRequestId = await completedScriptTurn(
+    conversationId,
+    '【目标集数：3集】\n写一个故事',
+    [
+      '## 第1集：旧信\n阿青在山门捡到旧信。',
+      '## 第2集：追踪\n阿青沿铁路线追踪寄信人。',
+      '## 第3集：回家\n阿青带着答案回到山城。',
+    ].join('\n\n'),
+  );
+  const first = await json<ScriptWorkspaceRow & { applied: boolean }>(
+    await call(path + '/adoptions', {
+      requestId: randomUUID(),
+      baseRevision: 3,
+      conversationId,
+      turnRequestId: firstTurnRequestId,
+    }),
+    201,
+  );
+  expect(first.dialogueSettings.episodeCount).toBe(3);
+  const current = await json<WorkspaceRow>(await call(path));
+  const replacementTurnRequestId = await completedScriptTurn(
+    conversationId,
+    '【目标集数：3集】\n换个故事',
+    '## 第1集：新雪\n阿青在雪夜救下一只迷路的小狗。',
+  );
+  const replaced = await json<ScriptWorkspaceRow & { applied: boolean }>(
+    await call(path + '/adoptions', {
+      requestId: randomUUID(),
+      baseRevision: current.revision,
+      conversationId,
+      turnRequestId: replacementTurnRequestId,
+      mode: 'replace',
+    }),
+    201,
+  );
+  expect(replaced).toMatchObject({ applied: true, dialogueSettings: { episodeCount: 3 } });
 });
 
 it('resumes known failed and unstarted episodes on the original task after restart', async () => {

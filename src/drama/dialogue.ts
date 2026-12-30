@@ -14,7 +14,7 @@ import type {
 } from '../conversations/project-context.ts';
 import { DramaError } from './contracts.ts';
 import type { ProjectRow, WorkspaceRow } from './contracts.ts';
-import { emptyEpisodeDetails, emptyScriptDesign } from './script-contracts.ts';
+import { emptyEpisodeDetails, emptyScriptDesign, MAX_DRAMA_EPISODES } from './script-contracts.ts';
 import type {
   AdoptionInput,
   ScriptDialogueSettings,
@@ -38,11 +38,15 @@ import {
   dialogueEpisodeBody,
   dialogueEpisodes,
   dialogueExcerpt,
+  orderedScriptEpisodes,
   readDialogueTurn,
   renderDialogueEpisode,
 } from './script-dialogue-turn.ts';
 
-export type DramaConversations = Pick<ConversationService, 'create' | 'readCompletedTurnText'>;
+export type DramaConversations = Pick<
+  ConversationService,
+  'create' | 'readCompletedTurnText' | 'latestCompletedRequestId'
+>;
 
 type DialogueSubject = Pick<StructureSubject, 'kind' | 'name' | 'description'>;
 type DraftSnapshot = Pick<ScriptWorkspaceRow, 'revision' | 'dialogueSettings'> & { draft: string };
@@ -337,6 +341,7 @@ export class DramaDialogue {
       input.conversationId,
       input.turnRequestId,
     );
+    const mode = input.mode;
     return db.write(actor.userId, (client) =>
       db.replay(client, actor.userId, scope, input.requestId, input, async () => {
         const { project, ...workspace } = await this.workspace.lock(
@@ -348,6 +353,46 @@ export class DramaDialogue {
         void project;
         editable(workspace);
         checkConversation(workspace);
+        if (mode === 'replace') {
+          if (body.truncation !== undefined)
+            throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_TURN_TRUNCATED');
+          const text = normalizeScriptText(body.text);
+          if (countCodePoints(text) > MAX_SCRIPT_CODE_POINTS) scriptTooLarge();
+          const episodes = orderedScriptEpisodes(text);
+          if (
+            episodes.length === 0 ||
+            episodes.length > MAX_DRAMA_EPISODES ||
+            episodes.some((episode) => !episode.text.trim())
+          )
+            throw new DramaError(HTTP_STATUS.CONFLICT, 'SCRIPT_DRAFT_REQUIRED');
+          const turn = readDialogueTurn(body.userText, workspace.dialogueSettings).initial;
+          const inheritedCount = workspace.dialogueSettings.episodeCount;
+          const episodeCount = turn.episodeCountSpecified
+            ? turn.settings.episodeCount
+            : inheritedCount !== null && inheritedCount !== episodes.length
+              ? null
+              : inheritedCount;
+          const dialogueSettings: ScriptDialogueSettings = {
+            episodeCount,
+            episodeDurationSeconds: turn.settings.episodeDurationSeconds,
+          };
+          if (
+            text === normalizeScriptText(workspace.text) &&
+            dialogueSettings.episodeCount === workspace.dialogueSettings.episodeCount &&
+            dialogueSettings.episodeDurationSeconds ===
+              workspace.dialogueSettings.episodeDurationSeconds
+          )
+            return { ...workspace, applied: true };
+          const saved = await this.workspace.save(client, actor.userId, projectId, {
+            text,
+            stage: 'dialogue',
+            source: 'dialogue',
+            structure: null,
+            dialogueSettings,
+          });
+          await db.recordContentEdit(client, actor.userId, projectId);
+          return { ...saved, applied: true };
+        }
         if (body.truncation !== undefined)
           return { ...workspace, applied: false, truncation: body.truncation };
 

@@ -132,9 +132,11 @@ export interface StructurePatch extends RevisionInput {
 export interface PublishInput extends RevisionInput {
   readonly impactPolicy: 'preserve_downstream' | 'archive_removed';
 }
+export type AdoptionMode = 'auto' | 'replace';
 export interface AdoptionInput extends RevisionInput {
   readonly conversationId: string;
   readonly turnRequestId: string;
+  readonly mode?: AdoptionMode;
 }
 export interface RestoreInput extends RevisionInput {
   readonly revisionId: string;

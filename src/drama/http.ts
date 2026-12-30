@@ -527,10 +527,15 @@ function publishInput(body: Record<string, unknown>): PublishInput {
   };
 }
 function adoptionInput(body: Record<string, unknown>): AdoptionInput {
-  keys(body, ['requestId', 'baseRevision', 'conversationId', 'turnRequestId']);
+  keys(body, ['requestId', 'baseRevision', 'conversationId', 'turnRequestId', 'mode']);
   const turnRequestId = text(body.turnRequestId, 80, true);
   if (!/^[A-Za-z0-9_-]+$/.test(turnRequestId)) invalid();
-  return { ...revisionInput(body), conversationId: uuid(body.conversationId), turnRequestId };
+  return {
+    ...revisionInput(body),
+    conversationId: uuid(body.conversationId),
+    turnRequestId,
+    mode: body.mode === undefined ? 'auto' : choice(body.mode, ['auto', 'replace']),
+  };
 }
 function restoreInput(body: Record<string, unknown>): RestoreInput {
   keys(body, ['requestId', 'baseRevision', 'revisionId']);
@@ -2092,7 +2097,7 @@ async function dispatch(
     case 'shot-history':
       return service.shotHistory(actor, id, domainHistoryQuery(url.searchParams, ownerId, null));
     case 'workspace':
-      return service.run((store) => store.scripts.get(ownerId, id));
+      return service.scriptWorkspace(actor, id);
     case 'workspace-text':
       return service.run((store) => store.scripts.text(ownerId, id, workspaceScriptInput(body)));
     case 'script-sources':

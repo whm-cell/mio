@@ -406,11 +406,18 @@ export function prepareScriptTaskBudget(
     const headings = orderedEpisodeSections(text);
     // A manuscript with more headings than any possible final series is raw material.
     // Pack its short sections by the same input/output budgets as an untitled manuscript.
+    const source =
+      headings.length > 1 && headings.length <= MAX_DRAMA_EPISODES
+        ? text.slice(headings[0]!.start)
+        : text;
     const sections =
       headings.length > 1 && headings.length <= MAX_DRAMA_EPISODES
-        ? headings.map(({ start, end }, i) => text.slice(i === 0 ? 0 : start, end))
+        ? headings.map(({ start, end }) => text.slice(start, end))
         : [text];
-    const input = planLongSource(plan.input, snapshot, { episodeCount, sections });
+    const input = planLongSource({ ...plan.input, text: source }, snapshot, {
+      episodeCount,
+      sections,
+    });
     // Even the shortest ordered facts require one character per part plus separators.
     requirePromptFit(snapshot, scriptDesignSpec, {
       sharedContext: structureSharedContext({

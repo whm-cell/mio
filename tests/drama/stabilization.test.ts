@@ -337,12 +337,14 @@ it.each(['subject removal', 'shot edit', 'set switch'])('rejects rework on %s', 
 
 function conversations(
   readCompletedTurnText: DramaConversations['readCompletedTurnText'],
+  latestCompletedRequestId: DramaConversations['latestCompletedRequestId'] = async () => null,
 ): DramaConversations {
   return {
     create: async () => {
       throw new Error('unexpected conversation creation');
     },
     readCompletedTurnText,
+    latestCompletedRequestId,
   };
 }
 

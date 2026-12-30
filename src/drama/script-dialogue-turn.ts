@@ -15,6 +15,7 @@ interface DialogueTurn {
   readonly scope: DialogueScope;
   readonly settings: ScriptDialogueSettings;
   readonly appendCount: number | null;
+  readonly episodeCountSpecified: boolean;
 }
 
 function sectionNumber(raw: string): number {
@@ -173,12 +174,16 @@ export function readDialogueTurn(
   const text = userText.slice(header?.[0].length ?? 0).trim();
   const scopes = inferScopes(text);
   let { episodeCount, episodeDurationSeconds } = previous;
+  let headerEpisodeCountSpecified = false;
   for (const setting of header?.[1]?.split('；') ?? []) {
     const [label, value] = setting.split('：');
     if (!value) continue;
     if (label === '目标集数' || label === '集数') {
       const count = settingValue(value, '集', MAX_DRAMA_EPISODES);
-      if (count !== undefined) episodeCount = count;
+      if (count !== undefined) {
+        episodeCount = count;
+        headerEpisodeCountSpecified = true;
+      }
     } else if (label === '单集时长') {
       const duration = settingValue(value, '秒', 3600);
       if (duration !== undefined) episodeDurationSeconds = duration;
@@ -188,6 +193,8 @@ export function readDialogueTurn(
     text,
   );
   const specifiedCount = count ? sectionNumber(count[1]!) : null;
+  const validSpecifiedCount =
+    specifiedCount !== null && specifiedCount > 0 && specifiedCount <= MAX_DRAMA_EPISODES;
   const single =
     /(?:单集(?:小品|剧本|短剧|完结|故事|试播)|(?:只写|仅写|写成|重写成)\s*(?:单集(?!时长)|一集))/u.test(
       text,
@@ -210,6 +217,11 @@ export function readDialogueTurn(
       scope,
       settings: { episodeCount: targetCount, episodeDurationSeconds },
       appendCount,
+      episodeCountSpecified:
+        headerEpisodeCountSpecified ||
+        validSpecifiedCount ||
+        single ||
+        (scope.kind === 'rewrite' && scope.episodeCount !== null),
     };
   };
   return { existing: turn(scopes.existing), initial: turn(scopes.initial) };
@@ -413,10 +425,8 @@ export function orderedEpisodeSections(text: string) {
 }
 
 export function orderedScriptEpisodes(text: string) {
-  return orderedEpisodeSections(text).map((episode, index) => ({
+  return orderedEpisodeSections(text).map((episode) => ({
     title: episode.title,
-    text:
-      (index === 0 ? text.slice(0, episode.start) : '') +
-      text.slice(episode.bodyStart, episode.end),
+    text: text.slice(episode.bodyStart, episode.end),
   }));
 }

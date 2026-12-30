@@ -260,6 +260,18 @@ export function createDramaService(store: DramaStore, ports: DramaPorts = {}) {
         return { items, nextCursor: page.nextCursor };
       });
     },
+    scriptWorkspace(actor: ProviderPrincipal, projectId: string) {
+      return run(async (current) => {
+        const workspace = await current.scripts.get(actor.userId, projectId);
+        const conversations =
+          workspace.conversationId === null ? undefined : ports.conversations?.();
+        const latestCompletedTurnRequestId =
+          workspace.conversationId === null || conversations === undefined
+            ? null
+            : await conversations.latestCompletedRequestId(actor, workspace.conversationId);
+        return { ...workspace, latestCompletedTurnRequestId };
+      });
+    },
     wake,
     resolveContext,
     dialogue(actor: ProviderPrincipal, projectId: string, modelRef?: string) {

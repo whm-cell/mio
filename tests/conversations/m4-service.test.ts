@@ -188,6 +188,30 @@ it('reads only owner-authorized completed drama requests with durable exact inpu
   await expectError(await call(`/${drama.id}/completed-body`), 404, 'NOT_FOUND');
 });
 
+it('returns the newest completed request with a durable input correlation', async () => {
+  const actor = { userId: 'owner', sessionId: 'owner-login' };
+  const drama = await createDrama();
+  run.mockImplementationOnce(async (_id, _request, _text, durable) => {
+    await durable('native-input:first');
+    return 'completed';
+  });
+  await json(await send(drama.id, 'first-request'), 202);
+  await completed(drama.id, 'first-request');
+  expect(await service.latestCompletedRequestId(actor, drama.id)).toBe('first-request');
+
+  run.mockImplementationOnce(async (_id, _request, _text, durable) => {
+    await durable();
+    return 'completed';
+  });
+  await json(await send(drama.id, 'missing-input'), 202);
+  await completed(drama.id, 'missing-input');
+  expect(await service.latestCompletedRequestId(actor, drama.id)).toBe('first-request');
+
+  await expect(
+    service.latestCompletedRequestId({ userId: 'other', sessionId: 'other-login' }, drama.id),
+  ).rejects.toMatchObject({ status: 404, code: 'CONVERSATION_NOT_FOUND' });
+});
+
 it('rejects legacy missing correlation and non-drama purposes instead of guessing from history', async () => {
   const actor = { userId: 'owner', sessionId: 'owner-login' };
   const drama = await createDrama();

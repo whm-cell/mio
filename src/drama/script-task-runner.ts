@@ -19,7 +19,7 @@ import {
   MAX_SCRIPT_BATCH_EPISODES,
   SCRIPT_EPISODES_INCOMPLETE,
 } from './script-contracts.ts';
-import { orderedScriptEpisodes } from './script-dialogue-turn.ts';
+import { orderedEpisodeSections, orderedScriptEpisodes } from './script-dialogue-turn.ts';
 import type { ScriptProgressWriter } from './script-progress.ts';
 import type {
   EpisodeScriptTaskRow,
@@ -281,17 +281,38 @@ async function compileAuthoredEpisodes(
       return { ...episode, characters: [...characters], scenes: [...scenes], props: [...props] };
     });
   const verifiedSubjects = [...roster.values()];
-  const designInput = (text: string) => ({
-    sharedContext: formatDataBlock('episode_summaries', text),
+  const firstEpisode = orderedEpisodeSections(plan.text)[0];
+  const sourcePreamble = firstEpisode ? plan.text.slice(0, firstEpisode.start).trim() : '';
+  const designInput = (text: string, preamble: string) => ({
+    sharedContext: [
+      formatDataBlock('episode_summaries', text),
+      ...(preamble ? [formatDataBlock('script_preamble', preamble)] : []),
+    ].join('\n'),
     verifiedSubjects,
   });
+  const minimumSummary = drafts
+    .map(({ title }, index) => `第${index + 1}集 ${title.padEnd(1, 'x')}：x`)
+    .join('\n');
+  const boundedPreamble = sourcePreamble
+    ? (compactPartFacts(
+        [sourcePreamble],
+        (preamble) =>
+          scriptPromptFits(snapshot, scriptDesignSpec, designInput(minimumSummary, preamble)),
+        () => '',
+      ) ?? '')
+    : '';
   const summary = compactPartFacts(
     drafts.map(({ summary }) => summary),
-    (text) => scriptPromptFits(snapshot, scriptDesignSpec, designInput(text)),
+    (text) => scriptPromptFits(snapshot, scriptDesignSpec, designInput(text, boundedPreamble)),
     (index) => `第${index + 1}集 ${drafts[index]!.title}：`,
   );
   if (summary === null) return { state: 'failed', error: 'MODEL_CONTEXT_BUDGET_INSUFFICIENT' };
-  const design = await runStage(run, scriptDesignSpec, designInput(summary), 'blueprint-summary');
+  const design = await runStage(
+    run,
+    scriptDesignSpec,
+    designInput(summary, boundedPreamble),
+    'blueprint-summary',
+  );
   if (design.state !== 'succeeded') return design;
   return {
     state: 'succeeded',

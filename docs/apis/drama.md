@@ -269,7 +269,7 @@
 
 本期实现 `mio_drama_tasks`、`mio_drama_script_revisions`、`mio_drama_structures`。对话设定为 {episodeCount,episodeDurationSeconds}，数值可空，null 表示自动。随工作区正文及不可变修订保存，恢复历史稿时一并恢复。现有数据库用 drama 显式增量迁移增加字段，原有记录默认自动。所有 D2a 写操作除创建/复用对话外均携带 `requestId` 和工作区 `baseRevision`，不使用 Project 或 Episode 的 revision。同作用域同输入重放首次响应，任务的最新状态另由 GET 查询。
 
-`Script={stage,text,revision,conversationId,dialogueSettings,structure,sources,activeTasks}`，stage 为 `draft | dialogue | structured | published`；sources 为最新一次导入的 `[ScriptSource]`（无导入时为空数组），activeTasks 仅含 pending/running 的 `{id,state}`。`structure` 为 null 或 `{revision,data,publishedRevision,publishedData}`；data 是当前结构草稿（可空），publishedData 是最后发布快照（可空），两者分别保留 revision。手改整稿、采纳新的整稿及恢复纯文本修订会清空当前结构并保留发布快照和正式分集。整篇剧本在手工保存、文档导入和对话采纳时去掉开头的 BOM，将 CRLF、CR 统一为 LF，再按 Unicode 码点计数，最多 300,000 个。超限返回 `413 SCRIPT_TOO_LARGE`，提示「剧本正文超过 30 万字符，请精简内容后重试。」保存或导入失败保留原正文和修订号，不启动拆集。published 阶段允许直接编辑或重新提取蓝图。修改整稿、编辑分集、确认、重新分集、单集重写或采纳前仍须先 reopen，否则 409 SCRIPT_PUBLISHED。
+`Script={stage,text,revision,conversationId,dialogueSettings,structure,sources,activeTasks,latestCompletedTurnRequestId}`，stage 为 `draft | dialogue | structured | published`；sources 为最新一次导入的 `[ScriptSource]`（无导入时为空数组），activeTasks 仅含 pending/running 的 `{id,state}`。`latestCompletedTurnRequestId` 在绑定会话且存在带持久输入关联的最新 completed 轮次时返回其 requestId，否则为 null。`structure` 为 null 或 `{revision,data,publishedRevision,publishedData}`；data 是当前结构草稿（可空），publishedData 是最后发布快照（可空），两者分别保留 revision。手改整稿、采纳新的整稿及恢复纯文本修订会清空当前结构并保留发布快照和正式分集。整篇剧本在手工保存、文档导入和对话采纳时去掉开头的 BOM，将 CRLF、CR 统一为 LF，再按 Unicode 码点计数，最多 300,000 个。超限返回 `413 SCRIPT_TOO_LARGE`，提示「剧本正文超过 30 万字符，请精简内容后重试。」保存或导入失败保留原正文和修订号，不启动拆集。published 阶段允许直接编辑或重新提取蓝图。修改整稿、编辑分集、确认、重新分集、单集重写或采纳前仍须先 reopen，否则 409 SCRIPT_PUBLISHED。
 
 ScriptStructure 使用 `mio.drama.structure.v1`，包含 `schema`、`scriptDesign`、`subjects` 和 `items`。草稿、已发布快照、修订和结构化任务输出使用该结构。整包最多 8 MiB。
 
@@ -287,9 +287,9 @@ ScriptStructure 使用 `mio.drama.structure.v1`，包含 `schema`、`scriptDesig
 
 剧本确认沿用当前有效设定。受理时按原稿、集数和指令确定处理方式，冻结原文和所需分界。模型未声明 `contextWindow` 时返回 409 `MODEL_CONTEXT_WINDOW_REQUIRED`。完稿后优先按标题复用已有条目 ID，其余按顺序复用可用 ID。
 
-- **已有完整分集**。从第 1 集起连续编号、有正文的分集可使用 `第01集　老牛` 等全角空格标题。确认指令去除首尾空白后为空、集数为自动或与原稿一致，且原有标题与正文符合单集限制时，按原顺序保留各集正文，首个标题前的原文并入第一集，保留首尾换行。优先采用去掉集号的原题，缺题时使用模型生成的纯标题。
+- **已有完整分集**。从第 1 集起连续编号、有正文的分集可使用 `第01集　老牛` 等全角空格标题。确认指令去除首尾空白后为空、集数为自动或与原稿一致，且原有标题与正文符合单集限制时，按原顺序保留各集正文，集标题前的前言不并入任何分集。前言仅作为剧本设计汇总的有界背景，超出预算时按既有提示词预算裁剪。优先采用去掉集号的原题，缺题时使用模型生成的纯标题。
 - 出站前按连续整集划批，每批最多 8 集，标题和正文合计最多 15,000 个 Unicode 码点，还须满足所选模型的输入与修复预算。小稿可只分一批。单集无法单独放入一批，或全剧标题与最短摘要无法放入汇总窗口时，受理返回 409 `MODEL_CONTEXT_BUDGET_INSUFFICIENT`。最多 4 批并发，每批一次提取 `episodes` 和 `subjects`。每集仅输出 `episodeNumber`、`title`、`keyPlotPoints`、`cliffhanger`，沿用原集号和顺序。原稿有标题时，模型的 `title` 字段仍须提供且为字符串，允许空串或超长值，最终直接采用原题。原稿无题时按生成标题限制校验，去掉集号后仍须有纯标题。每个主体仅含五个并列字段 `kind`、`name`、`displayRole`、`description`、`episodeNumbers`。前四项沿用短稿蓝图的四字段约定，`episodeNumbers` 是该主体实际出场或使用的非空集号数组，元素必须是本批输入中的安全整数集号。批内同类型同名主体的每条记录都须先通过字段及集号校验，再保留首条主体，将出场集号取并集并升序排列。不另做角色审计，不生成分集正文。
-- 服务端按原稿批次及主体首次出现的顺序合并名册，同类型名称去除所有空白（含全角空格）并转为小写后比较，保留首条的原名、定位和描述。场景括号保留，`火车站（候车厅）` 与 `火车站（站台）` 分开。服务端按 `episodeNumbers` 将规范名写入对应分集的 `characters`、`scenes`、`props`，各类按写入顺序去重，无引用时为空数组。`episodeNumbers` 仅供批内提取与合并使用。最后只用按序排列的分集标题和摘要汇总一次 `scriptDesign`，仅在输入超预算时压缩摘要。
+- 服务端按原稿批次及主体首次出现的顺序合并名册，同类型名称去除所有空白（含全角空格）并转为小写后比较，保留首条的原名、定位和描述。场景括号保留，`火车站（候车厅）` 与 `火车站（站台）` 分开。服务端按 `episodeNumbers` 将规范名写入对应分集的 `characters`、`scenes`、`props`，各类按写入顺序去重，无引用时为空数组。`episodeNumbers` 仅供批内提取与合并使用。最后用按序排列的分集标题和摘要以及有界前言背景汇总一次 `scriptDesign`，各部分均受既有输入预算约束。
 - **其他确认与重新分集**。无完整分集、指定改写指令、变更集数及重新分集时，整稿超过 15,000 个码点或超出所选模型输入预算即在受理前分片。可作为分集的原有标题或已编辑正文提供自然分界，空正文分隔符并入相邻片段。其他原稿优先沿自然段或场次分界，超长段在完整码点之间切分。中间片段数不受 200 集限制，最终仍须为 1–200 集。最小片段、必要的汇总输入或修复预算无法容纳，或指定集数不足以覆盖原文字节时，受理返回 409 `MODEL_CONTEXT_BUDGET_INSUFFICIENT`。
 - 长稿逐片提取事实和当前片段有依据的主体，`facts` 必须是去除首尾空白后非空且原始值最多 16 KiB 的字符串，`subjects` 沿用上述四字段约定。确认时按上述同类名称规则合并全部主体，仅汇总四项设计。重新分集使用现行已编辑正文及冻结蓝图。按原稿顺序分批生成连续大纲，每批最多 8 集，只分配该批片段，按范围拼回正文，不跳过或重叠。指定集数时，若原片段组合不满足单集字节上限，规划时在完整码点之间补充分界。
 - **可整稿处理的短稿**。确认时依次提取蓝图、用全稿查漏有原文证据的角色、生成全量大纲并按集生成正文。角色查漏保留全部已有主体，失败或未知沿同一任务结算。自动集数由模型按剧情确定。正文最多 4 集并发，每集复用相同系统提示、项目风格、冻结蓝图和完整原稿，末条请求包含本集大纲及上一集的摘要与集尾停点。
@@ -320,7 +320,7 @@ worker 在独立连接持有每任务 advisory lock，以防并发执行；数�
 
 输入：项目 ID，无查询参数。
 
-成功：200 Script。
+成功：200 Script，额外返回 `latestCompletedTurnRequestId: string | null`。绑定会话时由对话服务按 owner 校验后读取最近完成且存在 `input_message_id` 的轮次。未绑定会话或对话服务不可用时为 null。
 
 错误：见本域共同约定。
 
@@ -566,11 +566,11 @@ GET Task 的 scriptProgress 可能包含 completedEpisodeNumbers、failedEpisode
 
 身份：active 项目所有者，并且输入会话必须是该工作区绑定会话。
 
-输入：`{requestId,baseRevision,conversationId,turnRequestId}`，turnRequestId 沿对话的 1–80 位字母/数字/下划线/连字符规则。
+输入：`{requestId,baseRevision,conversationId,turnRequestId,mode?}`，turnRequestId 沿对话的 1–80 位字母/数字/下划线/连字符规则。mode 缺省为 `auto`，可选 `auto | replace`，其他值在入口返回 400 `BODY_INVALID`。
 
-成功：201 工作区及 applied。applied=true 对应一条 dialogue 修订。讨论、范围不明、响应未交付所需正文、重复结果或输出截断返回 applied=false，并保留当前正文、设定与 revision。max-tokens 仍带 truncation。
+成功：201 工作区及 applied。`auto` 保持现有范围判断，applied=true 对应一条 dialogue 修订，讨论、范围不明、响应未交付所需正文、重复结果或输出截断返回 applied=false，并保留当前正文、设定与 revision。`replace` 跳过自然语言范围判断，仅接受未截断且含 1–200 个连续集号、每集正文非空的完整剧本。通过后整稿替换正文，stage 置为 dialogue，source 置为 dialogue，structure 清空，applied=true。正文和设定均未变化时返回 applied=true 且不新增 revision。max-tokens 在 `replace` 下返回 409 `SCRIPT_TURN_TRUNCATED`。
 
-错误：409 SCRIPT_CONVERSATION_MISMATCH/SCRIPT_PUBLISHED；指定请求非 completed 为 409 CONVERSATION_TURN_NOT_COMPLETED，无持久输入关联为 409 CONVERSATION_TURN_CORRELATION_MISSING；原生日志中该轮缺失、未成功结束或无非空正文为 409 CONVERSATION_TURN_UNAVAILABLE；合并后的整篇正文规范化后超过 300,000 个 Unicode 码点返回 `413 SCRIPT_TOO_LARGE`，更新后的结构中任一单集正文超过 256 KiB 或整体结构超限返回 `413 STRUCTURE_TOO_LARGE`。归属或请求不存在沿对话 404，读取端口不可用为 503 CONVERSATION_TURN_UNAVAILABLE。
+错误：`replace` 下截断正文返回 409 `SCRIPT_TURN_TRUNCATED`，缺少连续集号或空正文返回 409 `SCRIPT_DRAFT_REQUIRED`。其余错误为 409 SCRIPT_CONVERSATION_MISMATCH/SCRIPT_PUBLISHED；指定请求非 completed 为 409 CONVERSATION_TURN_NOT_COMPLETED，无持久输入关联为 409 CONVERSATION_TURN_CORRELATION_MISSING；原生日志中该轮缺失、未成功结束或无非空正文为 409 CONVERSATION_TURN_UNAVAILABLE；合并后的整篇正文规范化后超过 300,000 个 Unicode 码点返回 `413 SCRIPT_TOO_LARGE`，更新后的结构中任一单集正文超过 256 KiB 或整体结构超限返回 `413 STRUCTURE_TOO_LARGE`。归属或请求不存在沿对话 404，读取端口不可用为 503 CONVERSATION_TURN_UNAVAILABLE。
 
 副作用：校验 owner、purpose、completed receipt 和持久 input_message_id。使用该原生用户消息判断写入范围，并读取同轮持久、非 interrupted 的助手正文。首稿和明确重写整稿要求连续集号、非空正文及指定集数。自动集数的整稿重写须覆盖至少现有集数，明确指定了更少的集数时可合并。整稿操作须直接指向全稿，例如「重写整稿，改成一集」或「把全剧压成一集」。撤回、冲突和无法确定全稿范围的追加要求保留为对话。续写从已有最大集号加一，仅追加新正文并跳过重复正文。局改须唯一定位指定集或场，保留其他集正文、条目 ID 与顺序。采纳与重放保持原有工作区锁和幂等事务。写入不调用模型、不新增 U1 历史，正式分集仍由发布更新。
 

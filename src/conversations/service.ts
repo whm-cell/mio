@@ -534,6 +534,9 @@ export function createConversationService(
       check();
       return store.request(actor, id, requestId);
     },
+    latestCompletedRequestId(actor: Principal, id: string) {
+      return admit(actor, () => store.latestCompletedRequestId(actor, id));
+    },
     history(actor: Principal, id: string, after: number, limit: number, signal?: AbortSignal) {
       return admit(actor, async () => {
         const stopped = AbortSignal.any([admissionStop.signal, ...(signal ? [signal] : [])]);

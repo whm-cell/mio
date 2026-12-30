@@ -83,7 +83,7 @@ it('shows empty and grouped clip layouts when an existing share is reopened', as
     type: 'canvasGroup' as const,
     x: 400,
     y: 200,
-    props: { groupWidth: 600, groupHeight: 360 },
+    props: { groupWidth: 600, groupHeight: 360, label: '剪辑分组' },
   };
   const size = { width: 320, height: 180 };
   const position = { x: 25, y: 50 };
@@ -91,18 +91,24 @@ it('shows empty and grouped clip layouts when an existing share is reopened', as
     requestId: randomUUID(),
     baseRevision: 0,
     document: document([
-      node('empty', 'clip', { clip, referenceInputs: [] }),
+      node('empty', 'clip', { label: '空剪辑', clip, referenceInputs: [] }),
       group,
-      { ...node('grouped', 'clip', { clip, parentId: group.id, ...size }), ...position },
+      {
+        ...node('grouped', 'clip', { label: '组内剪辑', clip, parentId: group.id, ...size }),
+        ...position,
+      },
     ]),
   });
   expect(saved.status).toBe(200);
   const snapshot = await read();
   expect(snapshot.document).toEqual(
     document([
-      node('item-1', 'clip'),
+      node('item-1', 'clip', { label: '空剪辑' }),
       { ...group, id: 'item-2' },
-      { ...node('item-3', 'clip', { parentId: 'item-2', ...size }), ...position },
+      {
+        ...node('item-3', 'clip', { label: '组内剪辑', parentId: 'item-2', ...size }),
+        ...position,
+      },
     ]),
   );
   expect(snapshot.nodeStates).toEqual([
@@ -122,6 +128,7 @@ it('shares only the clip layout and incoming edge, keeps owner edits and omits c
     ...document([
       node('source', 'image', { assetId: image }),
       node('edit', 'clip', {
+        label: '时间线剪辑',
         referenceInputs: [{ sourceId: 'source', slot: 0, manual: true }],
         clip: {
           sources: [{ sourceId: 'source', key: previousImage }],
@@ -206,7 +213,7 @@ it('shares only the clip layout and incoming edge, keeps owner edits and omits c
   expect(snapshot.document).toEqual({
     ...document([
       node('item-1', 'image', { assetId: image }),
-      node('item-2', 'clip'),
+      node('item-2', 'clip', { label: '时间线剪辑' }),
       node('item-3', 'text'),
       node('item-4', 'video'),
     ]),
@@ -273,6 +280,7 @@ it('projects the earliest visible frame, keeps untracked inputs out of cover sel
       node('unused', 'image', { assetId: unused }),
       node('first', 'image', { assetId: first }),
       node('edit', 'clip', {
+        label: '时间线剪辑',
         referenceInputs: [
           { sourceId: 'unused', slot: 0 },
           { sourceId: 'first', slot: 1 },
@@ -353,6 +361,7 @@ it('projects the earliest visible frame, keeps untracked inputs out of cover sel
   );
   expect(clip.props).toMatchObject({
     nodeType: 'clip',
+    label: '时间线剪辑',
     width: 1080,
     height: 1920,
     coverAssetId: first,

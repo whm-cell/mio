@@ -253,6 +253,149 @@ it('shares an explicit current projection and signs exactly the media it exposes
   expect((await anonymous('canvas-shares/' + next.token)).status).toBe(200);
 });
 
+it('preserves string custom labels for groups and every ordinary node type in a share', async () => {
+  const f = await canvasFixture();
+  const { firstCanvasId } = await f.project();
+  const root = 'canvases/' + firstCanvasId;
+  const draw = document([
+    { id: 'group', type: 'canvasGroup' as const, x: 10, y: 20, props: { label: '构图组' } },
+    node('text', 'text', { label: '文案节点' }),
+    node('image', 'image', { label: '图片节点' }),
+    node('video', 'video', { label: '视频节点' }),
+    node('audio', 'audio', { label: '音频节点' }),
+  ]);
+  expect(
+    (
+      await f.request(root, 'PATCH', {
+        requestId: randomUUID(),
+        baseRevision: 0,
+        document: draw,
+      })
+    ).status,
+  ).toBe(200);
+  const { token } = await (
+    await f.request(root + '/share', 'PUT', { requestId: randomUUID(), enabled: true })
+  ).json();
+  const response = await f.request('canvas-shares/' + token, 'GET', undefined, 'anonymous');
+  expect(response.status).toBe(200);
+  const snapshot = await response.json();
+  expect(
+    snapshot.document.records.map((record: { props: { label?: string } }) => record.props.label),
+  ).toEqual(['构图组', '文案节点', '图片节点', '视频节点', '音频节点']);
+});
+
+it('ignores non-string labels and keeps private share fields out of the snapshot', async () => {
+  const f = await canvasFixture();
+  const { firstCanvasId } = await f.project();
+  const root = 'canvases/' + firstCanvasId;
+  const draw = document([
+    {
+      id: 'group',
+      type: 'canvasGroup' as const,
+      x: 0,
+      y: 0,
+      props: { label: 42, authorEmail: 'author@example.invalid' },
+    },
+    node('image', 'image', {
+      label: { hidden: 'private-label-object' },
+      prompt: 'private-prompt',
+      parameters: { providerCredential: 'private-credential' },
+      filename: 'private-filename.mp4',
+    }),
+    node('text', 'text', { label: null, prompt: 'private-text-prompt' }),
+    node('clip', 'clip', { label: ['private-label-array'], clip: { sources: [], segments: [] } }),
+  ]);
+  expect(
+    (
+      await f.request(root, 'PATCH', {
+        requestId: randomUUID(),
+        baseRevision: 0,
+        document: draw,
+      })
+    ).status,
+  ).toBe(200);
+  const { token } = await (
+    await f.request(root + '/share', 'PUT', { requestId: randomUUID(), enabled: true })
+  ).json();
+  const response = await f.request('canvas-shares/' + token, 'GET', undefined, 'anonymous');
+  expect(response.status).toBe(200);
+  const snapshot = await response.json();
+  for (const record of snapshot.document.records) expect(record.props).not.toHaveProperty('label');
+  const serialized = JSON.stringify(snapshot);
+  for (const privateValue of [
+    'private-label-object',
+    'private-label-array',
+    'private-prompt',
+    'private-text-prompt',
+    'private-credential',
+    'private-filename.mp4',
+    'author@example.invalid',
+    'materialId',
+  ])
+    expect(serialized).not.toContain(privateValue);
+});
+
+it('keeps group and ordinary node labels when importing a shared canvas', async () => {
+  const f = await canvasFixture();
+  const { firstCanvasId } = await f.project();
+  const root = 'canvases/' + firstCanvasId;
+  const draw = document([
+    { id: 'group', type: 'canvasGroup' as const, x: 0, y: 0, props: { label: '导入分组' } },
+    node('text', 'text', { label: '导入文本' }),
+    node('image', 'image', { label: '导入图片' }),
+    node('video', 'video', { label: '导入视频' }),
+    node('audio', 'audio', { label: '导入音频' }),
+    node('clip', 'clip', {
+      label: '导入时移除',
+      clip: { sources: [], segments: [] },
+      referenceInputs: [],
+    }),
+  ]);
+  expect(
+    (
+      await f.request(root, 'PATCH', {
+        requestId: randomUUID(),
+        baseRevision: 0,
+        document: draw,
+      })
+    ).status,
+  ).toBe(200);
+  const { token } = await (
+    await f.request(root + '/share', 'PUT', { requestId: randomUUID(), enabled: true })
+  ).json();
+  const queued = await f.request(
+    'canvas-shares/' + token + '/imports',
+    'POST',
+    { requestId: randomUUID() },
+    'bob',
+  );
+  expect(queued.status).toBe(202);
+  const operation = await awaitOperation(f, (await queued.json()).operationId, 'succeeded');
+  const imported = await f.request(
+    'canvases/' + operation.result.canvasId,
+    'GET',
+    undefined,
+    'bob',
+  );
+  expect(imported.status).toBe(200);
+  const view = await imported.json();
+  expect(
+    view.document.records.map(
+      (record: { type: string; props: { nodeType?: string; label?: string } }) => ({
+        type: record.type,
+        nodeType: record.props.nodeType,
+        label: record.props.label,
+      }),
+    ),
+  ).toEqual([
+    { type: 'canvasGroup', nodeType: undefined, label: '导入分组' },
+    { type: 'free-canvas-node', nodeType: 'text', label: '导入文本' },
+    { type: 'free-canvas-node', nodeType: 'image', label: '导入图片' },
+    { type: 'free-canvas-node', nodeType: 'video', label: '导入视频' },
+    { type: 'free-canvas-node', nodeType: 'audio', label: '导入音频' },
+  ]);
+});
+
 it('signs only matching, live thumbnails without hiding the granted original', async () => {
   const f = await canvasFixture();
   const { firstCanvasId: canvasId } = await f.project('接收方', 'bob');

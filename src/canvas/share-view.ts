@@ -286,6 +286,8 @@ function sharedLayout(
   cover: ClipCover | undefined,
 ): CanvasRecord {
   const props: Record<string, unknown> = {};
+  const label = input.props.label;
+  if (typeof label === 'string') props.label = label;
   const parentId = input.props.parentId;
   if (typeof parentId === 'string') props.parentId = ids.get(parentId);
   for (const name of ['width', 'height', 'groupWidth', 'groupHeight']) {

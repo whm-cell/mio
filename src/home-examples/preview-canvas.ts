@@ -83,10 +83,13 @@ export async function previewCanvas(
     // Metadata is keyed by original IDs, in the projection's filtered record order.
     const frozen = displayMeta[row.id];
     const publicRecords: CanvasRecord[] = snapshot.document.records.map((record, ordinal) => {
-      if (record.type === 'canvasGroup') return record;
+      const label = record.props.label;
+      const labelPreview = typeof label === 'string' ? { label: previewText(label) } : {};
+      if (record.type === 'canvasGroup')
+        return { ...record, props: { ...record.props, ...labelPreview } };
       const original = originals[ordinal]!;
       const display = frozen?.[original.id] ?? savedDisplay(original.props, previewText);
-      return { ...record, props: { ...record.props, ...display } };
+      return { ...record, props: { ...record.props, ...display, ...labelPreview } };
     });
     const results = new Map(row.selected.map((r) => [r.result_id, r]));
     let ordinal = 0;

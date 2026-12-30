@@ -160,6 +160,7 @@ async function save(f: Canvas, canvasId: string, draw: object) {
 
 async function seedCanvas(f: Canvas) {
   const { projectId, firstCanvasId } = await f.project('作者项目');
+  const labelUuid = randomUUID();
   const add = async (title: string) => {
     const response = await f.request('canvases', 'POST', { ...request(), projectId, title });
     expect(response.status).toBe(201);
@@ -197,7 +198,12 @@ async function seedCanvas(f: Canvas) {
         type: 'canvasGroup',
         x: 8,
         y: 9,
-        props: { groupWidth: 600, groupHeight: 480, secret: 'private' },
+        props: {
+          groupWidth: 600,
+          groupHeight: 480,
+          secret: 'private',
+          label: `组 <b>${f.ownerId}</b> ${labelUuid}`,
+        },
       },
       node('direct', 'image', {
         assetId: direct,
@@ -205,15 +211,21 @@ async function seedCanvas(f: Canvas) {
         width: 240,
         height: 120,
         parentId: 'private-group',
+        label: `图片 ${f.ownerId}`,
       }),
-      node('private-clip', 'clip', { clip: { sources: [], segments: [] } }),
+      node('private-clip', 'clip', {
+        label: `剪辑 ${labelUuid}`,
+        clip: { sources: [], segments: [] },
+      }),
       node('output', 'image', {
         assetId: shadowed,
         prompt: '海边的灯塔',
         promptSnapshot: { html: '<b>private-prompt</b>' },
+        label: 'custom:private-model',
       }),
       node('caption', 'text', {
         promptSnapshot: { text: '编写字幕', html: '<p>private-instruction</p>' },
+        label: 'onelink:model:private-model',
       }),
     ]),
     businessBindings: [
@@ -254,6 +266,7 @@ async function seedCanvas(f: Canvas) {
     preview,
     nested,
     shadowed,
+    labelUuid,
   };
 }
 
@@ -369,16 +382,17 @@ it('projects only active canvases, direct inputs and the current batch with stab
                 type: 'canvasGroup',
                 x: 8,
                 y: 9,
-                props: { groupWidth: 600, groupHeight: 480 },
+                props: { groupWidth: 600, groupHeight: 480, label: '组 … …' },
               },
               node('item-2', 'image', {
                 assetId: direct.id,
                 width: 240,
                 height: 120,
                 parentId: 'item-1',
+                label: '图片 …',
               }),
-              node('item-3', 'image', { prompt: '海边的灯塔' }),
-              node('item-4', 'text', { prompt: '编写字幕' }),
+              node('item-3', 'image', { prompt: '海边的灯塔', label: '…' }),
+              node('item-4', 'text', { prompt: '编写字幕', label: '…' }),
             ]),
             businessBindings: [
               {
@@ -439,8 +453,8 @@ it('projects only active canvases, direct inputs and the current batch with stab
   expect(removed.nodeStates).toHaveLength(2);
   expect(removed.document.businessBindings).toEqual([]);
   expect(removed.document.records.slice(1)).toEqual([
-    node('item-2', 'image', { prompt: '海边的灯塔' }),
-    node('item-3', 'text', { prompt: '编写字幕' }),
+    node('item-2', 'image', { prompt: '海边的灯塔', label: '…' }),
+    node('item-3', 'text', { prompt: '编写字幕', label: '…' }),
   ]);
   // An unavailable selection also hides its otherwise eligible sibling, as in a shared canvas.
   await f.pool.query(

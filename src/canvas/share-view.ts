@@ -1,10 +1,19 @@
 import { randomBytes } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
+import { compositionDimensions, isCompositionRatio } from '@mio/compute-contracts';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { AssetObjectStore } from '../assets/contracts.ts';
+import type { NormalizedTransform } from '../compute/media/composition.ts';
 import { CanvasError } from './contracts.ts';
-import type { CanvasDocument, CanvasRecord, NodeKind } from './contracts.ts';
+import type {
+  CanvasDocument,
+  CanvasRecord,
+  ClipProject,
+  ClipSegment,
+  NodeKind,
+} from './contracts.ts';
 import { topLevelInputPositionId } from './document.ts';
+import { videoDerivatives } from './video-derivatives.ts';
 
 type Query = Pick<Pool, 'query'>;
 
@@ -119,6 +128,21 @@ interface SharedCanvasRow {
   readonly direct: readonly { node_id: string; asset_id: string }[];
 }
 
+type VisualClipSegment = Exclude<ClipSegment, { type: 'subtitle' }>;
+type CoverSegment = VisualClipSegment & { readonly type: 'image' | 'video' };
+
+interface ClipCover {
+  readonly assetId: string;
+  readonly transform?: NormalizedTransform;
+}
+
+interface ClipCoverCandidate {
+  readonly nodeId: string;
+  readonly type: 'image' | 'video';
+  readonly key: string;
+  readonly transform?: ClipCover['transform'];
+}
+
 type ShareOutput = { readonly resultId: string; readonly index: number } & (
   { readonly text: string } | { readonly assetId: string }
 );
@@ -129,10 +153,131 @@ export interface SharedNode {
   readonly outputs: readonly ShareOutput[];
 }
 
+function publicTransform(transform: VisualClipSegment['visualTransform']): ClipCover['transform'] {
+  if (transform === undefined) return undefined;
+  if (transform.mode === 'cover' || transform.mode === 'legacy_contain')
+    return { mode: transform.mode };
+  if (transform.mode !== 'manual') return undefined;
+  return {
+    mode: 'manual',
+    center_x: transform.center_x,
+    center_y: transform.center_y,
+    width: transform.width,
+    height: transform.height,
+  };
+}
+
+function firstVisibleVisualSegment(clip: ClipProject) {
+  let best: CoverSegment | undefined;
+  for (const segment of clip.segments) {
+    if (
+      (segment.type !== 'image' && segment.type !== 'video') ||
+      segment.hidden === true ||
+      clip.trackSettings?.[segment.track]?.hidden === true
+    )
+      continue;
+    const visual = segment as CoverSegment;
+    if (
+      best === undefined ||
+      visual.start < best.start ||
+      (visual.start === best.start && visual.track > best.track)
+    )
+      best = visual;
+  }
+  return best;
+}
+
+function publicAssetByNodeId(row: SharedCanvasRow): ReadonlyMap<string, string> {
+  const nonClipNodeIds = new Set(
+    row.document.records
+      .filter((record) => record.type === 'free-canvas-node' && record.props.nodeType !== 'clip')
+      .map((record) => record.id),
+  );
+  const assets = new Map<string, string>();
+  for (const result of row.selected) {
+    if (
+      nonClipNodeIds.has(result.node_id) &&
+      result.result_id === result.current_result_id &&
+      result.asset_id !== null
+    )
+      assets.set(result.node_id, result.asset_id);
+  }
+  for (const input of row.direct)
+    if (nonClipNodeIds.has(input.node_id) && !assets.has(input.node_id))
+      assets.set(input.node_id, input.asset_id);
+  return assets;
+}
+
+function selectClipCoverCandidates(row: SharedCanvasRow): readonly ClipCoverCandidate[] {
+  const publicAssets = publicAssetByNodeId(row);
+  const candidates: ClipCoverCandidate[] = [];
+  for (const record of row.document.records) {
+    if (record.type !== 'free-canvas-node' || record.props.nodeType !== 'clip') continue;
+    const clip = record.props.clip;
+    if (clip === undefined) continue;
+    const first = firstVisibleVisualSegment(clip);
+    if (first === undefined) continue;
+    const source = clip.sources.find((item) => item.sourceId === first.sourceId);
+    if (
+      source?.key === null ||
+      source === undefined ||
+      publicAssets.get(first.sourceId) !== source.key
+    )
+      continue;
+    candidates.push({
+      nodeId: record.id,
+      type: first.type,
+      key: source.key,
+      ...(first.visualTransform === undefined
+        ? {}
+        : { transform: publicTransform(first.visualTransform) }),
+    });
+  }
+  return candidates;
+}
+
+export async function resolveClipCovers(
+  database: Query,
+  row: SharedCanvasRow,
+): Promise<ReadonlyMap<string, ClipCover>> {
+  const candidates = selectClipCoverCandidates(row);
+  const videoKeys = [
+    ...new Set(
+      candidates
+        .filter((candidate) => candidate.type === 'video')
+        .map((candidate) => candidate.key),
+    ),
+  ];
+  const derivatives = await videoDerivatives(database, videoKeys);
+  const derivativeBySource = new Map<string, (typeof derivatives)[number]>();
+  for (const derivative of derivatives) {
+    if (
+      derivative.sourceOwnerId !== row.owner_id ||
+      (derivative.role !== 'poster' && derivative.role !== 'thumbnail')
+    )
+      continue;
+    const current = derivativeBySource.get(derivative.sourceId);
+    if (current === undefined || (derivative.role === 'poster' && current.role === 'thumbnail'))
+      derivativeBySource.set(derivative.sourceId, derivative);
+  }
+  const covers = new Map<string, ClipCover>();
+  for (const candidate of candidates) {
+    const assetId =
+      candidate.type === 'image' ? candidate.key : derivativeBySource.get(candidate.key)?.assetId;
+    if (assetId === undefined) continue;
+    covers.set(candidate.nodeId, {
+      assetId,
+      ...(candidate.transform === undefined ? {} : { transform: candidate.transform }),
+    });
+  }
+  return covers;
+}
+
 function sharedLayout(
   input: CanvasRecord,
   ids: ReadonlyMap<string, string>,
   assetId: string | undefined,
+  cover: ClipCover | undefined,
 ): CanvasRecord {
   const props: Record<string, unknown> = {};
   const parentId = input.props.parentId;
@@ -140,6 +285,22 @@ function sharedLayout(
   for (const name of ['width', 'height', 'groupWidth', 'groupHeight']) {
     const dimension = input.props[name];
     if (typeof dimension === 'number') props[name] = dimension;
+  }
+  if (input.type === 'free-canvas-node' && input.props.nodeType === 'clip') {
+    const clip = input.props.clip;
+    if (
+      (typeof input.props.width !== 'number' || typeof input.props.height !== 'number') &&
+      clip?.aspectRatio !== undefined &&
+      isCompositionRatio(clip.aspectRatio)
+    ) {
+      const size = compositionDimensions(clip.resolution ?? '1080p', clip.aspectRatio);
+      if (typeof input.props.width !== 'number') props.width = size.width;
+      if (typeof input.props.height !== 'number') props.height = size.height;
+    }
+    if (cover !== undefined) {
+      props.coverAssetId = cover.assetId;
+      if (cover.transform !== undefined) props.coverTransform = cover.transform;
+    }
   }
   const id = ids.get(input.id)!;
   const { x, y } = input;
@@ -154,7 +315,11 @@ function sharedLayout(
   };
 }
 
-export function publicSnapshot(row: SharedCanvasRow, purpose: 'share' | 'import' | 'example') {
+export function publicSnapshot(
+  row: SharedCanvasRow,
+  purpose: 'share' | 'import' | 'example',
+  clipCovers?: ReadonlyMap<string, ClipCover>,
+) {
   const { businessBindings, viewport, engineVersion } = row.document;
   // Only the share link shows clip layouts. Filter before assigning IDs to imports and examples.
   const records =
@@ -174,8 +339,14 @@ export function publicSnapshot(row: SharedCanvasRow, purpose: 'share' | 'import'
   const nodeTypes = new Map<string, NodeKind>();
   const inputs: { nodeId: string; positionId: string; assetId: string }[] = [];
   for (const record of records) {
-    const assetId = direct.get(record.id);
-    const layout = sharedLayout(record, ids, assetId);
+    const isClip = record.type === 'free-canvas-node' && record.props.nodeType === 'clip';
+    const assetId = isClip ? undefined : direct.get(record.id);
+    const layout = sharedLayout(
+      record,
+      ids,
+      assetId,
+      purpose === 'share' ? clipCovers?.get(record.id) : undefined,
+    );
     publicRecords.push(layout);
     if (layout.type === 'canvasGroup') continue;
     if (purpose === 'import') {
@@ -219,15 +390,21 @@ export function publicSnapshot(row: SharedCanvasRow, purpose: 'share' | 'import'
   };
 }
 
-export async function readShareSnapshot(database: Query, token: string, includeClone = false) {
+async function readSharedCanvasRow(database: Query, token: string): Promise<SharedCanvasRow> {
   const { rows } = await database.query<SharedCanvasRow>(
     `${visibility}
     SELECT c.*, COALESCE((SELECT jsonb_agg(r ORDER BY r.node_id,r.output_index) FROM visible_results r),'[]') AS selected,
       COALESCE((SELECT jsonb_agg(i) FROM visible_inputs i),'[]') AS direct FROM shared c`,
     [token],
   );
-  const row = rows[0] ?? shareNotFound();
-  const { snapshot, nodeTypes, inputs } = publicSnapshot(row, includeClone ? 'import' : 'share');
+  return rows[0] ?? shareNotFound();
+}
+
+export async function readShareSnapshot(database: Query, token: string, includeClone = false) {
+  const row = await readSharedCanvasRow(database, token);
+  const purpose = includeClone ? 'import' : 'share';
+  const clipCovers = purpose === 'share' ? await resolveClipCovers(database, row) : undefined;
+  const { snapshot, nodeTypes, inputs } = publicSnapshot(row, purpose, clipCovers);
   return {
     sourceOwnerId: row.owner_id,
     sourceCanvasId: row.id,
@@ -250,7 +427,22 @@ export async function signShareAsset(
       OR EXISTS(SELECT 1 FROM visible_inputs WHERE asset_id=a.id))`,
     [token, assetId],
   );
-  const row = rows[0] ?? shareNotFound();
+  let row = rows[0];
+  if (row === undefined) {
+    const shared = await readSharedCanvasRow(database, token);
+    const covers = await resolveClipCovers(database, shared);
+    if (![...covers.values()].some((cover) => cover.assetId === assetId)) shareNotFound();
+    const derived = await database.query<{ raw_key: string; content_type: string }>(
+      `SELECT a.raw_key,a.content_type FROM mio_assets a
+       WHERE a.owner_id=$1 AND a.id=$2 AND a.state='ready' AND a.raw_key IS NOT NULL
+         AND lower(a.content_type) LIKE 'image/%'
+         AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
+           AND gc.state IN ('pending','deleting','deleted'))`,
+      [shared.owner_id, assetId],
+    );
+    row = derived.rows[0];
+  }
+  if (row === undefined) shareNotFound();
   if (!objects?.originalUrl)
     throw new CanvasError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'CANVAS_STORAGE_UNAVAILABLE');
   return { assetId, url: objects.originalUrl(row.raw_key, row.content_type), expiresIn: 600 };

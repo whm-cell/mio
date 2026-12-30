@@ -5,6 +5,7 @@ export interface MaterialAuthRow {
   id: string;
   owner_id: string;
   provider_type: 'onelink';
+  supplier_id: string;
   provider_config_id: string;
   credential_version: number;
   request_id: string;
@@ -49,6 +50,10 @@ export interface MaterialAuthView {
   errorMessage: string | null;
 }
 export interface MaterialAuthUpstream {
+  getKeySuppliers(
+    key: string,
+    signal: AbortSignal,
+  ): Promise<{ assetSupplierId: string | null; onlySuppliers: Record<string, string[]> }>;
   create(
     key: string,
     callback: string,

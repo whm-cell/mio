@@ -2,7 +2,7 @@ import { accountClosureSchemaSQL } from '../account-deletion/domain-schema.ts';
 import type { Pool } from 'pg';
 export const materialAuthSchemaSQL = `
 CREATE TABLE IF NOT EXISTS mio_material_auth_sessions (
- id uuid PRIMARY KEY,owner_id text NOT NULL,provider_type text NOT NULL CHECK(provider_type='onelink'),
+ id uuid PRIMARY KEY,owner_id text NOT NULL,provider_type text NOT NULL CHECK(provider_type='onelink'),supplier_id text NOT NULL,
  provider_config_id uuid NOT NULL,credential_version integer NOT NULL CHECK(credential_version>0),
  request_id uuid NOT NULL,input_hash text NOT NULL CHECK(length(input_hash)=64),
  state text NOT NULL CHECK(state IN ('creating','pending','verifying','completed','failed','expired','unknown')),
@@ -18,6 +18,9 @@ CREATE TABLE IF NOT EXISTS mio_material_auth_sessions (
  CHECK(state NOT IN ('completed','expired') OR ciphertext IS NULL),CHECK(state<>'completed' OR group_id IS NOT NULL),
  CHECK(expires_at=created_at+interval '20 minutes')
 );
+ALTER TABLE mio_material_auth_sessions ADD COLUMN IF NOT EXISTS supplier_id text;
+UPDATE mio_material_auth_sessions SET supplier_id='unknown' WHERE supplier_id IS NULL;
+ALTER TABLE mio_material_auth_sessions ALTER COLUMN supplier_id SET NOT NULL;
 ALTER TABLE mio_material_auth_sessions
  ADD COLUMN IF NOT EXISTS public_origin text,
  ADD COLUMN IF NOT EXISTS upstream_create_request_id varchar(256),
@@ -30,7 +33,7 @@ CREATE INDEX IF NOT EXISTS mio_material_auth_sessions_owner ON mio_material_auth
 ${accountClosureSchemaSQL([['mio_material_auth_sessions', 'owner_id']])}`;
 export async function checkMaterialAuthSchema(pool: Pick<Pool, 'query'>): Promise<void> {
   await pool.query(
-    'SELECT id,owner_id,provider_type,provider_config_id,credential_version,request_id,input_hash,state,protocol_snapshot,return_target,public_origin,token_digest,cipher_format,master_key_id,nonce,ciphertext,auth_tag,group_id,lease_id,lease_until,next_query_at,query_count,error_code,error_message,created_at,updated_at,expires_at,upstream_create_request_id,upstream_result_request_id,upstream_group_request_id FROM mio_material_auth_sessions LIMIT 0',
+    'SELECT id,owner_id,provider_type,supplier_id,provider_config_id,credential_version,request_id,input_hash,state,protocol_snapshot,return_target,public_origin,token_digest,cipher_format,master_key_id,nonce,ciphertext,auth_tag,group_id,lease_id,lease_until,next_query_at,query_count,error_code,error_message,created_at,updated_at,expires_at,upstream_create_request_id,upstream_result_request_id,upstream_group_request_id FROM mio_material_auth_sessions LIMIT 0',
   );
   const result = await pool.query<{
     unique_request: boolean;

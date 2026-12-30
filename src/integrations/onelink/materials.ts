@@ -1,7 +1,11 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { MaterialError } from '../../materials/contracts.ts';
 import type { MaterialAuthUpstream } from '../../materials/auth-contracts.ts';
-import type { MaterialUpstream, UpstreamMaterial } from '../../materials/contracts.ts';
+import type {
+  KeySuppliers,
+  MaterialUpstream,
+  UpstreamMaterial,
+} from '../../materials/contracts.ts';
 import { sanitizePublicMessage } from '../outbound/public-error.ts';
 import { ONELINK_ORIGIN } from './models.ts';
 import type { ModelTransport } from './models.ts';
@@ -10,16 +14,19 @@ import type { ModelTransport } from './models.ts';
 export class MaterialUpstreamError extends MaterialError {
   readonly uncertain: boolean;
   readonly request: { action: string; id: string } | undefined;
+  readonly retryAfterMs: number | undefined;
   constructor(
     status: number,
     code: string,
     uncertain = false,
     request?: { action: string; id: string },
     publicMessage?: string,
+    retryAfterMs?: number,
   ) {
     super(status, code, publicMessage ?? code, publicMessage ? { publicMessage } : undefined);
     this.uncertain = uncertain;
     this.request = request;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 const groupId = /^group-[A-Za-z0-9][A-Za-z0-9_-]{3,127}$/;
@@ -29,6 +36,9 @@ export function isOnelinkMaterialAssetId(value: unknown): value is string {
 }
 const record = (value: unknown): value is Record<string, unknown> =>
   Boolean(value && typeof value === 'object' && !Array.isArray(value));
+const plainRecord = (value: unknown): value is Record<string, unknown> =>
+  record(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
 function invalid(): never {
   throw new MaterialUpstreamError(
     HTTP_STATUS.SERVICE_UNAVAILABLE,
@@ -57,6 +67,44 @@ function item(value: unknown, expectedGroup: string): UpstreamMaterial {
     status: value.Status,
     assetType: value.AssetType === 'Video' ? 'video' : 'image',
   };
+}
+
+function supplierText(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= 127 &&
+    !/[\x00-\x1f\x7f]/.test(value) &&
+    value.isWellFormed()
+  );
+}
+
+function parseKeySuppliers(value: unknown): KeySuppliers {
+  if (!plainRecord(value)) return invalid();
+  if (
+    Object.keys(value).length !== 2 ||
+    !Object.hasOwn(value, 'asset_supplier_id') ||
+    !Object.hasOwn(value, 'only_suppliers')
+  )
+    return invalid();
+  const assetSupplierId = value.asset_supplier_id;
+  if (assetSupplierId !== null && !supplierText(assetSupplierId)) return invalid();
+  const onlySuppliers = value.only_suppliers;
+  if (!plainRecord(onlySuppliers)) return invalid();
+  const parsed: Record<string, string[]> = {};
+  for (const [modelId, suppliers] of Object.entries(onlySuppliers)) {
+    if (!supplierText(modelId) || !Array.isArray(suppliers) || suppliers.length === 0)
+      return invalid();
+    const values = suppliers.map((supplier) => {
+      if (!supplierText(supplier)) return undefined;
+      return supplier;
+    });
+    if (values.some((supplier) => supplier === undefined)) return invalid();
+    const unique = values as string[];
+    if (new Set(unique).size !== unique.length) return invalid();
+    parsed[modelId] = unique;
+  }
+  return { assetSupplierId, onlySuppliers: parsed };
 }
 
 // A transport or response stream that ignores abort must still release the request waiter.
@@ -164,7 +212,15 @@ function materialCall(transport: ModelTransport) {
           typeof error?.Code === 'string' && /^[A-Za-z0-9._-]{1,100}$/.test(error.Code)
             ? error.Code
             : undefined;
-        exactAbsence = response.status === 404 && code === 'ResourceNotFound';
+        const assetAbsence =
+          action === 'GetAsset' || action === 'DeleteAsset'
+            ? code === 'ResourceNotFound' || code === 'NotFound.asset_id'
+            : false;
+        const groupAbsence =
+          action === 'GetAssetGroup' || action === 'DeleteAssetGroup' || action === 'CreateAsset'
+            ? code === 'ResourceNotFound' || code === 'NotFound.group_id'
+            : false;
+        exactAbsence = response.status === 404 && (assetAbsence || groupAbsence);
         if (
           (groupDelete || (resourceLookup && exactAbsence)) &&
           'Result' in body &&
@@ -223,6 +279,9 @@ function materialCall(transport: ModelTransport) {
 export function createMaterialUpstream(transport: ModelTransport = fetch): MaterialUpstream {
   const call = materialCall(transport);
   return {
+    getKeySuppliers(key, signal) {
+      return getKeySuppliers(key, signal, transport);
+    },
     async createGroup(key, name, signal) {
       const value = await call('CreateAssetGroup', key, { Name: name, GroupType: 'AIGC' }, signal);
       if (typeof value.result.Id !== 'string' || !groupId.test(value.result.Id)) return invalid();
@@ -290,12 +349,90 @@ export function createMaterialUpstream(transport: ModelTransport = fetch): Mater
   };
 }
 
+/** Read the account-level asset supplier selection without exposing the API key. */
+export async function getKeySuppliers(
+  apiKey: string,
+  signal: AbortSignal,
+  transport: ModelTransport = fetch,
+): Promise<KeySuppliers> {
+  const timeout = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+  try {
+    timeout.throwIfAborted();
+    const response = await bounded(
+      () =>
+        transport(`${ONELINK_ORIGIN}/v1/key/suppliers`, {
+          method: 'GET',
+          redirect: 'error',
+          signal: timeout,
+          headers: { authorization: `Bearer ${apiKey}`, accept: 'application/json' },
+        }),
+      timeout,
+    );
+    const reader = response.body?.getReader();
+    if (!reader) return invalid();
+    const parts: Uint8Array[] = [];
+    let size = 0;
+    try {
+      for (;;) {
+        timeout.throwIfAborted();
+        const part = await bounded(() => reader.read(), timeout);
+        if (part.done) break;
+        size += part.value.byteLength;
+        if (size > 64 * 1024) return invalid();
+        parts.push(part.value);
+      }
+    } finally {
+      void reader.cancel().catch(() => {});
+    }
+    timeout.throwIfAborted();
+    const raw = Buffer.concat(parts).toString('utf8');
+    if (raw.includes(apiKey)) return invalid();
+    if (response.status === 401)
+      throw new MaterialUpstreamError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'PROVIDER_UNAVAILABLE');
+    if (response.status === 403)
+      throw new MaterialUpstreamError(HTTP_STATUS.FORBIDDEN, 'PROVIDER_IP_FORBIDDEN');
+    if (response.status === 429 || response.status === 503) {
+      const retryAfter = response.headers.get('retry-after');
+      const seconds = retryAfter === null ? 1 : Number(retryAfter);
+      const retryAfterMs = Number.isFinite(seconds) ? Math.max(1, seconds) * 1000 : 1000;
+      throw new MaterialUpstreamError(
+        HTTP_STATUS.SERVICE_UNAVAILABLE,
+        response.status === 429 ? 'UPSTREAM_RATE_LIMITED' : 'UPSTREAM_UNAVAILABLE',
+        true,
+        undefined,
+        undefined,
+        retryAfterMs,
+      );
+    }
+    let body: unknown;
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      return invalid();
+    }
+    if (JSON.stringify(body).includes(apiKey)) return invalid();
+    if (response.status === 404) return invalid();
+    if (!response.ok) return invalid();
+    return parseKeySuppliers(body);
+  } catch (error) {
+    if (error instanceof MaterialUpstreamError) throw error;
+    throw new MaterialUpstreamError(
+      HTTP_STATUS.SERVICE_UNAVAILABLE,
+      signal.aborted ? 'UPSTREAM_CANCELLED' : 'UPSTREAM_RESULT_UNKNOWN',
+      true,
+    );
+  }
+}
+
 /** Only the observed auth actions; no client supplied action or resource pool discovery. */
 export function createMaterialAuthUpstream(
   transport: ModelTransport = fetch,
 ): MaterialAuthUpstream {
   const call = materialCall(transport);
   return {
+    getKeySuppliers(key, signal) {
+      return getKeySuppliers(key, signal, transport);
+    },
     async create(key, callback, signal) {
       const value = await call(
         'CreateVisualValidateSession',

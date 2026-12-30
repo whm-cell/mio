@@ -9,6 +9,60 @@ const group = 'group-20261120000000-abcde';
 const asset = 'asset-20261120000000-abcde';
 const signal = () => new AbortController().signal;
 
+it('reads the flat key-supplier contract without forwarding site headers or parsing error bodies first', async () => {
+  const transport = vi.fn<typeof fetch>().mockResolvedValue(new Response('', { status: 401 }));
+  const upstream = createMaterialUpstream(transport);
+  await expect(upstream.getKeySuppliers(key, signal())).rejects.toMatchObject({
+    code: 'PROVIDER_UNAVAILABLE',
+  });
+  expect(transport).toHaveBeenCalledWith(
+    'https://api.onelinkai.cloud/v1/key/suppliers',
+    expect.objectContaining({
+      method: 'GET',
+      redirect: 'error',
+      headers: { authorization: `Bearer ${key}`, accept: 'application/json' },
+    }),
+  );
+});
+
+it.each([
+  [10, 10_000],
+  [0, 1_000],
+] as const)(
+  'propagates Retry-After %s as a bounded millisecond delay',
+  async (seconds, expected) => {
+    const transport = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(
+        new Response('', { status: 429, headers: { 'Retry-After': String(seconds) } }),
+      );
+    await expect(
+      createMaterialUpstream(transport).getKeySuppliers(key, signal()),
+    ).rejects.toMatchObject({
+      code: 'UPSTREAM_RATE_LIMITED',
+      retryAfterMs: expected,
+    });
+  },
+);
+
+it('validates the unwrapped key-supplier body and rejects key echoes', async () => {
+  const invalid = [
+    { asset_supplier_id: '33', only_suppliers: { model: [] } },
+    { code: 0, data: { asset_supplier_id: '33', only_suppliers: { model: ['33'] } } },
+    { asset_supplier_id: '33', only_suppliers: { model: ['33', '33'] } },
+    { asset_supplier_id: '33', only_suppliers: { model: [key] } },
+    { asset_supplier_id: '33', only_suppliers: { model: ['33'] }, extra: true },
+  ];
+  for (const body of invalid) {
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json(body));
+    await expect(
+      createMaterialUpstream(transport).getKeySuppliers(key, signal()),
+    ).rejects.toMatchObject({
+      code: 'UPSTREAM_RESPONSE_INVALID',
+    });
+  }
+});
+
 it.each(['20261226060718-02gvpufdh', 'Z_9-', 'a'.repeat(128)])(
   'preserves opaque IDs across group creation, registration, listing, lookup and auth #%#',
   async (suffix) => {

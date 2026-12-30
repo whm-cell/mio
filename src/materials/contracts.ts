@@ -5,18 +5,25 @@ export interface MaterialPrincipal {
   userId: string;
   sessionId: string;
 }
+export interface KeySuppliers {
+  assetSupplierId: string | null;
+  onlySuppliers: Record<string, string[]>;
+}
 type GroupType = 'real' | 'aigc';
-type GroupState = 'creating' | 'ready' | 'unknown' | 'deleting' | 'deleted' | 'failed';
+type GroupState = 'creating' | 'ready' | 'unknown' | 'invalidated' | 'deleted';
 export type MaterialAssetType = 'image' | 'video';
 type MaterialState =
-  | 'registering'
+  'registering' | 'processing' | 'active' | 'rejected' | 'unknown' | 'deleted' | 'failed';
+export type GroupBindingState = 'creating' | 'ready' | 'unknown' | 'invalidated' | 'deleted';
+export type MaterialAssetBindingState =
+  | 'certifying'
   | 'processing'
   | 'active'
   | 'rejected'
+  | 'failed'
   | 'unknown'
-  | 'deleting'
-  | 'deleted'
-  | 'failed';
+  | 'invalidated'
+  | 'deleted';
 export type OperationKind =
   'create_group' | 'register_material' | 'delete_material_upstream' | 'delete_group_upstream';
 export interface GroupRow {
@@ -24,8 +31,10 @@ export interface GroupRow {
   owner_id: string;
   provider_type: 'onelink';
   provider_config_id: string;
-  upstream_scope: 'onelink-volc-ark';
-  upstream_group_id: string | null;
+  /** @deprecated compatibility-only view field. Durable identity lives in bindings. */
+  upstream_scope?: 'onelink-volc-ark';
+  /** @deprecated compatibility-only view field. Durable identity lives in bindings. */
+  upstream_group_id?: string | null;
   group_type: GroupType;
   name: string;
   auth_status: 'not_applicable' | 'verified';
@@ -54,7 +63,8 @@ export interface MaterialRow {
   provider_type: 'onelink';
   group_id: string;
   source_asset_id: string | null;
-  upstream_asset_id: string | null;
+  /** @deprecated compatibility-only view field. Durable identity lives in bindings. */
+  upstream_asset_id?: string | null;
   asset_type: MaterialAssetType;
   name: string;
   state: MaterialState;
@@ -83,6 +93,7 @@ export interface OperationRow {
   credential_version: number;
   protocol_snapshot: {
     version: 1;
+    supplierId?: string;
     upstreamId?: string;
     previousState?: GroupState | MaterialState;
     upstreamGroupId?: string;
@@ -98,6 +109,40 @@ export interface OperationRow {
   error_message: string | null;
   created_at: Date;
   updated_at: Date;
+}
+export interface GroupBindingRow {
+  id: string;
+  owner_id: string;
+  provider_type: 'onelink';
+  group_id: string;
+  supplier_id: string;
+  upstream_group_id: string | null;
+  state: GroupBindingState;
+  lease_id: string | null;
+  lease_until: Date | null;
+  last_synced_at: Date | null;
+  created_at: Date;
+  updated_at: Date;
+  deleted_at: Date | null;
+}
+export interface MaterialAssetBindingRow {
+  id: string;
+  owner_id: string;
+  provider_type: 'onelink';
+  material_id: string;
+  group_binding_id: string;
+  supplier_id: string;
+  upstream_asset_id: string | null;
+  upstream_status: string | null;
+  state: MaterialAssetBindingState;
+  error_code: string | null;
+  error_message: string | null;
+  lease_id: string | null;
+  lease_until: Date | null;
+  next_query_at: Date | null;
+  created_at: Date;
+  updated_at: Date;
+  deleted_at: Date | null;
 }
 export interface GroupView {
   groupId: string;
@@ -159,6 +204,7 @@ export interface UpstreamMaterial {
   assetType: MaterialAssetType;
 }
 export interface MaterialUpstream {
+  getKeySuppliers(key: string, signal: AbortSignal): Promise<KeySuppliers>;
   createGroup(
     key: string,
     name: string,
@@ -211,15 +257,7 @@ export function groupView(row: CountedGroupRow): GroupView {
   };
 }
 export function materialView(row: Omit<MaterialRow, 'raw_snapshot'>): MaterialView {
-  // Older successful observations stored Failed as unknown, with no local operation error.
-  const { state, errorCode } =
-    row.state === 'unknown' &&
-    row.error_code === null &&
-    row.upstream_status === 'Failed' &&
-    row.upstream_asset_id !== null &&
-    row.last_synced_at !== null
-      ? observedMaterialStatus(row.upstream_status)
-      : { state: row.state, errorCode: row.error_code };
+  const { state, errorCode } = { state: row.state, errorCode: row.error_code };
   return {
     materialId: row.id,
     groupId: row.group_id,

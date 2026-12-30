@@ -8,6 +8,8 @@ import { finishUpscale, prepareVideoScene, type UpscaleMedia } from './upscale.t
 import { requireVideoParameters } from './business.ts';
 import { GenerationError } from '../errors.ts';
 import { MaterialError } from '../../materials/contracts.ts';
+import type { MaterialSourceSnapshot } from '../../materials/contracts.ts';
+import { MaterialUpstreamError } from '../../integrations/onelink/materials.ts';
 import { isProviderDispatchPolicyError } from '../../providers/contracts.ts';
 import type {
   AccountCredentialSnapshot,
@@ -88,6 +90,36 @@ export interface VideoTransports {
     isOutputDeleted: (key: string) => Promise<boolean>,
   ) => Promise<void>;
   references?: (row: VideoExecution, signal: AbortSignal) => Promise<Record<string, string>>;
+  materials?: {
+    keySuppliers(
+      key: string,
+      signal: AbortSignal,
+    ): Promise<{
+      assetSupplierId: string | null;
+      onlySuppliers: Record<string, string[]>;
+    }>;
+    prepareVideoMaterials(
+      owner: string,
+      modelId: string,
+      slots: readonly { materialId: string; mediaType?: 'image' | 'video' }[],
+      prep: { supplierId: string; deadlineAt: string; healedMaterialIds: string[] },
+      key: string,
+      materialUrl: (
+        ownerId: string,
+        source: MaterialSourceSnapshot & { assetId: string },
+        signal: AbortSignal,
+      ) => Promise<string>,
+      signal: AbortSignal,
+    ): Promise<{
+      ready: boolean;
+      prep: { supplierId: string; deadlineAt: string; healedMaterialIds: string[] };
+    }>;
+  };
+  materialUrl?: (
+    ownerId: string,
+    source: MaterialSourceSnapshot & { assetId: string },
+    signal: AbortSignal,
+  ) => Promise<string>;
 }
 
 export function createVideoRunner(
@@ -513,12 +545,83 @@ export function createVideoRunner(
       await store.release(row);
       return;
     }
+    const certified = row.command.certifiedImages;
+    if (certified?.length && transports.materials) {
+      const prepWindowMs = certified.some(({ mediaType }) => mediaType === 'video')
+        ? 120_000
+        : 60_000;
+      const prepWindowDeadline = epochMs() + prepWindowMs;
+      try {
+        let prep = row.material_prep;
+        if (!prep) {
+          const suppliers = await transports.materials.keySuppliers(key, bounded);
+          const modelId = row.route_snapshot.modelId;
+          if (!Object.hasOwn(suppliers.onlySuppliers, modelId))
+            throw new MaterialError(409, 'MATERIAL_MODEL_SUPPLIER_NOT_CONFIGURED');
+          const allowed = suppliers.onlySuppliers[modelId]!;
+          if (suppliers.assetSupplierId === null) {
+            if (!allowed.length) throw new MaterialError(409, 'MATERIAL_SUPPLIER_NOT_PINNED');
+            if (allowed.includes('-1'))
+              throw new MaterialError(409, 'MATERIAL_SELF_OPERATED_UNSUPPORTED');
+            throw new MaterialError(409, 'MATERIAL_SUPPLIER_ASSET_UNSUPPORTED');
+          }
+          if (allowed.length !== 1 || allowed[0] !== suppliers.assetSupplierId)
+            throw new MaterialError(409, 'MATERIAL_MODEL_SUPPLIER_MISMATCH');
+          prep = {
+            supplierId: suppliers.assetSupplierId,
+            deadlineAt: new Date(prepWindowDeadline).toISOString(),
+            healedMaterialIds: [],
+          };
+          if (!(await store.saveMaterialPrep(row, prep))) return;
+        }
+        if (!transports.materialUrl) throw new MaterialError(503, 'MATERIAL_UNAVAILABLE');
+        const prepared = await transports.materials.prepareVideoMaterials(
+          row.owner_id,
+          row.route_snapshot.modelId,
+          certified.map(({ materialId, mediaType }) =>
+            mediaType === undefined ? { materialId } : { materialId, mediaType },
+          ),
+          prep,
+          key,
+          transports.materialUrl,
+          bounded,
+        );
+        if (
+          prepared.prep.healedMaterialIds.length !== prep.healedMaterialIds.length ||
+          prepared.prep.healedMaterialIds.some((id, index) => id !== prep!.healedMaterialIds[index])
+        ) {
+          await store.saveMaterialPrep(row, prepared.prep);
+          prep = prepared.prep;
+        }
+        if (!prepared.ready) {
+          if (Date.parse(prep.deadlineAt) <= epochMs()) {
+            await store.terminal(row, 'failed', 'MATERIAL_PREP_TIMEOUT', null);
+          } else await store.release(row, 3000);
+          return;
+        }
+      } catch (error) {
+        const retryAfter = error instanceof MaterialUpstreamError ? error.retryAfterMs : undefined;
+        const prep = row.material_prep;
+        const deadlineAt = prep ? Date.parse(prep.deadlineAt) : prepWindowDeadline;
+        if (
+          error instanceof MaterialUpstreamError &&
+          error.uncertain &&
+          deadlineAt > epochMs() + (retryAfter ?? 3000)
+        ) {
+          await store.release(row, retryAfter ?? 3000);
+        } else if (error instanceof MaterialError) {
+          await store.terminal(row, 'failed', error.code, error.publicMessage ?? null);
+        } else throw error;
+        return;
+      }
+    }
     // This transition commits before protocol.submit. A resumed intent only reconciles receipts.
     try {
       if (!(await store.submitting(row))) return;
     } catch (error) {
-      if (!(error instanceof MaterialError) || error.code !== 'MATERIAL_NOT_ACTIVE') throw error;
-      await store.terminal(row, 'rejected', error.code, null);
+      if (error instanceof MaterialError)
+        await store.terminal(row, 'failed', error.code, error.publicMessage ?? null);
+      else throw error;
       return;
     }
     let result;

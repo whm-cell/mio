@@ -1,7 +1,7 @@
 import { MEDIA_TYPES, isFormatList } from '../../assets/media-formats.ts';
 import {
   SEEDANCE_ARK_V2_MODEL_IDS,
-  SEEDANCE_ARK_V25_MODEL_ID,
+  SEEDANCE_ARK_V25_PLUS_MODEL_IDS,
   VIDEO_DRIVERS,
   VIDEO_MAX_PROMPT_CODEPOINTS,
   VIDEO_MODES,
@@ -63,6 +63,7 @@ const FRAME_MODES: readonly VideoMode[] = ['text_to_video', 'first_frame', 'star
 const SUBJECT_MODES: readonly VideoMode[] = ['text_to_video', 'reference_subjects'];
 const KLING_OMNI_MODES: readonly VideoMode[] = [...FRAME_MODES, 'video_ref'];
 const seedanceV2ReferenceModels = new Set<string>(SEEDANCE_ARK_V2_MODEL_IDS);
+const seedanceV25PlusModels = new Set<string>(SEEDANCE_ARK_V25_PLUS_MODEL_IDS);
 
 const DRIVER_MODES: Readonly<Record<VideoDriver, readonly VideoMode[]>> = {
   'volcengine-ark-videos': [...FRAME_MODES, 'last_frame', 'full', 'video_ref'],
@@ -412,7 +413,7 @@ export function videoBusinessCapabilities(route: VideoRouteConfig, model: string
   const fullSeedance =
     route.driver === 'volcengine-ark-videos' &&
     route.vendor === 'volcengine' &&
-    (seedanceV2 || model === SEEDANCE_ARK_V25_MODEL_ID) &&
+    (seedanceV2 || seedanceV25PlusModels.has(model)) &&
     mode === 'full' &&
     supportedModes.includes(mode) &&
     parameters !== undefined &&

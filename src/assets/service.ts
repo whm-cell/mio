@@ -414,11 +414,15 @@ export function createAssetService(
         if (!objects.materialUrl)
           throw new AssetError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
         const combined = sourceSignal(signal);
-        const head = await waitObject(() => objects.head(source.rawKey), combined);
-        if (head.etag !== source.rawEtag || head.size !== source.size)
-          throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
-        combined.throwIfAborted();
-        return objects.materialUrl(source.rawKey);
+        try {
+          const head = await waitObject(() => objects.head(source.rawKey), combined);
+          if (head.etag !== source.rawEtag || head.size !== source.size)
+            throw new AssetError(HTTP_STATUS.CONFLICT, 'ASSET_SOURCE_CHANGED');
+          combined.throwIfAborted();
+          return objects.materialUrl(source.rawKey);
+        } catch (error) {
+          return sourceReadFailure(error, row);
+        }
       });
     },
     complete(actor: AssetPrincipal, id: string) {

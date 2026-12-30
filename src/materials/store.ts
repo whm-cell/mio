@@ -4,10 +4,13 @@ import { createId } from '@mio/foundation/identifiers';
 import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createLogger } from '@mio/foundation/logging';
+import { epochMs } from '@mio/foundation/time';
 import { MATERIAL_SYNC_LEASE_EXPIRED, MaterialError, observedMaterialStatus } from './contracts.ts';
 import type {
   CountedGroupRow,
+  GroupBindingRow,
   GroupRow,
+  MaterialAssetBindingRow,
   MaterialRow,
   OperationKind,
   OperationRow,
@@ -41,7 +44,7 @@ const groupCovers = `CROSS JOIN LATERAL (
     ORDER BY m.created_at DESC,m.id DESC LIMIT 2
   ) recent
 ) covers`;
-const materialListFields = `id,owner_id,provider_type,group_id,source_asset_id,upstream_asset_id,
+const materialListFields = `id,owner_id,provider_type,group_id,source_asset_id,
   asset_type,name,state,upstream_status,registration_credential_version,last_synced_at,
   next_query_at,error_code,error_message,revision,created_at,updated_at,deleted_at`;
 const operationExpired = `(state IN ('creating','deleting') AND lease_until<=clock_timestamp()) AS lease_expired`;
@@ -126,8 +129,249 @@ export class MaterialStore {
     return row;
   }
 
-  videoSources(ownerId: string, materialIds: readonly string[], providerConfigId: string) {
-    return videoMaterialSources(this.pool, ownerId, materialIds, providerConfigId);
+  async groupBinding(
+    owner: string,
+    groupId: string,
+    supplierId: string,
+    lock = false,
+  ): Promise<GroupBindingRow | undefined> {
+    return (
+      await this.pool.query<GroupBindingRow>(
+        `SELECT b.* FROM mio_material_group_bindings b
+         WHERE b.owner_id=$1 AND b.group_id=$2 AND b.supplier_id=$3
+           AND b.state NOT IN ('invalidated','deleted')
+         ${lock ? 'FOR UPDATE' : ''}`,
+        [owner, groupId, supplierId],
+      )
+    ).rows[0];
+  }
+
+  async materialBinding(
+    owner: string,
+    materialId: string,
+    supplierId: string,
+    lock = false,
+  ): Promise<MaterialAssetBindingRow | undefined> {
+    return (
+      await this.pool.query<MaterialAssetBindingRow>(
+        `SELECT b.* FROM mio_material_asset_bindings b
+         JOIN mio_material_group_bindings gb ON gb.id=b.group_binding_id
+         WHERE b.owner_id=$1 AND b.material_id=$2 AND b.supplier_id=$3
+           AND b.state NOT IN ('invalidated','deleted')
+           AND gb.state NOT IN ('invalidated','deleted')
+         ${lock ? 'FOR UPDATE' : ''}`,
+        [owner, materialId, supplierId],
+      )
+    ).rows[0];
+  }
+
+  async reserveGroupBinding(owner: string, groupId: string, supplierId: string) {
+    return withMaterialTransaction(this.pool, async (client) => {
+      await this.group(client, owner, groupId, true);
+      const leaseId = createId();
+      const row = (
+        await client.query<GroupBindingRow>(
+          `INSERT INTO mio_material_group_bindings(id,owner_id,provider_type,group_id,supplier_id,state,lease_id,lease_until)
+           VALUES($1,$2,'onelink',$3,$4,'creating',$5,clock_timestamp()+interval '75 seconds')
+           ON CONFLICT (group_id,supplier_id) WHERE state NOT IN ('invalidated','deleted') DO NOTHING
+           RETURNING *`,
+          [createId(), owner, groupId, supplierId, leaseId],
+        )
+      ).rows[0];
+      if (row) return { binding: row, acquired: true };
+      const existing = (
+        await client.query<GroupBindingRow>(
+          `SELECT * FROM mio_material_group_bindings
+           WHERE owner_id=$1 AND group_id=$2 AND supplier_id=$3
+           AND state NOT IN ('invalidated','deleted') FOR UPDATE`,
+          [owner, groupId, supplierId],
+        )
+      ).rows[0]!;
+      if (
+        existing.state === 'creating' &&
+        existing.upstream_group_id === null &&
+        existing.lease_until !== null &&
+        existing.lease_until <= new Date(epochMs())
+      ) {
+        await client.query(
+          `UPDATE mio_material_group_bindings SET state='unknown',lease_id=NULL,lease_until=NULL,updated_at=now()
+           WHERE owner_id=$1 AND id=$2 AND state='creating' AND upstream_group_id IS NULL`,
+          [owner, existing.id],
+        );
+        existing.state = 'unknown';
+        existing.lease_id = null;
+        existing.lease_until = null;
+      }
+      return { binding: existing, acquired: false };
+    });
+  }
+
+  async discardCreatingGroupBinding(
+    owner: string,
+    bindingId: string,
+    leaseId: string,
+  ): Promise<void> {
+    await this.pool.query(
+      `DELETE FROM mio_material_group_bindings
+       WHERE owner_id=$1 AND id=$2 AND state='creating' AND lease_id=$3`,
+      [owner, bindingId, leaseId],
+    );
+  }
+
+  async finishGroupBinding(
+    owner: string,
+    bindingId: string,
+    upstreamGroupId: string,
+  ): Promise<GroupBindingRow> {
+    const row = (
+      await this.pool.query<GroupBindingRow>(
+        `UPDATE mio_material_group_bindings SET upstream_group_id=$3,state='ready',lease_id=NULL,
+          lease_until=NULL,last_synced_at=now(),updated_at=now()
+         WHERE owner_id=$1 AND id=$2 AND state IN ('creating','unknown') RETURNING *`,
+        [owner, bindingId, upstreamGroupId],
+      )
+    ).rows[0];
+    if (!row) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
+    return row;
+  }
+
+  async invalidateGroupBinding(owner: string, bindingId: string): Promise<void> {
+    await withMaterialTransaction(this.pool, async (client) => {
+      await client.query(
+        `UPDATE mio_material_group_bindings SET state='invalidated',deleted_at=now(),updated_at=now()
+         WHERE owner_id=$1 AND id=$2 AND state NOT IN ('deleted','invalidated')`,
+        [owner, bindingId],
+      );
+      await client.query(
+        `UPDATE mio_material_asset_bindings SET state='invalidated',deleted_at=now(),updated_at=now()
+         WHERE owner_id=$1 AND group_binding_id=$2 AND state='active'`,
+        [owner, bindingId],
+      );
+    });
+  }
+
+  async claimAssetBinding(
+    owner: string,
+    materialId: string,
+    groupBindingId: string,
+    supplierId: string,
+  ): Promise<{ binding: MaterialAssetBindingRow; acquired: boolean }> {
+    return withMaterialTransaction(this.pool, async (client) => {
+      await lockAssetOwner(client, owner);
+      await this.material(client, owner, materialId, true);
+      const existing = (
+        await client.query<MaterialAssetBindingRow>(
+          `SELECT * FROM mio_material_asset_bindings
+           WHERE owner_id=$1 AND material_id=$2 AND supplier_id=$3
+             AND state NOT IN ('invalidated','deleted') FOR UPDATE`,
+          [owner, materialId, supplierId],
+        )
+      ).rows[0];
+      if (existing) {
+        if (
+          existing.state === 'certifying' &&
+          existing.lease_until !== null &&
+          existing.lease_until <= new Date(epochMs())
+        ) {
+          await client.query(
+            `UPDATE mio_material_asset_bindings SET state='unknown',lease_id=NULL,lease_until=NULL,updated_at=now()
+             WHERE owner_id=$1 AND id=$2 AND state='certifying'`,
+            [owner, existing.id],
+          );
+          existing.state = 'unknown';
+          existing.lease_id = null;
+          existing.lease_until = null;
+        }
+        return { binding: existing, acquired: false };
+      }
+      const row = (
+        await client.query<MaterialAssetBindingRow>(
+          `INSERT INTO mio_material_asset_bindings(
+             id,owner_id,provider_type,material_id,group_binding_id,supplier_id,state,lease_id,lease_until)
+           VALUES($1,$2,'onelink',$3,$4,$5,'certifying',$6,clock_timestamp()+interval '75 seconds')
+           ON CONFLICT (material_id,supplier_id) WHERE state NOT IN ('invalidated','deleted') DO NOTHING
+           RETURNING *`,
+          [createId(), owner, materialId, groupBindingId, supplierId, createId()],
+        )
+      ).rows[0];
+      if (row) return { binding: row, acquired: true };
+      const raced = (
+        await client.query<MaterialAssetBindingRow>(
+          `SELECT * FROM mio_material_asset_bindings
+           WHERE owner_id=$1 AND material_id=$2 AND supplier_id=$3
+             AND state NOT IN ('invalidated','deleted') FOR UPDATE`,
+          [owner, materialId, supplierId],
+        )
+      ).rows[0];
+      if (!raced) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
+      return { binding: raced, acquired: false };
+    });
+  }
+
+  async claimBindingPoll(
+    owner: string,
+    bindingId: string,
+  ): Promise<MaterialAssetBindingRow | undefined> {
+    return (
+      await this.pool.query<MaterialAssetBindingRow>(
+        `UPDATE mio_material_asset_bindings SET next_query_at=clock_timestamp()+interval '3 seconds',updated_at=now()
+         WHERE owner_id=$1 AND id=$2 AND state='processing'
+           AND (next_query_at IS NULL OR next_query_at<=clock_timestamp()) RETURNING *`,
+        [owner, bindingId],
+      )
+    ).rows[0];
+  }
+
+  async updateAssetBinding(
+    owner: string,
+    bindingId: string,
+    update: {
+      state: MaterialAssetBindingRow['state'];
+      upstreamAssetId?: string | null;
+      upstreamStatus?: string | null;
+      errorCode?: string | null;
+      errorMessage?: string | null;
+      nextQueryAt?: '3s' | null;
+    },
+  ): Promise<MaterialAssetBindingRow> {
+    const row = (
+      await this.pool.query<MaterialAssetBindingRow>(
+        `UPDATE mio_material_asset_bindings SET
+           state=$3,upstream_asset_id=COALESCE($4,upstream_asset_id),upstream_status=$5,
+           error_code=$6,error_message=$7,lease_id=NULL,lease_until=NULL,
+           next_query_at=CASE WHEN $8::text='3s' THEN clock_timestamp()+interval '3 seconds' ELSE NULL END,
+           updated_at=now(),deleted_at=CASE WHEN $3 IN ('invalidated','deleted') THEN now() ELSE deleted_at END
+         WHERE owner_id=$1 AND id=$2 RETURNING *`,
+        [
+          owner,
+          bindingId,
+          update.state,
+          update.upstreamAssetId ?? null,
+          update.upstreamStatus ?? null,
+          update.errorCode ?? null,
+          update.errorMessage ?? null,
+          update.nextQueryAt ?? null,
+        ],
+      )
+    ).rows[0];
+    if (!row) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
+    return row;
+  }
+
+  async discardCertifyingAssetBinding(
+    owner: string,
+    bindingId: string,
+    leaseId: string,
+  ): Promise<void> {
+    await this.pool.query(
+      `DELETE FROM mio_material_asset_bindings
+       WHERE owner_id=$1 AND id=$2 AND state='certifying' AND lease_id=$3`,
+      [owner, bindingId, leaseId],
+    );
+  }
+
+  videoSources(ownerId: string, materialIds: readonly string[]) {
+    return videoMaterialSources(this.pool, ownerId, materialIds);
   }
 
   async groups(
@@ -208,12 +452,12 @@ export class MaterialStore {
         ).rows[0]!;
         if (row.target_material_id)
           await client.query(
-            "UPDATE mio_materials SET state='unknown',error_code='UPSTREAM_RESULT_UNKNOWN',error_message=NULL,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state IN ('registering','deleting')",
+            "UPDATE mio_materials SET state='unknown',error_code='UPSTREAM_RESULT_UNKNOWN',error_message=NULL,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='registering'",
             [owner, row.target_material_id],
           );
         else if (row.target_group_id)
           await client.query(
-            "UPDATE mio_material_groups SET state='unknown',updated_at=now() WHERE owner_id=$1 AND id=$2 AND state IN ('creating','deleting')",
+            "UPDATE mio_material_groups SET state='unknown',updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='creating'",
             [owner, row.target_group_id],
           );
         return updated;
@@ -247,8 +491,10 @@ export class MaterialStore {
     name: string,
     source: MaterialSourceSnapshot,
     credential: AccountCredentialSnapshot,
+    supplierId?: string,
   ): Promise<{ operation: OperationRow; fresh: boolean }> {
     return withMaterialTransaction(this.pool, async (client) => {
+      const line = supplierId ?? 'unknown';
       // Holder triggers take GC-key locks; accounting must precede the asset and group locks.
       await lockAssetOwner(client, owner);
       const current = await this.group(client, owner, group.id, true);
@@ -263,10 +509,16 @@ export class MaterialStore {
         return { operation: previous, fresh: false };
       }
       this.assertMutable(current);
-      if (current.upstream_group_id !== group.upstream_group_id)
-        throw conflict('MATERIAL_OPERATION_SUPERSEDED');
       if (current.group_type === 'real' && current.auth_status !== 'verified')
         throw conflict('MATERIAL_GROUP_NOT_READY');
+      const binding = (
+        await client.query<GroupBindingRow>(
+          `SELECT * FROM mio_material_group_bindings
+           WHERE owner_id=$1 AND group_id=$2 AND supplier_id=$3 AND state='ready' FOR UPDATE`,
+          [owner, current.id, line],
+        )
+      ).rows[0];
+      if (!binding?.upstream_group_id) throw conflict('MATERIAL_GROUP_NOT_READY');
       const groupOperation = await client.query(
         `SELECT 1 FROM mio_material_operations WHERE owner_id=$1 AND target_group_id=$2
          AND target_material_id IS NULL AND state IN ('creating','deleting','unknown') LIMIT 1`,
@@ -301,7 +553,7 @@ export class MaterialStore {
             inputHash,
             credential.providerConfigId,
             credential.credentialVersion,
-            { version: 1, upstreamGroupId: current.upstream_group_id },
+            { version: 1, supplierId: line, upstreamGroupId: binding.upstream_group_id },
             lease,
           ],
         )
@@ -354,21 +606,40 @@ export class MaterialStore {
     await withMaterialTransaction(this.pool, async (client) => {
       await lockAssetOwner(client, owner);
       const group = await this.group(client, owner, op.target_group_id!, true);
-      if (
-        group.state !== 'ready' ||
-        group.upstream_group_id !== op.protocol_snapshot.upstreamGroupId
-      )
-        throw conflict('MATERIAL_OPERATION_SUPERSEDED');
+      if (group.state !== 'ready') throw conflict('MATERIAL_OPERATION_SUPERSEDED');
       const claim = await client.query(
         "SELECT 1 FROM mio_material_operations WHERE owner_id=$1 AND id=$2 AND lease_id=$3 AND state='creating' AND input_hash=$4 AND lease_until>clock_timestamp() FOR UPDATE",
         [owner, op.id, op.lease_id, op.input_hash],
       );
       if (!claim.rowCount) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
+      const binding = (
+        await client.query<GroupBindingRow>(
+          `SELECT * FROM mio_material_group_bindings
+           WHERE owner_id=$1 AND group_id=$2 AND supplier_id=$3 AND upstream_group_id=$4 AND state='ready' FOR UPDATE`,
+          [
+            owner,
+            op.target_group_id,
+            op.protocol_snapshot.supplierId,
+            op.protocol_snapshot.upstreamGroupId,
+          ],
+        )
+      ).rows[0];
+      if (!binding) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
       const entity = await client.query(
-        "UPDATE mio_materials SET upstream_asset_id=$3,state='processing',error_message=NULL,next_query_at=now()+interval '4 seconds',updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='registering' AND group_id=$4",
-        [owner, op.target_material_id, id, op.target_group_id],
+        "UPDATE mio_materials SET state='processing',error_message=NULL,next_query_at=now()+interval '4 seconds',updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='registering' AND group_id=$3",
+        [owner, op.target_material_id, op.target_group_id],
       );
       if (entity.rowCount !== 1) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
+      await client.query(
+        `INSERT INTO mio_material_asset_bindings(
+          id,owner_id,provider_type,material_id,group_binding_id,supplier_id,upstream_asset_id,
+          state,next_query_at)
+         VALUES($1,$2,'onelink',$3,$4,$5,$6,'processing',clock_timestamp()+interval '3 seconds')
+         ON CONFLICT (material_id,supplier_id) WHERE state NOT IN ('invalidated','deleted')
+         DO UPDATE SET upstream_asset_id=EXCLUDED.upstream_asset_id,state='processing',
+           next_query_at=EXCLUDED.next_query_at,updated_at=now()`,
+        [createId(), owner, op.target_material_id, binding.id, op.protocol_snapshot.supplierId, id],
+      );
       const closed = await client.query(
         "UPDATE mio_material_operations SET state='succeeded',error_message=NULL,result_local_id=target_material_id,upstream_request_id=$5,lease_id=NULL,lease_until=NULL,updated_at=now() WHERE owner_id=$1 AND id=$2 AND lease_id=$3 AND input_hash=$4 AND lease_until>clock_timestamp()",
         [owner, op.id, op.lease_id, op.input_hash, requestId],
@@ -383,8 +654,10 @@ export class MaterialStore {
     inputHash: string,
     name: string,
     credential: AccountCredentialSnapshot,
+    supplierId?: string,
   ): Promise<{ operation: OperationRow; fresh: boolean }> {
     return withMaterialTransaction(this.pool, async (client) => {
+      const line = supplierId ?? 'unknown';
       const op = (
         await client.query<OperationRow>(
           `INSERT INTO mio_material_operations(id,owner_id,request_id,kind,input_hash,state,provider_config_id,credential_version,protocol_snapshot,lease_id,lease_until)
@@ -413,15 +686,15 @@ export class MaterialStore {
       }
       const groupId = createId();
       await client.query(
-        `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,group_type,name,auth_status,state)
-        VALUES($1,$2,'onelink',$3,'onelink-volc-ark','aigc',$4,'not_applicable','creating')`,
+        `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,group_type,name,auth_status,state)
+        VALUES($1,$2,'onelink',$3,'aigc',$4,'not_applicable','creating')`,
         [groupId, owner, credential.providerConfigId, name],
       );
       return {
         operation: (
           await client.query<OperationRow>(
-            'UPDATE mio_material_operations SET target_group_id=$2 WHERE id=$1 RETURNING *',
-            [op.id, groupId],
+            'UPDATE mio_material_operations SET target_group_id=$2,protocol_snapshot=$3 WHERE id=$1 RETURNING *',
+            [op.id, groupId, { version: 1, supplierId: line }],
           )
         ).rows[0]!,
         fresh: true,
@@ -445,10 +718,22 @@ export class MaterialStore {
       ).rows[0];
       if (!claim) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
       const saved = await client.query(
-        "UPDATE mio_material_groups SET upstream_group_id=$3,state='ready',updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='creating'",
-        [owner, operation.target_group_id, upstreamId],
+        "UPDATE mio_material_groups SET state='ready',updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='creating'",
+        [owner, operation.target_group_id],
       );
       if (saved.rowCount !== 1) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
+      await client.query(
+        `INSERT INTO mio_material_group_bindings(
+          id,owner_id,provider_type,group_id,supplier_id,upstream_group_id,state)
+         VALUES($1,$2,'onelink',$3,$4,$5,'ready')`,
+        [
+          createId(),
+          owner,
+          operation.target_group_id,
+          operation.protocol_snapshot.supplierId,
+          upstreamId,
+        ],
+      );
       const closed = await client.query(
         "UPDATE mio_material_operations SET state='succeeded',error_message=NULL,result_local_id=target_group_id,upstream_request_id=$2,lease_id=NULL,lease_until=NULL,updated_at=now() WHERE owner_id=$1 AND id=$3 AND lease_id=$4 AND input_hash=$5 AND lease_until>clock_timestamp()",
         [owner, requestId, operation.id, operation.lease_id, operation.input_hash],
@@ -492,7 +777,7 @@ export class MaterialStore {
       if (!row) return;
       if (row.target_material_id)
         await client.query(
-          "UPDATE mio_materials SET state=$3,error_code=$4,error_message=$5,revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state IN ('registering','deleting')",
+          "UPDATE mio_materials SET state=$3,error_code=$4,error_message=$5,revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='registering'",
           [
             owner,
             row.target_material_id,
@@ -503,11 +788,11 @@ export class MaterialStore {
         );
       else if (row.target_group_id)
         await client.query(
-          "UPDATE mio_material_groups SET state=$3,revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state IN ('creating','deleting')",
+          "UPDATE mio_material_groups SET state=$3,deleted_at=CASE WHEN $3='deleted' THEN now() ELSE deleted_at END,revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='creating'",
           [
             owner,
             row.target_group_id,
-            uncertain ? 'unknown' : row.kind === 'delete_group_upstream' ? 'ready' : 'failed',
+            uncertain ? 'unknown' : row.kind === 'delete_group_upstream' ? 'ready' : 'deleted',
           ],
         );
     });
@@ -515,7 +800,7 @@ export class MaterialStore {
 
   private assertMutable(row: GroupRow, expected?: number) {
     if (expected !== undefined && row.revision !== expected) throw conflict();
-    if (row.state !== 'ready' || !row.upstream_group_id) throw conflict('MATERIAL_GROUP_NOT_READY');
+    if (row.state !== 'ready') throw conflict('MATERIAL_GROUP_NOT_READY');
   }
 
   private async claimGroupLease(
@@ -552,10 +837,21 @@ export class MaterialStore {
     id: string,
     revision: number | undefined,
     cursor?: string | null,
+    supplierId?: string,
   ): Promise<{ group: GroupRow; lease: string }> {
     return withMaterialTransaction(this.pool, async (client) => {
       const row = await this.group(client, owner, id, true);
       this.assertMutable(row, revision);
+      if (supplierId !== undefined) {
+        const binding = (
+          await client.query<GroupBindingRow>(
+            `SELECT 1 FROM mio_material_group_bindings
+             WHERE owner_id=$1 AND group_id=$2 AND supplier_id=$3 AND state='ready' AND upstream_group_id IS NOT NULL`,
+            [owner, id, supplierId],
+          )
+        ).rows[0];
+        if (!binding) throw conflict('MATERIAL_GROUP_NOT_READY');
+      }
       await this.assertNoPendingRegistration(client, owner, id);
       const lease = createId();
       await this.claimGroupLease(client, owner, id, lease, 60, cursor);
@@ -592,21 +888,30 @@ export class MaterialStore {
     items: UpstreamMaterial[],
     next: string | null,
     credentialVersion: number,
+    supplierId?: string,
   ): Promise<void> {
     await withMaterialTransaction(this.pool, async (client) => {
       await lockAssetOwner(client, owner);
       const current = await client.query(
         `SELECT 1 FROM mio_material_groups WHERE owner_id=$1 AND id=$2 AND provider_type='onelink'
-         AND upstream_group_id=$4 AND state='ready' AND sync_lease_id=$3 AND sync_lease_until>clock_timestamp()
-         FOR UPDATE`,
-        [owner, group.id, lease, group.upstream_group_id],
+         AND state='ready' AND sync_lease_id=$3 AND sync_lease_until>clock_timestamp() FOR UPDATE`,
+        [owner, group.id, lease],
       );
       if (!current.rowCount) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
+      const binding = (
+        await client.query<GroupBindingRow>(
+          `SELECT * FROM mio_material_group_bindings
+           WHERE owner_id=$1 AND group_id=$2 AND supplier_id=$3 AND state='ready' AND upstream_group_id IS NOT NULL
+           FOR UPDATE`,
+          [owner, group.id, supplierId],
+        )
+      ).rows[0];
+      if (!binding) throw conflict('MATERIAL_GROUP_NOT_READY');
 
       // A registration can start during ListAssets. Recheck under the same group lock as beginRegister.
       await this.assertNoPendingRegistration(client, owner, group.id);
       const page = items.map((item) => {
-        if (item.groupId !== group.upstream_group_id) throw conflict('UPSTREAM_RESPONSE_INVALID');
+        if (item.groupId !== binding.upstream_group_id) throw conflict('UPSTREAM_RESPONSE_INVALID');
         const observation = observedMaterialStatus(item.status);
         return {
           id: createId(),
@@ -618,32 +923,57 @@ export class MaterialStore {
           error_code: observation.errorCode,
         };
       });
-      if (page.length) {
-        // The UPDATE and INSERT use one snapshot and act on disjoint identities. Only in-scope
-        // rows suppress INSERT, so the global upstream index still rejects cross-scope collisions.
+      for (const item of page) {
+        const existing = (
+          await client.query<{ material_id: string; binding_id: string }>(
+            `SELECT b.material_id,b.id AS binding_id FROM mio_material_asset_bindings b
+             WHERE b.owner_id=$1 AND b.group_binding_id=$2 AND b.supplier_id=$3
+               AND b.upstream_asset_id=$4 AND b.state NOT IN ('invalidated','deleted') FOR UPDATE`,
+            [owner, binding.id, supplierId, item.upstream_id],
+          )
+        ).rows[0];
+        const nextState =
+          item.state === 'active'
+            ? 'active'
+            : item.state === 'processing'
+              ? 'processing'
+              : item.state;
+        if (existing) {
+          await client.query(
+            `UPDATE mio_material_asset_bindings SET upstream_status=$3,state=$4,error_code=$5,
+              error_message=NULL,updated_at=now()
+             WHERE owner_id=$1 AND id=$2`,
+            [owner, existing.binding_id, item.upstream_status, nextState, item.error_code],
+          );
+          await client.query(
+            `UPDATE mio_materials SET name=$3,asset_type=$4,updated_at=now()
+             WHERE owner_id=$1 AND id=$2 AND state='active'`,
+            [owner, existing.material_id, item.name, item.asset_type],
+          );
+          continue;
+        }
+        const materialId = createId();
         await client.query(
-          `WITH page AS MATERIALIZED (
-             SELECT * FROM jsonb_to_recordset($3::jsonb)
-             AS item(id uuid, upstream_id text, asset_type text, name text, state text, upstream_status text, error_code text)
-           ), updated AS (
-             UPDATE mio_materials m SET asset_type=p.asset_type,name=p.name,state=p.state,upstream_status=p.upstream_status,
-               last_synced_at=now(),revision=m.revision+1,error_code=p.error_code,error_message=NULL,updated_at=now()
-             FROM page p
-             WHERE m.owner_id=$1 AND m.group_id=$2 AND m.provider_type='onelink'
-               AND m.upstream_asset_id=p.upstream_id AND m.state NOT IN ('deleted','deleting','registering')
-               AND NOT EXISTS (
-                 SELECT 1 FROM mio_material_operations o
-                 WHERE o.owner_id=m.owner_id AND o.target_material_id=m.id AND o.state IN ('creating','deleting','unknown')
-               )
-           )
-           INSERT INTO mio_materials(id,owner_id,provider_type,group_id,upstream_asset_id,asset_type,
-             name,state,upstream_status,registration_credential_version,last_synced_at,error_code)
-           SELECT p.id,$1,'onelink',$2,p.upstream_id,p.asset_type,p.name,p.state,p.upstream_status,$4,now(),p.error_code
-           FROM page p WHERE NOT EXISTS (
-             SELECT 1 FROM mio_materials m
-             WHERE m.owner_id=$1 AND m.group_id=$2 AND m.provider_type='onelink' AND m.upstream_asset_id=p.upstream_id
-           ) ORDER BY p.upstream_id`,
-          [owner, group.id, JSON.stringify(page), credentialVersion],
+          `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,asset_type,name,state,
+            raw_snapshot,registration_credential_version,last_synced_at)
+           VALUES($1,$2,'onelink',$3,$4,$5,'active','{}',$6,now())`,
+          [materialId, owner, group.id, item.asset_type, item.name, credentialVersion],
+        );
+        await client.query(
+          `INSERT INTO mio_material_asset_bindings(
+            id,owner_id,provider_type,material_id,group_binding_id,supplier_id,upstream_asset_id,
+            upstream_status,state)
+           VALUES($1,$2,'onelink',$3,$4,$5,$6,$7,$8)`,
+          [
+            createId(),
+            owner,
+            materialId,
+            binding.id,
+            supplierId,
+            item.upstream_id,
+            item.upstream_status,
+            nextState,
+          ],
         );
       }
       const saved = await client.query(
@@ -661,6 +991,7 @@ export class MaterialStore {
     kind: 'group' | 'material',
     id: string,
     revision: number,
+    cascade = false,
   ): Promise<GroupRow | MaterialRow> {
     return withMaterialTransaction(this.pool, async (client) => {
       await lockAssetOwner(client, owner);
@@ -669,11 +1000,37 @@ export class MaterialStore {
       const row = material ? await this.material(client, owner, id, true) : group;
       if (row.state === 'deleted') return row;
       if (row.revision !== revision) throw conflict();
-      if (group.state === 'deleting' || ['creating', 'registering', 'deleting'].includes(row.state))
+      if (group.state === 'unknown' || ['creating', 'registering'].includes(row.state))
         throw conflict('MATERIAL_BUSY');
       await this.assertIdle(client, owner, group, material?.id);
       await assertVideoMaterialsIdle(client, owner, group.id, material?.id);
-      if (kind === 'group') await this.assertEmpty(client, owner, id);
+      if (kind === 'group' && !cascade) await this.assertEmpty(client, owner, id);
+      if (kind === 'group') {
+        if (cascade)
+          await client.query(
+            `UPDATE mio_materials SET state='deleted',error_message=NULL,revision=revision+1,
+             deleted_at=now(),updated_at=now()
+             WHERE owner_id=$1 AND group_id=$2 AND state<>'deleted'`,
+            [owner, id],
+          );
+        await client.query(
+          `UPDATE mio_material_asset_bindings SET state='deleted',deleted_at=now(),updated_at=now()
+           WHERE owner_id=$1 AND group_binding_id IN
+             (SELECT id FROM mio_material_group_bindings WHERE owner_id=$1 AND group_id=$2)
+             AND state<>'deleted'`,
+          [owner, id],
+        );
+        await client.query(
+          `UPDATE mio_material_group_bindings SET state='deleted',deleted_at=now(),updated_at=now()
+           WHERE owner_id=$1 AND group_id=$2 AND state<>'deleted'`,
+          [owner, id],
+        );
+      } else
+        await client.query(
+          `UPDATE mio_material_asset_bindings SET state='deleted',deleted_at=now(),updated_at=now()
+           WHERE owner_id=$1 AND material_id=$2 AND state<>'deleted'`,
+          [owner, id],
+        );
       const table = kind === 'group' ? 'mio_material_groups' : 'mio_materials';
       return (
         await client.query<GroupRow | MaterialRow>(
@@ -726,14 +1083,30 @@ export class MaterialStore {
       throw conflict('RESOURCE_IN_USE');
   }
 
-  async precheckGroupDelete(owner: string, id: string, revision: number, confirmCascade: boolean) {
+  async precheckGroupDelete(
+    owner: string,
+    id: string,
+    revision: number,
+    confirmCascade: boolean,
+    supplierId?: string,
+  ) {
     return withMaterialTransaction(this.pool, async (client) => {
       const group = await this.group(client, owner, id, true);
       this.assertMutable(group, revision);
       await this.assertIdle(client, owner, group);
       await assertVideoMaterialsIdle(client, owner, id);
       if (!confirmCascade) await this.assertEmpty(client, owner, id);
-      return { upstreamId: group.upstream_group_id!, providerConfigId: group.provider_config_id };
+      const binding = supplierId
+        ? await client.query<GroupBindingRow>(
+            `SELECT * FROM mio_material_group_bindings
+             WHERE owner_id=$1 AND group_id=$2 AND supplier_id=$3
+               AND state NOT IN ('invalidated','deleted') FOR UPDATE`,
+            [owner, id, supplierId],
+          )
+        : { rows: [] as GroupBindingRow[] };
+      return {
+        upstreamId: binding.rows[0]?.upstream_group_id ?? null,
+      };
     });
   }
 
@@ -746,6 +1119,7 @@ export class MaterialStore {
     revision: number,
     credential: AccountCredentialSnapshot,
     groupCheck?: { upstreamId: string; confirmCascade: boolean },
+    supplierId?: string,
   ): Promise<{ operation: OperationRow; fresh: boolean }> {
     return withMaterialTransaction(this.pool, async (client) => {
       await lockAssetOwner(client, owner);
@@ -761,8 +1135,27 @@ export class MaterialStore {
         if (previous.input_hash !== hash) throw conflict('IDEMPOTENCY_CONFLICT');
         return { operation: previous, fresh: false };
       }
+      const line = supplierId ?? 'unknown';
       const material = kind === 'material' ? await this.material(client, owner, id) : undefined;
       const group = await this.group(client, owner, material?.group_id ?? id, true);
+      const groupBinding = (
+        await client.query<GroupBindingRow>(
+          `SELECT * FROM mio_material_group_bindings
+           WHERE owner_id=$1 AND group_id=$2 AND supplier_id=$3
+             AND state NOT IN ('invalidated','deleted') FOR UPDATE`,
+          [owner, group.id, line],
+        )
+      ).rows[0];
+      const assetBinding = material
+        ? (
+            await client.query<MaterialAssetBindingRow>(
+              `SELECT * FROM mio_material_asset_bindings
+               WHERE owner_id=$1 AND material_id=$2 AND supplier_id=$3
+                 AND state NOT IN ('invalidated','deleted') FOR UPDATE`,
+              [owner, material.id, line],
+            )
+          ).rows[0]
+        : undefined;
       const op = (
         await client.query<OperationRow>(
           `INSERT INTO mio_material_operations(id,owner_id,request_id,kind,input_hash,state,provider_config_id,credential_version,protocol_snapshot,lease_id,lease_until)
@@ -793,21 +1186,20 @@ export class MaterialStore {
       this.assertMutable(group);
       const row = material ? await this.material(client, owner, id, true) : group;
       if (row.revision !== revision) throw conflict();
-      if (['deleted', 'deleting', 'registering'].includes(row.state))
-        throw conflict('MATERIAL_BUSY');
+      if (['deleted', 'registering'].includes(row.state)) throw conflict('MATERIAL_BUSY');
       await this.assertIdle(client, owner, group, material?.id, op.id);
       await assertVideoMaterialsIdle(client, owner, group.id, material?.id);
       const confirmed = kind === 'group' && groupCheck?.confirmCascade === true;
       if (kind === 'group' && !confirmed) await this.assertEmpty(client, owner, id);
-      const upstreamId = material ? material.upstream_asset_id : group.upstream_group_id;
+      const upstreamId = material
+        ? assetBinding?.upstream_asset_id
+        : groupBinding?.upstream_group_id;
       if (!upstreamId) throw conflict('MATERIAL_GROUP_NOT_READY');
       if (groupCheck && upstreamId !== groupCheck.upstreamId)
         throw conflict('MATERIAL_OPERATION_SUPERSEDED');
-      if (confirmed && group.provider_config_id !== credential.providerConfigId)
-        throw conflict('PROVIDER_UNAVAILABLE');
       const table = kind === 'group' ? 'mio_material_groups' : 'mio_materials';
       await client.query(
-        `UPDATE ${table} SET state='deleting',${kind === 'material' ? 'error_message=NULL,' : ''}revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2`,
+        `UPDATE ${table} SET ${kind === 'material' ? 'error_message=NULL,' : ''}revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2`,
         [owner, id],
       );
       const updated = (
@@ -819,6 +1211,7 @@ export class MaterialStore {
             material?.id ?? null,
             {
               version: 1,
+              supplierId: line,
               upstreamId,
               previousState: row.state,
               ...(confirmed ? { confirmCascade: true } : {}),
@@ -837,14 +1230,10 @@ export class MaterialStore {
   ): Promise<void> {
     const { owner_id: owner, target_group_id: id, protocol_snapshot: snapshot } = op;
     const confirmed = snapshot.confirmCascade === true;
-    const parameters: unknown[] = [owner, id, states, snapshot.upstreamId];
-    const providerFilter = confirmed
-      ? ` AND provider_config_id=$${parameters.push(op.provider_config_id)}::uuid`
-      : '';
+    const parameters: unknown[] = [owner, id, states];
     const saved = await client.query(
       `UPDATE mio_material_groups SET state='deleted',deleted_at=now(),revision=revision+1,updated_at=now()
-       WHERE owner_id=$1 AND id=$2 AND state=ANY($3::text[]) AND upstream_group_id=$4
-       ${providerFilter}`,
+       WHERE owner_id=$1 AND id=$2 AND state=ANY($3::text[])`,
       parameters,
     );
     if (saved.rowCount !== 1) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
@@ -855,6 +1244,18 @@ export class MaterialStore {
         [owner, id],
       );
     else await this.assertEmpty(client, owner, id!);
+    await client.query(
+      `UPDATE mio_material_asset_bindings SET state='deleted',deleted_at=now(),updated_at=now()
+       WHERE owner_id=$1 AND group_binding_id IN
+         (SELECT id FROM mio_material_group_bindings WHERE owner_id=$1 AND group_id=$2)
+         AND state<>'deleted'`,
+      [owner, id],
+    );
+    await client.query(
+      `UPDATE mio_material_group_bindings SET state='deleted',deleted_at=now(),updated_at=now()
+       WHERE owner_id=$1 AND group_id=$2 AND state<>'deleted'`,
+      [owner, id],
+    );
   }
 
   async finishDelete(
@@ -874,13 +1275,18 @@ export class MaterialStore {
       if (!claim) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
       const id = claim.target_material_id ?? claim.target_group_id;
       if (claim.kind === 'delete_group_upstream')
-        await this.tombstoneGroup(client, claim, ['deleting']);
+        await this.tombstoneGroup(client, claim, ['unknown']);
       else {
         const saved = await client.query(
-          "UPDATE mio_materials SET state='deleted',error_message=NULL,deleted_at=now(),revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='deleting'",
+          "UPDATE mio_materials SET state='deleted',error_message=NULL,deleted_at=now(),revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state<>'deleted'",
           [owner, id],
         );
         if (saved.rowCount !== 1) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
+        await client.query(
+          `UPDATE mio_material_asset_bindings SET state='deleted',deleted_at=now(),updated_at=now()
+           WHERE owner_id=$1 AND material_id=$2 AND state<>'deleted'`,
+          [owner, id],
+        );
       }
       const closed = await client.query(
         "UPDATE mio_material_operations SET state='succeeded',error_message=NULL,result_local_id=$2,upstream_request_id=$6,lease_id=NULL,lease_until=NULL,updated_at=now() WHERE owner_id=$1 AND id=$3 AND lease_id=$4 AND input_hash=$5 AND lease_until>clock_timestamp()",
@@ -890,13 +1296,26 @@ export class MaterialStore {
     });
   }
 
-  async claimRefresh(owner: string, id: string, groupId: string): Promise<MaterialRow> {
+  async claimRefresh(
+    owner: string,
+    id: string,
+    groupId: string,
+    supplierId?: string,
+  ): Promise<MaterialRow> {
     return withMaterialTransaction(this.pool, async (client) => {
       const row = await this.material(client, owner, id, true);
+      const binding = (
+        await client.query<MaterialAssetBindingRow>(
+          `SELECT b.* FROM mio_material_asset_bindings b
+           WHERE b.owner_id=$1 AND b.material_id=$2 AND b.supplier_id=$3
+             AND b.state NOT IN ('invalidated','deleted') FOR UPDATE`,
+          [owner, id, supplierId],
+        )
+      ).rows[0];
       if (
         row.group_id !== groupId ||
-        !row.upstream_asset_id ||
-        ['deleted', 'deleting', 'registering'].includes(row.state)
+        !binding?.upstream_asset_id ||
+        ['deleted', 'registering'].includes(row.state)
       )
         throw conflict('MATERIAL_BUSY');
       const pending = await client.query(
@@ -905,9 +1324,9 @@ export class MaterialStore {
       );
       if (pending.rowCount) throw conflict('MATERIAL_BUSY');
       const claimed = await client.query(
-        `UPDATE mio_materials SET next_query_at=clock_timestamp()+interval '4 seconds'
+        `UPDATE mio_material_asset_bindings SET next_query_at=clock_timestamp()+interval '3 seconds'
          WHERE owner_id=$1 AND id=$2 AND (next_query_at IS NULL OR next_query_at<=clock_timestamp())`,
-        [owner, id],
+        [owner, binding.id],
       );
       if (!claimed.rowCount) throw new MaterialError(429, 'MATERIAL_QUERY_LIMITED');
       return row;
@@ -919,41 +1338,72 @@ export class MaterialStore {
     material: MaterialRow,
     group: GroupRow,
     item: UpstreamMaterial | null,
+    supplierId?: string,
   ): Promise<MaterialRow> {
     return withMaterialTransaction(this.pool, async (client) => {
       await lockAssetOwner(client, owner);
       const current = await this.group(client, owner, group.id, true);
-      if (current.state !== 'ready' || current.upstream_group_id !== group.upstream_group_id)
+      const groupBinding = (
+        await client.query<GroupBindingRow>(
+          `SELECT * FROM mio_material_group_bindings
+           WHERE owner_id=$1 AND group_id=$2 AND supplier_id=$3 AND state='ready' AND upstream_group_id IS NOT NULL FOR UPDATE`,
+          [owner, group.id, supplierId],
+        )
+      ).rows[0];
+      const assetBinding = (
+        await client.query<MaterialAssetBindingRow>(
+          `SELECT * FROM mio_material_asset_bindings
+           WHERE owner_id=$1 AND material_id=$2 AND supplier_id=$3 AND group_binding_id=$4
+             AND state NOT IN ('invalidated','deleted') FOR UPDATE`,
+          [owner, material.id, supplierId, groupBinding?.id],
+        )
+      ).rows[0];
+      if (
+        current.state !== 'ready' ||
+        !groupBinding?.upstream_group_id ||
+        !assetBinding?.upstream_asset_id
+      )
         throw conflict('MATERIAL_OPERATION_SUPERSEDED');
       if (
         item &&
-        (item.id !== material.upstream_asset_id || item.groupId !== group.upstream_group_id)
+        (item.id !== assetBinding.upstream_asset_id ||
+          item.groupId !== groupBinding.upstream_group_id)
       )
         throw conflict('UPSTREAM_RESPONSE_INVALID');
       const observation = item
         ? observedMaterialStatus(item.status)
-        : { state: 'deleted', errorCode: 'UPSTREAM_RESOURCE_NOT_FOUND' };
+        : { state: 'active' as const, errorCode: 'UPSTREAM_RESOURCE_NOT_FOUND' };
       const saved = (
         await client.query<MaterialRow>(
-          `UPDATE mio_materials SET state=$3,name=$4,upstream_status=$5,error_code=$6,error_message=NULL,asset_type=$7,last_synced_at=now(),revision=revision+1,
-        deleted_at=CASE WHEN $3='deleted' THEN now() ELSE deleted_at END,updated_at=now()
-        WHERE owner_id=$1 AND id=$2 AND group_id=$8 AND revision=$9 AND upstream_asset_id=$10
-          AND state NOT IN ('deleted','deleting','registering') RETURNING *`,
+          `UPDATE mio_materials SET name=$3,asset_type=$4,last_synced_at=now(),revision=revision+1,
+        error_code=$5,error_message=NULL,updated_at=now()
+        WHERE owner_id=$1 AND id=$2 AND group_id=$6 AND revision=$7
+          AND state NOT IN ('deleted','registering') RETURNING *`,
           [
             owner,
             material.id,
-            observation.state,
             item?.name ?? material.name,
             item?.status ?? null,
             observation.errorCode,
             item?.assetType ?? material.asset_type,
             group.id,
             material.revision,
-            material.upstream_asset_id,
           ],
         )
       ).rows[0];
       if (!saved) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
+      await client.query(
+        `UPDATE mio_material_asset_bindings SET upstream_status=$3,state=$4,error_code=$5,
+          error_message=NULL,last_synced_at=now(),updated_at=now()
+         WHERE owner_id=$1 AND id=$2`,
+        [
+          owner,
+          assetBinding.id,
+          item?.status ?? null,
+          item ? observation.state : 'unknown',
+          observation.errorCode,
+        ],
+      );
       return saved;
     });
   }
@@ -967,14 +1417,21 @@ export class MaterialStore {
         )
       ).rows[0];
       if (!existing?.target_group_id) return;
-      const group = await this.group(client, owner, existing.target_group_id, true);
-      if (
-        existing.kind === 'delete_group_upstream' &&
-        (group.upstream_group_id !== existing.protocol_snapshot.upstreamId ||
-          (existing.protocol_snapshot.confirmCascade === true &&
-            group.provider_config_id !== existing.provider_config_id))
-      )
-        return;
+      if (existing.protocol_snapshot.supplierId) {
+        const binding = (
+          await client.query<GroupBindingRow>(
+            `SELECT * FROM mio_material_group_bindings
+             WHERE owner_id=$1 AND group_id=$2 AND supplier_id=$3
+               AND state NOT IN ('invalidated','deleted')`,
+            [owner, existing.target_group_id, existing.protocol_snapshot.supplierId],
+          )
+        ).rows[0];
+        if (
+          existing.kind === 'delete_group_upstream' &&
+          binding?.upstream_group_id !== existing.protocol_snapshot.upstreamId
+        )
+          return;
+      }
       const busy = await client.query(
         'SELECT 1 FROM mio_material_groups WHERE owner_id=$1 AND id=$2 AND sync_lease_until>clock_timestamp()',
         [owner, existing.target_group_id],
@@ -1030,32 +1487,84 @@ export class MaterialStore {
         const id = current.target_material_id ?? current.target_group_id;
         const observation = material ? observedMaterialStatus(material.status) : undefined;
         if (current.kind === 'delete_group_upstream')
-          await this.tombstoneGroup(client, current, ['unknown', 'deleting']);
+          await this.tombstoneGroup(client, current, ['unknown']);
         else {
           const saved =
             current.kind === 'register_material'
-              ? await client.query(
-                  "UPDATE mio_materials SET state=$5,upstream_asset_id=$3,upstream_status=$6,last_synced_at=now(),error_code=$7,error_message=NULL,asset_type=$8,next_query_at=now()+interval '4 seconds',revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='unknown' AND upstream_asset_id IS NULL AND group_id=$4",
-                  [
-                    owner,
-                    id,
-                    current.protocol_snapshot.upstreamId,
-                    op.target_group_id,
-                    observation!.state,
-                    material!.status,
-                    observation!.errorCode,
-                    material!.assetType,
-                  ],
-                )
+              ? await (async () => {
+                  const binding = (
+                    await client.query<GroupBindingRow>(
+                      `SELECT * FROM mio_material_group_bindings
+                       WHERE owner_id=$1 AND group_id=$2 AND supplier_id=$3
+                         AND upstream_group_id=$4 AND state NOT IN ('invalidated','deleted') FOR UPDATE`,
+                      [
+                        owner,
+                        op.target_group_id,
+                        current.protocol_snapshot.supplierId,
+                        current.protocol_snapshot.upstreamGroupId,
+                      ],
+                    )
+                  ).rows[0];
+                  if (!binding || !material) throw conflict('UPSTREAM_RESPONSE_INVALID');
+                  const saved = await client.query(
+                    "UPDATE mio_materials SET state='active',last_synced_at=now(),error_code=NULL,error_message=NULL,asset_type=$3,next_query_at=now()+interval '3 seconds',revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='unknown' AND group_id=$4",
+                    [owner, id, material.assetType, op.target_group_id],
+                  );
+                  if (saved.rowCount)
+                    await client.query(
+                      `INSERT INTO mio_material_asset_bindings(
+                        id,owner_id,provider_type,material_id,group_binding_id,supplier_id,upstream_asset_id,
+                        upstream_status,state,next_query_at)
+                       VALUES($1,$2,'onelink',$3,$4,$5,$6,$7,$8,clock_timestamp()+interval '3 seconds')
+                       ON CONFLICT (material_id,supplier_id) WHERE state NOT IN ('invalidated','deleted')
+                       DO UPDATE SET upstream_asset_id=EXCLUDED.upstream_asset_id,upstream_status=EXCLUDED.upstream_status,
+                         state=EXCLUDED.state,next_query_at=EXCLUDED.next_query_at,updated_at=now()`,
+                      [
+                        createId(),
+                        owner,
+                        id,
+                        binding.id,
+                        current.protocol_snapshot.supplierId,
+                        material.id,
+                        material.status,
+                        observation!.state,
+                      ],
+                    );
+                  return saved;
+                })()
               : current.kind === 'create_group'
-                ? await client.query(
-                    "UPDATE mio_material_groups SET state='ready',upstream_group_id=$3,revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='unknown' AND upstream_group_id IS NULL",
-                    [owner, id, current.protocol_snapshot.upstreamId],
-                  )
+                ? await (async () => {
+                    const saved = await client.query(
+                      "UPDATE mio_material_groups SET state='ready',revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='unknown'",
+                      [owner, id],
+                    );
+                    if (saved.rowCount)
+                      await client.query(
+                        `INSERT INTO mio_material_group_bindings(
+                          id,owner_id,provider_type,group_id,supplier_id,upstream_group_id,state)
+                         VALUES($1,$2,'onelink',$3,$4,$5,'ready')
+                         ON CONFLICT (group_id,supplier_id) WHERE state NOT IN ('invalidated','deleted')
+                         DO UPDATE SET upstream_group_id=EXCLUDED.upstream_group_id,state='ready',updated_at=now()`,
+                        [
+                          createId(),
+                          owner,
+                          id,
+                          current.protocol_snapshot.supplierId,
+                          current.protocol_snapshot.upstreamId,
+                        ],
+                      );
+                    return saved;
+                  })()
                 : await client.query(
-                    "UPDATE mio_materials SET state='deleted',error_message=NULL,deleted_at=now(),revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state IN ('unknown','deleting')",
+                    "UPDATE mio_materials SET state='deleted',error_message=NULL,deleted_at=now(),revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='unknown'",
                     [owner, id],
                   );
+          if (current.kind !== 'register_material')
+            await client.query(
+              `UPDATE mio_material_asset_bindings SET state='deleted',deleted_at=now(),updated_at=now()
+               WHERE owner_id=$1 AND material_id=$2 AND state<>'deleted'`,
+              [owner, id],
+            );
           if (saved.rowCount !== 1) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
         }
         await client.query(

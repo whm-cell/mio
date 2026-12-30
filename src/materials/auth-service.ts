@@ -1,5 +1,6 @@
 import { timingSafeEqual } from 'node:crypto';
 import { sha256Utf8 } from '@mio/foundation/hash';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { MaterialError } from './contracts.ts';
 import type { MaterialPrincipal } from './contracts.ts';
 import { materialAuthView, materialAuthEnvelope } from './auth-contracts.ts';
@@ -86,6 +87,9 @@ export function createMaterialAuthService(
       const snapshot = await credentials.snapshotAccount(claimed.owner_id);
       stop.signal.throwIfAborted();
       const key = credentials.openAccountSnapshot(claimed.owner_id, snapshot);
+      const suppliers = await upstream.getKeySuppliers(key, stop.signal);
+      if (suppliers.assetSupplierId !== claimed.supplier_id)
+        throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_AUTH_SUPPLIER_CHANGED');
       const result = await upstream.result(key, token, stop.signal);
       resultRequestId = auditRequestId(result.requestId, token);
       const groupAuditId = await upstream.verifiedGroup(key, result.groupId, stop.signal);
@@ -126,12 +130,17 @@ export function createMaterialAuthService(
         const origin = await activeOrigin();
         if (!origin) throw new MaterialError(409, 'MATERIAL_AUTH_DISABLED');
         const snapshot = await credentials.snapshotAccount(actor.userId);
+        const key = credentials.openAccountSnapshot(actor.userId, snapshot);
+        const suppliers = await upstream.getKeySuppliers(key, stop.signal);
+        if (suppliers.assetSupplierId === null)
+          throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_SUPPLIER_NOT_PINNED');
         const { session, fresh } = await store.begin(
           actor.userId,
           requestId,
           inputHash,
           snapshot,
           origin,
+          suppliers.assetSupplierId,
         );
         if (!fresh) return resume(await store.status(actor.userId, session.id));
         let attempted = false,
@@ -140,7 +149,6 @@ export function createMaterialAuthService(
         let known: Parameters<MaterialAuthStore['createFailed']>[5];
         try {
           stop.signal.throwIfAborted();
-          const key = credentials.openAccountSnapshot(actor.userId, snapshot);
           const callback = `${origin}/api/v1/materials/auth-sessions/${session.id}/complete`;
           attempted = true;
           const {

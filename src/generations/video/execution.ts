@@ -91,6 +91,12 @@ export interface VideoCheckpoint {
   recoveryQuery?: VideoRecoveryQuery;
 }
 
+export interface VideoMaterialPrep {
+  supplierId: string;
+  deadlineAt: string;
+  healedMaterialIds: string[];
+}
+
 export interface VideoExecution {
   id: string;
   parent_job_id: string | null;
@@ -109,6 +115,7 @@ export interface VideoExecution {
   query_attempt: number;
   async_max_queries: number | null;
   async_deadline: Date | null;
+  material_prep: VideoMaterialPrep | null;
   checkpoint: VideoCheckpoint | null;
 }
 

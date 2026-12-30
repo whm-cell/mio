@@ -21,7 +21,6 @@ import { ProviderError } from '../providers/contracts.ts';
 import type { ProviderService } from '../providers/service.ts';
 import { MaterialUpstreamError } from '../integrations/onelink/materials.ts';
 import type { AccountCredentialSnapshot } from '../providers/contracts.ts';
-import { verifyVideoMaterials } from './video-references.ts';
 
 type Credentials = Pick<ProviderService, 'snapshotAccount' | 'openAccountSnapshot'>;
 const MAX_CONCURRENT_IMAGES = 3;
@@ -138,14 +137,46 @@ export function createMaterialService(
   const outbound = async <T>(
     owner: string,
     work: (key: string, signal: AbortSignal) => Promise<T>,
-    providerConfigId?: string,
   ) => {
     const snapshot = await credentials.snapshotAccount(owner);
-    if (providerConfigId !== undefined && snapshot.providerConfigId !== providerConfigId)
-      throw new MaterialError(HTTP_STATUS.CONFLICT, 'PROVIDER_UNAVAILABLE');
     stop.signal.throwIfAborted();
     const key = credentials.openAccountSnapshot(owner, snapshot);
     return work(key, stop.signal);
+  };
+  const currentLine = async (owner: string, snapshot: AccountCredentialSnapshot) => {
+    stop.signal.throwIfAborted();
+    const key = credentials.openAccountSnapshot(owner, snapshot);
+    const suppliers = await upstream.getKeySuppliers(key, stop.signal);
+    if (!suppliers.assetSupplierId)
+      throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_SUPPLIER_NOT_PINNED');
+    return { key, supplierId: suppliers.assetSupplierId };
+  };
+  const ensureAigcBinding = async (
+    owner: string,
+    group: Awaited<ReturnType<MaterialStore['ownedGroup']>>,
+    supplierId: string,
+    key: string,
+    signal: AbortSignal = stop.signal,
+  ) => {
+    const existing = await store.groupBinding(owner, group.id, supplierId);
+    if (existing?.state === 'ready' && existing.upstream_group_id) return existing;
+    if (group.group_type === 'real')
+      throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_REAL_GROUP_LINE_MISMATCH');
+    const reserved = await store.reserveGroupBinding(owner, group.id, supplierId);
+    if (!reserved.acquired) {
+      if (reserved.binding.state === 'ready' && reserved.binding.upstream_group_id)
+        return reserved.binding;
+      throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_BUSY');
+    }
+    try {
+      const remote = await upstream.createGroup(key, group.name, signal);
+      return await store.finishGroupBinding(owner, reserved.binding.id, remote.id);
+    } catch (error) {
+      await store
+        .discardCreatingGroupBinding(owner, reserved.binding.id, reserved.binding.lease_id!)
+        .catch(() => {});
+      throw error;
+    }
   };
   const settleFailure = async (
     owner: string,
@@ -193,15 +224,20 @@ export function createMaterialService(
     let target: Awaited<ReturnType<MaterialStore['precheckGroupDelete']>>;
     let snapshot: Awaited<ReturnType<Credentials['snapshotAccount']>>;
     let key: string;
+    let supplierId: string;
+    let upstreamGroupId: string;
     let exists: boolean;
     try {
-      target = await store.precheckGroupDelete(owner, id, revision, confirmCascade);
       snapshot = await credentials.snapshotAccount(owner);
-      if (confirmCascade && target.providerConfigId !== snapshot.providerConfigId)
-        throw new MaterialError(HTTP_STATUS.CONFLICT, 'PROVIDER_UNAVAILABLE');
+      const line = await currentLine(owner, snapshot);
+      key = line.key;
+      supplierId = line.supplierId;
+      target = await store.precheckGroupDelete(owner, id, revision, confirmCascade, supplierId);
+      if (!target.upstreamId)
+        throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_GROUP_NOT_READY');
+      upstreamGroupId = target.upstreamId;
       stop.signal.throwIfAborted();
-      key = credentials.openAccountSnapshot(owner, snapshot);
-      exists = await upstreamExists(() => upstream.getGroup(key, target.upstreamId, stop.signal));
+      exists = await upstreamExists(() => upstream.getGroup(key, upstreamGroupId, stop.signal));
       if (exists && !confirmCascade)
         throw new MaterialError(HTTP_STATUS.CONFLICT, 'RESOURCE_IN_USE');
     } catch (error) {
@@ -218,7 +254,8 @@ export function createMaterialService(
       id,
       revision,
       snapshot,
-      { upstreamId: target.upstreamId, confirmCascade },
+      { upstreamId: upstreamGroupId, confirmCascade },
+      supplierId,
     );
     if (!fresh) return operationResult(owner, op);
 
@@ -249,6 +286,9 @@ export function createMaterialService(
     return operationResult(owner, op);
   };
   return {
+    keySuppliers(key: string, signal: AbortSignal) {
+      return upstream.getKeySuppliers(key, signal);
+    },
     groups(actor: MaterialPrincipal, type: string | undefined, limit: number, cursor?: string) {
       return admit(async () =>
         page(await store.groups(actor.userId, type, limit, listCursor(cursor)), limit, groupView),
@@ -280,12 +320,14 @@ export function createMaterialService(
         const old = await store.previous(owner, 'create_group', requestId, inputHash);
         if (old) return operationResult(owner, old);
         const snapshot = await credentials.snapshotAccount(owner);
+        const { key, supplierId } = await currentLine(owner, snapshot);
         const { operation: op, fresh } = await store.beginCreate(
           owner,
           requestId,
           inputHash,
           name,
           snapshot,
+          supplierId,
         );
         if (!fresh) return operationResult(owner, op);
         let returned = false;
@@ -293,7 +335,6 @@ export function createMaterialService(
         let remote: Awaited<ReturnType<MaterialUpstream['createGroup']>> | undefined;
         try {
           stop.signal.throwIfAborted();
-          const key = credentials.openAccountSnapshot(owner, snapshot);
           attempted = true;
           remote = await upstream.createGroup(key, name, stop.signal);
           returned = true;
@@ -332,6 +373,7 @@ export function createMaterialService(
         )
           throw new MaterialError(409, 'MATERIAL_GROUP_NOT_READY');
         const snapshot = await credentials.snapshotAccount(owner);
+        const { key, supplierId } = await currentLine(owner, snapshot);
         let frozen: MaterialSourceSnapshot;
         let imageSlot = false;
         try {
@@ -345,8 +387,7 @@ export function createMaterialService(
         } finally {
           if (imageSlot) activeImages--;
         }
-        const key = credentials.openAccountSnapshot(owner, snapshot);
-        await upstream.getGroup(key, group.upstream_group_id!, stop.signal);
+        const binding = await ensureAigcBinding(owner, group, supplierId, key);
         const url = await assets.materialUrl(owner, { assetId, ...frozen }, stop.signal);
         stop.signal.throwIfAborted();
         const { operation: op, fresh } = await store.beginRegister(
@@ -358,6 +399,7 @@ export function createMaterialService(
           name,
           frozen,
           snapshot,
+          supplierId,
         );
         if (!fresh) return operationResult(owner, op);
         let remote: Awaited<ReturnType<MaterialUpstream['createMaterial']>> | undefined;
@@ -368,7 +410,7 @@ export function createMaterialService(
           attempted = true;
           remote = await upstream.createMaterial(
             key,
-            group.upstream_group_id!,
+            binding.upstream_group_id!,
             url,
             frozen.assetType,
             name,
@@ -394,12 +436,21 @@ export function createMaterialService(
         const owner = actor.userId;
         await store.ownedGroup(owner, id);
         const snapshot = await credentials.snapshotAccount(owner);
-        const { group, lease } = await store.claimGroup(owner, id, revision);
+        const { key, supplierId } = await currentLine(owner, snapshot);
+        const binding = await store.groupBinding(owner, id, supplierId);
+        const { lease } = await store.claimGroup(
+          owner,
+          id,
+          revision,
+          undefined,
+          binding?.state === 'ready' && binding.upstream_group_id ? supplierId : undefined,
+        );
         try {
           stop.signal.throwIfAborted();
-          const key = credentials.openAccountSnapshot(owner, snapshot);
-          await upstream.getGroup(key, group.upstream_group_id!, stop.signal);
-          await upstream.renameGroup(key, group.upstream_group_id!, name, stop.signal);
+          if (binding?.state === 'ready' && binding.upstream_group_id) {
+            await upstream.getGroup(key, binding.upstream_group_id, stop.signal);
+            await upstream.renameGroup(key, binding.upstream_group_id, name, stop.signal);
+          }
           stop.signal.throwIfAborted();
           await store.rename(owner, id, lease, name);
           return groupView(await store.ownedGroupSummary(owner, id));
@@ -415,20 +466,37 @@ export function createMaterialService(
         const number = syncPage(cursor);
         await store.ownedGroup(owner, id);
         const snapshot = await credentials.snapshotAccount(owner);
-        const { group, lease } = await store.claimGroup(owner, id, undefined, String(number));
+        const { key, supplierId } = await currentLine(owner, snapshot);
+        const binding = await store.groupBinding(owner, id, supplierId);
+        if (!binding?.upstream_group_id || binding.state !== 'ready')
+          throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_GROUP_NOT_READY');
+        const { group, lease } = await store.claimGroup(
+          owner,
+          id,
+          undefined,
+          String(number),
+          supplierId,
+        );
         try {
           stop.signal.throwIfAborted();
-          const key = credentials.openAccountSnapshot(owner, snapshot);
-          await upstream.getGroup(key, group.upstream_group_id!, stop.signal);
+          await upstream.getGroup(key, binding.upstream_group_id, stop.signal);
           const batch = await upstream.listMaterials(
             key,
-            group.upstream_group_id!,
+            binding.upstream_group_id,
             number,
             stop.signal,
           );
           stop.signal.throwIfAborted();
           const next = batch.hasMore ? String(number + 1) : null;
-          await store.applySync(owner, group, lease, batch.items, next, snapshot.credentialVersion);
+          await store.applySync(
+            owner,
+            group,
+            lease,
+            batch.items,
+            next,
+            snapshot.credentialVersion,
+            supplierId,
+          );
           return {
             group: groupView(await store.ownedGroupSummary(owner, id)),
             syncedCount: batch.items.length,
@@ -445,21 +513,23 @@ export function createMaterialService(
         const owner = actor.userId;
         const owned = await store.ownedMaterial(owner, id);
         const group = await store.ownedGroup(owner, owned.group_id);
-        if (!owned.upstream_asset_id || ['deleting', 'registering'].includes(owned.state))
-          throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_BUSY');
-        if (group.state !== 'ready' || !group.upstream_group_id)
-          throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_GROUP_NOT_READY');
         const snapshot = await credentials.snapshotAccount(owner);
-        const material = await store.claimRefresh(owner, id, group.id);
+        const { key, supplierId } = await currentLine(owner, snapshot);
+        const groupBinding = await store.groupBinding(owner, group.id, supplierId);
+        const assetBinding = await store.materialBinding(owner, id, supplierId);
+        if (!assetBinding?.upstream_asset_id || ['registering'].includes(owned.state))
+          throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_BUSY');
+        if (group.state !== 'ready' || !groupBinding?.upstream_group_id)
+          throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_GROUP_NOT_READY');
+        const material = await store.claimRefresh(owner, id, group.id, supplierId);
         stop.signal.throwIfAborted();
-        const key = credentials.openAccountSnapshot(owner, snapshot);
-        await upstream.getGroup(key, group.upstream_group_id, stop.signal);
+        await upstream.getGroup(key, groupBinding.upstream_group_id, stop.signal);
         let item;
         try {
           item = await upstream.getMaterial(
             key,
-            material.upstream_asset_id!,
-            group.upstream_group_id,
+            assetBinding.upstream_asset_id,
+            groupBinding.upstream_group_id,
             stop.signal,
           );
         } catch (error) {
@@ -471,31 +541,288 @@ export function createMaterialService(
           item = null;
         }
         stop.signal.throwIfAborted();
-        return materialView(await store.applyRefresh(owner, material, group, item));
+        return materialView(await store.applyRefresh(owner, material, group, item, supplierId));
       });
     },
     resolveVideoMaterials(
       actor: Pick<MaterialPrincipal, 'userId'>,
       materialIds: readonly string[],
-      snapshot: AccountCredentialSnapshot,
+      _snapshot: AccountCredentialSnapshot,
       turnSignal: AbortSignal,
     ) {
       return admit(async () => {
         const signal = AbortSignal.any([stop.signal, turnSignal]);
-        const sources = await store.videoSources(
-          actor.userId,
-          materialIds,
-          snapshot.providerConfigId,
-        );
-        let key;
-        try {
-          signal.throwIfAborted();
-          key = credentials.openAccountSnapshot(actor.userId, snapshot);
-        } catch {
-          throw unavailable();
-        }
-        await verifyVideoMaterials(upstream, key, sources, signal);
+        signal.throwIfAborted();
+        const sources = await store.videoSources(actor.userId, materialIds);
         return sources;
+      });
+    },
+    prepareVideoMaterials(
+      owner: string,
+      _modelId: string,
+      slots: readonly { materialId: string; mediaType?: 'image' | 'video' }[],
+      prep: { supplierId: string; deadlineAt: string; healedMaterialIds: string[] },
+      key: string,
+      materialUrl: (
+        ownerId: string,
+        source: MaterialSourceSnapshot & { assetId: string },
+        signal: AbortSignal,
+      ) => Promise<string>,
+      signal: AbortSignal,
+    ) {
+      return admit(async () => {
+        const healed = new Set(prep.healedMaterialIds);
+        const unique = [...new Map(slots.map((slot) => [slot.materialId, slot])).values()];
+        const prepareOne = async (slot: (typeof unique)[number]): Promise<void> => {
+          signal.throwIfAborted();
+          const material = await store.ownedMaterial(owner, slot.materialId);
+          const group = await store.ownedGroup(owner, material.group_id);
+          let groupBinding = await store.groupBinding(owner, group.id, prep.supplierId);
+          if (!groupBinding || groupBinding.state !== 'ready' || !groupBinding.upstream_group_id) {
+            if (group.group_type === 'real')
+              throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_REAL_GROUP_LINE_MISMATCH');
+            groupBinding = await ensureAigcBinding(owner, group, prep.supplierId, key, signal);
+          }
+
+          let assetBinding = await store.materialBinding(owner, material.id, prep.supplierId);
+          const observe = async (): Promise<'ready' | 'pending'> => {
+            if (!assetBinding?.upstream_asset_id) return 'pending';
+            if (assetBinding.state === 'rejected' || assetBinding.state === 'failed')
+              throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_ASSET_REJECTED');
+            if (assetBinding.state === 'unknown' && !assetBinding.upstream_asset_id)
+              throw new MaterialError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'MATERIAL_PREP_UNKNOWN');
+            if (
+              (assetBinding.state === 'processing' ||
+                (assetBinding.state === 'unknown' && assetBinding.upstream_asset_id)) &&
+              !(await store.claimBindingPoll(owner, assetBinding.id))
+            )
+              return 'pending';
+            try {
+              const item = await upstream.getMaterial(
+                key,
+                assetBinding.upstream_asset_id,
+                groupBinding!.upstream_group_id!,
+                signal,
+              );
+              if (
+                item.id !== assetBinding.upstream_asset_id ||
+                item.groupId !== groupBinding!.upstream_group_id ||
+                item.assetType !== material.asset_type
+              )
+                throw new MaterialError(
+                  HTTP_STATUS.SERVICE_UNAVAILABLE,
+                  'UPSTREAM_RESPONSE_INVALID',
+                );
+              if (item.status === 'Rejected' || item.status === 'Failed') {
+                await store.updateAssetBinding(owner, assetBinding.id, {
+                  state: item.status === 'Rejected' ? 'rejected' : 'failed',
+                  upstreamStatus: item.status,
+                  errorCode:
+                    item.status === 'Rejected'
+                      ? 'UPSTREAM_MATERIAL_REJECTED'
+                      : 'UPSTREAM_MATERIAL_FAILED',
+                });
+                throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_ASSET_REJECTED');
+              }
+              if (item.status !== 'Active') {
+                await store.updateAssetBinding(owner, assetBinding.id, {
+                  state: 'processing',
+                  upstreamStatus: item.status,
+                  nextQueryAt: '3s',
+                });
+                return 'pending';
+              }
+              await store.updateAssetBinding(owner, assetBinding.id, {
+                state: 'active',
+                upstreamStatus: item.status,
+                nextQueryAt: null,
+              });
+              return 'ready';
+            } catch (error) {
+              if (
+                !(error instanceof MaterialUpstreamError) ||
+                error.code !== 'UPSTREAM_RESOURCE_NOT_FOUND'
+              )
+                throw error;
+              if (healed.has(material.id))
+                throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_PREP_RESOURCE_NOT_FOUND');
+              healed.add(material.id);
+              await store.updateAssetBinding(owner, assetBinding.id, { state: 'invalidated' });
+              assetBinding = undefined;
+              return 'pending';
+            }
+          };
+
+          if (assetBinding && !['invalidated', 'deleted'].includes(assetBinding.state)) {
+            const result = await observe();
+            if (result === 'ready' || (result === 'pending' && assetBinding)) return;
+          }
+          if (!material.source_asset_id)
+            throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_REMOTE_ONLY_CANNOT_HANDOFF');
+          const raw = material.raw_snapshot;
+          const assetId = material.source_asset_id;
+          const rawSize = raw.size;
+          const rawKey = raw.rawKey;
+          const rawEtag = raw.rawEtag;
+          const rawContentType = raw.contentType;
+          if (
+            !assetId ||
+            typeof rawKey !== 'string' ||
+            typeof rawEtag !== 'string' ||
+            typeof rawSize !== 'number' ||
+            !Number.isSafeInteger(rawSize) ||
+            rawSize <= 0 ||
+            typeof rawContentType !== 'string'
+          )
+            throw new MaterialError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'MATERIAL_SOURCE_INVALID');
+          const sourceBase = {
+            assetId,
+            rawKey,
+            rawEtag,
+            size: rawSize,
+            contentType: rawContentType,
+            version: 1 as const,
+          };
+          const sha256 = raw.sha256;
+          const width = raw.width;
+          const height = raw.height;
+          const pages = raw.pages;
+          const totalPixels = raw.totalPixels;
+          const source =
+            material.asset_type === 'image'
+              ? typeof sha256 === 'string' &&
+                typeof width === 'number' &&
+                Number.isSafeInteger(width) &&
+                typeof height === 'number' &&
+                Number.isSafeInteger(height) &&
+                typeof pages === 'number' &&
+                Number.isSafeInteger(pages) &&
+                typeof totalPixels === 'number' &&
+                Number.isSafeInteger(totalPixels) &&
+                width > 0 &&
+                height > 0 &&
+                pages > 0 &&
+                totalPixels > 0
+                ? {
+                    ...sourceBase,
+                    assetType: 'image' as const,
+                    sha256,
+                    width,
+                    height,
+                    pages,
+                    totalPixels,
+                  }
+                : undefined
+              : { ...sourceBase, assetType: 'video' as const };
+          if (!source)
+            throw new MaterialError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'MATERIAL_SOURCE_INVALID');
+          const claimed = await store.claimAssetBinding(
+            owner,
+            material.id,
+            groupBinding.id,
+            prep.supplierId,
+          );
+          assetBinding = claimed.binding;
+          if (!claimed.acquired) {
+            if (assetBinding.state === 'unknown' && !assetBinding.upstream_asset_id)
+              throw new MaterialError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'MATERIAL_PREP_UNKNOWN');
+            return;
+          }
+          try {
+            const url = await materialUrl(owner, source, signal);
+            let remote;
+            try {
+              remote = await upstream.createMaterial(
+                key,
+                groupBinding.upstream_group_id!,
+                url,
+                material.asset_type,
+                material.name,
+                signal,
+              );
+            } catch (error) {
+              if (
+                error instanceof MaterialUpstreamError &&
+                error.code === 'UPSTREAM_RESOURCE_NOT_FOUND'
+              ) {
+                if (healed.has(material.id)) throw error;
+                healed.add(material.id);
+                await store.invalidateGroupBinding(owner, groupBinding.id);
+                if (assetBinding.state === 'certifying' && assetBinding.lease_id)
+                  await store.discardCertifyingAssetBinding(
+                    owner,
+                    assetBinding.id,
+                    assetBinding.lease_id,
+                  );
+                groupBinding = await ensureAigcBinding(owner, group, prep.supplierId, key, signal);
+                const replacement = await store.claimAssetBinding(
+                  owner,
+                  material.id,
+                  groupBinding.id,
+                  prep.supplierId,
+                );
+                if (!replacement.acquired) {
+                  if (
+                    replacement.binding.state === 'unknown' &&
+                    !replacement.binding.upstream_asset_id
+                  )
+                    throw new MaterialError(
+                      HTTP_STATUS.SERVICE_UNAVAILABLE,
+                      'MATERIAL_PREP_UNKNOWN',
+                    );
+                  return;
+                }
+                assetBinding = replacement.binding;
+                remote = await upstream.createMaterial(
+                  key,
+                  groupBinding.upstream_group_id!,
+                  url,
+                  material.asset_type,
+                  material.name,
+                  signal,
+                );
+              } else throw error;
+            }
+            await store.updateAssetBinding(owner, assetBinding.id, {
+              state: 'processing',
+              upstreamAssetId: remote.id,
+              upstreamStatus: 'Processing',
+              nextQueryAt: '3s',
+            });
+          } catch (error) {
+            if (error instanceof MaterialUpstreamError && error.uncertain)
+              await store.updateAssetBinding(owner, assetBinding.id, {
+                state: 'unknown',
+                errorCode: error.code,
+              });
+            else {
+              await store.discardCertifyingAssetBinding(
+                owner,
+                assetBinding.id,
+                assetBinding.lease_id!,
+              );
+              if (error instanceof AssetError)
+                throw new MaterialError(
+                  error.status,
+                  error.code,
+                  error.message,
+                  error.publicMessage ? { publicMessage: error.publicMessage } : undefined,
+                );
+            }
+            throw error;
+          }
+        };
+        await Promise.all(unique.map(prepareOne));
+        const ready = await Promise.all(
+          unique.map(async (slot) => {
+            const binding = await store.materialBinding(owner, slot.materialId, prep.supplierId);
+            return binding?.state === 'active' && binding.upstream_asset_id !== null;
+          }),
+        );
+        return {
+          ready: ready.every(Boolean),
+          prep: { ...prep, healedMaterialIds: [...healed] },
+        };
       });
     },
     remove(
@@ -523,8 +850,15 @@ export function createMaterialService(
         const inputHash = hash({ id, revision, scope });
         const old = await store.previous(owner, 'delete_material_upstream', requestId, inputHash);
         if (old) return operationResult(owner, old);
-        await store.ownedMaterial(owner, id);
+        const material = await store.ownedMaterial(owner, id);
+        const group = await store.ownedGroup(owner, material.group_id);
         const snapshot = await credentials.snapshotAccount(owner);
+        const { key, supplierId } = await currentLine(owner, snapshot);
+        const groupBinding = await store.groupBinding(owner, group.id, supplierId);
+        const assetBinding = await store.materialBinding(owner, id, supplierId);
+        if (!groupBinding?.upstream_group_id || !assetBinding?.upstream_asset_id)
+          throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_GROUP_NOT_READY');
+        const upstreamGroupId = groupBinding.upstream_group_id;
         const { operation: op, fresh } = await store.beginDelete(
           owner,
           requestId,
@@ -533,19 +867,19 @@ export function createMaterialService(
           id,
           revision,
           snapshot,
+          undefined,
+          supplierId,
         );
         if (!fresh) return operationResult(owner, op);
         let returned = false;
         let attempted = false;
         try {
           stop.signal.throwIfAborted();
-          const key = credentials.openAccountSnapshot(owner, snapshot);
-          const group = await store.ownedGroup(owner, op.target_group_id!);
-          await upstream.getGroup(key, group.upstream_group_id!, stop.signal);
+          await upstream.getGroup(key, upstreamGroupId, stop.signal);
           const upstreamId = op.protocol_snapshot.upstreamId!;
           if (
             await upstreamExists(() =>
-              upstream.getMaterial(key, upstreamId, group.upstream_group_id!, stop.signal),
+              upstream.getMaterial(key, upstreamId, upstreamGroupId, stop.signal),
             )
           ) {
             attempted = true;
@@ -573,54 +907,73 @@ export function createMaterialService(
         const claim = await store.claimRecovery(owner, id);
         if (!claim) return operationView(op);
         try {
-          await outbound(
-            owner,
-            async (key, signal) => {
-              if (claim.kind === 'register_material') {
-                const group = await store.ownedGroup(owner, claim.target_group_id!);
-                if (
-                  group.state !== 'ready' ||
-                  group.upstream_group_id !== claim.protocol_snapshot.upstreamGroupId
-                )
-                  throw new MaterialError(409, 'MATERIAL_GROUP_NOT_READY');
-                await upstream.getGroup(key, group.upstream_group_id!, signal);
-                const item = await upstream.getMaterial(
-                  key,
-                  claim.protocol_snapshot.upstreamId!,
-                  group.upstream_group_id!,
-                  signal,
-                );
-                signal.throwIfAborted();
-                await store.finishRecovery(owner, claim, true, null, item);
-                return;
-              }
-              if (claim.kind === 'create_group') {
-                await upstream.getGroup(key, claim.protocol_snapshot.upstreamId!, signal);
-                signal.throwIfAborted();
-                await store.finishRecovery(owner, claim, true, null);
-                return;
-              }
-              const upstreamId = claim.protocol_snapshot.upstreamId!;
-              let exists;
-              if (claim.kind === 'delete_group_upstream')
-                exists = await upstreamExists(() => upstream.getGroup(key, upstreamId, signal));
-              else {
-                const group = await store.ownedGroup(owner, claim.target_group_id!);
-                await upstream.getGroup(key, group.upstream_group_id!, signal);
-                exists = await upstreamExists(() =>
-                  upstream.getMaterial(key, upstreamId, group.upstream_group_id!, signal),
-                );
-              }
-              signal.throwIfAborted();
-              await store.finishRecovery(
+          await outbound(owner, async (key, signal) => {
+            const suppliers = await upstream.getKeySuppliers(key, signal);
+            if (suppliers.assetSupplierId !== claim.protocol_snapshot.supplierId)
+              throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_SUPPLIER_CHANGED');
+            if (claim.kind === 'register_material') {
+              const group = await store.ownedGroup(owner, claim.target_group_id!);
+              const binding = await store.groupBinding(
                 owner,
-                claim,
-                !exists,
-                exists ? 'UPSTREAM_RESULT_UNKNOWN' : null,
+                claim.target_group_id!,
+                claim.protocol_snapshot.supplierId!,
               );
-            },
-            claim.protocol_snapshot.confirmCascade === true ? claim.provider_config_id : undefined,
-          );
+              if (
+                group.state !== 'ready' ||
+                binding?.upstream_group_id !== claim.protocol_snapshot.upstreamGroupId
+              )
+                throw new MaterialError(409, 'MATERIAL_GROUP_NOT_READY');
+              const upstreamGroupId = binding!.upstream_group_id!;
+              await upstream.getGroup(key, upstreamGroupId, signal);
+              const item = await upstream.getMaterial(
+                key,
+                claim.protocol_snapshot.upstreamId!,
+                upstreamGroupId,
+                signal,
+              );
+              signal.throwIfAborted();
+              await store.finishRecovery(owner, claim, true, null, item);
+              return;
+            }
+            if (claim.kind === 'create_group') {
+              const binding = await store.groupBinding(
+                owner,
+                claim.target_group_id!,
+                claim.protocol_snapshot.supplierId!,
+              );
+              const upstreamId = binding?.upstream_group_id ?? claim.protocol_snapshot.upstreamId;
+              if (!upstreamId) throw new MaterialError(409, 'MATERIAL_GROUP_NOT_READY');
+              await upstream.getGroup(key, upstreamId, signal);
+              signal.throwIfAborted();
+              await store.finishRecovery(owner, claim, true, null);
+              return;
+            }
+            const upstreamId = claim.protocol_snapshot.upstreamId!;
+            let exists;
+            if (claim.kind === 'delete_group_upstream')
+              exists = await upstreamExists(() => upstream.getGroup(key, upstreamId, signal));
+            else {
+              const binding = await store.groupBinding(
+                owner,
+                claim.target_group_id!,
+                claim.protocol_snapshot.supplierId!,
+              );
+              if (!binding?.upstream_group_id)
+                throw new MaterialError(409, 'MATERIAL_GROUP_NOT_READY');
+              await upstream.getGroup(key, binding.upstream_group_id, signal);
+              const upstreamGroupId = binding.upstream_group_id;
+              exists = await upstreamExists(() =>
+                upstream.getMaterial(key, upstreamId, upstreamGroupId, signal),
+              );
+            }
+            signal.throwIfAborted();
+            await store.finishRecovery(
+              owner,
+              claim,
+              !exists,
+              exists ? 'UPSTREAM_RESULT_UNKNOWN' : null,
+            );
+          });
         } catch (error) {
           await store.finishRecovery(owner, claim, false, errorCode(error)).catch(() => {});
         }

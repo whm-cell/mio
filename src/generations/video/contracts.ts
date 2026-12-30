@@ -22,6 +22,12 @@ export const SEEDANCE_ARK_V2_MODEL_IDS = [
   'doubao-seedance-2-0-fast-v1',
 ] as const;
 export const SEEDANCE_ARK_V25_MODEL_ID = 'doubao-seedance-2-5-260628';
+export const SEEDANCE_ARK_V25_PLUS_MODEL_IDS = [
+  SEEDANCE_ARK_V25_MODEL_ID,
+  'doubao-seedance-2-5-flash-261115',
+  'doubao-seedance-2-6-261215',
+  'doubao-seedance-2-6-flash-261215',
+] as const;
 
 export const VIDEO_MODES = [
   'text_to_video',

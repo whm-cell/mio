@@ -1415,8 +1415,12 @@ export function createAdminService(
         ...(parsed.maxVoices === undefined ? {} : { maxVoices: parsed.maxVoices }),
         ...(parsed.previewText === undefined ? {} : { previewText: parsed.previewText }),
       };
+      const modelSources =
+        parsed.scope === 'previews' || parsed.scope === 'all'
+          ? await store.readUnifiedModelSources()
+          : null;
       if (parsed.scope !== 'catalog') {
-        const raw = await store.readUnifiedModelSources();
+        const raw = modelSources!;
         const route = raw.routeRows.find(
           (entry) =>
             entry.raw_model_id === parsed.modelId &&
@@ -1437,6 +1441,16 @@ export function createAdminService(
       const syncCancellation = new AbortController();
       const abortSync = () => syncCancellation.abort();
       cancellation.signal.addEventListener('abort', abortSync, { once: true });
+      if (cancellation.signal.aborted) {
+        syncCancellation.abort();
+        cancellation.signal.removeEventListener('abort', abortSync);
+        try {
+          await store.cancelVoiceSyncJob(job.id);
+          return { job: (await store.readVoiceSyncJob(job.id)) ?? job };
+        } catch {
+          return { job };
+        }
+      }
       const task = (async () => {
         const fail = async (code: string, message: string) =>
           store.updateVoiceSyncJob(job.id, {
@@ -1446,10 +1460,7 @@ export function createAdminService(
             finishedAt: new Date(epochMs()),
           });
         try {
-          const raw =
-            parsed.scope === 'previews' || parsed.scope === 'all'
-              ? await store.readUnifiedModelSources()
-              : null;
+          const raw = modelSources;
           const route = raw?.routeRows.find(
             (entry) =>
               entry.raw_model_id === parsed.modelId &&
@@ -1540,6 +1551,17 @@ export function createAdminService(
                         }
                       }
                     },
+                    cleanupUnbound: async (_target, preview) => {
+                      const keys = [
+                        preview.preview.key,
+                        ...(preview.sample ? [preview.sample.key] : []),
+                      ];
+                      if (!voiceObjects || !keys.length) return;
+                      const unbound = await store.unusedVoiceKeys(keys);
+                      await Promise.all(
+                        unbound.map((key) => voiceObjects.delete(key, AbortSignal.timeout(10000))),
+                      );
+                    },
                   },
                 }),
             lease: {
@@ -1587,7 +1609,8 @@ export function createAdminService(
           });
         } catch (error) {
           const cancelled = cancellation.signal.aborted;
-          const leaseLost = error instanceof Error && error.message === 'VOICE_SYNC_LEASE_LOST';
+          const leaseLost =
+            !cancelled && error instanceof Error && error.message === 'VOICE_SYNC_LEASE_LOST';
           if (leaseLost) {
             try {
               await store.expireVoiceSyncJob(job.id);
@@ -1611,14 +1634,18 @@ export function createAdminService(
           } catch {
             // A concurrent lease reaper or close already finalized this job.
           }
-          return (await store.readVoiceSyncJob(job.id))!;
+          try {
+            return (await store.readVoiceSyncJob(job.id)) ?? job;
+          } catch {
+            return job;
+          }
         } finally {
           cancellation.signal.removeEventListener('abort', abortSync);
         }
       })();
       const active = { jobId: job.id, promise: task };
       activeVoiceSync.add(active);
-      void task.finally(() => activeVoiceSync.delete(active));
+      void task.finally(() => activeVoiceSync.delete(active)).catch(() => {});
       return { job };
     },
 
@@ -1630,9 +1657,7 @@ export function createAdminService(
     async readVoiceSync(id: string) {
       assertOpen();
       if (!isUuidV4(id)) throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
-      const job = await store.readVoiceSyncJob(id);
-      if (!job) throw new AdminError(HTTP_STATUS.NOT_FOUND, 'VOICE_SYNC_NOT_FOUND');
-      return job;
+      return store.readVoiceSyncJob(id);
     },
 
     readVoiceLibrary() {

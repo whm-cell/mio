@@ -567,6 +567,9 @@ export class AdminStore {
         if (constraint.includes('catalog_models')) {
           throw new AdminError(HTTP_STATUS.CONFLICT, 'MODEL_ALREADY_EXISTS');
         }
+        if (constraint.includes('mio_official_voices_upstream_id_key')) {
+          throw new AdminError(HTTP_STATUS.CONFLICT, 'VOICE_ALREADY_EXISTS');
+        }
         throw new AdminError(HTTP_STATUS.CONFLICT, 'ADMIN_USERNAME_TAKEN');
       }
       throw new AdminError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ADMIN_UNAVAILABLE');

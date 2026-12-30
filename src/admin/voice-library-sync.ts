@@ -63,6 +63,11 @@ export interface VoiceSyncPreviewPort {
     preview: OfficialPreview,
     signal: AbortSignal,
   ): Promise<VoiceSyncPreviewResult>;
+  cleanupUnbound?(
+    target: VoiceSyncPreviewTarget,
+    preview: OfficialPreview,
+    signal: AbortSignal,
+  ): Promise<void>;
 }
 
 export interface VoiceSyncLeasePort {
@@ -149,7 +154,10 @@ async function materializePreview(
       withPublicHttps(url, downloadSignal, consume, { fetch: transport as never }),
     );
   }
-  if (!bytes || bytes.byteLength === 0) throw new Error('AUDIO_OUTPUT_UNAVAILABLE');
+  if (!bytes || bytes.byteLength === 0)
+    throw Object.assign(new Error('AUDIO_OUTPUT_UNAVAILABLE'), {
+      code: 'AUDIO_OUTPUT_UNAVAILABLE',
+    });
   return preparePreview(Buffer.from(bytes));
 }
 
@@ -213,9 +221,19 @@ export async function runVoiceLibrarySync(options: VoiceSyncRunOptions): Promise
           continue;
         }
         submitted += 1;
+        let preview: OfficialPreview | undefined;
+        const cleanup = async () => {
+          if (!preview || !options.previews?.cleanupUnbound) return;
+          try {
+            await options.previews.cleanupUnbound(target, preview, AbortSignal.timeout(10_000));
+          } catch {
+            // Cleanup is best effort. Preserve the original sync failure and avoid
+            // reporting a committed write as failed because object deletion failed.
+          }
+        };
         try {
           await options.lease?.renew(options.signal);
-          const preview = await materializePreview(
+          preview = await materializePreview(
             options.admission!,
             options.apiKey,
             target.upstreamId,
@@ -227,12 +245,16 @@ export async function runVoiceLibrarySync(options: VoiceSyncRunOptions): Promise
           );
           await options.lease?.renew(options.signal);
           const result = await options.previews!.save(target, preview, options.signal);
-          if (result.skipped) summary.skipped += 1;
-          else {
+          if (result.skipped) {
+            await cleanup();
+            summary.skipped += 1;
+          } else {
+            preview = undefined;
             summary.previewsBackfilled += 1;
             if (result.hasSample) summary.samplesBackfilled += 1;
           }
         } catch (error) {
+          await cleanup();
           if (options.signal.aborted) throw error;
           summary.failed += 1;
           if (summary.errors.length < MAX_ERRORS) {
@@ -246,11 +268,12 @@ export async function runVoiceLibrarySync(options: VoiceSyncRunOptions): Promise
           }
         } finally {
           processed += 1;
-          await report({
-            phase: 'previews',
-            processed,
-            total: targets.length,
-          });
+          if (!options.signal.aborted)
+            await report({
+              phase: 'previews',
+              processed,
+              total: targets.length,
+            });
         }
       }
     };

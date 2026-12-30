@@ -9,6 +9,7 @@ import { createAdminHandler } from '../../src/admin/http.ts';
 import { createAdminService } from '../../src/admin/service.ts';
 import { createAdminStore } from '../../src/admin/store.ts';
 import type { PreparePreview } from '../../src/admin/voice-library.ts';
+import { encryptProbeKey, maskProbeKeyHint } from '../../src/admin/credentials.ts';
 import { VoiceError } from '../../src/audio/voices/contracts.ts';
 import { hashAdminPassword } from '../../src/auth/admin-password.ts';
 import type { ModelTransport } from '../../src/integrations/onelink/models.ts';
@@ -905,6 +906,68 @@ it('deduplicates voiceIds before applying the 50-item limit', async () => {
   await failure(rejected, 400, 'ADMIN_INPUT_INVALID');
 });
 
+it('validates sync HTTP boundaries and exposes latest/status lookups', async () => {
+  const { api, transport } = await fixture();
+  await failure(
+    await api('/sync', 'POST', {
+      scope: 'previews',
+      apiKey: 'safe-key',
+      modelId: firstId,
+      maxVoices: 51,
+      confirmPaidTts: true,
+    }),
+    400,
+    'ADMIN_INPUT_INVALID',
+  );
+  expect(transport).not.toHaveBeenCalled();
+  await failure(
+    await api('/sync', 'POST', { scope: 'catalog', apiKey: 'safe-key', confirmPaidTts: true }),
+    400,
+    'ADMIN_INPUT_INVALID',
+  );
+  await failure(
+    await api('/sync', 'POST', { scope: 'catalog', apiKey: 'safe-key', unknown: true }),
+    400,
+    'ADMIN_INPUT_INVALID',
+  );
+  await failure(
+    await api('/sync', 'POST', {
+      scope: 'all',
+      apiKey: 'safe-key',
+      modelId: firstId,
+      previewText: 'a'.repeat(100),
+      confirmPaidTts: true,
+    }),
+    503,
+    'AUDIO_PROCESSING_UNAVAILABLE',
+  );
+  await failure(
+    await api('/sync', 'POST', {
+      scope: 'previews',
+      apiKey: 'safe-key',
+      modelId: firstId,
+      previewText: 'a'.repeat(101),
+      confirmPaidTts: true,
+    }),
+    400,
+    'ADMIN_INPUT_INVALID',
+  );
+  await failure(await api('/sync', 'POST', { scope: 'catalog' }), 400, 'PROBE_KEY_REQUIRED');
+  await failure(
+    await api('/sync', 'POST', {
+      scope: 'previews',
+      apiKey: 'safe-key',
+      modelId: 'missing-model',
+      confirmPaidTts: true,
+    }),
+    400,
+    'VOICE_SYNC_MODEL_UNAVAILABLE',
+  );
+  expect(await (await api('/sync/latest')).json()).toEqual({ job: null });
+  await failure(await api('/sync/not-a-uuid'), 400, 'ADMIN_INPUT_INVALID');
+  await failure(await api('/sync/' + randomUUID()), 404, 'VOICE_SYNC_NOT_FOUND');
+});
+
 it('syncs catalog pages with fallback names and only fills empty descriptions', async () => {
   const { api, create, transport, store } = await fixture(undefined, true);
   const existing = await create({
@@ -930,7 +993,7 @@ it('syncs catalog pages with fallback names and only fills empty descriptions', 
           {
             voice_id: input.upstreamId,
             voice_name: '上游名称',
-            description: ['上游描述', '上游描述'],
+            description: ['上游\n描述\t段', '上游\n描述\t段'],
           },
           { voice_id: 'catalog-new', voice_name: '', description: ['新目录描述'] },
         ],
@@ -964,7 +1027,7 @@ it('syncs catalog pages with fallback names and only fills empty descriptions', 
   expect(library.items.find((row) => row.id === existing.id)).toMatchObject({
     upstreamId: input.upstreamId,
     name: '管理员命名',
-    description: '上游描述',
+    description: '上游\n描述\t段',
     published: true,
   });
   expect(library.items.find((row) => row.upstreamId === 'catalog-new')).toMatchObject({
@@ -981,6 +1044,172 @@ it('syncs catalog pages with fallback names and only fills empty descriptions', 
     tags: ['新闻', '正式'],
   });
   expect(readLibrary).toHaveBeenCalledTimes(2);
+});
+
+it('runs catalog and preview phases together for scope all', async () => {
+  const preview = recording(Buffer.from('ID3all'), 4000);
+  const prepare = vi.fn<PreparePreview>().mockResolvedValue({ preview, sample: preview });
+  const { api, create, transport } = await fixture(prepare, true);
+  const voice = await create({ ...input, upstreamId: 'all-scope-voice' });
+  transport.mockImplementation(async (url) => {
+    const path = new URL(String(url)).pathname;
+    const value = path.endsWith('/get_voice')
+      ? { base_resp: { status_code: 0 }, system_voice: [], has_more: false }
+      : { base_resp: { status_code: 0 }, audio: '494433' };
+    return new Response(JSON.stringify(value), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  });
+  const started = await api('/sync', 'POST', {
+    scope: 'all',
+    apiKey: 'safe-key',
+    modelId: firstId,
+    voiceIds: [voice.id],
+    maxVoices: 1,
+    previewText: '试听文本',
+    confirmPaidTts: true,
+  });
+  expect(started.status).toBe(202);
+  const { job } = (await started.json()) as { job: { id: string } };
+  let final: { status: string; summary: Record<string, unknown> } | undefined;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    final = (await (await api('/sync/' + job.id)).json()).job;
+    if (final?.status !== 'running') break;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  expect(final?.status, JSON.stringify(final)).toBe('succeeded');
+  expect(final?.summary).toMatchObject({
+    catalogFetched: 0,
+    previewsBackfilled: 1,
+    samplesBackfilled: 1,
+    failed: 0,
+  });
+  expect(transport).toHaveBeenCalledTimes(2);
+  expect(prepare).toHaveBeenCalledTimes(1);
+});
+
+it('caps explicit HTTP voiceIds by maxVoices without charging skipped rows', async () => {
+  const preview = recording(Buffer.from('ID3cap'), 4000);
+  const prepare = vi.fn<PreparePreview>().mockResolvedValue({ preview, sample: preview });
+  const { api, create, transport } = await fixture(prepare, true);
+  const first = await create({ ...input, upstreamId: 'cap-first' });
+  const second = await create({ ...input, upstreamId: 'cap-second' });
+  transport.mockResolvedValue(
+    new Response(JSON.stringify({ base_resp: { status_code: 0 }, audio: '494433' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+  );
+  const started = await api('/sync', 'POST', {
+    scope: 'previews',
+    apiKey: 'safe-key',
+    modelId: firstId,
+    voiceIds: [first.id, second.id],
+    maxVoices: 1,
+    confirmPaidTts: true,
+  });
+  expect(started.status).toBe(202);
+  const { job } = (await started.json()) as { job: { id: string } };
+  let final: { status: string; summary: Record<string, unknown> } | undefined;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    final = (await (await api('/sync/' + job.id)).json()).job;
+    if (final?.status !== 'running') break;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  expect(final?.status, JSON.stringify(final)).toBe('succeeded');
+  expect(final?.summary).toMatchObject({ previewsBackfilled: 1, skipped: 1, failed: 0 });
+  expect(transport).toHaveBeenCalledTimes(1);
+});
+
+it('reuses a saved probe key for catalog sync and publishes the latest job', async () => {
+  const { f, api, store, transport } = await fixture(undefined, true);
+  const savedKey = 'saved-probe-key';
+  await store.recordProbeOutcome({
+    actor: f.account,
+    status: 'connected',
+    models: [],
+    error: null,
+    savedEnvelope: {
+      keyVersion: 1,
+      maskedHint: maskProbeKeyHint(savedKey),
+      envelope: encryptProbeKey(savedKey, 1, f.config),
+    },
+  });
+  transport.mockResolvedValue(
+    new Response(
+      JSON.stringify({
+        base_resp: { status_code: 0 },
+        system_voice: [],
+        has_more: false,
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    ),
+  );
+  const started = await api('/sync', 'POST', { scope: 'catalog' });
+  expect(started.status).toBe(202);
+  const { job } = (await started.json()) as { job: { id: string } };
+  expect((await (await api('/sync/latest')).json()).job).toMatchObject({ id: job.id });
+  let final: { status: string } | undefined;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    final = (await (await api('/sync/' + job.id)).json()).job;
+    if (final?.status !== 'running') break;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  expect(final?.status, JSON.stringify(final)).toBe('succeeded');
+  const headers = new Headers(transport.mock.calls[0]?.[1]?.headers);
+  expect(headers.get('authorization')).toBe('Bearer ' + savedKey);
+});
+
+it('cleans uploaded preview objects when the lease expires before save', async () => {
+  const preview = recording(Buffer.from('ID3lease'), 4000);
+  const sample = recording(Buffer.from('ID3sample'), 3000);
+  const prepare = vi.fn<PreparePreview>().mockResolvedValue({ preview, sample });
+  const { f, api, create, remove, transport } = await fixture(prepare, true);
+  const voice = await create({ ...input, upstreamId: 'lease-cleanup' });
+  const jobIdReady = Promise.withResolvers<string>();
+  transport.mockImplementation(async () => {
+    const jobId = await jobIdReady.promise;
+    await f.pool.query(
+      `UPDATE mio_admin_voice_sync_jobs SET lease_until=now()-interval '1 second' WHERE id=$1`,
+      [jobId],
+    );
+    return new Response(JSON.stringify({ base_resp: { status_code: 0 }, audio: '494433' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  });
+  const started = await api('/sync', 'POST', {
+    scope: 'previews',
+    apiKey: 'safe-key',
+    modelId: firstId,
+    voiceIds: [voice.id],
+    maxVoices: 1,
+    confirmPaidTts: true,
+  });
+  expect(started.status).toBe(202);
+  const { job } = (await started.json()) as { job: { id: string } };
+  jobIdReady.resolve(job.id);
+  let final: { status: string; errorCode: string | null } | undefined;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    final = (await (await api('/sync/' + job.id)).json()).job;
+    if (final?.status !== 'running') break;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  expect(final, JSON.stringify(final)).toMatchObject({
+    status: 'failed',
+    errorCode: 'VOICE_SYNC_LEASE_LOST',
+  });
+  expect(remove).toHaveBeenCalledWith(preview.key, expect.any(AbortSignal));
+  expect(remove).toHaveBeenCalledWith(sample.key, expect.any(AbortSignal));
+  expect(
+    (
+      await f.pool.query<{ preview_key: string | null; sample_key: string | null }>(
+        'SELECT preview_key,sample_key FROM mio_official_voices WHERE id=$1',
+        [voice.id],
+      )
+    ).rows[0],
+  ).toEqual({ preview_key: null, sample_key: null });
 });
 
 it('records a partial preview sync with one paid request per ID and fresh preview flags', async () => {
@@ -1106,6 +1335,43 @@ it('cancels every active sync before closing the admin service', async () => {
     throw new Error('unreachable');
   });
   const started = await api('/sync', 'POST', { scope: 'catalog', apiKey: 'safe-key' });
+  expect(started.status).toBe(202);
+  const { job } = (await started.json()) as { job: { id: string } };
+  for (let attempt = 0; attempt < 20 && transport.mock.calls.length < 1; attempt += 1)
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  await service.close();
+  const saved = (
+    await f.pool.query<{ status: string; error_code: string }>(
+      'SELECT status,error_code FROM mio_admin_voice_sync_jobs WHERE id=$1',
+      [job.id],
+    )
+  ).rows[0];
+  expect(saved).toEqual({ status: 'failed', error_code: 'VOICE_SYNC_CANCELLED' });
+});
+
+it('cancels a running previews sync and records VOICE_SYNC_CANCELLED on close', async () => {
+  const preview = recording(Buffer.from('ID3close'), 4000);
+  const prepare = vi.fn<PreparePreview>().mockResolvedValue({ preview, sample: preview });
+  const { f, api, service, create, transport } = await fixture(prepare, true);
+  const voice = await create({ ...input, upstreamId: 'close-preview' });
+  transport.mockImplementation(async (_url, init) => {
+    await new Promise<never>((_, reject) => {
+      init.signal?.addEventListener(
+        'abort',
+        () => reject(new DOMException('aborted', 'AbortError')),
+        { once: true },
+      );
+    });
+    throw new Error('unreachable');
+  });
+  const started = await api('/sync', 'POST', {
+    scope: 'previews',
+    apiKey: 'safe-key',
+    modelId: firstId,
+    voiceIds: [voice.id],
+    maxVoices: 1,
+    confirmPaidTts: true,
+  });
   expect(started.status).toBe(202);
   const { job } = (await started.json()) as { job: { id: string } };
   for (let attempt = 0; attempt < 20 && transport.mock.calls.length < 1; attempt += 1)

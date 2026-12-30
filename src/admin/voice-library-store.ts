@@ -263,8 +263,10 @@ export async function reconcileVoiceCatalog(
   actor: AdminAccountView,
   items: readonly VoiceCatalogItem[],
 ): Promise<{ created: number; enriched: number; skipped: number }> {
-  let created = 0;
-  let enriched = 0;
+  const incoming = new Map<
+    string,
+    { upstreamId: string; name: string; description: string | null }
+  >();
   let skipped = 0;
   for (const item of items) {
     const upstreamId = item.upstreamId.trim();
@@ -272,63 +274,68 @@ export async function reconcileVoiceCatalog(
       skipped += 1;
       continue;
     }
-    const name = item.name?.trim() || upstreamId;
-    const description = normalizeDescription(item.description, item.descriptions);
-    const current = await client.query<{ id: string; description: string | null }>(
-      'SELECT id,description FROM mio_official_voices WHERE upstream_id=$1 FOR NO KEY UPDATE',
-      [upstreamId],
-    );
-    const row = current.rows[0];
-    if (!row) {
-      const inserted = await client.query<{ id: string }>(
-        `INSERT INTO mio_official_voices(upstream_id,name,description,tags,published)
-         VALUES($1,$2,$3,'[]'::jsonb,false) RETURNING id`,
-        [upstreamId, name, description],
-      );
-      await client.query(
-        `INSERT INTO mio_admin_audit_logs
-          (id,actor_id,actor_name,action,target_id,summary,after_state)
-         VALUES($1,$2,$3,'voice.create',$4,'Created official voice from catalog',$5::jsonb)`,
-        [
-          createId(),
-          actor.id,
-          actor.username,
-          inserted.rows[0]!.id,
-          JSON.stringify({
-            upstreamId,
-            name,
-            description,
-            published: false,
-            hasPreview: false,
-            hasSample: false,
-          }),
-        ],
-      );
-      created += 1;
+    if (incoming.has(upstreamId)) {
+      skipped += 1;
       continue;
     }
-    if (row.description === null && description !== null) {
-      await client.query(
-        'UPDATE mio_official_voices SET description=$2,updated_at=clock_timestamp() WHERE id=$1',
-        [row.id, description],
-      );
-      await client.query(
-        `INSERT INTO mio_admin_audit_logs
-          (id,actor_id,actor_name,action,target_id,summary,before_state,after_state)
-         VALUES($1,$2,$3,'voice.update',$4,'Enriched voice description',$5::jsonb,$6::jsonb)`,
-        [
-          createId(),
-          actor.id,
-          actor.username,
-          row.id,
-          JSON.stringify({ description: null }),
-          JSON.stringify({ description }),
-        ],
-      );
-      enriched += 1;
-    } else skipped += 1;
+    incoming.set(upstreamId, {
+      upstreamId,
+      name: item.name?.trim() || upstreamId,
+      description: normalizeDescription(item.description, item.descriptions),
+    });
   }
-  return { created, enriched, skipped };
+  if (!incoming.size) return { created: 0, enriched: 0, skipped };
+  const values = [...incoming.values()];
+  const inserted = await client.query<{ id: string; upstream_id: string }>(
+    `WITH incoming AS (
+       SELECT * FROM jsonb_to_recordset($1::jsonb) AS i("upstreamId" text,name text,description text)
+     ), added AS (
+       INSERT INTO mio_official_voices(upstream_id,name,description,tags,published)
+       SELECT "upstreamId",name,description,'[]'::jsonb,false FROM incoming
+       ORDER BY "upstreamId" COLLATE "C"
+       ON CONFLICT (upstream_id) DO NOTHING
+       RETURNING id,upstream_id
+     ), logged AS (
+       INSERT INTO mio_admin_audit_logs
+         (id,actor_id,actor_name,action,target_id,summary,after_state)
+       SELECT gen_random_uuid(),$2,$3,'voice.create',a.id,'Created official voice from catalog',
+         jsonb_build_object('upstreamId',i."upstreamId",'name',i.name,'description',i.description,
+           'published',false,'hasPreview',false,'hasSample',false)
+       FROM added a JOIN incoming i ON i."upstreamId"=a.upstream_id
+     )
+     SELECT id,upstream_id FROM added`,
+    [JSON.stringify(values), actor.id, actor.username],
+  );
+  await client.query(
+    `SELECT id,upstream_id,description FROM mio_official_voices
+     WHERE upstream_id=ANY($1::text[]) ORDER BY upstream_id COLLATE "C" FOR NO KEY UPDATE`,
+    [values.map((item) => item.upstreamId)],
+  );
+  const enriched = await client.query<{ id: string }>(
+    `WITH incoming AS (
+       SELECT * FROM jsonb_to_recordset($1::jsonb) AS i("upstreamId" text,description text)
+     ), changed AS (
+       UPDATE mio_official_voices AS voice
+       SET description=incoming.description,updated_at=clock_timestamp()
+       FROM incoming
+       WHERE voice.upstream_id=incoming."upstreamId"
+         AND voice.description IS NULL AND incoming.description IS NOT NULL
+       RETURNING voice.id,voice.description
+     ), logged AS (
+       INSERT INTO mio_admin_audit_logs
+         (id,actor_id,actor_name,action,target_id,summary,before_state,after_state)
+       SELECT gen_random_uuid(),$2,$3,'voice.update',changed.id,'Enriched voice description',
+         '{"description":null}'::jsonb,jsonb_build_object('description',changed.description)
+       FROM changed
+     )
+     SELECT id FROM changed`,
+    [JSON.stringify(values), actor.id, actor.username],
+  );
+  return {
+    created: inserted.rows.length,
+    enriched: enriched.rows.length,
+    skipped: skipped + values.length - inserted.rows.length - enriched.rows.length,
+  };
 }
 
 export async function listVoicePreviewTargets(

@@ -214,7 +214,10 @@ function systemPageVoice(value: unknown, apiKey: string): CatalogVoice {
     /[\x00-\x1f\x7f]/.test(label) ||
     !descriptions ||
     descriptions.some(
-      (item) => typeof item !== 'string' || !item.isWellFormed() || /[\x00-\x1f\x7f]/.test(item),
+      (item) =>
+        typeof item !== 'string' ||
+        !item.isWellFormed() ||
+        /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(item),
     )
   )
     throw new VoiceError(503, 'VOICE_RESPONSE_INVALID');

@@ -264,23 +264,23 @@ it('shares only the clip layout and incoming edge, keeps owner edits and omits c
   expect(grants.rows.map((row) => row.asset_id).sort()).toEqual([image, video].sort());
 });
 
-it('projects a visible image cover, aspect ratio and sanitized transform from the first track frame', async () => {
+it('projects the earliest visible frame, keeps untracked inputs out of cover selection, and sanitizes transforms', async () => {
   const f = await canvasFixture();
+  const unused = await f.asset();
   const first = await f.asset();
-  const second = await f.asset();
   const draw = {
     ...document([
+      node('unused', 'image', { assetId: unused }),
       node('first', 'image', { assetId: first }),
-      node('second', 'image', { assetId: second }),
       node('edit', 'clip', {
         referenceInputs: [
-          { sourceId: 'first', slot: 0 },
-          { sourceId: 'second', slot: 1 },
+          { sourceId: 'unused', slot: 0 },
+          { sourceId: 'first', slot: 1 },
         ],
         clip: {
           sources: [
+            { sourceId: 'unused', key: unused },
             { sourceId: 'first', key: first },
-            { sourceId: 'second', key: second },
           ],
           segments: [
             {
@@ -288,16 +288,7 @@ it('projects a visible image cover, aspect ratio and sanitized transform from th
               sourceId: 'first',
               type: 'image',
               track: 'V1',
-              start: 0,
-              duration: 2,
-              offset: 0,
-            },
-            {
-              id: 'second-frame',
-              sourceId: 'second',
-              type: 'image',
-              track: 'V2',
-              start: 0,
+              start: 1,
               duration: 2,
               offset: 0,
               visualTransform: {
@@ -308,6 +299,15 @@ it('projects a visible image cover, aspect ratio and sanitized transform from th
                 width: 0.5,
                 height: 0.8,
               },
+            },
+            {
+              id: 'second-frame',
+              sourceId: 'first',
+              type: 'image',
+              track: 'V2',
+              start: 3,
+              duration: 2,
+              offset: 0,
             },
             {
               id: 'private-subtitle',
@@ -328,7 +328,7 @@ it('projects a visible image cover, aspect ratio and sanitized transform from th
     businessBindings: [
       {
         id: 'first-edge',
-        fromId: 'first',
+        fromId: 'unused',
         toId: 'edit',
         role: 'reference',
         enabled: true,
@@ -336,7 +336,7 @@ it('projects a visible image cover, aspect ratio and sanitized transform from th
       },
       {
         id: 'second-edge',
-        fromId: 'second',
+        fromId: 'first',
         toId: 'edit',
         role: 'reference',
         enabled: true,
@@ -355,7 +355,7 @@ it('projects a visible image cover, aspect ratio and sanitized transform from th
     nodeType: 'clip',
     width: 1080,
     height: 1920,
-    coverAssetId: second,
+    coverAssetId: first,
     coverTransform: {
       mode: 'manual',
       center_x: 0.75,
@@ -366,11 +366,15 @@ it('projects a visible image cover, aspect ratio and sanitized transform from th
   });
   expect(clip.props).not.toHaveProperty('clip');
   expect(clip.props).not.toHaveProperty('referenceInputs');
+  expect(snapshot.document.businessBindings).toEqual([
+    { id: 'edge-1', fromId: 'item-1', toId: 'item-3', role: 'reference', order: 0, enabled: true },
+    { id: 'edge-2', fromId: 'item-2', toId: 'item-3', role: 'reference', order: 1, enabled: true },
+  ]);
   expect(JSON.stringify(snapshot)).not.toContain('不应公开');
   expect(JSON.stringify(clip.props)).not.toContain('version');
-  const signed = await f.request(url + '/assets/' + second, 'GET', undefined, 'anonymous');
+  const signed = await f.request(url + '/assets/' + first, 'GET', undefined, 'anonymous');
   expect(signed.status).toBe(200);
-  expect((await signed.json()).url).toContain(second);
+  expect((await signed.json()).url).toContain(first);
 });
 
 it('omits covers for empty, non-visual, hidden and hidden-track clip timelines', async () => {
@@ -440,6 +444,7 @@ it('omits covers for empty, non-visual, hidden and hidden-track clip timelines',
           start: 0,
           duration: 2,
           hidden: true,
+          visualTransform: { mode: 'cover' },
         }),
       }),
       clip('hidden-track', {
@@ -452,6 +457,13 @@ it('omits covers for empty, non-visual, hidden and hidden-track clip timelines',
             track: 'V2',
             start: 0,
             duration: 2,
+            visualTransform: {
+              mode: 'manual',
+              center_x: 0.5,
+              center_y: 0.5,
+              width: 0.5,
+              height: 0.5,
+            },
           },
           { V2: { hidden: true } },
         ),
@@ -533,6 +545,7 @@ it('uses a ready poster before a thumbnail and stops signing GC derivatives', as
     (record: { props: { nodeType: string } }) => record.props.nodeType === 'clip',
   );
   expect(firstClip.props.coverAssetId).toBe(poster);
+  expect(firstClip.props.coverTransform).toEqual({ mode: 'cover' });
   expect((await f.request(url + '/assets/' + poster, 'GET', undefined, 'anonymous')).status).toBe(
     200,
   );
@@ -561,6 +574,320 @@ it('uses a ready poster before a thumbnail and stops signing GC derivatives', as
   expect(thirdClip.props).not.toHaveProperty('coverAssetId');
   expect(
     (await f.request(url + '/assets/' + thumbnail, 'GET', undefined, 'anonymous')).status,
+  ).toBe(404);
+});
+
+it('does not project cross-account granted assets after share import', async () => {
+  const f = await canvasFixture();
+  const sourceAsset = await f.asset();
+  const { firstCanvasId } = await f.project();
+  const root = 'canvases/' + firstCanvasId;
+  const sourceDocument = document([node('source', 'image', { assetId: sourceAsset })]);
+  expect(
+    (
+      await f.request(root, 'PATCH', {
+        requestId: randomUUID(),
+        baseRevision: 0,
+        document: sourceDocument,
+      })
+    ).status,
+  ).toBe(200);
+  const { token } = await (
+    await f.request(root + '/share', 'PUT', { requestId: randomUUID(), enabled: true })
+  ).json();
+  const imported = await f.request(
+    'canvas-shares/' + token + '/imports',
+    'POST',
+    {
+      requestId: randomUUID(),
+    },
+    'bob',
+  );
+  expect(imported.status).toBe(202);
+  const operationId = (await imported.json()).operationId as string;
+  await expect
+    .poll(
+      async () =>
+        (await f.request('canvas-operations/' + operationId, 'GET', undefined, 'bob')).json(),
+      { timeout: 6000 },
+    )
+    .toMatchObject({ status: 'succeeded' });
+  const operation = await (
+    await f.request('canvas-operations/' + operationId, 'GET', undefined, 'bob')
+  ).json();
+  const importedCanvasId = operation.result.canvasId as string;
+  const importedView = await (
+    await f.request('canvases/' + importedCanvasId, 'GET', undefined, 'bob')
+  ).json();
+  const clip = node('clip', 'clip', {
+    referenceInputs: [{ sourceId: 'item-1', slot: 0 }],
+    clip: {
+      sources: [{ sourceId: 'item-1', key: sourceAsset }],
+      segments: [
+        {
+          id: 'frame',
+          sourceId: 'item-1',
+          type: 'image',
+          track: 'V1',
+          start: 0,
+          duration: 2,
+          visualTransform: { mode: 'cover' },
+        },
+      ],
+    },
+  });
+  const saved = await f.request(
+    'canvases/' + importedCanvasId,
+    'PATCH',
+    {
+      requestId: randomUUID(),
+      baseRevision: importedView.revision,
+      document: {
+        ...importedView.document,
+        records: [...importedView.document.records, clip],
+        businessBindings: [
+          ...importedView.document.businessBindings,
+          {
+            id: 'clip-edge',
+            fromId: 'item-1',
+            toId: 'clip',
+            role: 'reference',
+            order: 0,
+            enabled: true,
+          },
+        ],
+      },
+    },
+    'bob',
+  );
+  expect(saved.status).toBe(200);
+  const share = await f.request(
+    'canvases/' + importedCanvasId + '/share',
+    'PUT',
+    { requestId: randomUUID(), enabled: true },
+    'bob',
+  );
+  expect(share.status).toBe(200);
+  const bobToken = (await share.json()).token as string;
+  const url = 'canvas-shares/' + bobToken;
+  const snapshot = await (await f.request(url, 'GET', undefined, 'anonymous')).json();
+  const sharedClip = snapshot.document.records.find(
+    (record: { props: { nodeType: string } }) => record.props.nodeType === 'clip',
+  );
+  expect(sharedClip.props).not.toHaveProperty('coverAssetId');
+  expect(sharedClip.props).not.toHaveProperty('coverTransform');
+  expect(
+    (await f.request(url + '/assets/' + sourceAsset, 'GET', undefined, 'anonymous')).status,
+  ).toBe(404);
+});
+
+it('does not project a certified material selected after a regular asset', async () => {
+  const f = await canvasFixture();
+  const ordinary = await f.asset();
+  const materialSource = await f.asset();
+  const materialId = randomUUID();
+  const groupId = randomUUID();
+  await f.pool.query(
+    `WITH groups AS (
+      INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,group_type,name,auth_status,state)
+      VALUES($1,$2,'onelink',$3,'onelink-volc-ark','aigc','认证私有分组','not_applicable','ready')
+      RETURNING id,owner_id
+    )
+    INSERT INTO mio_materials(id,owner_id,provider_type,group_id,source_asset_id,upstream_asset_id,asset_type,name,state,registration_credential_version)
+    SELECT $4,owner_id,'onelink',id,$5,'supplier_asset_id_private_value','image','内部素材','active',1 FROM groups`,
+    [groupId, f.ownerId, randomUUID(), materialId, materialSource],
+  );
+  const { firstCanvasId } = await f.project();
+  const root = 'canvases/' + firstCanvasId;
+  expect(
+    (
+      await f.request(root, 'PATCH', {
+        requestId: randomUUID(),
+        baseRevision: 0,
+        document: document([node('source', 'image', { assetId: ordinary })]),
+      })
+    ).status,
+  ).toBe(200);
+  const replaced = await f.request(root, 'PATCH', {
+    requestId: randomUUID(),
+    baseRevision: 1,
+    document: {
+      ...document([
+        node('source', 'image', { materialId }),
+        node('clip', 'clip', {
+          referenceInputs: [{ sourceId: 'source', slot: 0 }],
+          clip: {
+            sources: [{ sourceId: 'source', key: materialId }],
+            segments: [
+              {
+                id: 'material-frame',
+                sourceId: 'source',
+                type: 'image',
+                track: 'V1',
+                start: 0,
+                duration: 2,
+                visualTransform: { mode: 'cover' },
+              },
+            ],
+          },
+        }),
+      ]),
+      businessBindings: [
+        {
+          id: 'material-edge',
+          fromId: 'source',
+          toId: 'clip',
+          role: 'reference',
+          order: 0,
+          enabled: true,
+        },
+      ],
+    },
+  });
+  expect(replaced.status).toBe(200);
+  const share = await f.request(root + '/share', 'PUT', {
+    requestId: randomUUID(),
+    enabled: true,
+  });
+  expect(share.status).toBe(200);
+  const url = 'canvas-shares/' + (await share.json()).token;
+  const snapshot = await (await f.request(url, 'GET', undefined, 'anonymous')).json();
+  const sharedClip = snapshot.document.records.find(
+    (record: { props: { nodeType: string } }) => record.props.nodeType === 'clip',
+  );
+  expect(sharedClip.props).not.toHaveProperty('coverAssetId');
+  expect(sharedClip.props).not.toHaveProperty('coverTransform');
+  expect(
+    (await f.request(url + '/assets/' + materialId, 'GET', undefined, 'anonymous')).status,
+  ).toBe(404);
+  expect((await f.request(url + '/assets/' + ordinary, 'GET', undefined, 'anonymous')).status).toBe(
+    404,
+  );
+});
+
+it('revokes rotated share poster signatures and unreferenced old posters', async () => {
+  const f = await canvasFixture(true);
+  const video = await f.asset(f.ownerId, 'video/mp4');
+  const poster = await f.asset(f.ownerId, 'image/jpeg');
+  const image = await f.asset(f.ownerId, 'image/png');
+  await f.pool.query("UPDATE mio_assets SET source_etag='frozen' WHERE id=$1", [poster]);
+  await f.pool.query(
+    `INSERT INTO mio_asset_holders(owner_id,asset_id,holder_type,holder_id)
+     VALUES($1,$2,'canvas_video_poster',$3)`,
+    [f.ownerId, poster, video],
+  );
+  const makeDraw = (sourceId: string, sourceType: 'image' | 'video') => ({
+    ...document([
+      node('source', sourceType, { assetId: sourceId }),
+      node('clip', 'clip', {
+        referenceInputs: [{ sourceId: 'source', slot: 0 }],
+        clip: {
+          sources: [{ sourceId: 'source', key: sourceId }],
+          segments: [
+            {
+              id: 'frame',
+              sourceId: 'source',
+              type: sourceType,
+              track: 'V1',
+              start: 0,
+              duration: 2,
+              visualTransform: { mode: 'cover' },
+            },
+          ],
+        },
+      }),
+    ]),
+    businessBindings: [
+      {
+        id: 'source-edge',
+        fromId: 'source',
+        toId: 'clip',
+        role: 'reference' as const,
+        order: 0,
+        enabled: true,
+      },
+    ],
+  });
+  const { firstCanvasId } = await f.project();
+  const root = 'canvases/' + firstCanvasId;
+  expect(
+    (
+      await f.request(root, 'PATCH', {
+        requestId: randomUUID(),
+        baseRevision: 0,
+        document: makeDraw(video, 'video'),
+      })
+    ).status,
+  ).toBe(200);
+  const enabled = await f.request(root + '/share', 'PUT', {
+    requestId: randomUUID(),
+    enabled: true,
+  });
+  const oldToken = (await enabled.json()).token as string;
+  const oldUrl = 'canvas-shares/' + oldToken;
+  expect((await f.request(oldUrl, 'GET', undefined, 'anonymous')).status).toBe(200);
+  expect(
+    (await f.request(oldUrl + '/assets/' + poster, 'GET', undefined, 'anonymous')).status,
+  ).toBe(200);
+  const rotated = await f.request(root + '/share', 'PUT', {
+    requestId: randomUUID(),
+    enabled: true,
+    rotate: true,
+  });
+  const newToken = (await rotated.json()).token as string;
+  const newUrl = 'canvas-shares/' + newToken;
+  expect(newToken).not.toBe(oldToken);
+  expect((await f.request(oldUrl, 'GET', undefined, 'anonymous')).status).toBe(404);
+  expect(
+    (await f.request(oldUrl + '/assets/' + poster, 'GET', undefined, 'anonymous')).status,
+  ).toBe(404);
+  expect(
+    (await f.request(newUrl + '/assets/' + poster, 'GET', undefined, 'anonymous')).status,
+  ).toBe(200);
+  const updated = await f.request(root, 'PATCH', {
+    requestId: randomUUID(),
+    baseRevision: 1,
+    document: {
+      ...document([
+        node('source', 'video', { assetId: video }),
+        node('image-source', 'image', { assetId: image }),
+        node('clip', 'clip', {
+          referenceInputs: [{ sourceId: 'image-source', slot: 0 }],
+          clip: {
+            sources: [{ sourceId: 'image-source', key: image }],
+            segments: [
+              {
+                id: 'image-frame',
+                sourceId: 'image-source',
+                type: 'image',
+                track: 'V1',
+                start: 0,
+                duration: 2,
+              },
+            ],
+          },
+        }),
+      ]),
+      businessBindings: [
+        {
+          id: 'image-edge',
+          fromId: 'image-source',
+          toId: 'clip',
+          role: 'reference' as const,
+          order: 0,
+          enabled: true,
+        },
+      ],
+    },
+  });
+  expect(updated.status).toBe(200);
+  const snapshot = await (await f.request(newUrl, 'GET', undefined, 'anonymous')).json();
+  const clip = snapshot.document.records.find(
+    (record: { props: { nodeType: string } }) => record.props.nodeType === 'clip',
+  );
+  expect(clip.props.coverAssetId).toBe(image);
+  expect(
+    (await f.request(newUrl + '/assets/' + poster, 'GET', undefined, 'anonymous')).status,
   ).toBe(404);
 });
 

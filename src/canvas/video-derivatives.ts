@@ -1,6 +1,6 @@
-import type { transaction } from '../generations/transaction.ts';
-
-type Query = Pick<Parameters<typeof transaction>[0], 'query'>;
+type Query = {
+  query<Row extends object>(sql: string, values?: unknown[]): Promise<{ rows: Row[] }>;
+};
 
 export interface VideoDerivative {
   sourceId: string;

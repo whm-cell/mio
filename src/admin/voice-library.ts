@@ -17,6 +17,43 @@ export type VoiceInput = VoiceMetadata & { upstreamId: string };
 export type VoicePatch = Partial<VoiceMetadata> & { published?: boolean };
 export type PreparePreview = (mp3: Buffer) => Promise<OfficialPreview>;
 
+export interface VoiceLibraryItem extends VoiceMetadata {
+  id: string;
+  upstreamId: string;
+  published: boolean;
+  hasPreview: boolean;
+  hasSample: boolean;
+  updatedAt: string;
+}
+
+export interface VoiceFilterOptions {
+  languages: string[];
+  accents: string[];
+  genders: string[];
+  ages: string[];
+  styles: string[];
+  tags: string[];
+}
+
+export function buildVoiceFilterOptions(items: readonly VoiceLibraryItem[]): VoiceFilterOptions {
+  const collect = (values: Iterable<string | null>): string[] =>
+    [
+      ...new Set(
+        [...values]
+          .filter((value): value is string => Boolean(value?.trim()))
+          .map((value) => value.trim()),
+      ),
+    ].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return {
+    languages: collect(items.map((item) => item.language)),
+    accents: collect(items.map((item) => item.accent)),
+    genders: collect(items.map((item) => item.gender)),
+    ages: collect(items.map((item) => item.age)),
+    styles: collect(items.map((item) => item.style)),
+    tags: collect(items.flatMap((item) => item.tags)),
+  };
+}
+
 function invalid(publicMessage: string): never {
   throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID', undefined, {
     publicMessage,

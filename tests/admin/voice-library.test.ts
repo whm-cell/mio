@@ -48,7 +48,7 @@ function recording(mp3: Buffer, durationMs: number) {
   };
 }
 
-async function fixture(prepare?: PreparePreview) {
+async function fixture(prepare?: PreparePreview, allowTransport = false) {
   const f = await providerSqlFixture([firstId, secondId, 'chat-only', 'clone-only']);
   stopFixtureRefreshes(f);
   await f.store.importRoutes([
@@ -80,7 +80,7 @@ async function fixture(prepare?: PreparePreview) {
   onTestFinished(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await service.close();
-    expect(transport).not.toHaveBeenCalled();
+    if (!allowTransport) expect(transport).not.toHaveBeenCalled();
   });
   const { port } = await listenLoopback(server);
   const host = 'http://127.0.0.1:' + port;
@@ -104,7 +104,7 @@ async function fixture(prepare?: PreparePreview) {
     expect(response.status).toBe(201);
     return (await response.json()) as { id: string };
   };
-  return { f, api, create, host, cookie, readAudio, remove };
+  return { f, api, create, host, cookie, readAudio, remove, transport, service, store };
 }
 
 async function failure(response: Response, status: number, code: string) {
@@ -202,7 +202,7 @@ it('imports at most 1000 drafts within 1 MiB and reports invalid rows and duplic
   for (const row of result.items) if (row.status !== 'created') expect(row.reason).toBeTruthy();
   expect((await api()).headers.get('cache-control')).toBe('no-store');
   const data = (await (await api()).json()) as { items: { upstreamId: string; name: string }[] };
-  expect(Object.keys(data)).toEqual(['items']);
+  expect(Object.keys(data)).toEqual(['items', 'filterOptions']);
   expect(data.items).toHaveLength(3);
   expect(data.items.every((row) => row.name === input.name)).toBe(true);
   expect(data.items[0]).toMatchObject({
@@ -306,7 +306,11 @@ it('publishes the selected IDs atomically and supports a 592-item filtered selec
     404,
     'VOICE_NOT_FOUND',
   );
-  expect((await f.adminService.readVoiceLibrary()).items.every((v) => !v.published)).toBe(true);
+  expect(
+    ((await (await api()).json()) as { items: { published: boolean }[] }).items.every(
+      (v) => !v.published,
+    ),
+  ).toBe(true);
   expect(await f.count('SELECT count(*)::int AS n FROM mio_provider_voices')).toBe(0);
 
   const batch = async (selected: string[], published: boolean) => {
@@ -318,7 +322,8 @@ it('publishes the selected IDs atomically and supports a 592-item filtered selec
   expect(await batch(selected, true)).toEqual({ updated: 2 });
   expect(await batch(ids, true)).toEqual({ updated: 590 });
   expect(await batch(ids, true)).toEqual({ updated: 0 });
-  const library = (await f.adminService.readVoiceLibrary()).items;
+  const library = ((await (await api()).json()) as { items: { id: string; published: boolean }[] })
+    .items;
   expect(library.filter((v) => !v.published).map((v) => v.id)).toEqual([excluded.id]);
   expect(
     await f.count(
@@ -328,7 +333,11 @@ it('publishes the selected IDs atomically and supports a 592-item filtered selec
   expect(await batch(selected, false)).toEqual({ updated: 2 });
   expect(await batch(ids, false)).toEqual({ updated: 590 });
   expect(await batch(ids, false)).toEqual({ updated: 0 });
-  expect((await f.adminService.readVoiceLibrary()).items.every((v) => !v.published)).toBe(true);
+  expect(
+    ((await (await api()).json()) as { items: { published: boolean }[] }).items.every(
+      (v) => !v.published,
+    ),
+  ).toBe(true);
   for (const action of ['voice.publish', 'voice.unpublish']) {
     expect(
       await f.count('SELECT count(*)::int AS n FROM mio_admin_audit_logs WHERE action=$1', [
@@ -361,7 +370,10 @@ it('publishes directly to every eligible TTS model and retains personal referenc
      SELECT id,'system',$1,'private inactive','[]',1,false FROM mio_provider_configs WHERE owner_id='other-owner'`,
     [input.upstreamId],
   );
-  expect(await (await api()).json()).toEqual({ items: [] });
+  expect(await (await api()).json()).toEqual({
+    items: [],
+    filterOptions: { languages: [], accents: [], genders: [], ages: [], styles: [], tags: [] },
+  });
   const voice = await create();
   const id = '/' + voice.id;
   const patch = (body: unknown) => api(id, 'PATCH', body);
@@ -768,9 +780,13 @@ it('serializes overlapping batches in ID order without locking unrelated voice w
       'SELECT count(*)::int AS n FROM mio_provider_voices WHERE official_voice_id IS NOT NULL',
     ),
   ).toBe(2);
-  expect(
-    (await f.adminService.readVoiceLibrary()).items.find((row) => row.id === other),
-  ).toMatchObject({ name: 'other', published: false });
+  const otherRow = (
+    await f.pool.query<{ name: string; published: boolean }>(
+      'SELECT name,published FROM mio_official_voices WHERE id=$1',
+      [other],
+    )
+  ).rows[0];
+  expect(otherRow).toMatchObject({ name: 'other', published: false });
 });
 
 it('serves the current preview to an eligible user session through the public audio route only', async () => {
@@ -860,4 +876,221 @@ it('serves the current preview to an eligible user session through the public au
   await failure(await get(detail.previewUrl, user), 404, 'VOICE_NOT_FOUND');
   expect(readAudio).toHaveBeenCalledTimes(5);
   expect((await f.service.voices.list(user, new URLSearchParams())).total).toBe(0);
+});
+
+it('deduplicates voiceIds before applying the 50-item limit', async () => {
+  const { api } = await fixture();
+  const repeated = randomUUID();
+  const accepted = await api('/sync', 'POST', {
+    scope: 'previews',
+    apiKey: 'safe-key',
+    modelId: firstId,
+    voiceIds: Array.from({ length: 51 }, () => repeated),
+    confirmPaidTts: true,
+  });
+  await failure(accepted, 503, 'AUDIO_PROCESSING_UNAVAILABLE');
+
+  const rejected = await api('/sync', 'POST', {
+    scope: 'previews',
+    apiKey: 'safe-key',
+    modelId: firstId,
+    voiceIds: Array.from({ length: 51 }, () => randomUUID()),
+    confirmPaidTts: true,
+  });
+  await failure(rejected, 400, 'ADMIN_INPUT_INVALID');
+});
+
+it('syncs catalog pages with fallback names and only fills empty descriptions', async () => {
+  const { api, create, transport, store } = await fixture(undefined, true);
+  const existing = await create({ ...input, name: '管理员命名' });
+  const readLibrary = vi.spyOn(store, 'readVoiceLibrary');
+  expect((await (await api()).json()).items).toHaveLength(1);
+  expect((await (await api()).json()).items).toHaveLength(1);
+  expect(readLibrary).toHaveBeenCalledTimes(1);
+  transport.mockResolvedValue(
+    new Response(
+      JSON.stringify({
+        base_resp: { status_code: 0 },
+        system_voice: [
+          {
+            voice_id: input.upstreamId,
+            voice_name: '上游名称',
+            description: ['上游描述', '上游描述'],
+          },
+          { voice_id: 'catalog-new', voice_name: '', description: ['新目录描述'] },
+        ],
+        has_more: false,
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    ),
+  );
+  const started = await api('/sync', 'POST', { scope: 'catalog', apiKey: 'safe-key' });
+  expect(started.status).toBe(202);
+  const { job } = (await started.json()) as { job: { id: string } };
+  let final: { status: string; summary?: Record<string, number> } | undefined;
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const current = await api('/sync/' + job.id);
+    final = (await current.json()).job as typeof final;
+    if (final?.status !== 'running') break;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  expect(final?.status).toBe('succeeded');
+  expect(final?.summary).toMatchObject({ catalogFetched: 2, created: 1, enriched: 1 });
+  const library = (await (await api()).json()) as {
+    items: {
+      id: string;
+      upstreamId: string;
+      name: string;
+      description: string | null;
+      published: boolean;
+    }[];
+  };
+  expect(library.items.find((row) => row.id === existing.id)).toMatchObject({
+    upstreamId: input.upstreamId,
+    name: '管理员命名',
+    description: '上游描述',
+    published: false,
+  });
+  expect(library.items.find((row) => row.upstreamId === 'catalog-new')).toMatchObject({
+    name: 'catalog-new',
+    description: '新目录描述',
+    published: false,
+  });
+  expect(readLibrary).toHaveBeenCalledTimes(2);
+});
+
+it('serializes sync jobs, reaps an expired lease, and keeps the service queryable', async () => {
+  const { f, api, transport } = await fixture(undefined, true);
+  const release = Promise.withResolvers<void>();
+  transport.mockImplementation(async () => {
+    await release.promise;
+    return new Response(
+      JSON.stringify({
+        base_resp: { status_code: 0 },
+        system_voice: [],
+        has_more: false,
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  });
+  const body = { scope: 'catalog', apiKey: 'safe-key' };
+  const first = await api('/sync', 'POST', body);
+  expect(first.status).toBe(202);
+  const firstJob = (await first.json()).job as { id: string };
+  for (let attempt = 0; attempt < 20 && transport.mock.calls.length < 1; attempt += 1)
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  await failure(await api('/sync', 'POST', body), 409, 'VOICE_SYNC_IN_PROGRESS');
+  await f.pool.query(
+    `UPDATE mio_admin_voice_sync_jobs SET lease_until=now()-interval '1 second' WHERE id=$1`,
+    [firstJob.id],
+  );
+  const second = await api('/sync', 'POST', body);
+  expect(second.status).toBe(202);
+  const secondJob = (await second.json()).job as { id: string };
+  release.resolve();
+  let firstFinal: { status: string; errorCode: string | null } | undefined;
+  let secondFinal: { status: string; errorCode: string | null } | undefined;
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    firstFinal = (await (await api('/sync/' + firstJob.id)).json()).job;
+    secondFinal = (await (await api('/sync/' + secondJob.id)).json()).job;
+    if (firstFinal?.status !== 'running' && secondFinal?.status !== 'running') break;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  expect(firstFinal).toMatchObject({ status: 'failed', errorCode: 'VOICE_SYNC_LEASE_EXPIRED' });
+  expect(secondFinal).toMatchObject({ status: 'succeeded', errorCode: null });
+  expect((await api()).status).toBe(200);
+});
+
+it('cancels every active sync before closing the admin service', async () => {
+  const { f, api, service, transport } = await fixture(undefined, true);
+  transport.mockImplementation(async (_url, init) => {
+    await new Promise<never>((_, reject) => {
+      init.signal?.addEventListener(
+        'abort',
+        () => reject(new DOMException('aborted', 'AbortError')),
+        { once: true },
+      );
+    });
+    throw new Error('unreachable');
+  });
+  const started = await api('/sync', 'POST', { scope: 'catalog', apiKey: 'safe-key' });
+  expect(started.status).toBe(202);
+  const { job } = (await started.json()) as { job: { id: string } };
+  for (let attempt = 0; attempt < 20 && transport.mock.calls.length < 1; attempt += 1)
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  await service.close();
+  const saved = (
+    await f.pool.query<{ status: string; error_code: string }>(
+      'SELECT status,error_code FROM mio_admin_voice_sync_jobs WHERE id=$1',
+      [job.id],
+    )
+  ).rows[0];
+  expect(saved).toEqual({ status: 'failed', error_code: 'VOICE_SYNC_CANCELLED' });
+});
+
+it('keeps a concurrent manual preview and deletes only the newly prepared objects', async () => {
+  const nextAudio = recording(Buffer.from('ID3new'), 2000);
+  const manualAudio = recording(Buffer.from('ID3manual'), 1000);
+  const prepare = vi.fn<PreparePreview>().mockResolvedValue({
+    preview: nextAudio,
+    sample: nextAudio,
+  });
+  const { f, api, create, remove, transport } = await fixture(prepare, true);
+  const voice = await create();
+  transport.mockImplementation(async () => {
+    await f.pool.query(
+      `UPDATE mio_official_voices
+       SET preview_version=$2,preview_key=$3,preview_etag=$4,preview_sha256=$5,
+           preview_size=$6,preview_duration_ms=$7,sample_key=NULL,sample_etag=NULL,
+           sample_sha256=NULL,sample_size=NULL,sample_duration_ms=NULL
+       WHERE id=$1`,
+      [
+        voice.id,
+        randomUUID(),
+        manualAudio.key,
+        manualAudio.etag,
+        manualAudio.sha256,
+        manualAudio.sizeBytes,
+        manualAudio.durationMs,
+      ],
+    );
+    return new Response(JSON.stringify({ base_resp: { status_code: 0 }, audio: '494433' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  });
+  const started = await api('/sync', 'POST', {
+    scope: 'previews',
+    apiKey: 'safe-key',
+    modelId: firstId,
+    voiceIds: [voice.id],
+    maxVoices: 1,
+    confirmPaidTts: true,
+  });
+  expect(started.status).toBe(202);
+  const startedJob = (await started.json()) as { job: { id: string } };
+  let final:
+    | { status: string; errorCode?: string | null; errorMessage?: string | null; summary?: unknown }
+    | undefined;
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const current = await api('/sync/' + startedJob.job.id);
+    final = (await current.json()).job as {
+      status: string;
+      errorCode?: string | null;
+      errorMessage?: string | null;
+      summary?: unknown;
+    };
+    if (final.status !== 'running') break;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  expect(final?.status, JSON.stringify(final)).toBe('succeeded');
+  const saved = (
+    await f.pool.query<{ preview_key: string; sample_key: string | null }>(
+      'SELECT preview_key,sample_key FROM mio_official_voices WHERE id=$1',
+      [voice.id],
+    )
+  ).rows[0]!;
+  expect(saved).toEqual({ preview_key: manualAudio.key, sample_key: null });
+  expect(remove).toHaveBeenCalledWith(nextAudio.key, expect.any(AbortSignal));
+  expect(remove).not.toHaveBeenCalledWith(manualAudio.key, expect.any(AbortSignal));
 });

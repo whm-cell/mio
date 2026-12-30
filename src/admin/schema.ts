@@ -1200,6 +1200,27 @@ CREATE INDEX IF NOT EXISTS mio_admin_audit_logs_target_created_idx
   ON mio_admin_audit_logs(target_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS mio_admin_audit_logs_created_idx
   ON mio_admin_audit_logs (created_at DESC);
+CREATE TABLE IF NOT EXISTS mio_admin_voice_sync_jobs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  scope text NOT NULL CHECK (scope IN ('catalog', 'previews', 'all')),
+  status text NOT NULL CHECK (status IN ('running', 'succeeded', 'partial', 'failed')),
+  actor_id uuid NOT NULL,
+  actor_name text NOT NULL,
+  lease_until timestamptz NOT NULL,
+  options jsonb NOT NULL DEFAULT '{}'::jsonb
+    CHECK (jsonb_typeof(options) = 'object'),
+  progress jsonb NOT NULL DEFAULT '{}'::jsonb
+    CHECK (jsonb_typeof(progress) = 'object'),
+  summary jsonb,
+  error_code text,
+  error_message text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  started_at timestamptz NOT NULL DEFAULT now(),
+  finished_at timestamptz,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS mio_admin_voice_sync_running_idx
+  ON mio_admin_voice_sync_jobs ((1)) WHERE status = 'running';
 CREATE TABLE IF NOT EXISTS mio_admin_global_settings (
   setting_key text PRIMARY KEY
     CHECK (setting_key IN ('auth','creation_logs','storage','site_display','drama','material_auth')),
@@ -1538,6 +1559,10 @@ export async function checkAdminSchema(pool: Pick<Pool, 'query'>): Promise<void>
     [
       'SELECT id,actor_id,actor_name,action,target_id,summary,before_state,after_state,created_at FROM mio_admin_audit_logs LIMIT 0',
       [2950, 25, 25, 25, 25, 25, 3802, 3802, 1184],
+    ],
+    [
+      'SELECT id,scope,status,actor_id,actor_name,lease_until,options,progress,summary,error_code,error_message,created_at,started_at,finished_at,updated_at FROM mio_admin_voice_sync_jobs LIMIT 0',
+      [2950, 25, 25, 2950, 25, 1184, 3802, 3802, 3802, 25, 25, 1184, 1184, 1184, 1184],
     ],
     [
       'SELECT setting_key,value,revision,updated_by,created_at,updated_at FROM mio_admin_global_settings LIMIT 0',

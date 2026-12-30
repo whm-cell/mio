@@ -20,8 +20,13 @@ import {
   prepareVoicePreview,
   publication,
   voiceIds,
+  buildVoiceFilterOptions,
 } from './voice-library.ts';
 import type { PreparePreview } from './voice-library.ts';
+import type { AudioAdmission, AudioParameters } from '../audio/contracts.ts';
+import { runVoiceLibrarySync } from './voice-library-sync.ts';
+import type { VoiceSyncJob, VoiceSyncScope } from './voice-library-store.ts';
+import { isUuidV4 } from '@mio/foundation/identifiers';
 import {
   createSiteDisplayHandler,
   createSiteDisplaySnapshot,
@@ -233,6 +238,67 @@ function validateApiKeyFormat(apiKey: unknown): string {
     throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'PROVIDER_KEY_INVALID');
   }
   return apiKey;
+}
+
+const DEFAULT_VOICE_PREVIEW_TEXT = '你好，这是一段官方音色试听示例，希望你喜欢这个声音。';
+
+function parseVoiceSyncInput(input: Record<string, unknown>): {
+  scope: VoiceSyncScope;
+  apiKey?: string;
+  modelId?: string;
+  voiceIds?: string[];
+  maxVoices?: number;
+  previewText?: string;
+  confirmPaidTts?: true;
+} {
+  if (!['catalog', 'previews', 'all'].includes(input.scope as string))
+    throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
+  const scope = input.scope as VoiceSyncScope;
+  const previewKeys = ['confirmPaidTts', 'modelId', 'voiceIds', 'maxVoices', 'previewText'];
+  if (scope === 'catalog' && previewKeys.some((key) => input[key] !== undefined))
+    throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
+  const result: ReturnType<typeof parseVoiceSyncInput> = { scope };
+  if (input.apiKey !== undefined) result.apiKey = validateApiKeyFormat(input.apiKey);
+  if (scope !== 'catalog') {
+    if (input.confirmPaidTts !== true)
+      throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
+    result.confirmPaidTts = true;
+    if (
+      typeof input.modelId !== 'string' ||
+      !isValidRawModelId(input.modelId) ||
+      !input.modelId.trim()
+    )
+      throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
+    result.modelId = input.modelId;
+    if (input.maxVoices === undefined) result.maxVoices = 20;
+    else if (
+      typeof input.maxVoices !== 'number' ||
+      !Number.isSafeInteger(input.maxVoices) ||
+      input.maxVoices < 1 ||
+      input.maxVoices > 50
+    )
+      throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
+    else result.maxVoices = input.maxVoices;
+    if (input.voiceIds !== undefined) {
+      if (!Array.isArray(input.voiceIds) || input.voiceIds.length < 1)
+        throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
+      const ids = [...new Set(input.voiceIds)];
+      if (ids.some((id) => typeof id !== 'string' || !isUuidV4(id)) || ids.length > 50)
+        throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
+      result.voiceIds = ids;
+    }
+    if (input.previewText === undefined) result.previewText = DEFAULT_VOICE_PREVIEW_TEXT;
+    else if (
+      typeof input.previewText !== 'string' ||
+      !input.previewText.isWellFormed() ||
+      /[\p{Cc}]/u.test(input.previewText) ||
+      !input.previewText.trim() ||
+      Array.from(input.previewText.trim()).length > 100
+    )
+      throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
+    else result.previewText = input.previewText.trim();
+  }
+  return result;
 }
 
 function parseOptionalBoundedString(value: unknown, maxLength: number): string | null | undefined {
@@ -540,6 +606,7 @@ export function createAdminService(
   const cancellation = new AbortController();
   const activeModelRequests = new Set<Promise<unknown>>();
   let activeOneLinkRegister: Promise<AdminOneLinkSsoRegisterView> | null = null;
+  const activeVoiceSync = new Set<{ jobId: string; promise: Promise<VoiceSyncJob> }>();
   let dummyHashPromise: Promise<string> | undefined;
   let closing: Promise<void> | undefined;
 
@@ -732,6 +799,14 @@ export function createAdminService(
       existingCount: classified.existingCount,
       ignoredCount: classified.ignoredCount,
       candidates: classified.candidates,
+    };
+  }, ADMIN_MODEL_CACHE_TTL_MS);
+
+  const voiceLibraryCache = createReadCache(async () => {
+    const library = await store.readVoiceLibrary();
+    return {
+      ...library,
+      filterOptions: buildVoiceFilterOptions(library.items),
     };
   }, ADMIN_MODEL_CACHE_TTL_MS);
 
@@ -1325,9 +1400,244 @@ export function createAdminService(
       }
     },
 
+    async startVoiceSync(principal: AdminPrincipal, input: Record<string, unknown>) {
+      assertOpen();
+      const parsed = parseVoiceSyncInput(input);
+      let apiKey = parsed.apiKey;
+      if (!apiKey) {
+        const record = await store.readProbeRecord();
+        if (!record.envelope) throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'PROBE_KEY_REQUIRED');
+        apiKey = decryptProbeKey(record.envelope, record.envelope.keyVersion, providerConfig);
+      }
+      const options = {
+        ...(parsed.modelId === undefined ? {} : { modelId: parsed.modelId }),
+        ...(parsed.voiceIds === undefined ? {} : { voiceIds: parsed.voiceIds }),
+        ...(parsed.maxVoices === undefined ? {} : { maxVoices: parsed.maxVoices }),
+        ...(parsed.previewText === undefined ? {} : { previewText: parsed.previewText }),
+      };
+      if (parsed.scope !== 'catalog') {
+        const raw = await store.readUnifiedModelSources();
+        const route = raw.routeRows.find(
+          (entry) =>
+            entry.raw_model_id === parsed.modelId &&
+            entry.enabled &&
+            entry.provider_type === 'onelink' &&
+            entry.vendor === 'minimax' &&
+            entry.operation === 'audio.tts' &&
+            entry.driver === 'minimax-tts',
+        );
+        if (!route || !resolveAudioRoute(route, 'tts'))
+          throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'VOICE_SYNC_MODEL_UNAVAILABLE');
+        if (!preparePreview)
+          throw new AdminError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'AUDIO_PROCESSING_UNAVAILABLE');
+        if (!voiceObjects)
+          throw new AdminError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'AUDIO_STORAGE_UNAVAILABLE');
+      }
+      const job = await store.createVoiceSyncJob(principal.admin, parsed.scope, options);
+      const syncCancellation = new AbortController();
+      const abortSync = () => syncCancellation.abort();
+      cancellation.signal.addEventListener('abort', abortSync, { once: true });
+      const task = (async () => {
+        const fail = async (code: string, message: string) =>
+          store.updateVoiceSyncJob(job.id, {
+            status: 'failed',
+            errorCode: code,
+            errorMessage: message,
+            finishedAt: new Date(epochMs()),
+          });
+        try {
+          const raw =
+            parsed.scope === 'previews' || parsed.scope === 'all'
+              ? await store.readUnifiedModelSources()
+              : null;
+          const route = raw?.routeRows.find(
+            (entry) =>
+              entry.raw_model_id === parsed.modelId &&
+              entry.enabled &&
+              entry.provider_type === 'onelink' &&
+              entry.vendor === 'minimax' &&
+              entry.operation === 'audio.tts' &&
+              entry.driver === 'minimax-tts',
+          );
+          const resolved = route ? resolveAudioRoute(route, 'tts') : undefined;
+          const admission = resolved
+            ? ({
+                providerKind: 'onelink',
+                providerConfigId: 'admin-voice-sync',
+                credentialVersion: 0,
+                credential: {
+                  cipherFormat: 1,
+                  masterKeyId: providerConfig.masterKeyId,
+                  nonce: '',
+                  ciphertext: '',
+                  authTag: '',
+                },
+                modelRef: parsed.modelId!,
+                modelId: parsed.modelId!,
+                profile: 'minimax-tts',
+                catalogVersion: null,
+                adaptationVersion: resolved.declarationVersion,
+                operation: 'tts',
+                submitPath: resolved.submitPath,
+                capabilities: resolved.capabilities,
+              } as AudioAdmission)
+            : undefined;
+          const parameters: AudioParameters = { speed: 1, volume: 1, pitch: 0, format: 'mp3' };
+          const summary = await runVoiceLibrarySync({
+            scope: parsed.scope,
+            apiKey: apiKey!,
+            signal: syncCancellation.signal,
+            ...(transport ? { transport: transport as typeof fetch } : {}),
+            ...(parsed.previewText === undefined ? {} : { previewText: parsed.previewText }),
+            ...(parsed.voiceIds === undefined ? {} : { voiceIds: parsed.voiceIds }),
+            ...(parsed.maxVoices === undefined ? {} : { maxVoices: parsed.maxVoices }),
+            ...(admission && preparePreview ? { admission, parameters, preparePreview } : {}),
+            ...(parsed.scope === 'previews'
+              ? {}
+              : {
+                  catalog: {
+                    apply: async (voices) => {
+                      const result = await store.reconcileVoiceCatalog(principal.admin, voices);
+                      voiceLibraryCache.invalidate();
+                      return result;
+                    },
+                  },
+                }),
+            ...(parsed.scope === 'catalog'
+              ? {}
+              : {
+                  previews: {
+                    listTargets: async (value) =>
+                      store.listVoicePreviewTargets(value.voiceIds ?? null, value.maxVoices),
+                    save: async (target, preview) => {
+                      let unused = [preview.preview.key];
+                      if (preview.sample) unused.push(preview.sample.key);
+                      try {
+                        const saved = await store.replaceVoicePreview(
+                          principal.admin,
+                          target.id,
+                          preview,
+                          true,
+                        );
+                        if (saved.skipped) return { hasSample: false, skipped: true };
+                        unused = saved.previousKeys;
+                        voiceLibraryCache.invalidate();
+                        return { hasSample: Boolean(saved.voice.hasSample) };
+                      } finally {
+                        if (voiceObjects && unused.length) {
+                          try {
+                            const keys = await store.unusedVoiceKeys(unused);
+                            await Promise.all(
+                              keys.map((key) =>
+                                voiceObjects.delete(key, AbortSignal.timeout(10000)),
+                              ),
+                            );
+                          } catch {
+                            createLogger('app', 'admin').warn(
+                              'OFFICIAL_VOICE_OBJECT_CLEANUP_FAILED',
+                            );
+                          }
+                        }
+                      }
+                    },
+                  },
+                }),
+            lease: {
+              renew: async (signal) => {
+                try {
+                  signal.throwIfAborted();
+                  await store.renewVoiceSyncLease(job.id);
+                } catch (error) {
+                  if (cancellation.signal.aborted) throw error;
+                  syncCancellation.abort();
+                  throw new Error('VOICE_SYNC_LEASE_LOST');
+                }
+              },
+            },
+            onProgress: async (progress) => {
+              try {
+                await store.updateVoiceSyncJob(job.id, { progress });
+              } catch (error) {
+                if (cancellation.signal.aborted) throw error;
+                syncCancellation.abort();
+                throw new Error('VOICE_SYNC_LEASE_LOST');
+              }
+            },
+          });
+          const safeSummary = {
+            ...summary,
+            errors: summary.errors.map((error) => ({
+              ...error,
+              message: 'Voice sync step failed',
+            })),
+          };
+          const status =
+            safeSummary.failed === 0
+              ? 'succeeded'
+              : safeSummary.previewsBackfilled > 0 ||
+                  safeSummary.created > 0 ||
+                  safeSummary.enriched > 0
+                ? 'partial'
+                : 'failed';
+          return store.updateVoiceSyncJob(job.id, {
+            status,
+            summary: safeSummary,
+            progress: { phase: 'done', processed: 1, total: 1 },
+            finishedAt: new Date(epochMs()),
+          });
+        } catch (error) {
+          const cancelled = cancellation.signal.aborted;
+          const leaseLost = error instanceof Error && error.message === 'VOICE_SYNC_LEASE_LOST';
+          if (leaseLost) {
+            try {
+              await store.expireVoiceSyncJob(job.id);
+            } catch {
+              // The terminal transition remains best effort when the database is unavailable.
+            }
+          }
+          try {
+            await fail(
+              leaseLost
+                ? 'VOICE_SYNC_LEASE_LOST'
+                : cancelled
+                  ? 'VOICE_SYNC_CANCELLED'
+                  : 'VOICE_SYNC_FAILED',
+              leaseLost
+                ? 'Voice sync lease lost'
+                : cancelled
+                  ? 'Voice sync cancelled'
+                  : 'Voice sync failed',
+            );
+          } catch {
+            // A concurrent lease reaper or close already finalized this job.
+          }
+          return (await store.readVoiceSyncJob(job.id))!;
+        } finally {
+          cancellation.signal.removeEventListener('abort', abortSync);
+        }
+      })();
+      const active = { jobId: job.id, promise: task };
+      activeVoiceSync.add(active);
+      void task.finally(() => activeVoiceSync.delete(active));
+      return { job };
+    },
+
+    async readLatestVoiceSync() {
+      assertOpen();
+      return store.readLatestVoiceSyncJob();
+    },
+
+    async readVoiceSync(id: string) {
+      assertOpen();
+      if (!isUuidV4(id)) throw new AdminError(HTTP_STATUS.BAD_REQUEST, 'ADMIN_INPUT_INVALID');
+      const job = await store.readVoiceSyncJob(id);
+      if (!job) throw new AdminError(HTTP_STATUS.NOT_FOUND, 'VOICE_SYNC_NOT_FOUND');
+      return job;
+    },
+
     readVoiceLibrary() {
       assertOpen();
-      return store.readVoiceLibrary();
+      return voiceLibraryCache.get();
     },
 
     readVoiceAudit(id: string) {
@@ -1341,31 +1651,39 @@ export function createAdminService(
       return readOfficialAudio(voiceObjects, file);
     },
 
-    publishVoices(principal: AdminPrincipal, input: Record<string, unknown>) {
+    async publishVoices(principal: AdminPrincipal, input: Record<string, unknown>) {
       assertOpen();
-      return store.publishVoices(
+      const result = await store.publishVoices(
         principal.admin,
         voiceIds(input.ids),
         publication(input.published),
       );
+      voiceLibraryCache.invalidate();
+      return result;
     },
 
-    createVoice(principal: AdminPrincipal, input: Record<string, unknown>) {
+    async createVoice(principal: AdminPrincipal, input: Record<string, unknown>) {
       assertOpen();
-      return store.createVoice(principal.admin, parseVoice(input));
+      const result = await store.createVoice(principal.admin, parseVoice(input));
+      voiceLibraryCache.invalidate();
+      return result;
     },
 
-    importVoices(principal: AdminPrincipal, input: Record<string, unknown>) {
+    async importVoices(principal: AdminPrincipal, input: Record<string, unknown>) {
       assertOpen();
       const published = input.published === undefined ? false : publication(input.published);
-      return importVoices(input.items, (voices) =>
+      const result = await importVoices(input.items, (voices) =>
         store.insertVoices(principal.admin, voices, published),
       );
+      voiceLibraryCache.invalidate();
+      return result;
     },
 
-    updateVoice(principal: AdminPrincipal, id: string, input: Record<string, unknown>) {
+    async updateVoice(principal: AdminPrincipal, id: string, input: Record<string, unknown>) {
       assertOpen();
-      return store.updateVoice(principal.admin, id, parseVoicePatch(input));
+      const result = await store.updateVoice(principal.admin, id, parseVoicePatch(input));
+      voiceLibraryCache.invalidate();
+      return result;
     },
 
     async replaceVoicePreview(
@@ -1382,6 +1700,7 @@ export function createAdminService(
       try {
         const saved = await store.replaceVoicePreview(principal.admin, id, preview);
         unused = saved.previousKeys;
+        voiceLibraryCache.invalidate();
         return saved.voice;
       } finally {
         // Recheck after commit or rollback, including an ambiguous commit response.
@@ -2067,12 +2386,30 @@ export function createAdminService(
         dynamicModelsCache.close();
         templatesCache.close();
         candidatesCache.close();
+        voiceLibraryCache.close();
         closing = (async () => {
           await Promise.allSettled([
             siteDisplay.close(),
             dramaSettings.close(),
             ...activeModelRequests,
             ...(activeOneLinkRegister ? [activeOneLinkRegister] : []),
+            ...(activeVoiceSync.size
+              ? [
+                  (async () => {
+                    const syncs = [...activeVoiceSync];
+                    await Promise.allSettled(
+                      syncs.map(async (sync) => {
+                        try {
+                          await store.cancelVoiceSyncJob(sync.jobId);
+                        } catch {
+                          /* already finalized */
+                        }
+                        await sync.promise;
+                      }),
+                    );
+                  })(),
+                ]
+              : []),
           ]);
           await creationRetention.close();
           await storagePolicy.close();

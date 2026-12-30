@@ -275,13 +275,49 @@
 
 输入：无查询参数，无正文。
 
-成功：200 `{items: Voice[]}`，按更新时间和 ID 倒序列出整个 MiniMax 官方目录。前端从完整结果筛选和勾选。
+成功：200 `{items: Voice[],filterOptions:{languages,accents,genders,ages,styles,tags}}`，按更新时间和 ID 倒序列出整个 MiniMax 官方目录。`filterOptions` 从当前结果动态去重并按确定性顺序排序，忽略空值。前端从完整结果筛选和勾选。
 
 每项包含 `id`（平台 UUID）、区分大小写的 `upstreamId`、`name`、可空的 `language`、`accent`、`gender`、`age`、`style`、`description`、字符串数组 `tags`、布尔值 `published`、`hasPreview`、`hasSample` 与 `updatedAt`。不返回账号资料、对象键或音频。上架不需要试听或指定型号。用户资格见[用户端音色契约](audio.md)。
 
 副作用：仅查询本地目录。
 
 错误：本组接口均要求管理员会话，拒绝查询参数（400 `QUERY_INVALID`）。路径中的 `{id}` 使用官方音色 UUID，目标不存在时返回 404 `VOICE_NOT_FOUND`。写入及审计在同一事务中完成，审计失败则回滚并返回 503 `ADMIN_UNAVAILABLE`。
+
+## POST /api/v1/admin/voice-library/sync
+
+身份：当前登录管理员，并携带精确允许的 Origin。
+
+输入：严格允许 `scope`、`apiKey`、`modelId`、`voiceIds`、`maxVoices`、`previewText`、`confirmPaidTts`，正文最多 65,536 字节。`scope` 必须为 `catalog`、`previews` 或 `all`。`catalog` 拒绝试听相关字段。`previews` 与 `all` 要求 `confirmPaidTts:true`、可用 `modelId`，并使用 `maxVoices`（1 至 50，默认 20）、可选 UUID 音色列表和 1 至 100 个码点的无控制字符 `previewText`。`apiKey` 仅本次内存使用，省略时读取已保存探测凭据。
+
+成功：202 `{job:VoiceSyncJob}`，后台异步执行。目录阶段只新增缺失上游 ID 或补齐空描述，试听阶段只处理缺失试听，单条收费请求失败后继续剩余目标且不自动重试。
+
+错误：400 `ADMIN_INPUT_INVALID`、`PROBE_KEY_REQUIRED` 或 `VOICE_SYNC_MODEL_UNAVAILABLE`，503 `PROBE_CREDENTIAL_UNAVAILABLE`、`AUDIO_PROCESSING_UNAVAILABLE` 或 `AUDIO_STORAGE_UNAVAILABLE`，已有任务运行时返回 409 `VOICE_SYNC_IN_PROGRESS`。
+
+副作用：创建 PostgreSQL 任务租约并在后台读取目录或生成试听，写入音色、审计和任务进度。不会使用 Redis 或消息队列。
+
+## GET /api/v1/admin/voice-library/sync/latest
+
+身份：当前登录管理员。无查询参数。
+
+输入：无查询参数、无正文。
+
+成功：200 `{job:VoiceSyncJob|null}`。
+
+错误：身份或查询参数错误见共同约定。
+
+副作用：只读最近一次音色同步任务，不清理历史任务或触发同步。
+
+## GET /api/v1/admin/voice-library/sync/{jobId}
+
+身份：当前登录管理员。`jobId` 必须为 UUIDv4，无查询参数。不存在返回 404 `VOICE_SYNC_NOT_FOUND`。
+
+输入：无查询参数、无正文。
+
+成功：200 `{job:VoiceSyncJob}`。任务包含 `id`、`scope`、`status`、`actorName`、`progress`、`summary`、`errorCode`、`errorMessage`、`startedAt` 和 `finishedAt`。`summary.errors` 最多保留前 50 条，错误消息使用固定安全文本。
+
+错误：非法 UUID 返回 400 `ADMIN_INPUT_INVALID`，任务不存在返回 404 `VOICE_SYNC_NOT_FOUND`，其余见共同约定。
+
+副作用：只读指定任务状态，不续租、不重试外部请求、不改变任务终态。
 
 ## POST /api/v1/admin/voice-library
 

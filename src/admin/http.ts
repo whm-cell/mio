@@ -61,6 +61,10 @@ const ERROR_MESSAGES: Record<string, string> = {
   VOICE_NOT_FOUND: '未找到官方音色',
   VOICE_PREVIEW_NOT_FOUND: '该音色尚未上传试听',
   VOICE_PREVIEW_AUDIO_INVALID: '试听需为不超过 5 分钟的有效 MP3 音频',
+  VOICE_SYNC_IN_PROGRESS: 'A voice library sync is already running',
+  VOICE_SYNC_NOT_FOUND: 'Voice library sync job was not found',
+  VOICE_SYNC_MODEL_UNAVAILABLE: 'The selected voice sync model is unavailable',
+  VOICE_SYNC_LEASE_LOST: 'The voice sync lease was lost',
   AUDIO_STORAGE_UNAVAILABLE: '试听存储暂不可用',
   AUDIO_PROCESSING_UNAVAILABLE: '音频处理暂不可用',
   AUDIO_INPUT_CHANGED: '音频处理结果未通过一致性校验，请重新上传',
@@ -347,6 +351,12 @@ const DYNAMIC_SCENE_ITEM_PATH = /^\/dynamic-models\/([a-z0-9][a-z0-9._-]{1,63})$
 
 function voiceRoute(path: string | null) {
   if (path === '/voice-library') return { methods: ['GET', 'POST'], id: null };
+  if (path === '/voice-library/sync') return { methods: ['POST'], id: null, action: 'sync-start' };
+  if (path === '/voice-library/sync/latest')
+    return { methods: ['GET'], id: null, action: 'sync-latest' };
+  const syncMatch = path && /^\/voice-library\/sync\/([^/]+)$/.exec(path);
+  if (syncMatch && syncMatch[1])
+    return { methods: ['GET'], id: syncMatch[1], action: 'sync-status' };
   if (path === '/voice-library/batch') return { methods: ['POST'], id: null, action: 'batch' };
   if (path === '/voice-library/import') return { methods: ['POST'], id: null, action: 'import' };
   const match = path && /^\/voice-library\/([^/]+)(?:\/(audit|preview))?$/.exec(path);
@@ -362,6 +372,24 @@ async function handleVoiceRequest(
 ) {
   const { id, action } = route;
   assertAllowedQuery(url, []);
+  if (action === 'sync-start') {
+    const { principal, body } = await readAuthJson(
+      ['scope', 'apiKey', 'modelId', 'voiceIds', 'maxVoices', 'previewText', 'confirmPaidTts'],
+      65_536,
+    );
+    sendJson(response, HTTP_STATUS.ACCEPTED, await service.startVoiceSync(principal, body));
+    return;
+  }
+  if (action === 'sync-latest') {
+    await requireAdmin();
+    sendJson(response, HTTP_STATUS.OK, { job: await service.readLatestVoiceSync() });
+    return;
+  }
+  if (action === 'sync-status') {
+    await requireAdmin();
+    sendJson(response, HTTP_STATUS.OK, { job: await service.readVoiceSync(id!) });
+    return;
+  }
   if (request.method === 'GET') {
     await requireAdmin();
     if (id && action === 'preview') {

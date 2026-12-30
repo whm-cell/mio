@@ -13,9 +13,26 @@ import {
   readVoiceLibrary,
   readVoicePreview,
   replaceVoicePreview,
+  cancelVoiceSyncJob,
+  createVoiceSyncJob,
+  expireVoiceSyncJob,
+  listVoicePreviewTargets,
+  readLatestVoiceSyncJob,
+  readVoiceSyncJob,
+  reconcileVoiceCatalog,
+  renewVoiceSyncLease,
+  updateVoiceSyncJob,
   updateVoice,
 } from './voice-library-store.ts';
 import type { VoiceInput, VoicePatch, prepareVoicePreview } from './voice-library.ts';
+import type {
+  VoiceCatalogItem,
+  VoicePreviewTarget,
+  VoiceSyncJob,
+  VoiceSyncJobOptions,
+  VoiceSyncJobUpdate,
+  VoiceSyncScope,
+} from './voice-library-store.ts';
 import { readStorageSettings, saveStorageSettings } from './storage-store.ts';
 import type { StorageSettings } from './storage.ts';
 import type { validateStorageSettingsUpdate } from './storage-store.ts';
@@ -541,6 +558,9 @@ export class AdminStore {
         throw new AdminError(HTTP_STATUS.CONFLICT, 'SCENE_BINDING_IN_USE');
       if (pgErr?.code === '23505') {
         const constraint = pgErr.constraint ?? '';
+        if (constraint.includes('mio_admin_voice_sync_running_idx')) {
+          throw new AdminError(HTTP_STATUS.CONFLICT, 'VOICE_SYNC_IN_PROGRESS');
+        }
         if (constraint.includes('template_key')) {
           throw new AdminError(HTTP_STATUS.CONFLICT, 'TEMPLATE_KEY_TAKEN');
         }
@@ -1603,8 +1623,50 @@ export class AdminStore {
     actor: AdminAccountView,
     id: string,
     preview: Awaited<ReturnType<typeof prepareVoicePreview>>,
+    onlyIfMissing = false,
   ) {
-    return this.transaction((client) => replaceVoicePreview(client, actor, id, preview));
+    return this.transaction((client) =>
+      replaceVoicePreview(client, actor, id, preview, onlyIfMissing),
+    );
+  }
+
+  createVoiceSyncJob(actor: AdminAccountView, scope: VoiceSyncScope, options: VoiceSyncJobOptions) {
+    return this.transaction((client) => createVoiceSyncJob(client, actor, scope, options));
+  }
+
+  readVoiceSyncJob(id: string): Promise<VoiceSyncJob> {
+    return readVoiceSyncJob(this.pool, id);
+  }
+
+  readLatestVoiceSyncJob(): Promise<VoiceSyncJob | null> {
+    return readLatestVoiceSyncJob(this.pool);
+  }
+
+  updateVoiceSyncJob(id: string, patch: VoiceSyncJobUpdate): Promise<VoiceSyncJob> {
+    return this.transaction((client) => updateVoiceSyncJob(client, id, patch));
+  }
+
+  renewVoiceSyncLease(id: string): Promise<void> {
+    return this.transaction((client) => renewVoiceSyncLease(client, id));
+  }
+
+  cancelVoiceSyncJob(id: string): Promise<void> {
+    return this.transaction((client) => cancelVoiceSyncJob(client, id));
+  }
+
+  expireVoiceSyncJob(id: string): Promise<VoiceSyncJob | null> {
+    return this.transaction((client) => expireVoiceSyncJob(client, id));
+  }
+
+  reconcileVoiceCatalog(actor: AdminAccountView, items: readonly VoiceCatalogItem[]) {
+    return this.transaction((client) => reconcileVoiceCatalog(client, actor, items));
+  }
+
+  listVoicePreviewTargets(
+    ids: readonly string[] | null,
+    maxVoices: number,
+  ): Promise<VoicePreviewTarget[]> {
+    return listVoicePreviewTargets(this.pool, ids, maxVoices);
   }
 
   async listTemplates(): Promise<AdminRouteTemplateView[]> {

@@ -9,6 +9,105 @@ import type { VoiceInput, VoicePatch } from './voice-library.ts';
 
 type VoiceState = VoiceInput & { published: boolean; hasPreview: boolean; hasSample: boolean };
 
+export type VoiceSyncScope = 'catalog' | 'previews' | 'all';
+export type VoiceSyncStatus = 'running' | 'succeeded' | 'partial' | 'failed';
+export type VoiceSyncProgress = {
+  phase: 'catalog' | 'previews' | 'done';
+  processed: number;
+  total: number | null;
+};
+export type VoiceSyncError = {
+  upstreamId: string;
+  stage: 'catalog' | 'preview';
+  code: string;
+  message: string;
+};
+export type VoiceSyncSummary = {
+  catalogFetched: number;
+  created: number;
+  enriched: number;
+  previewsBackfilled: number;
+  samplesBackfilled: number;
+  skipped: number;
+  failed: number;
+  errors: VoiceSyncError[];
+};
+export type VoiceSyncJob = {
+  id: string;
+  scope: VoiceSyncScope;
+  status: VoiceSyncStatus;
+  actorName: string;
+  progress: VoiceSyncProgress;
+  summary: VoiceSyncSummary | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+};
+export type VoiceSyncJobOptions = Record<string, unknown>;
+export type VoiceSyncJobUpdate = {
+  status?: VoiceSyncStatus;
+  progress?: VoiceSyncProgress;
+  summary?: VoiceSyncSummary | null;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  leaseUntil?: Date;
+  finishedAt?: Date | null;
+};
+export type VoiceCatalogItem = {
+  upstreamId: string;
+  name: string | null;
+  description?: string | readonly string[] | null;
+  descriptions?: readonly string[];
+};
+export type VoicePreviewTarget = {
+  id: string;
+  upstreamId: string;
+  hasPreview: boolean;
+};
+
+type VoiceSyncJobRow = {
+  id: string;
+  scope: VoiceSyncScope;
+  status: VoiceSyncStatus;
+  actor_name: string;
+  progress: VoiceSyncProgress;
+  summary: VoiceSyncSummary | null;
+  error_code: string | null;
+  error_message: string | null;
+  started_at: Date;
+  finished_at: Date | null;
+};
+
+function voiceSyncJobView(row: VoiceSyncJobRow): VoiceSyncJob {
+  return {
+    id: row.id,
+    scope: row.scope,
+    status: row.status,
+    actorName: row.actor_name,
+    progress: row.progress,
+    summary: row.summary,
+    errorCode: row.error_code,
+    errorMessage: row.error_message,
+    startedAt: row.started_at.toISOString(),
+    finishedAt: row.finished_at?.toISOString() ?? null,
+  };
+}
+
+function normalizeDescription(
+  value: VoiceCatalogItem['description'],
+  descriptions?: readonly string[],
+): string | null {
+  const source = value === undefined ? descriptions : value;
+  const parts = (Array.isArray(source) ? source : [source])
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const unique = [...new Set(parts)];
+  if (!unique.length) return null;
+  return Array.from(unique.join('\n')).slice(0, 2000).join('');
+}
+
 // Audit snapshots never include storage keys or account data.
 const voiceStateColumns = `
   upstream_id AS "upstreamId",name,language,accent,gender,age,style,description,
@@ -31,6 +130,224 @@ async function readVoice(db: AdminSettingsQuery, id: string) {
 
 export async function readVoiceLibrary(db: AdminSettingsQuery) {
   return { items: await readVoices(db) };
+}
+
+const voiceSyncJobColumns = `
+  id,scope,status,actor_name,progress,summary,error_code,error_message,started_at,finished_at`;
+
+export async function readVoiceSyncJob(db: AdminSettingsQuery, id: string): Promise<VoiceSyncJob> {
+  const result = await db.query<VoiceSyncJobRow>(
+    `SELECT ${voiceSyncJobColumns} FROM mio_admin_voice_sync_jobs WHERE id=$1`,
+    [id],
+  );
+  const row = result.rows[0];
+  if (!row) throw new AdminError(HTTP_STATUS.NOT_FOUND, 'VOICE_SYNC_NOT_FOUND');
+  return voiceSyncJobView(row);
+}
+
+export async function readLatestVoiceSyncJob(db: AdminSettingsQuery): Promise<VoiceSyncJob | null> {
+  const result = await db.query<VoiceSyncJobRow>(
+    `SELECT ${voiceSyncJobColumns} FROM mio_admin_voice_sync_jobs
+     ORDER BY created_at DESC,id DESC LIMIT 1`,
+  );
+  return result.rows[0] ? voiceSyncJobView(result.rows[0]) : null;
+}
+
+export async function createVoiceSyncJob(
+  client: AdminSettingsQuery,
+  actor: AdminAccountView,
+  scope: VoiceSyncScope,
+  options: VoiceSyncJobOptions,
+): Promise<VoiceSyncJob> {
+  await client.query(
+    `UPDATE mio_admin_voice_sync_jobs
+     SET status='failed',error_code='VOICE_SYNC_LEASE_EXPIRED',
+       finished_at=now(),updated_at=now()
+     WHERE status='running' AND lease_until < now()`,
+  );
+  let result;
+  try {
+    result = await client.query<VoiceSyncJobRow>(
+      `INSERT INTO mio_admin_voice_sync_jobs
+         (scope,status,actor_id,actor_name,lease_until,options,progress)
+       VALUES($1,'running',$2,$3,now()+interval '60 seconds',$4::jsonb,
+         '{"phase":"catalog","processed":0,"total":null}'::jsonb)
+       RETURNING ${voiceSyncJobColumns}`,
+      [scope, actor.id, actor.username, JSON.stringify(options)],
+    );
+  } catch (error) {
+    const pgError = error as { code?: string; constraint?: string };
+    if (pgError.code === '23505' && pgError.constraint === 'mio_admin_voice_sync_running_idx')
+      throw new AdminError(HTTP_STATUS.CONFLICT, 'VOICE_SYNC_IN_PROGRESS');
+    throw error;
+  }
+  await client.query(
+    `DELETE FROM mio_admin_voice_sync_jobs
+     WHERE status <> 'running' AND id NOT IN (
+       SELECT id FROM mio_admin_voice_sync_jobs
+       WHERE status <> 'running'
+       ORDER BY finished_at DESC NULLS LAST,updated_at DESC,id DESC LIMIT 50
+     )`,
+  );
+  return voiceSyncJobView(result.rows[0]!);
+}
+
+export async function updateVoiceSyncJob(
+  client: AdminSettingsQuery,
+  id: string,
+  patch: VoiceSyncJobUpdate,
+): Promise<VoiceSyncJob> {
+  const assignments: string[] = [];
+  const values: unknown[] = [id];
+  const add = (sql: string, value: unknown) => {
+    values.push(value);
+    assignments.push(`${sql}=$${values.length}`);
+  };
+  if (patch.status !== undefined) add('status', patch.status);
+  if (patch.progress !== undefined) add('progress', JSON.stringify(patch.progress));
+  if (patch.summary !== undefined)
+    add('summary', patch.summary === null ? null : JSON.stringify(patch.summary));
+  if (patch.errorCode !== undefined) add('error_code', patch.errorCode);
+  if (patch.errorMessage !== undefined) add('error_message', patch.errorMessage);
+  if (patch.leaseUntil !== undefined) add('lease_until', patch.leaseUntil);
+  if (patch.finishedAt !== undefined) add('finished_at', patch.finishedAt);
+  assignments.push('updated_at=now()');
+  const result = await client.query<VoiceSyncJobRow>(
+    `UPDATE mio_admin_voice_sync_jobs SET ${assignments.join(',')}
+     WHERE id=$1 AND status='running' AND lease_until >= now()
+     RETURNING ${voiceSyncJobColumns}`,
+    values,
+  );
+  const row = result.rows[0];
+  if (!row) throw new AdminError(HTTP_STATUS.CONFLICT, 'VOICE_SYNC_LEASE_LOST');
+  return voiceSyncJobView(row);
+}
+
+export async function renewVoiceSyncLease(client: AdminSettingsQuery, id: string): Promise<void> {
+  const result = await client.query<{ id: string }>(
+    `UPDATE mio_admin_voice_sync_jobs SET lease_until=now()+interval '60 seconds',updated_at=now()
+     WHERE id=$1 AND status='running' AND lease_until >= now()
+     RETURNING id`,
+    [id],
+  );
+  if (!result.rows.length) throw new AdminError(HTTP_STATUS.CONFLICT, 'VOICE_SYNC_LEASE_LOST');
+}
+
+export async function cancelVoiceSyncJob(client: AdminSettingsQuery, id: string): Promise<void> {
+  await client.query(
+    `UPDATE mio_admin_voice_sync_jobs
+     SET status='failed',error_code='VOICE_SYNC_CANCELLED',
+       error_message=NULL,finished_at=now(),updated_at=now()
+     WHERE id=$1 AND status='running'`,
+    [id],
+  );
+}
+
+export async function expireVoiceSyncJob(
+  client: AdminSettingsQuery,
+  id: string,
+): Promise<VoiceSyncJob | null> {
+  const result = await client.query<VoiceSyncJobRow>(
+    `UPDATE mio_admin_voice_sync_jobs
+     SET status='failed',error_code='VOICE_SYNC_LEASE_LOST',
+       error_message='Voice sync lease lost',finished_at=now(),updated_at=now()
+     WHERE id=$1 AND status='running' AND lease_until < now()
+     RETURNING ${voiceSyncJobColumns}`,
+    [id],
+  );
+  return result.rows[0] ? voiceSyncJobView(result.rows[0]) : null;
+}
+
+export async function reconcileVoiceCatalog(
+  client: AdminSettingsQuery,
+  actor: AdminAccountView,
+  items: readonly VoiceCatalogItem[],
+): Promise<{ created: number; enriched: number; skipped: number }> {
+  let created = 0;
+  let enriched = 0;
+  let skipped = 0;
+  for (const item of items) {
+    const upstreamId = item.upstreamId.trim();
+    if (!upstreamId) {
+      skipped += 1;
+      continue;
+    }
+    const name = item.name?.trim() || upstreamId;
+    const description = normalizeDescription(item.description, item.descriptions);
+    const current = await client.query<{ id: string; description: string | null }>(
+      'SELECT id,description FROM mio_official_voices WHERE upstream_id=$1 FOR NO KEY UPDATE',
+      [upstreamId],
+    );
+    const row = current.rows[0];
+    if (!row) {
+      const inserted = await client.query<{ id: string }>(
+        `INSERT INTO mio_official_voices(upstream_id,name,description,tags,published)
+         VALUES($1,$2,$3,'[]'::jsonb,false) RETURNING id`,
+        [upstreamId, name, description],
+      );
+      await client.query(
+        `INSERT INTO mio_admin_audit_logs
+          (id,actor_id,actor_name,action,target_id,summary,after_state)
+         VALUES($1,$2,$3,'voice.create',$4,'Created official voice from catalog',$5::jsonb)`,
+        [
+          createId(),
+          actor.id,
+          actor.username,
+          inserted.rows[0]!.id,
+          JSON.stringify({
+            upstreamId,
+            name,
+            description,
+            published: false,
+            hasPreview: false,
+            hasSample: false,
+          }),
+        ],
+      );
+      created += 1;
+      continue;
+    }
+    if (row.description === null && description !== null) {
+      await client.query(
+        'UPDATE mio_official_voices SET description=$2,updated_at=clock_timestamp() WHERE id=$1',
+        [row.id, description],
+      );
+      await client.query(
+        `INSERT INTO mio_admin_audit_logs
+          (id,actor_id,actor_name,action,target_id,summary,before_state,after_state)
+         VALUES($1,$2,$3,'voice.update',$4,'Enriched voice description',$5::jsonb,$6::jsonb)`,
+        [
+          createId(),
+          actor.id,
+          actor.username,
+          row.id,
+          JSON.stringify({ description: null }),
+          JSON.stringify({ description }),
+        ],
+      );
+      enriched += 1;
+    } else skipped += 1;
+  }
+  return { created, enriched, skipped };
+}
+
+export async function listVoicePreviewTargets(
+  db: AdminSettingsQuery,
+  ids: readonly string[] | null,
+  maxVoices: number,
+): Promise<VoicePreviewTarget[]> {
+  const result = ids
+    ? await db.query<{ id: string; upstreamId: string; hasPreview: boolean }>(
+        `SELECT id,upstream_id AS "upstreamId",preview_key IS NOT NULL AS "hasPreview"
+         FROM mio_official_voices WHERE id=ANY($1::uuid[]) ORDER BY updated_at DESC,id DESC`,
+        [ids],
+      )
+    : await db.query<{ id: string; upstreamId: string; hasPreview: boolean }>(
+        `SELECT id,upstream_id AS "upstreamId",preview_key IS NOT NULL AS "hasPreview"
+         FROM mio_official_voices WHERE preview_key IS NULL ORDER BY updated_at DESC,id DESC LIMIT $1`,
+        [maxVoices],
+      );
+  return result.rows;
 }
 
 export async function readVoicePreview(db: AdminSettingsQuery, id: string) {
@@ -204,6 +521,7 @@ export async function replaceVoicePreview(
   actor: AdminAccountView,
   id: string,
   { preview, sample }: OfficialPreview,
+  onlyIfMissing = false,
 ) {
   const current = await client.query<{
     previewVersion: string | null;
@@ -219,6 +537,8 @@ export async function replaceVoicePreview(
   const row = current.rows[0];
   if (!row) throw new AdminError(HTTP_STATUS.NOT_FOUND, 'VOICE_NOT_FOUND');
   const { keys, ...before } = row;
+  if (onlyIfMissing && row.hasPreview)
+    return { voice: await readVoice(client, id), previousKeys: [], skipped: true };
   const previewVersion = createId();
   await client.query(
     `UPDATE mio_official_voices SET preview_version=$2,preview_key=$3,preview_etag=$4,

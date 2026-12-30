@@ -2,6 +2,7 @@ import type { CustomProviderEndpoint } from '../../providers/contracts.ts';
 import { VoiceError, VOICE_SOURCES } from '../../audio/voices/contracts.ts';
 import type { CatalogVoice, VoiceSource } from '../../audio/voices/contracts.ts';
 import { setCustomProviderAuth } from './auth.ts';
+import { ONELINK_ORIGIN } from '../onelink/models.ts';
 
 export function createAudioRequestTarget(fixedOrigin: string, endpoint?: CustomProviderEndpoint) {
   const baseUrl = endpoint?.baseUrl ?? fixedOrigin;
@@ -144,4 +145,180 @@ export async function fetchMiniMaxVoices(
     if (error instanceof VoiceError) throw error;
     throw new VoiceError(503, 'VOICE_UPSTREAM_UNAVAILABLE');
   }
+}
+
+const SYSTEM_VOICES_PATH = '/minimax/v1/get_voice';
+const SYSTEM_PAGE_SIZE = 200;
+const SYSTEM_PAGE_LIMIT = 20;
+const SYSTEM_PAGE_BYTES = 2 * 1024 * 1024;
+const SYSTEM_PAGE_TIMEOUT_MS = 15_000;
+
+export interface MiniMaxSystemVoicePage {
+  voices: CatalogVoice[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
+async function readVoicePage(response: Response, signal: AbortSignal): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new VoiceError(503, 'VOICE_RESPONSE_INVALID');
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const abort = () => void reader.cancel().catch(() => {});
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    while (true) {
+      signal.throwIfAborted();
+      const part = await reader.read();
+      if (part.done) break;
+      size += part.value.byteLength;
+      if (size > SYSTEM_PAGE_BYTES) throw new VoiceError(503, 'VOICE_RESPONSE_TOO_LARGE');
+      chunks.push(part.value);
+    }
+    signal.throwIfAborted();
+    return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size));
+  } finally {
+    signal.removeEventListener('abort', abort);
+    await reader.cancel().catch(() => {});
+  }
+}
+
+function systemPageVoice(value: unknown, apiKey: string): CatalogVoice {
+  if (!object(value)) throw new VoiceError(503, 'VOICE_RESPONSE_INVALID');
+  const upstreamId = value.voice_id;
+  const rawLabel = value.voice_name;
+  const label =
+    typeof rawLabel === 'string' && rawLabel.trim()
+      ? rawLabel
+      : typeof upstreamId === 'string'
+        ? upstreamId
+        : rawLabel;
+  const rawDescription = value.description;
+  const descriptions =
+    rawDescription === undefined || rawDescription === null
+      ? []
+      : typeof rawDescription === 'string'
+        ? [rawDescription]
+        : Array.isArray(rawDescription)
+          ? rawDescription
+          : null;
+  if (
+    typeof upstreamId !== 'string' ||
+    !upstreamId.isWellFormed() ||
+    !upstreamId.trim() ||
+    typeof label !== 'string' ||
+    !label.isWellFormed() ||
+    !label.trim() ||
+    Buffer.byteLength(upstreamId) > 256 ||
+    /[\x00-\x1f\x7f]/.test(upstreamId) ||
+    /[\x00-\x1f\x7f]/.test(label) ||
+    !descriptions ||
+    descriptions.some(
+      (item) => typeof item !== 'string' || !item.isWellFormed() || /[\x00-\x1f\x7f]/.test(item),
+    )
+  )
+    throw new VoiceError(503, 'VOICE_RESPONSE_INVALID');
+  if ([upstreamId, label, ...descriptions].some((text) => text.includes(apiKey)))
+    throw new VoiceError(503, 'VOICE_RESPONSE_INVALID');
+  return {
+    upstreamId,
+    source: 'system',
+    name: Array.from(label.trim()).slice(0, 100).join(''),
+    descriptions: descriptions.map((text) => text.trim()).filter(Boolean),
+  };
+}
+
+function readSystemPageEnvelope(value: unknown, apiKey: string): MiniMaxSystemVoicePage {
+  if (
+    !object(value) ||
+    !object(value.base_resp) ||
+    !Number.isSafeInteger(value.base_resp.status_code)
+  )
+    throw new VoiceError(503, 'VOICE_RESPONSE_INVALID');
+  if (JSON.stringify(value).includes(apiKey)) throw new VoiceError(503, 'VOICE_RESPONSE_INVALID');
+  if (value.base_resp.status_code !== 0) throw new VoiceError(503, 'VOICE_UPSTREAM_REJECTED');
+  const entries = value.system_voice ?? value.system;
+  if (!Array.isArray(entries)) throw new VoiceError(503, 'VOICE_RESPONSE_INVALID');
+  const voices = entries.map((entry) => systemPageVoice(entry, apiKey));
+  const ids = new Set<string>();
+  for (const entry of voices) {
+    if (ids.has(entry.upstreamId)) throw new VoiceError(503, 'VOICE_RESPONSE_INVALID');
+    ids.add(entry.upstreamId);
+  }
+  if (typeof value.has_more !== 'boolean') throw new VoiceError(503, 'VOICE_RESPONSE_INVALID');
+  const nextCursor = value.next_cursor;
+  if (nextCursor !== undefined && nextCursor !== null && typeof nextCursor !== 'string')
+    throw new VoiceError(503, 'VOICE_RESPONSE_INVALID');
+  if (value.has_more && (!nextCursor || !nextCursor.trim()))
+    throw new VoiceError(503, 'VOICE_RESPONSE_INVALID');
+  return { voices, hasMore: value.has_more, nextCursor: nextCursor ?? null };
+}
+
+export async function fetchMiniMaxSystemVoicePage(
+  apiKey: string,
+  cursor: string | undefined,
+  cancellation: AbortSignal,
+  transport: typeof fetch = fetch,
+  origin = ONELINK_ORIGIN,
+): Promise<MiniMaxSystemVoicePage> {
+  const timeout = AbortSignal.timeout(SYSTEM_PAGE_TIMEOUT_MS);
+  const signal = AbortSignal.any([timeout, cancellation]);
+  try {
+    const target = createAudioRequestTarget(origin);
+    const response = await transport(target.url(SYSTEM_VOICES_PATH).href, {
+      method: 'POST',
+      redirect: 'error',
+      headers: target.headers(apiKey, 'application/json'),
+      body: JSON.stringify({
+        voice_type: 'system',
+        page_size: SYSTEM_PAGE_SIZE,
+        ...(cursor ? { cursor } : {}),
+      }),
+      signal,
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new VoiceError(
+        503,
+        response.status >= 400 && response.status < 500
+          ? 'VOICE_UPSTREAM_REJECTED'
+          : 'VOICE_UPSTREAM_UNAVAILABLE',
+      );
+    }
+    return readSystemPageEnvelope(JSON.parse(await readVoicePage(response, signal)), apiKey);
+  } catch (error) {
+    if (error instanceof VoiceError) throw error;
+    if (cancellation.aborted) throw error;
+    throw new VoiceError(503, 'VOICE_UPSTREAM_UNAVAILABLE');
+  }
+}
+
+export async function fetchMiniMaxSystemVoices(
+  apiKey: string,
+  cancellation: AbortSignal,
+  transport: typeof fetch = fetch,
+  origin = ONELINK_ORIGIN,
+  beforePage?: (page: number) => Promise<void> | void,
+): Promise<CatalogVoice[]> {
+  const voices: CatalogVoice[] = [];
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+  for (let page = 0; page < SYSTEM_PAGE_LIMIT; page += 1) {
+    cancellation.throwIfAborted();
+    await beforePage?.(page);
+    const result = await fetchMiniMaxSystemVoicePage(
+      apiKey,
+      cursor,
+      cancellation,
+      transport,
+      origin,
+    );
+    voices.push(...result.voices);
+    if (!result.hasMore) return voices;
+    if (!result.nextCursor || seenCursors.has(result.nextCursor))
+      throw new VoiceError(503, 'VOICE_RESPONSE_INVALID');
+    seenCursors.add(result.nextCursor);
+    cursor = result.nextCursor;
+  }
+  throw new VoiceError(503, 'VOICE_RESPONSE_INVALID');
 }

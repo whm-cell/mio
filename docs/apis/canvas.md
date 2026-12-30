@@ -33,7 +33,7 @@
 
 ### 剪辑工程
 
-剪辑随画布文档一起保存。空工程为 `{nodeType:"clip",referenceInputs:[],clip:{sources:[],segments:[]}}`。本人复制画布或项目时保留节点编号、工程和内部引用。分享链接只展示剪辑节点的布局和入边，分享导入和首页示例的公开预览均移除剪辑节点及关联边。已导出的普通视频沿用普通媒体的可见性规则。
+剪辑随画布文档一起保存。空工程为 `{nodeType:"clip",referenceInputs:[],clip:{sources:[],segments:[]}}`。本人复制画布或项目时保留节点编号、工程和内部引用。分享链接只展示剪辑节点的布局和入边，并可在当前公开普通资产仍可见时投影 `coverAssetId` 与白名单 `coverTransform`。分享导入和首页示例的公开预览均移除剪辑节点及关联边。已导出的普通视频沿用普通媒体的可见性规则。
 
 - `props.referenceInputs` 按连线顺序存放 `{sourceId,slot,manual?}`。每个来源仅出现一次，槽号为唯一非负整数，启用的入边 `order` 等于数组下标。文本源使用 `prompt`，图像、视频、音频源使用 `reference`。`manual:true` 表示从工作台加入素材箱，初次连接不上轨。
 - `props.clip.sources` 与引用同序，每项为 `{sourceId,key}`。普通媒体用永久资产 UUID，认证素材用本地素材 UUID，文本用 UTF-16 码元顺序的 64 位 FNV-1a 摘要，写成 16 位小写十六进制。尚无有效版本可填 `null`，此时不能有对应片段。版本标识不额外登记资产位置。
@@ -318,7 +318,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 成功：200 `{title,document,nodeStates}`。布局保留视口、节点和组位置、数值宽高、父组和连线，并使用本快照内的节点和边标识。节点状态为 `{nodeId,currentResultId,outputs}`，输出为选中批次内仍可公开的 `{resultId,index,text}` 或 `{resultId,index,assetId}`。没有选中结果的媒体节点可以展示直接保存在节点 `props.assetId` 的本人普通媒体。选中的结果无法公开时，该节点公开结果为空。
 
-剪辑节点（含空工程和组内节点）以 `free-canvas-node` 返回，`props.nodeType` 为 `clip`，按已有布局提供坐标、数值尺寸和快照内的父组编号。若节点缺少尺寸且剪辑保存了合法 `aspectRatio`，分享快照按保存的 `resolution`（缺省为 `1080p`）补齐 `width` 与 `height`。剪辑存在可见的首个图片片段时返回 `coverAssetId`，存在就绪的首个视频 `poster` 或 `thumbnail` 派生图时返回对应的 `coverAssetId`。首个片段带有裁剪构图时才返回白名单字段组成的 `coverTransform`，视频没有就绪派生图时不返回封面或构图。首个片段按 `start` 最小选择，同一时间按轨道编号更高者优先，并跳过隐藏片段和隐藏轨道。封面仅在片段源键仍与当前画布公开资产一致时投影。入边通过 `businessBindings` 给出快照内的来源节点、目标节点和顺序。节点状态为 `{nodeId,currentResultId:null,outputs:[]}`。不返回 `props.clip`、`referenceInputs`、源版本键、轨道或字幕，不授予工程读取、编辑或导出权限。
+剪辑节点（含空工程和组内节点）以 `free-canvas-node` 返回，`props.nodeType` 为 `clip`，按已有布局提供坐标、数值尺寸和快照内的父组编号。若节点缺少尺寸且剪辑保存了合法 `aspectRatio`，分享快照按保存的 `resolution`（缺省为 `1080p`）补齐 `width` 与 `height`。剪辑存在可见的首个图片片段时返回 `coverAssetId`，存在就绪的首个视频静态派生图时优先使用 `poster`，缺失后才使用 `thumbnail`，并返回对应的 `coverAssetId`。首个片段带有裁剪构图时才返回白名单字段组成的 `coverTransform`，视频没有就绪派生图时不返回封面或构图。首个片段按 `start` 最小选择，同一时间按轨道编号更高者优先，并跳过隐藏片段和隐藏轨道。封面仅在片段源键仍与当前画布公开普通资产一致时投影，跨账号授权资产和认证素材不投影。入边通过 `businessBindings` 给出快照内的来源节点、目标节点和顺序。节点状态为 `{nodeId,currentResultId:null,outputs:[]}`。不返回 `props.clip`、`referenceInputs`、源版本键、轨道或字幕，不授予工程读取、编辑或导出权限。
 
 错误：令牌不存在、已失效，或者源画布无法继续公开时返回 404 `SHARE_NOT_FOUND`。
 
@@ -328,9 +328,9 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 身份：持有效分享令牌的匿名访客。
 
-输入：分享令牌和快照中可见的普通资产 UUIDv4。
+输入：分享令牌和快照中可见的普通资产或剪辑 `coverAssetId` UUIDv4。
 
-成功：200 `{assetId,url,expiresIn:600}`，`url` 用于内联读取私有 COS 原件，`expiresIn` 表示签名的最短剩余秒数。
+成功：200 `{assetId,url,expiresIn:600}`，`url` 用于内联读取私有 COS 原件或视频 `poster`/`thumbnail` 静态派生图，`expiresIn` 表示签名的最短剩余秒数。视频剪辑封面优先签发 `poster`，仅在其不可用时签发 `thumbnail`。
 
 错误：链接失效或媒体当前未出现在该链接的允许投影时，返回 404 `SHARE_NOT_FOUND`。
 

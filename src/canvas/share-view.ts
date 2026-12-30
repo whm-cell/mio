@@ -134,6 +134,8 @@ type CoverSegment = VisualClipSegment & { readonly type: 'image' | 'video' };
 interface ClipCover {
   readonly assetId: string;
   readonly transform?: NormalizedTransform;
+  readonly key?: string;
+  readonly contentType?: string;
 }
 
 interface ClipCoverCandidate {
@@ -153,18 +155,18 @@ export interface SharedNode {
   readonly outputs: readonly ShareOutput[];
 }
 
-function publicTransform(transform: VisualClipSegment['visualTransform']): ClipCover['transform'] {
-  if (transform === undefined) return undefined;
-  if (transform.mode === 'cover' || transform.mode === 'legacy_contain')
-    return { mode: transform.mode };
-  if (transform.mode !== 'manual') return undefined;
-  return {
-    mode: 'manual',
-    center_x: transform.center_x,
-    center_y: transform.center_y,
-    width: transform.width,
-    height: transform.height,
-  };
+function publicTransform(
+  transform: NonNullable<VisualClipSegment['visualTransform']>,
+): ClipCover['transform'] {
+  if (transform.mode === 'manual')
+    return {
+      mode: 'manual',
+      center_x: transform.center_x,
+      center_y: transform.center_y,
+      width: transform.width,
+      height: transform.height,
+    };
+  return { mode: transform.mode };
 }
 
 function firstVisibleVisualSegment(clip: ClipProject) {
@@ -262,11 +264,15 @@ export async function resolveClipCovers(
   }
   const covers = new Map<string, ClipCover>();
   for (const candidate of candidates) {
-    const assetId =
-      candidate.type === 'image' ? candidate.key : derivativeBySource.get(candidate.key)?.assetId;
+    const derivative =
+      candidate.type === 'video' ? derivativeBySource.get(candidate.key) : undefined;
+    const assetId = candidate.type === 'image' ? candidate.key : derivative?.assetId;
     if (assetId === undefined) continue;
     covers.set(candidate.nodeId, {
       assetId,
+      ...(derivative === undefined
+        ? {}
+        : { key: derivative.key, contentType: derivative.contentType }),
       ...(candidate.transform === undefined ? {} : { transform: candidate.transform }),
     });
   }
@@ -289,13 +295,13 @@ function sharedLayout(
   if (input.type === 'free-canvas-node' && input.props.nodeType === 'clip') {
     const clip = input.props.clip;
     if (
-      (typeof input.props.width !== 'number' || typeof input.props.height !== 'number') &&
+      (input.props.width === undefined || input.props.height === undefined) &&
       clip?.aspectRatio !== undefined &&
       isCompositionRatio(clip.aspectRatio)
     ) {
       const size = compositionDimensions(clip.resolution ?? '1080p', clip.aspectRatio);
-      if (typeof input.props.width !== 'number') props.width = size.width;
-      if (typeof input.props.height !== 'number') props.height = size.height;
+      if (input.props.width === undefined) props.width = size.width;
+      if (input.props.height === undefined) props.height = size.height;
     }
     if (cover !== undefined) {
       props.coverAssetId = cover.assetId;
@@ -420,29 +426,41 @@ export async function signShareAsset(
   token: string,
   assetId: string,
 ) {
-  const { rows } = await database.query<{ raw_key: string; content_type: string }>(
+  const { rows } = await database.query<{
+    raw_key: string | null;
+    content_type: string | null;
+    visible: boolean;
+  }>(
     `${visibility}
-    SELECT a.raw_key,a.content_type FROM mio_assets a WHERE a.id=$2
-    AND (EXISTS(SELECT 1 FROM visible_results WHERE asset_id=a.id)
-      OR EXISTS(SELECT 1 FROM visible_inputs WHERE asset_id=a.id))`,
+    SELECT a.raw_key,a.content_type,
+      (EXISTS(SELECT 1 FROM visible_results WHERE asset_id=a.id)
+        OR EXISTS(SELECT 1 FROM visible_inputs WHERE asset_id=a.id)) AS visible
+    FROM shared c
+    LEFT JOIN mio_assets a ON a.owner_id=c.owner_id AND a.id=$2
+      AND a.state='ready' AND a.raw_key IS NOT NULL
+      AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
+        AND gc.state IN ('pending','deleting','deleted'))`,
     [token, assetId],
   );
   let row = rows[0];
-  if (row === undefined) {
+  if (row === undefined) shareNotFound();
+  if (row.visible && row.raw_key !== null && row.content_type !== null) {
+    if (!objects?.originalUrl)
+      throw new CanvasError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'CANVAS_STORAGE_UNAVAILABLE');
+    return { assetId, url: objects.originalUrl(row.raw_key, row.content_type), expiresIn: 600 };
+  }
+  {
     const shared = await readSharedCanvasRow(database, token);
     const covers = await resolveClipCovers(database, shared);
-    if (![...covers.values()].some((cover) => cover.assetId === assetId)) shareNotFound();
-    const derived = await database.query<{ raw_key: string; content_type: string }>(
-      `SELECT a.raw_key,a.content_type FROM mio_assets a
-       WHERE a.owner_id=$1 AND a.id=$2 AND a.state='ready' AND a.raw_key IS NOT NULL
-         AND lower(a.content_type) LIKE 'image/%'
-         AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects gc WHERE gc.object_key=a.raw_key
-           AND gc.state IN ('pending','deleting','deleted'))`,
-      [shared.owner_id, assetId],
-    );
-    row = derived.rows[0];
+    const cover = [...covers.values()].find((item) => item.assetId === assetId);
+    if (cover === undefined) shareNotFound();
+    if (cover.key !== undefined && cover.contentType !== undefined) {
+      row = { raw_key: cover.key, content_type: cover.contentType, visible: true };
+    } else if (row.raw_key === null || row.content_type === null) {
+      shareNotFound();
+    }
   }
-  if (row === undefined) shareNotFound();
+  if (row.raw_key === null || row.content_type === null) shareNotFound();
   if (!objects?.originalUrl)
     throw new CanvasError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'CANVAS_STORAGE_UNAVAILABLE');
   return { assetId, url: objects.originalUrl(row.raw_key, row.content_type), expiresIn: 600 };

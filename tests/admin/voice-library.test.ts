@@ -988,15 +988,16 @@ it('records a partial preview sync with one paid request per ID and fresh previe
   const sample = recording(Buffer.from('ID3sample'), 3000);
   const prepare = vi.fn<PreparePreview>().mockResolvedValue({ preview, sample });
   const { api, create, transport, store } = await fixture(prepare, true);
+  const failedUpstreamId = 'preview-failed';
   const successful = await create({ ...input, upstreamId: 'preview-success' });
-  const failed = await create({ ...input, upstreamId: 'preview-failed' });
+  const failed = await create({ ...input, upstreamId: failedUpstreamId });
   const readLibrary = vi.spyOn(store, 'readVoiceLibrary');
   expect((await (await api()).json()).items).toHaveLength(2);
   transport.mockImplementation(async (_url, init) => {
     const body = JSON.parse(String(init.body)) as {
       voice_setting?: { voice_id?: string };
     };
-    if (body.voice_setting?.voice_id === failed.upstreamId)
+    if (body.voice_setting?.voice_id === failedUpstreamId)
       throw Object.assign(new Error('upstream details must stay private'), {
         code: 'UNSAFE_UNKNOWN_CODE',
       });
@@ -1018,7 +1019,7 @@ it('records a partial preview sync with one paid request per ID and fresh previe
   let final: { status: string; summary: Record<string, unknown> } | undefined;
   for (let attempt = 0; attempt < 50; attempt += 1) {
     final = (await (await api('/sync/' + job.id)).json()).job;
-    if (final.status !== 'running') break;
+    if (final?.status !== 'running') break;
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
   expect(final?.status).toBe('partial');
@@ -1028,7 +1029,7 @@ it('records a partial preview sync with one paid request per ID and fresh previe
     failed: 1,
     errors: [
       {
-        upstreamId: failed.upstreamId,
+        upstreamId: failedUpstreamId,
         stage: 'preview',
         code: 'VOICE_SYNC_FAILED',
         message: 'Voice sync step failed',

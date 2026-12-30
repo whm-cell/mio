@@ -880,6 +880,11 @@ it('serves the current preview to an eligible user session through the public au
 
 it('deduplicates voiceIds before applying the 50-item limit', async () => {
   const { api } = await fixture();
+  await failure(
+    await api('/sync', 'POST', { scope: 'previews', apiKey: 'safe-key', modelId: firstId }),
+    400,
+    'ADMIN_INPUT_INVALID',
+  );
   const repeated = randomUUID();
   const accepted = await api('/sync', 'POST', {
     scope: 'previews',
@@ -902,7 +907,17 @@ it('deduplicates voiceIds before applying the 50-item limit', async () => {
 
 it('syncs catalog pages with fallback names and only fills empty descriptions', async () => {
   const { api, create, transport, store } = await fixture(undefined, true);
-  const existing = await create({ ...input, name: '管理员命名' });
+  const existing = await create({
+    ...input,
+    name: '管理员命名',
+    language: '中文',
+    accent: '北方',
+    gender: '女声',
+    age: '青年',
+    style: '播报',
+    tags: ['新闻', '正式'],
+  });
+  expect((await api('/' + existing.id, 'PATCH', { published: true })).status).toBe(200);
   const readLibrary = vi.spyOn(store, 'readVoiceLibrary');
   expect((await (await api()).json()).items).toHaveLength(1);
   expect((await (await api()).json()).items).toHaveLength(1);
@@ -944,17 +959,93 @@ it('syncs catalog pages with fallback names and only fills empty descriptions', 
       description: string | null;
       published: boolean;
     }[];
+    filterOptions: Record<string, string[]>;
   };
   expect(library.items.find((row) => row.id === existing.id)).toMatchObject({
     upstreamId: input.upstreamId,
     name: '管理员命名',
     description: '上游描述',
-    published: false,
+    published: true,
   });
   expect(library.items.find((row) => row.upstreamId === 'catalog-new')).toMatchObject({
     name: 'catalog-new',
     description: '新目录描述',
     published: false,
+  });
+  expect(library.filterOptions).toEqual({
+    languages: ['中文'],
+    accents: ['北方'],
+    genders: ['女声'],
+    ages: ['青年'],
+    styles: ['播报'],
+    tags: ['新闻', '正式'],
+  });
+  expect(readLibrary).toHaveBeenCalledTimes(2);
+});
+
+it('records a partial preview sync with one paid request per ID and fresh preview flags', async () => {
+  const preview = recording(Buffer.from('ID3success'), 4000);
+  const sample = recording(Buffer.from('ID3sample'), 3000);
+  const prepare = vi.fn<PreparePreview>().mockResolvedValue({ preview, sample });
+  const { api, create, transport, store } = await fixture(prepare, true);
+  const successful = await create({ ...input, upstreamId: 'preview-success' });
+  const failed = await create({ ...input, upstreamId: 'preview-failed' });
+  const readLibrary = vi.spyOn(store, 'readVoiceLibrary');
+  expect((await (await api()).json()).items).toHaveLength(2);
+  transport.mockImplementation(async (_url, init) => {
+    const body = JSON.parse(String(init.body)) as {
+      voice_setting?: { voice_id?: string };
+    };
+    if (body.voice_setting?.voice_id === failed.upstreamId)
+      throw Object.assign(new Error('upstream details must stay private'), {
+        code: 'UNSAFE_UNKNOWN_CODE',
+      });
+    return new Response(JSON.stringify({ base_resp: { status_code: 0 }, audio: '494433' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  });
+  const started = await api('/sync', 'POST', {
+    scope: 'previews',
+    apiKey: 'safe-key',
+    modelId: firstId,
+    voiceIds: [successful.id, failed.id],
+    maxVoices: 2,
+    confirmPaidTts: true,
+  });
+  expect(started.status).toBe(202);
+  const { job } = (await started.json()) as { job: { id: string } };
+  let final: { status: string; summary: Record<string, unknown> } | undefined;
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    final = (await (await api('/sync/' + job.id)).json()).job;
+    if (final.status !== 'running') break;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  expect(final?.status).toBe('partial');
+  expect(final?.summary).toMatchObject({
+    previewsBackfilled: 1,
+    samplesBackfilled: 1,
+    failed: 1,
+    errors: [
+      {
+        upstreamId: failed.upstreamId,
+        stage: 'preview',
+        code: 'VOICE_SYNC_FAILED',
+        message: 'Voice sync step failed',
+      },
+    ],
+  });
+  expect(transport).toHaveBeenCalledTimes(2);
+  const library = (await (await api()).json()) as {
+    items: { id: string; hasPreview: boolean; hasSample: boolean }[];
+  };
+  expect(library.items.find((row) => row.id === successful.id)).toMatchObject({
+    hasPreview: true,
+    hasSample: true,
+  });
+  expect(library.items.find((row) => row.id === failed.id)).toMatchObject({
+    hasPreview: false,
+    hasSample: false,
   });
   expect(readLibrary).toHaveBeenCalledTimes(2);
 });

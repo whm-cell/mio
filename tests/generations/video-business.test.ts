@@ -45,18 +45,29 @@ async function createFixture() {
     await pool.query(assetSchemaSQL + generationSchemaSQL + materialSchemaSQL);
     const groupId = randomUUID();
     const materialId = randomUUID();
+    const groupBindingId = randomUUID();
     const providerConfigId = randomUUID();
     await pool.query(
-      `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,
-      upstream_group_id,group_type,name,auth_status,state)
-      VALUES($1,$2,'onelink',$3,'onelink-volc-ark',$4,'aigc','group','not_applicable','ready')`,
-      [groupId, owner.userId, providerConfigId, upstreamGroup],
+      `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,
+      group_type,name,auth_status,state)
+      VALUES($1,$2,'onelink',$3,'aigc','group','not_applicable','ready')`,
+      [groupId, owner.userId, providerConfigId],
     );
     await pool.query(
-      `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,upstream_asset_id,asset_type,
+      `INSERT INTO mio_material_group_bindings(id,owner_id,provider_type,group_id,supplier_id,upstream_group_id,state)
+       VALUES($1,$2,'onelink',$3,'33',$4,'ready')`,
+      [groupBindingId, owner.userId, groupId, upstreamGroup],
+    );
+    await pool.query(
+      `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,asset_type,
       name,state,upstream_status,registration_credential_version)
-      VALUES($1,$2,'onelink',$3,$4,'image','material','active','Active',1)`,
-      [materialId, owner.userId, groupId, upstreamAsset],
+      VALUES($1,$2,'onelink',$3,'image','material','active','Active',1)`,
+      [materialId, owner.userId, groupId],
+    );
+    await pool.query(
+      `INSERT INTO mio_material_asset_bindings(id,owner_id,provider_type,material_id,group_binding_id,supplier_id,upstream_asset_id,upstream_status,state)
+       VALUES($1,$2,'onelink',$3,$4,'33',$5,'Active','active')`,
+      [randomUUID(), owner.userId, materialId, groupBindingId, upstreamAsset],
     );
     const declaration = legacyVideoRouteEntries([modelId])[0]!;
     const snapshot: VideoAdmissionSnapshot = {
@@ -87,6 +98,8 @@ async function createFixture() {
     const actions: string[] = [];
     let upstreamState = 'Active';
     const upstream = createMaterialUpstream(async (url, options) => {
+      if (new URL(String(url)).pathname === '/v1/key/suppliers')
+        return Response.json({ asset_supplier_id: '33', only_suppliers: { [modelId]: ['33'] } });
       const action = new URL(String(url)).searchParams.get('Action')!;
       actions.push(action);
       expect(String(options?.body)).toContain(
@@ -206,7 +219,7 @@ it('reserves one observation across two shots and takes over the exact input in 
     });
     expect(f.actions).toEqual([]);
     const verified = await f.native.preflightForBusiness(owner, [first, second]);
-    expect(f.actions).toEqual(['GetAssetGroup', 'GetAsset']);
+    expect(f.actions).toEqual([]);
     const frozen = JSON.parse(JSON.stringify(verified)) as typeof verified;
     await transaction(f.pool, (client) =>
       f.native.reserveForBusiness(client, owner, [first, second], frozen),
@@ -228,12 +241,20 @@ it('reserves one observation across two shots and takes over the exact input in 
       {
         index: 0,
         materialId: f.materialId,
-        upstreamAssetId: upstreamAsset,
+        upstreamAssetId: null,
         mediaType: 'image',
       },
     ]);
     expect(claim.command.providerPrompt).toBe(first.providerPrompt);
+    expect(
+      await execution.saveMaterialPrep(claim, {
+        supplierId: '33',
+        deadlineAt: new Date(Date.now() + 75_000).toISOString(),
+        healedMaterialIds: [],
+      }),
+    ).toBe(true);
     expect(await execution.submitting(claim)).toBe(true);
+    expect(claim.command.certifiedImages?.[0]?.upstreamAssetId).toBe(upstreamAsset);
     await transaction(f.pool, (client) =>
       f.native.releaseForBusiness(client, owner, [first.requestId, second.requestId]),
     );
@@ -255,26 +276,27 @@ it('reserves one observation across two shots and takes over the exact input in 
     await expect(
       f.native.createForBusiness(owner, { ...first, providerPrompt: '不同台词' }, frozen),
     ).rejects.toMatchObject({ status: 409, code: 'REQUEST_CONFLICT' });
-    expect(f.actions).toEqual(['GetAssetGroup', 'GetAsset']);
+    expect(f.actions).toEqual([]);
   }));
 
-it('distinguishes verified material loss from lookup errors and protects unknown submissions', () =>
+it('uses local material identity during admission and protects unknown submissions', () =>
   withFixture(async (f) => {
     const request = f.request();
-    for (const [upstream, status, code] of [
-      ['Rejected', 409, 'MATERIAL_NOT_ACTIVE'],
-      ['gone', 409, 'MATERIAL_NOT_ACTIVE'],
-      ['offline', 503, 'MATERIAL_VERIFICATION_UNAVAILABLE'],
-      ['forbidden', 503, 'MATERIAL_VERIFICATION_UNAVAILABLE'],
-      ['inconsistent', 503, 'MATERIAL_VERIFICATION_UNAVAILABLE'],
-      ['Unrecognized', 503, 'MATERIAL_VERIFICATION_UNAVAILABLE'],
-    ] as const) {
+    for (const upstream of [
+      'Rejected',
+      'gone',
+      'offline',
+      'forbidden',
+      'inconsistent',
+      'Unrecognized',
+    ]) {
       f.setStatus(upstream);
-      await expect(f.native.preflightForBusiness(owner, [request])).rejects.toMatchObject({
-        status,
-        code,
+      await expect(f.native.preflightForBusiness(owner, [request])).resolves.toMatchObject({
+        expectedCapabilitiesVersion: version,
+        materials: [expect.objectContaining({ materialId: f.materialId, sourceAssetId: null })],
       });
     }
+    expect(f.actions).toEqual([]);
     await expect(
       f.native.preflightForBusiness(owner, [{ ...request, expectedCapabilitiesVersion: 'older' }]),
     ).rejects.toMatchObject({ status: 409, code: 'VIDEO_CAPABILITIES_STALE' });
@@ -290,6 +312,13 @@ it('distinguishes verified material loss from lookup errors and protects unknown
     const { job } = await f.native.createForBusiness(owner, request, verified);
     const execution = f.store.executorStore();
     const claim = (await execution.claim())!;
+    expect(
+      await execution.saveMaterialPrep(claim, {
+        supplierId: '33',
+        deadlineAt: new Date(Date.now() + 75_000).toISOString(),
+        healedMaterialIds: [],
+      }),
+    ).toBe(true);
     expect(await execution.submitting(claim)).toBe(true);
     await execution.terminal(claim, 'unknown', 'VIDEO_SUBMISSION_UNKNOWN', null);
     await expect(

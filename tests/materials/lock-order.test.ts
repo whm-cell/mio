@@ -48,6 +48,7 @@ async function registering(f: MaterialFixture) {
     '',
     source,
     await f.provider.snapshotAccount(f.actor.userId),
+    '33',
   );
   return { g, op };
 }
@@ -116,8 +117,8 @@ it('serializes failure and registration completion at accounting before the grou
   });
   expect(await f.store.ownedMaterial(f.actor.userId, op.target_material_id!)).toMatchObject({
     state: 'unknown',
-    upstream_asset_id: null,
   });
+  expect(await f.upstreamAsset(op.target_material_id!)).toBeUndefined();
   expect(await f.store.ownedGroup(f.actor.userId, g.groupId)).toMatchObject({
     state: 'ready',
     sync_lease_id: null,
@@ -144,6 +145,7 @@ it.each(['finishCreate', 'failOperation', 'finishDelete'] as const)(
                 g.revision,
                 credential,
                 { upstreamId: g.upstreamId, confirmCascade: true },
+                '33',
               )
             ).operation;
           })()
@@ -154,6 +156,7 @@ it.each(['finishCreate', 'failOperation', 'finishDelete'] as const)(
               'b'.repeat(64),
               'Target',
               credential,
+              '33',
             )
           ).operation;
     const gate = await f.pool.connect();
@@ -210,6 +213,7 @@ it('acquires G before a new delete request can wait on the unique operation iden
         g.revision,
         credential,
         { upstreamId: g.upstreamId, confirmCascade: true },
+        '33',
       ),
     );
     await blockedBy(f, worker.name, pid);
@@ -238,6 +242,7 @@ it.each(['creating', 'deleting', 'succeeded', 'failed', 'unknown'] as const)(
       'd'.repeat(64),
       'Target',
       await f.provider.snapshotAccount(f.actor.userId),
+      '33',
     );
     await f.pool.query(
       "UPDATE mio_material_operations SET state=$2,lease_until=clock_timestamp()+interval '1 hour' WHERE id=$1",
@@ -273,6 +278,7 @@ it('rechecks expiry and completion after waiting for G instead of overwriting a 
     'e'.repeat(64),
     'Target',
     await f.provider.snapshotAccount(f.actor.userId),
+    '33',
   );
   await f.pool.query(
     "UPDATE mio_material_operations SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1",
@@ -293,9 +299,14 @@ it('rechecks expiry and completion after waiting for G instead of overwriting a 
       "UPDATE mio_material_operations SET state='succeeded',lease_id=NULL,lease_until=NULL WHERE id=$1",
       [op.id],
     );
+    await gate.query("UPDATE mio_material_groups SET state='ready' WHERE id=$1", [
+      op.target_group_id,
+    ]);
     await gate.query(
-      "UPDATE mio_material_groups SET state='ready',upstream_group_id='group-00000000000001-abcde' WHERE id=$1",
-      [op.target_group_id],
+      `INSERT INTO mio_material_group_bindings(
+        id,owner_id,provider_type,group_id,supplier_id,upstream_group_id,state)
+       VALUES($1,$2,'onelink',$3,'33','group-00000000000001-abcde','ready')`,
+      [randomUUID(), f.actor.userId, op.target_group_id],
     );
     await gate.query('COMMIT');
   } finally {
@@ -371,7 +382,7 @@ it('reports fallback database failure instead of returning a normal operation an
     "CREATE FUNCTION reject_mapping() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.upstream_group_id IS NOT NULL THEN RAISE EXCEPTION 'fixture mapping failure'; END IF; RETURN NEW; END $$",
   );
   await f.pool.query(
-    'CREATE TRIGGER reject_mapping BEFORE UPDATE ON mio_material_groups FOR EACH ROW EXECUTE FUNCTION reject_mapping()',
+    'CREATE TRIGGER reject_mapping BEFORE INSERT OR UPDATE ON mio_material_group_bindings FOR EACH ROW EXECUTE FUNCTION reject_mapping()',
   );
   await f.pool.query(
     "CREATE FUNCTION reject_fallback() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.protocol_snapshot ? 'upstreamId' THEN RAISE SQLSTATE '40P01' USING MESSAGE='fixture settlement failure'; END IF; RETURN NEW; END $$",
@@ -390,7 +401,9 @@ it('reports fallback database failure instead of returning a normal operation an
     await f.pool.query('SELECT protocol_snapshot,upstream_request_id FROM mio_material_operations')
   ).rows;
   // The database failure genuinely left no durable anchor; propagation is not durability.
-  expect(rows).toEqual([{ protocol_snapshot: { version: 1 }, upstream_request_id: null }]);
+  expect(rows).toEqual([
+    { protocol_snapshot: { version: 1, supplierId: '33' }, upstream_request_id: null },
+  ]);
   expect(f.groups.size).toBe(1);
   expect(
     f.transport.mock.calls.filter(([url]) => String(url).includes('Action=CreateAssetGroup')),
@@ -419,11 +432,15 @@ it('admits exactly one group under concurrent identical create request identitie
       )
     ).rows[0]!.pid;
     pending.push(
-      observed(one.store.beginCreate(f.actor.userId, request, 'f'.repeat(64), 'One', credential)),
+      observed(
+        one.store.beginCreate(f.actor.userId, request, 'f'.repeat(64), 'One', credential, '33'),
+      ),
     );
     const holder = await blockedBy(f, one.name, pid);
     pending.push(
-      observed(two.store.beginCreate(f.actor.userId, request, 'f'.repeat(64), 'One', credential)),
+      observed(
+        two.store.beginCreate(f.actor.userId, request, 'f'.repeat(64), 'One', credential, '33'),
+      ),
     );
     await vi.waitFor(
       async () => {

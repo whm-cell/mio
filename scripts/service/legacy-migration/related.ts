@@ -1,4 +1,5 @@
 import type { PoolClient } from 'pg';
+import { createId } from '@mio/foundation/identifiers';
 import {
   handoffAssetBootstrap,
   lockAssetBinding,
@@ -12,24 +13,37 @@ type Group = MigrationPlan['materialGroups'][number];
 type Material = MigrationPlan['materials'][number];
 type VideoArchive = MigrationPlan['materialArchive'][number];
 type Archive = MigrationPlan['archives'][number];
+const LEGACY_MATERIAL_SUPPLIER = 'onelink-volc-ark';
 
 export function importMaterialGroup(client: PoolClient, item: Group, ownerId: string) {
   return inMediaTransaction(client, () =>
     writeDomainRow(client, 'material_group', item, async () => {
       await lockAssetOwner(client, ownerId);
       await client.query(
-        `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,
-          upstream_group_id,group_type,name,auth_status,state,created_at,updated_at)
-        VALUES($1,$2,'onelink',$3,'onelink-volc-ark',$4,$5,$6,$7,'ready',COALESCE($8,now()),COALESCE($9,now()))`,
+        `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,
+          group_type,name,auth_status,state,created_at,updated_at)
+        VALUES($1,$2,'onelink',$3,$4,$5,$6,'ready',COALESCE($7,now()),COALESCE($8,now()))`,
         [
           item.id,
           ownerId,
           item.providerConfigId,
-          item.upstreamGroupId,
           item.groupType,
           item.name,
           item.authStatus,
           item.createdAt,
+          item.updatedAt,
+        ],
+      );
+      await client.query(
+        `INSERT INTO mio_material_group_bindings(
+          id,owner_id,provider_type,group_id,supplier_id,upstream_group_id,state,last_synced_at)
+         VALUES($1,$2,'onelink',$3,$4,$5,'ready',COALESCE($6,now()))`,
+        [
+          createId(),
+          ownerId,
+          item.id,
+          LEGACY_MATERIAL_SUPPLIER,
+          item.upstreamGroupId,
           item.updatedAt,
         ],
       );
@@ -45,21 +59,39 @@ export function importMaterial(client: PoolClient, item: Material, ownerId: stri
       else await lockAssetBinding(client, ownerId, [source], 'image');
       await client.query(
         `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,source_asset_id,
-          upstream_asset_id,asset_type,name,state,upstream_status,raw_snapshot,
+          asset_type,name,state,upstream_status,raw_snapshot,
           registration_credential_version,created_at,updated_at)
-        VALUES($1,$2,'onelink',$3,$4,$5,'image',$6,$7,$8,$9::jsonb,1,COALESCE($10,now()),COALESCE($11,now()))`,
+        VALUES($1,$2,'onelink',$3,$4,'image',$5,$6,$7,$8::jsonb,1,COALESCE($9,now()),COALESCE($10,now()))`,
         [
           item.id,
           ownerId,
           item.groupId,
           source,
-          item.upstreamAssetId,
           item.name,
           item.state,
           item.upstreamStatus,
           JSON.stringify(item.rawSnapshot),
           item.createdAt,
           item.updatedAt,
+        ],
+      );
+      await client.query(
+        `INSERT INTO mio_material_asset_bindings(
+          id,owner_id,provider_type,material_id,group_binding_id,supplier_id,
+          upstream_asset_id,upstream_status,state,last_synced_at)
+         SELECT $1,$2,'onelink',$3,gb.id,$4,$5,$6,$7,COALESCE($8,now())
+         FROM mio_material_group_bindings gb
+         WHERE gb.owner_id=$2 AND gb.group_id=$9 AND gb.supplier_id=$4`,
+        [
+          createId(),
+          ownerId,
+          item.id,
+          LEGACY_MATERIAL_SUPPLIER,
+          item.upstreamAssetId,
+          item.upstreamStatus,
+          item.state,
+          item.updatedAt,
+          item.groupId,
         ],
       );
       if (source !== null) await handoffAssetBootstrap(client, ownerId, [source]);

@@ -18,7 +18,7 @@ async function fixture(due: number) {
   await pool.query(materialSchemaSQL);
   await pool.query(materialAuthSchemaSQL);
   await pool.query(
-    "INSERT INTO mio_material_auth_sessions(id,owner_id,provider_type,provider_config_id,credential_version,request_id,input_hash,state,protocol_snapshot,return_target,created_at,expires_at,cipher_format,master_key_id,nonce,ciphertext,auth_tag,token_digest) SELECT gen_random_uuid(),'owner','onelink',gen_random_uuid(),1,gen_random_uuid(),repeat('a',64),'pending','{\"version\":1}','materials',t.created,t.created+interval '20 minutes',1,'synthetic-key',decode(repeat('00',12),'hex'),decode('01','hex'),decode(repeat('00',16),'hex'),repeat('a',64) FROM generate_series(1,$1::integer+1) g CROSS JOIN LATERAL (SELECT statement_timestamp()+CASE WHEN g<=$1 THEN interval '-21 minutes' ELSE interval '0' END AS created) t",
+    "INSERT INTO mio_material_auth_sessions(id,owner_id,provider_type,supplier_id,provider_config_id,credential_version,request_id,input_hash,state,protocol_snapshot,return_target,created_at,expires_at,cipher_format,master_key_id,nonce,ciphertext,auth_tag,token_digest) SELECT gen_random_uuid(),'owner','onelink','33',gen_random_uuid(),1,gen_random_uuid(),repeat('a',64),'pending','{\"version\":1}','materials',t.created,t.created+interval '20 minutes',1,'synthetic-key',decode(repeat('00',12),'hex'),decode('01','hex'),decode(repeat('00',16),'hex'),repeat('a',64) FROM generate_series(1,$1::integer+1) g CROSS JOIN LATERAL (SELECT statement_timestamp()+CASE WHEN g<=$1 THEN interval '-21 minutes' ELSE interval '0' END AS created) t",
     [due],
   );
   return { pool, store: new MaterialAuthStore(pool) };

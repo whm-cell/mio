@@ -310,7 +310,7 @@ export class VideoExecutionStore {
       text: `UPDATE mio_video_executions SET claim_id=NULL,
       phase=CASE WHEN phase='querying' THEN 'waiting' ELSE phase END,
       next_query_at=GREATEST(COALESCE(next_query_at,'-infinity'::timestamptz),
-        statement_timestamp()+$3*interval '1 millisecond'),updated_at=now()
+        statement_timestamp()+GREATEST($3,CASE WHEN phase='querying' THEN 5000 ELSE 1 END)*interval '1 millisecond'),updated_at=now()
       WHERE job_id=$1 AND claim_id=$2`,
       values: [row.id, row.claim_id, Math.max(1, Math.floor(delayMs))],
       query_timeout: CLAIM_SETTLEMENT_TIMEOUT_MS,
@@ -327,7 +327,7 @@ export class VideoExecutionStore {
       `UPDATE mio_video_executions SET material_prep=$3::jsonb,updated_at=now()
        WHERE job_id=$1 AND claim_id=$2 AND phase='ready'
          AND (material_prep IS NULL OR
-           (material_prep->>'supplierId'=$4 AND material_prep->>'deadlineAt'=$5))`,
+           (material_prep->>'supplierId' IS NOT DISTINCT FROM $4::text AND material_prep->>'deadlineAt'=$5))`,
       [row.id, row.claim_id, JSON.stringify(prep), prep.supplierId, prep.deadlineAt],
     );
     if (result.rowCount) row.material_prep = prep;
@@ -429,6 +429,7 @@ export class VideoExecutionStore {
     }
     if (!materials?.length) return persist(this.pool);
     return transaction(this.pool, async (client) => {
+      if (!(await persist(client))) return false;
       await assertAttachedVideoMaterials(client, row.owner_id, row.id, materials.length);
       const supplierId = row.material_prep?.supplierId;
       if (!supplierId) throw new MaterialError(409, 'MATERIAL_SUPPLIER_NOT_PINNED');
@@ -476,9 +477,12 @@ export class VideoExecutionStore {
            AND ab.state='active' AND gb.state='ready'`,
         [row.owner_id, row.id, supplierId],
       );
-      const saved = await persist(client, command);
-      if (saved) row.command = command;
-      return saved;
+      await client.query('UPDATE mio_video_jobs SET command=$2,updated_at=now() WHERE id=$1', [
+        row.id,
+        JSON.stringify(command),
+      ]);
+      row.command = command;
+      return true;
     });
   }
 

@@ -46,6 +46,13 @@ function invalid(): never {
     true,
   );
 }
+function invalidKeySuppliers(): never {
+  throw new MaterialUpstreamError(
+    HTTP_STATUS.SERVICE_UNAVAILABLE,
+    'UPSTREAM_RESPONSE_INVALID',
+    false,
+  );
+}
 function item(value: unknown, expectedGroup: string): UpstreamMaterial {
   if (
     !record(value) ||
@@ -79,29 +86,29 @@ function supplierText(value: unknown): value is string {
   );
 }
 
-function parseKeySuppliers(value: unknown): KeySuppliers {
-  if (!plainRecord(value)) return invalid();
+function parseKeySuppliers(value: unknown, fail: () => never = invalid): KeySuppliers {
+  if (!plainRecord(value)) return fail();
   if (
     Object.keys(value).length !== 2 ||
     !Object.hasOwn(value, 'asset_supplier_id') ||
     !Object.hasOwn(value, 'only_suppliers')
   )
-    return invalid();
+    return fail();
   const assetSupplierId = value.asset_supplier_id;
-  if (assetSupplierId !== null && !supplierText(assetSupplierId)) return invalid();
+  if (assetSupplierId !== null && !supplierText(assetSupplierId)) return fail();
   const onlySuppliers = value.only_suppliers;
-  if (!plainRecord(onlySuppliers)) return invalid();
+  if (!plainRecord(onlySuppliers)) return fail();
   const parsed: Record<string, string[]> = {};
   for (const [modelId, suppliers] of Object.entries(onlySuppliers)) {
     if (!supplierText(modelId) || !Array.isArray(suppliers) || suppliers.length === 0)
-      return invalid();
+      return fail();
     const values = suppliers.map((supplier) => {
       if (!supplierText(supplier)) return undefined;
       return supplier;
     });
-    if (values.some((supplier) => supplier === undefined)) return invalid();
+    if (values.some((supplier) => supplier === undefined)) return fail();
     const unique = values as string[];
-    if (new Set(unique).size !== unique.length) return invalid();
+    if (new Set(unique).size !== unique.length) return fail();
     parsed[modelId] = unique;
   }
   return { assetSupplierId, onlySuppliers: parsed };
@@ -368,25 +375,26 @@ export async function getKeySuppliers(
         }),
       timeout,
     );
-    const reader = response.body?.getReader();
-    if (!reader) return invalid();
     const parts: Uint8Array[] = [];
     let size = 0;
-    try {
-      for (;;) {
-        timeout.throwIfAborted();
-        const part = await bounded(() => reader.read(), timeout);
-        if (part.done) break;
-        size += part.value.byteLength;
-        if (size > 64 * 1024) return invalid();
-        parts.push(part.value);
+    const reader = response.body?.getReader();
+    if (reader) {
+      try {
+        for (;;) {
+          timeout.throwIfAborted();
+          const part = await bounded(() => reader.read(), timeout);
+          if (part.done) break;
+          size += part.value.byteLength;
+          if (size > 64 * 1024) return invalidKeySuppliers();
+          parts.push(part.value);
+        }
+      } finally {
+        void reader.cancel().catch(() => {});
       }
-    } finally {
-      void reader.cancel().catch(() => {});
     }
     timeout.throwIfAborted();
     const raw = Buffer.concat(parts).toString('utf8');
-    if (raw.includes(apiKey)) return invalid();
+    if (raw.includes(apiKey)) return invalidKeySuppliers();
     if (response.status === 401)
       throw new MaterialUpstreamError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'PROVIDER_UNAVAILABLE');
     if (response.status === 403)
@@ -408,12 +416,12 @@ export async function getKeySuppliers(
     try {
       body = JSON.parse(raw);
     } catch {
-      return invalid();
+      return invalidKeySuppliers();
     }
-    if (JSON.stringify(body).includes(apiKey)) return invalid();
-    if (response.status === 404) return invalid();
-    if (!response.ok) return invalid();
-    return parseKeySuppliers(body);
+    if (JSON.stringify(body).includes(apiKey)) return invalidKeySuppliers();
+    if (response.status === 404) return invalidKeySuppliers();
+    if (!response.ok) return invalidKeySuppliers();
+    return parseKeySuppliers(body, invalidKeySuppliers);
   } catch (error) {
     if (error instanceof MaterialUpstreamError) throw error;
     throw new MaterialUpstreamError(

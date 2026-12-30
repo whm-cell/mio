@@ -1,18 +1,14 @@
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import type { PoolClient } from 'pg';
 import { lockAssetOwner } from '../asset-library/references.ts';
-import { MaterialUpstreamError } from '../integrations/onelink/materials.ts';
-import { MaterialError, observedMaterialStatus } from './contracts.ts';
-import type { MaterialAssetType, MaterialUpstream } from './contracts.ts';
+import { MaterialError } from './contracts.ts';
+import type { MaterialAssetType } from './contracts.ts';
 
 /** Admission carries only the local identity. Supplier identity is resolved by the runner. */
 export interface VideoMaterialObservation {
   readonly materialId: string;
   readonly assetType: MaterialAssetType;
   readonly groupId: string;
-  readonly providerConfigId: string | null;
-  readonly upstreamAssetId: string | null;
-  readonly upstreamGroupId: string | null;
   readonly sourceAssetId: string | null;
 }
 
@@ -32,14 +28,6 @@ export type VideoMaterialSlot = {
 };
 
 const inactive = () => new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_NOT_ACTIVE');
-const unavailable = (publicMessage?: string) =>
-  new MaterialError(
-    HTTP_STATUS.SERVICE_UNAVAILABLE,
-    'MATERIAL_VERIFICATION_UNAVAILABLE',
-    undefined,
-    publicMessage ? { publicMessage } : undefined,
-  );
-
 const referenceSource = `mio_materials m JOIN mio_material_groups g
   ON g.owner_id=m.owner_id AND g.id=m.group_id AND g.provider_type=m.provider_type`;
 const currentReference = `m.owner_id=r.owner_id AND m.id=r.material_id AND m.group_id=r.group_id
@@ -84,55 +72,9 @@ export async function videoMaterialSources(
       materialId: row.materialId,
       assetType: row.assetType,
       groupId: row.groupId,
-      providerConfigId: null,
       sourceAssetId: row.sourceAssetId,
-      upstreamAssetId: null,
-      upstreamGroupId: null,
     };
   });
-}
-
-/** Retained for explicit remote verification callers. Admission itself never calls this. */
-export async function verifyVideoMaterials(
-  upstream: Pick<MaterialUpstream, 'getGroup' | 'getMaterial'>,
-  key: string,
-  sources: readonly VideoMaterialObservation[],
-  signal: AbortSignal,
-): Promise<void> {
-  const groups = new Set<string>();
-  for (const source of sources) {
-    if (!source.upstreamAssetId || !source.upstreamGroupId) throw unavailable();
-    let item;
-    try {
-      signal.throwIfAborted();
-      if (!groups.has(source.upstreamGroupId)) {
-        await upstream.getGroup(key, source.upstreamGroupId, signal);
-        groups.add(source.upstreamGroupId);
-      }
-      item = await upstream.getMaterial(
-        key,
-        source.upstreamAssetId,
-        source.upstreamGroupId,
-        signal,
-      );
-      signal.throwIfAborted();
-    } catch (error) {
-      if (error instanceof MaterialUpstreamError) {
-        if (error.code === 'UPSTREAM_RESOURCE_NOT_FOUND') throw inactive();
-        if (!error.uncertain && error.publicMessage) throw unavailable(error.publicMessage);
-      }
-      throw unavailable();
-    }
-    if (
-      item.id !== source.upstreamAssetId ||
-      item.groupId !== source.upstreamGroupId ||
-      item.assetType !== source.assetType
-    )
-      throw unavailable();
-    const { state } = observedMaterialStatus(item.status);
-    if (state === 'unknown') throw unavailable();
-    if (state !== 'active') throw inactive();
-  }
 }
 
 export async function reserveVideoMaterials(
@@ -185,8 +127,7 @@ export async function readReservedVideoMaterials(
   requestId: string,
 ): Promise<VideoMaterialObservation[]> {
   const { rows } = await client.query<VideoMaterialObservation>(
-    `SELECT material_id AS "materialId",group_id AS "groupId",provider_config_id AS "providerConfigId",
-      upstream_asset_id AS "upstreamAssetId",upstream_group_id AS "upstreamGroupId",
+    `SELECT material_id AS "materialId",group_id AS "groupId",
       source_asset_id AS "sourceAssetId",asset_type AS "assetType"
     FROM mio_material_references WHERE owner_id=$1 AND request_id=$2 AND state='reserved'
     ORDER BY input_index`,
@@ -235,7 +176,7 @@ export async function insertAttachedVideoMaterials(
       supplier_id,upstream_asset_id,upstream_group_id,source_asset_id,asset_type,video_job_id,state)
     SELECT $1,$2,r.input_index,r.material_id,r.group_id,NULL,NULL,NULL,NULL,r.source_asset_id,r.asset_type,$3,'attached'
     FROM (
-      SELECT slot.index AS input_index,
+      SELECT $1::text AS owner_id,slot.index AS input_index,
         (slot.material->>'materialId')::uuid AS material_id,
         (slot.material->>'groupId')::uuid AS group_id,
         (slot.material->>'sourceAssetId')::uuid AS source_asset_id,

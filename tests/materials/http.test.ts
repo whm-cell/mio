@@ -149,7 +149,9 @@ it('enforces Cookie/Origin/JSON/strict fields, owner filtering, pagination and f
     state: 'succeeded',
   });
   const group = await f.store.ownedGroup(f.actor.userId, id);
-  f.add(group.upstream_group_id!);
+  const upstreamGroupId = await f.upstreamGroup(id);
+  if (!upstreamGroupId) throw new Error('fixture group binding missing');
+  f.add(upstreamGroupId);
   expect((await call(`/groups/${id}/sync`, 'POST', {})).status).toBe(200);
   const row = (await f.store.materials(f.actor.userId, id, 20))[0]!;
   const upstreamCalls = f.transport.mock.calls.length;
@@ -188,7 +190,11 @@ it('enforces Cookie/Origin/JSON/strict fields, owner filtering, pagination and f
   expect(await denied.json()).toMatchObject({
     error: { code: 'BODY_INVALID', message: 'BODY_INVALID', requestId: expect.any(String) },
   });
-  await f.pool.query('UPDATE mio_materials SET next_query_at=NULL WHERE id=$1', [row.id]);
+  await f.pool.query(
+    `UPDATE mio_material_asset_bindings SET next_query_at=NULL
+     WHERE material_id=$1 AND supplier_id='33'`,
+    [row.id],
+  );
   f.override(async (action) =>
     action === 'GetAsset'
       ? Response.json({ error: { message: '供应商线路不存在' } }, { status: 404 })
@@ -220,8 +226,19 @@ it('enforces Cookie/Origin/JSON/strict fields, owner filtering, pagination and f
   });
   expect(blockedDelete.status).toBe(409);
   expect(await blockedDelete.json()).toMatchObject({ error: { code: 'RESOURCE_IN_USE' } });
-  expect(f.items.has(row.upstream_asset_id!)).toBe(true);
-  expect(f.groups.has(group.upstream_group_id!)).toBe(true);
+  const tombstone = (
+    await f.pool.query<{ upstream_asset_id: string; state: string }>(
+      `SELECT upstream_asset_id,state FROM mio_material_asset_bindings
+       WHERE owner_id=$1 AND material_id=$2 AND supplier_id='33'
+       ORDER BY created_at DESC LIMIT 1`,
+      [f.actor.userId, row.id],
+    )
+  ).rows[0];
+  const upstreamAssetId = tombstone?.upstream_asset_id;
+  expect(upstreamAssetId).toBeDefined();
+  expect(tombstone?.state).toBe('deleted');
+  expect(f.items.has(upstreamAssetId!)).toBe(true);
+  expect(f.groups.has(upstreamGroupId)).toBe(true);
   expect((await f.store.ownedGroup(f.actor.userId, id)).state).toBe('ready');
   expect(
     f.transport.mock.calls.filter(([url]) => String(url).includes('Action=DeleteAssetGroup')),
@@ -254,7 +271,7 @@ it('enforces Cookie/Origin/JSON/strict fields, owner filtering, pagination and f
     f.transport.mock.calls.filter(([url]) => String(url).includes('Action=DeleteAssetGroup')),
   ).toHaveLength(0);
 
-  f.add(group.upstream_group_id!, 2);
+  f.add(upstreamGroupId, 2);
   expect((await call(`/groups/${id}/sync`, 'POST', {})).status).toBe(200);
   const deleted = await call(deletePath, 'POST', confirmed);
   expect(deleted.status).toBe(200);
@@ -267,7 +284,7 @@ it('enforces Cookie/Origin/JSON/strict fields, owner filtering, pagination and f
   expect(await (await call(deletePath, 'POST', confirmed)).json()).toEqual(deletion);
   expect((await call(deletePath, 'POST', deleteBody)).status).toBe(409);
   expect((await call(`/groups/${id}`)).status).toBe(404);
-  expect(f.groups.has(group.upstream_group_id!)).toBe(false);
+  expect(f.groups.has(upstreamGroupId)).toBe(false);
   expect(f.items.size).toBe(0);
   expect(await (await call(`/operations/${deletion.operation.operationId}`)).json()).toEqual(
     deletion.operation,
@@ -298,7 +315,7 @@ it('pages equal-microsecond rows without dropping records or exposing database c
   expect(new Set(ids).size).toBe(5);
   // Distinct PostgreSQL microseconds that collapse to the same JS millisecond remain ordered.
   await f.pool.query(
-    "UPDATE mio_materials SET created_at='2026-11-20T00:00:00.123'::timestamptz + (substring(upstream_asset_id from 20 for 1)::int * interval '1 microsecond') WHERE group_id=$1",
+    "UPDATE mio_materials m SET created_at='2026-11-20T00:00:00.123'::timestamptz + (substring(b.upstream_asset_id from 20 for 1)::int * interval '1 microsecond') FROM mio_material_asset_bindings b WHERE b.material_id=m.id AND m.group_id=$1",
     [group.groupId],
   );
   cursor = undefined;

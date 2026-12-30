@@ -10,10 +10,17 @@ export interface KeySuppliers {
   onlySuppliers: Record<string, string[]>;
 }
 type GroupType = 'real' | 'aigc';
-type GroupState = 'creating' | 'ready' | 'unknown' | 'invalidated' | 'deleted';
+type GroupState = 'creating' | 'ready' | 'unknown' | 'deleting' | 'deleted' | 'failed';
 export type MaterialAssetType = 'image' | 'video';
 type MaterialState =
-  'registering' | 'processing' | 'active' | 'rejected' | 'unknown' | 'deleted' | 'failed';
+  | 'registering'
+  | 'processing'
+  | 'active'
+  | 'rejected'
+  | 'unknown'
+  | 'deleting'
+  | 'deleted'
+  | 'failed';
 export type GroupBindingState = 'creating' | 'ready' | 'unknown' | 'invalidated' | 'deleted';
 export type MaterialAssetBindingState =
   | 'certifying'
@@ -31,10 +38,6 @@ export interface GroupRow {
   owner_id: string;
   provider_type: 'onelink';
   provider_config_id: string;
-  /** @deprecated compatibility-only view field. Durable identity lives in bindings. */
-  upstream_scope?: 'onelink-volc-ark';
-  /** @deprecated compatibility-only view field. Durable identity lives in bindings. */
-  upstream_group_id?: string | null;
   group_type: GroupType;
   name: string;
   auth_status: 'not_applicable' | 'verified';
@@ -63,8 +66,6 @@ export interface MaterialRow {
   provider_type: 'onelink';
   group_id: string;
   source_asset_id: string | null;
-  /** @deprecated compatibility-only view field. Durable identity lives in bindings. */
-  upstream_asset_id?: string | null;
   asset_type: MaterialAssetType;
   name: string;
   state: MaterialState;
@@ -257,7 +258,10 @@ export function groupView(row: CountedGroupRow): GroupView {
   };
 }
 export function materialView(row: Omit<MaterialRow, 'raw_snapshot'>): MaterialView {
-  const { state, errorCode } = { state: row.state, errorCode: row.error_code };
+  const historicallyFailed =
+    row.state === 'unknown' && row.upstream_status === 'Failed' && row.error_code === null;
+  const state = historicallyFailed ? 'failed' : row.state;
+  const errorCode = historicallyFailed ? 'UPSTREAM_MATERIAL_FAILED' : row.error_code;
   return {
     materialId: row.id,
     groupId: row.group_id,
@@ -286,7 +290,7 @@ export function operationView(row: OperationRow): OperationView {
 export const MATERIAL_SYNC_LEASE_EXPIRED = 'MATERIAL_SYNC_LEASE_EXPIRED';
 
 export function observedMaterialStatus(status: string): {
-  state: MaterialState;
+  state: Exclude<MaterialState, 'deleting' | 'registering' | 'deleted'>;
   errorCode: string | null;
 } {
   switch (status) {

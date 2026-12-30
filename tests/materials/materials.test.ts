@@ -4,7 +4,6 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { materialFixture, envelope } from './fixture.ts';
 import type { MaterialFixture } from './fixture.ts';
 import { createMaterialStore } from '../../src/materials/store.ts';
-import { MaterialError } from '../../src/materials/contracts.ts';
 import { createMaterialService } from '../../src/materials/service.ts';
 import { createMaterialUpstream } from '../../src/integrations/onelink/materials.ts';
 
@@ -72,7 +71,8 @@ it('deduplicates same request and input, rejects different input and never disco
     code: 'IDEMPOTENCY_CONFLICT',
   });
   const existing = (await f.service.groups(f.actor, undefined, 20)).items[0]!;
-  const upstream = (await f.store.ownedGroup(f.actor.userId, existing.groupId)).upstream_group_id;
+  const upstream = await f.upstreamGroup(existing.groupId);
+  if (!upstream) throw new Error('fixture group binding missing');
   const other = { userId: randomUUID(), sessionId: 'other' };
   await f.provider.save(other, 0, 'other-synthetic-key');
   f.override(async (action) =>
@@ -89,9 +89,12 @@ it('deduplicates same request and input, rejects different input and never disco
   });
   expect(
     (
-      await f.pool.query('SELECT owner_id FROM mio_material_groups WHERE upstream_group_id=$1', [
-        upstream,
-      ])
+      await f.pool.query(
+        `SELECT g.owner_id FROM mio_material_groups g
+         JOIN mio_material_group_bindings b ON b.group_id=g.id
+         WHERE b.upstream_group_id=$1`,
+        [upstream],
+      )
     ).rows,
   ).toEqual([{ owner_id: f.actor.userId }]);
 });
@@ -143,6 +146,7 @@ it('keeps lost-ID create unknown over restart and does not auto-submit when its 
     'a'.repeat(64),
     'Crash',
     credential,
+    '33',
   );
   await f.pool.query(
     "UPDATE mio_material_operations SET lease_until=now()-interval '1 second' WHERE id=$1",
@@ -333,9 +337,12 @@ it('commits an upstream identity to only one owner when two groups sync it concu
   });
   expect(
     (
-      await f.pool.query('SELECT owner_id,group_id FROM mio_materials WHERE upstream_asset_id=$1', [
-        upstream,
-      ])
+      await f.pool.query(
+        `SELECT m.owner_id,m.group_id FROM mio_materials m
+         JOIN mio_material_asset_bindings b ON b.material_id=m.id
+         WHERE b.upstream_asset_id=$1`,
+        [upstream],
+      )
     ).rows,
   ).toEqual([
     winner === 0
@@ -515,7 +522,7 @@ it.each(['sync', 'removal', 'group deleting', 'newer refresh'])(
         ]);
       if (change === 'newer refresh') {
         await f.pool.query(
-          "UPDATE mio_materials SET next_query_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+          "UPDATE mio_material_asset_bindings SET next_query_at=clock_timestamp()-interval '1 second' WHERE material_id=$1",
           [row!.id],
         );
         expect((await f.service.refresh(f.actor, row!.id)).state).toBe('active');
@@ -557,7 +564,10 @@ it('preserves a real sync failure summary through successful and failed rename a
   const renamed = await f.service.rename(f.actor, group.groupId, group.revision, 'After failure');
   expect(renamed).toMatchObject(summary);
   expect(await f.service.refresh(f.actor, row.id)).toMatchObject({ state: 'active' });
-  await f.pool.query('UPDATE mio_materials SET next_query_at=NULL WHERE id=$1', [row.id]);
+  await f.pool.query(
+    'UPDATE mio_material_asset_bindings SET next_query_at=NULL WHERE material_id=$1',
+    [row.id],
+  );
   f.override(async (action) =>
     ['GetAsset', 'UpdateAssetGroup'].includes(action)
       ? envelope(action, {}, 403, 'AccessDenied')
@@ -588,9 +598,17 @@ it('stores exact supplier failure and projects only historically observed Failed
   const rejected = f.add(group.upstreamId, 3, 'Rejected');
   await f.service.sync(f.actor, group.groupId);
   const rows = await f.store.materials(f.actor.userId, group.groupId, 20);
-  const failedRow = rows.find((item) => item.upstream_asset_id === failed)!;
-  const unknownRow = rows.find((item) => item.upstream_asset_id === unknown)!;
-  const rejectedRow = rows.find((item) => item.upstream_asset_id === rejected)!;
+  const bindings = (
+    await f.pool.query<{ material_id: string; upstream_asset_id: string }>(
+      `SELECT material_id,upstream_asset_id FROM mio_material_asset_bindings
+       WHERE supplier_id='33' AND upstream_asset_id=ANY($1::text[])`,
+      [[failed, unknown, rejected]],
+    )
+  ).rows;
+  const byUpstream = new Map(bindings.map((item) => [item.upstream_asset_id, item.material_id]));
+  const failedRow = rows.find((item) => item.id === byUpstream.get(failed))!;
+  const unknownRow = rows.find((item) => item.id === byUpstream.get(unknown))!;
+  const rejectedRow = rows.find((item) => item.id === byUpstream.get(rejected))!;
   expect(failedRow).toMatchObject({ state: 'failed', error_code: 'UPSTREAM_MATERIAL_FAILED' });
   expect(unknownRow).toMatchObject({ state: 'unknown', error_code: null });
   expect(rejectedRow).toMatchObject({ state: 'rejected', error_code: null });
@@ -657,13 +675,25 @@ it('refreshes under persistent cooldown, preserves 403 resources and only marks 
   } finally {
     await restarted.close();
   }
-  await f.pool.query('UPDATE mio_materials SET next_query_at=NULL WHERE id=$1', [row.id]);
+  await f.pool.query(
+    'UPDATE mio_material_asset_bindings SET next_query_at=NULL WHERE material_id=$1',
+    [row.id],
+  );
   f.override(undefined);
   f.items.delete(upstream);
   expect(await f.service.refresh(f.actor, row.id)).toMatchObject({
-    state: 'deleted',
+    state: 'active',
     errorCode: 'UPSTREAM_RESOURCE_NOT_FOUND',
   });
+  expect(
+    (
+      await f.pool.query(
+        `SELECT state FROM mio_material_asset_bindings
+         WHERE material_id=$1 AND supplier_id='33' ORDER BY created_at DESC LIMIT 1`,
+        [row.id],
+      )
+    ).rows,
+  ).toEqual([{ state: 'invalidated' }]);
 });
 
 it('keeps local deletion offline and rejects nonempty group deletion without implicit cascade', async () => {
@@ -709,6 +739,8 @@ it.each([
         material.id,
         material.revision,
         await f.provider.snapshotAccount(f.actor.userId),
+        undefined,
+        '33',
       );
     }
 
@@ -790,8 +822,8 @@ it.each(['sync lease', 'nonempty material', 'group revision'] as const)(
         );
       else if (scenario === 'nonempty material')
         await f.pool.query(
-          `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,upstream_asset_id,asset_type,name,state,registration_credential_version)
-           VALUES($1,$2,'onelink',$3,'asset-20261120009999-abcde','image','Concurrent','active',1)`,
+          `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,asset_type,name,state,registration_credential_version)
+           VALUES($1,$2,'onelink',$3,'image','Concurrent','active',1)`,
           [randomUUID(), f.actor.userId, group.groupId],
         );
       else
@@ -944,7 +976,7 @@ it('projects a rejected deletion onto the material until the next observation', 
   });
 });
 
-it('keeps video material verification inactive and uncertain errors separate from confirmed rejections', async () => {
+it('resolves video material identity locally without supplier verification during admission', async () => {
   const f = await fixture();
   const group = await f.create();
   f.add(group.upstreamId);
@@ -953,29 +985,16 @@ it('keeps video material verification inactive and uncertain errors separate fro
   const snapshot = await f.provider.snapshotAccount(f.actor.userId);
   const verify = () =>
     f.service.resolveVideoMaterials(f.actor, [row!.id], snapshot, new AbortController().signal);
-  for (const [status, visible] of [
-    [403, true],
-    [503, false],
-  ] as const) {
-    f.override(async (action) =>
-      action === 'GetAsset'
-        ? Response.json({ error: { message: '素材校验未通过' } }, { status })
-        : undefined,
-    );
-    const failure = await verify().catch((e: unknown) => e);
-    expect(failure).toBeInstanceOf(MaterialError);
-    expect((failure as MaterialError).toPublicError()).toEqual({
-      code: 'MATERIAL_VERIFICATION_UNAVAILABLE',
-      message: visible ? '素材校验未通过' : 'MATERIAL_VERIFICATION_UNAVAILABLE',
-    });
-  }
-  f.override(async (action) =>
-    action === 'GetAsset' ? envelope(action, {}, 404, 'ResourceNotFound') : undefined,
-  );
-  await expect(verify()).rejects.toMatchObject({ code: 'MATERIAL_NOT_ACTIVE' });
-  f.override(undefined);
-  f.add(group.upstreamId, 1, 'Rejected');
-  await expect(verify()).rejects.toMatchObject({ code: 'MATERIAL_NOT_ACTIVE' });
+  const calls = f.transport.mock.calls.length;
+  await expect(verify()).resolves.toEqual([
+    {
+      materialId: row!.id,
+      assetType: 'image',
+      groupId: group.groupId,
+      sourceAssetId: null,
+    },
+  ]);
+  expect(f.transport).toHaveBeenCalledTimes(calls);
 });
 
 it('persists unknown remote deletion and recovers by exact resource query without repeating delete', async () => {
@@ -1033,6 +1052,8 @@ it('keeps historical unknown group deletion idempotent and holds recovery to one
     group.groupId,
     group.revision,
     await f.provider.snapshotAccount(f.actor.userId),
+    undefined,
+    '33',
   );
   await f.store.failOperation(f.actor.userId, operation, true, 'UPSTREAM_RESULT_UNKNOWN', null);
   const beforeReplay = f.transport.mock.calls.length;
@@ -1094,6 +1115,8 @@ it('recovers a historical unknown group deletion by original identity on exact 4
     group.groupId,
     group.revision,
     await f.provider.snapshotAccount(f.actor.userId),
+    undefined,
+    '33',
   );
   await f.store.failOperation(f.actor.userId, operation, true, 'UPSTREAM_RESULT_UNKNOWN', null);
   f.override(async (action) =>
@@ -1134,7 +1157,7 @@ it('recovers a historical unknown group deletion by original identity on exact 4
   ).toBe('deleted');
 });
 
-it('records deterministic pre-send decryption failure as failed with no upstream call, leaving deletion resource usable', async () => {
+it('preserves deterministic pre-send credential failure without local fallback or upstream call', async () => {
   const f = await fixture();
   const group = await f.create();
   f.add(group.upstreamId);
@@ -1145,12 +1168,14 @@ it('records deterministic pre-send decryption failure as failed with no upstream
     throw new ProviderError(503, 'PROVIDER_CREDENTIAL_INVALID');
   });
   const calls = f.transport.mock.calls.length;
-  expect(await f.service.createGroup(f.actor, randomUUID(), 'Cannot decrypt')).toMatchObject({
-    operation: { state: 'failed', errorCode: 'PROVIDER_CREDENTIAL_INVALID' },
+  await expect(
+    f.service.createGroup(f.actor, randomUUID(), 'Cannot decrypt'),
+  ).rejects.toMatchObject({
+    code: 'PROVIDER_CREDENTIAL_INVALID',
   });
-  expect(
-    await f.service.remove(f.actor, 'material', row.id, randomUUID(), row.revision, 'upstream'),
-  ).toMatchObject({ operation: { state: 'failed', errorCode: 'PROVIDER_CREDENTIAL_INVALID' } });
+  await expect(
+    f.service.remove(f.actor, 'material', row.id, randomUUID(), row.revision, 'upstream'),
+  ).rejects.toMatchObject({ code: 'PROVIDER_CREDENTIAL_INVALID' });
   expect(f.transport).toHaveBeenCalledTimes(calls);
   expect(await f.service.material(f.actor, row.id)).toHaveProperty('state', 'active');
   decrypt.mockRestore();
@@ -1233,6 +1258,7 @@ it('rolls back the entire sync if a lease expires during entity writes, includin
       ],
       null,
       1,
+      '33',
     ),
   ).rejects.toMatchObject({ code: 'MATERIAL_OPERATION_SUPERSEDED' });
   expect(
@@ -1308,7 +1334,7 @@ it.each([403, 404])(
     expect(f.transport).toHaveBeenCalledTimes(calls);
     const op = await f.store.operation(f.actor.userId, result.operation.operationId);
     const group = await f.store.ownedGroup(f.actor.userId, op.target_group_id!);
-    expect(group).toMatchObject({ state: 'unknown', upstream_group_id: null });
+    expect(group).toMatchObject({ state: 'unknown' });
     expect(
       f.transport.mock.calls.filter(([url]) => String(url).includes('Action=CreateAssetGroup')),
     ).toHaveLength(1);
@@ -1345,9 +1371,12 @@ it('does not bind a known-create recovery ID already owned by another user and s
   expect(await first).toMatchObject({ state: 'unknown', errorCode: 'UPSTREAM_RESOURCE_COLLISION' });
   expect(
     (
-      await f.pool.query('SELECT owner_id FROM mio_material_groups WHERE upstream_group_id=$1', [
-        existing.upstreamId,
-      ])
+      await f.pool.query(
+        `SELECT g.owner_id FROM mio_material_groups g
+         JOIN mio_material_group_bindings b ON b.group_id=g.id
+         WHERE b.upstream_group_id=$1`,
+        [existing.upstreamId],
+      )
     ).rows,
   ).toEqual([{ owner_id: f.actor.userId }]);
 });

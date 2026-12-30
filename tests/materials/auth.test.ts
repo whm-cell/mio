@@ -520,9 +520,15 @@ it('never rebinds a completed session group ID already owned by another user', a
   const f = await fixture(),
     p = await pending(f);
   const existing = { upstreamId: 'group-20261120000000-othrx' };
+  const existingGroupId = randomUUID();
   await f.pool.query(
-    "INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,upstream_group_id,group_type,name,auth_status,state) VALUES($1,'other-owner','onelink',$2,'onelink-volc-ark',$3,'aigc','Other private','not_applicable','ready')",
-    [randomUUID(), randomUUID(), existing.upstreamId],
+    "INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,group_type,name,auth_status,state) VALUES($1,'other-owner','onelink',$2,'aigc','Other private','not_applicable','ready')",
+    [existingGroupId, randomUUID()],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_material_group_bindings(id,owner_id,provider_type,group_id,supplier_id,upstream_group_id,state)
+     VALUES($1,'other-owner','onelink',$2,'33',$3,'ready')`,
+    [randomUUID(), existingGroupId, existing.upstreamId],
   );
   f.authOverride(async (action) =>
     action === 'GetVisualValidateResult'
@@ -540,7 +546,9 @@ it('never rebinds a completed session group ID already owned by another user', a
   expect(
     (
       await f.pool.query(
-        'SELECT owner_id,group_type FROM mio_material_groups WHERE upstream_group_id=$1',
+        `SELECT g.owner_id,g.group_type FROM mio_material_groups g
+         JOIN mio_material_group_bindings b ON b.group_id=g.id
+         WHERE b.upstream_group_id=$1`,
         [existing.upstreamId],
       )
     ).rows,
@@ -634,8 +642,8 @@ it('cleans at most100 due sessions per pass and preserves completed and not-yet-
   const complete = await pending(f);
   await f.authentication.complete(complete.row.id, complete.token, '10000');
   await f.pool.query(
-    `INSERT INTO mio_material_auth_sessions(id,owner_id,provider_type,provider_config_id,credential_version,request_id,input_hash,state,protocol_snapshot,return_target,created_at,expires_at,cipher_format,master_key_id,nonce,ciphertext,auth_tag,token_digest)
-   SELECT md5('session-'||x)::uuid,owner_id,provider_type,provider_config_id,credential_version,md5('request-'||x)::uuid,input_hash,'pending',protocol_snapshot,return_target,created_at-interval '21 minutes',expires_at-interval '21 minutes',cipher_format,master_key_id,nonce,ciphertext,auth_tag,token_digest FROM mio_material_auth_sessions CROSS JOIN generate_series(1,101) x WHERE id=$1`,
+    `INSERT INTO mio_material_auth_sessions(id,owner_id,provider_type,supplier_id,provider_config_id,credential_version,request_id,input_hash,state,protocol_snapshot,return_target,created_at,expires_at,cipher_format,master_key_id,nonce,ciphertext,auth_tag,token_digest)
+   SELECT md5('session-'||x)::uuid,owner_id,provider_type,supplier_id,provider_config_id,credential_version,md5('request-'||x)::uuid,input_hash,'pending',protocol_snapshot,return_target,created_at-interval '21 minutes',expires_at-interval '21 minutes',cipher_format,master_key_id,nonce,ciphertext,auth_tag,token_digest FROM mio_material_auth_sessions CROSS JOIN generate_series(1,101) x WHERE id=$1`,
     [p.row.id],
   );
   await f.store.authentication.expire();

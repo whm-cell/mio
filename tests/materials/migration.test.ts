@@ -77,7 +77,9 @@ it('previews without writes, migrates explicitly and idempotently without modify
     )
   ).rows;
   expect(tables.map((row) => row.tablename)).toEqual([
+    'mio_material_asset_bindings',
     'mio_material_auth_sessions',
+    'mio_material_group_bindings',
     'mio_material_groups',
     'mio_material_operations',
     'mio_material_references',
@@ -95,49 +97,77 @@ it('previews without writes, migrates explicitly and idempotently without modify
   expect(upgraded.status, upgraded.stderr).toBe(0);
   await checkMaterialAuthSchema(pool);
 });
-it.each(['owner-column', 'extra-column', 'wrong-predicate', 'not-unique'])(
-  'rejects weakened same-name global uniqueness without repairing or writing startup schema: %s',
-  async (kind) => {
+it.each([
+  {
+    kind: 'group',
+    indexName: 'mio_material_group_bindings_group_supplier',
+    columns: 'group_id,supplier_id',
+  },
+  {
+    kind: 'group-upstream',
+    indexName: 'mio_material_group_bindings_supplier_upstream',
+    columns: 'provider_type,supplier_id,upstream_group_id',
+  },
+  {
+    kind: 'asset',
+    indexName: 'mio_material_asset_bindings_material_supplier',
+    columns: 'material_id,supplier_id',
+  },
+  {
+    kind: 'asset-upstream',
+    indexName: 'mio_material_asset_bindings_supplier_upstream',
+    columns: 'provider_type,supplier_id,upstream_asset_id',
+  },
+] as const)(
+  'rejects a weakened supplier binding index without repairing startup schema: %s',
+  async ({ kind, indexName, columns }) => {
     const { db, pool } = await fixture();
     await pool.query(assetSchemaSQL);
     await pool.query(materialSchemaSQL);
-    await pool.query('DROP INDEX mio_material_groups_upstream_unique');
-    const columns =
-      kind === 'owner-column'
-        ? 'owner_id,provider_type,upstream_group_id'
-        : kind === 'extra-column'
-          ? 'provider_type,upstream_group_id,name'
-          : 'provider_type,upstream_group_id';
+    const predicate = kind.endsWith('upstream')
+      ? kind.startsWith('group')
+        ? 'upstream_group_id IS NOT NULL'
+        : 'upstream_asset_id IS NOT NULL'
+      : "state <> 'deleted'";
+    await pool.query(`DROP INDEX ${indexName}`);
     await pool.query(
-      `CREATE ${kind === 'not-unique' ? '' : 'UNIQUE'} INDEX mio_material_groups_upstream_unique ON mio_material_groups(${columns}) WHERE upstream_group_id IS NOT NULL${kind === 'wrong-predicate' ? " AND state='ready'" : ''}`,
+      `CREATE INDEX ${indexName} ON ${kind.startsWith('group') ? 'mio_material_group_bindings' : 'mio_material_asset_bindings'}(${columns}) WHERE ${predicate}`,
     );
-    await expect(checkMaterialSchema(pool)).rejects.toThrow('exact global upstream uniqueness');
+    await expect(checkMaterialSchema(pool)).rejects.toThrow(
+      'exact supplier binding indexes required',
+    );
     await expect(createMaterialStore(db.url)).rejects.toThrow('MATERIAL_SCHEMA');
     const before = (
       await pool.query(
-        "SELECT indexdef FROM pg_indexes WHERE schemaname=current_schema() AND indexname='mio_material_groups_upstream_unique'",
+        'SELECT indexdef FROM pg_indexes WHERE schemaname=current_schema() AND indexname=$1',
+        [indexName],
       )
     ).rows;
     await pool.query(materialSchemaSQL);
-    await expect(checkMaterialSchema(pool)).rejects.toThrow('exact global upstream uniqueness');
+    await expect(checkMaterialSchema(pool)).rejects.toThrow(
+      'exact supplier binding indexes required',
+    );
     expect(
       (
         await pool.query(
-          "SELECT indexdef FROM pg_indexes WHERE schemaname=current_schema() AND indexname='mio_material_groups_upstream_unique'",
+          'SELECT indexdef FROM pg_indexes WHERE schemaname=current_schema() AND indexname=$1',
+          [indexName],
         )
       ).rows,
     ).toEqual(before);
   },
 );
-it('checks the material global index as well as the group index', async () => {
+it('requires the material owner/id uniqueness constraint', async () => {
   const { pool } = await fixture();
   await pool.query(assetSchemaSQL);
   await pool.query(materialSchemaSQL);
-  await pool.query('DROP INDEX mio_materials_upstream_unique');
   await pool.query(
-    'CREATE UNIQUE INDEX mio_materials_upstream_unique ON mio_materials(owner_id,provider_type,upstream_asset_id) WHERE upstream_asset_id IS NOT NULL',
+    'ALTER TABLE mio_material_asset_bindings DROP CONSTRAINT mio_material_asset_bindings_owner_id_material_id_fkey',
   );
-  await expect(checkMaterialSchema(pool)).rejects.toThrow('exact global upstream uniqueness');
+  await pool.query(
+    'ALTER TABLE mio_materials DROP CONSTRAINT mio_materials_owner_id_id_key CASCADE',
+  );
+  await expect(checkMaterialSchema(pool)).rejects.toThrow('material owner/id uniqueness required');
 });
 
 it('upgrades the legacy image restriction without rewriting material identities or existing reference holds', async () => {
@@ -154,6 +184,7 @@ it('upgrades the legacy image restriction without rewriting material identities 
   const config = randomUUID();
   const image = randomUUID();
   const ref = randomUUID();
+  const groupBinding = randomUUID();
   const insert = (id: string, type: string) =>
     pool.query(
       `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,asset_type,name,state,registration_credential_version)
@@ -161,16 +192,21 @@ it('upgrades the legacy image restriction without rewriting material identities 
       [id, group, type],
     );
   await pool.query(
-    `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,
-      upstream_group_id,group_type,name,auth_status,state)
-     VALUES($1,'owner','onelink',$2,'onelink-volc-ark','group-20261120000000-abcde','aigc','group','not_applicable','ready')`,
+    `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,
+      group_type,name,auth_status,state)
+     VALUES($1,'owner','onelink',$2,'aigc','group','not_applicable','ready')`,
     [group, config],
+  );
+  await pool.query(
+    `INSERT INTO mio_material_group_bindings(id,owner_id,provider_type,group_id,supplier_id,upstream_group_id,state)
+     VALUES($1,'owner','onelink',$2,'33','group-20261120000000-abcde','ready')`,
+    [groupBinding, group],
   );
   await insert(image, 'image');
   await pool.query(
     `INSERT INTO mio_material_references(owner_id,request_id,input_index,material_id,group_id,
-      provider_config_id,upstream_asset_id,upstream_group_id)
-     VALUES('owner',$1,0,$2,$3,$4,'asset-20261120000000-abcde','group-20261120000000-abcde')`,
+      provider_config_id,supplier_id,upstream_asset_id,upstream_group_id)
+     VALUES('owner',$1,0,$2,$3,$4,'33','asset-20261120000000-abcde','group-20261120000000-abcde')`,
     [ref, image, group, config],
   );
   await expect(insert(randomUUID(), 'video')).rejects.toMatchObject({ code: '23514' });
@@ -193,7 +229,10 @@ it('upgrades the legacy image restriction without rewriting material identities 
   expect(
     (await pool.query('SELECT * FROM mio_material_references WHERE request_id=$1', [ref])).rows,
   ).toEqual([{ ...refBefore, asset_type: 'image' }]);
-  await pool.query("ALTER TABLE mio_materials ADD CHECK(asset_type='image') NOT VALID");
+  await pool.query('ALTER TABLE mio_materials DROP CONSTRAINT mio_materials_asset_type_check');
+  await pool.query(
+    "ALTER TABLE mio_materials ADD CONSTRAINT mio_materials_asset_type_check CHECK(asset_type='image') NOT VALID",
+  );
   await expect(checkMaterialSchema(pool)).rejects.toThrow(
     'image/video asset type constraints required',
   );

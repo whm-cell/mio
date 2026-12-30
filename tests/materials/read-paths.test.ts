@@ -35,6 +35,8 @@ it.each(['creating', 'deleting', 'unknown'])(
         material.id,
         material.revision,
         await f.provider.snapshotAccount(f.actor.userId),
+        undefined,
+        '33',
       ),
     ).rejects.toMatchObject({ code: 'MATERIAL_BUSY' });
     expect(await f.store.ownedMaterial(f.actor.userId, material.id)).toMatchObject({
@@ -292,11 +294,5 @@ it('adds five access-path indexes idempotently to existing tables without changi
       "SELECT indexdef FROM pg_indexes WHERE schemaname=current_schema() AND indexname IN ('mio_materials_upstream_unique','mio_material_groups_upstream_unique') ORDER BY indexname",
     )
   ).rows;
-  expect(unique).toHaveLength(2);
-  expect(
-    unique.every(
-      (index) =>
-        index.indexdef.startsWith('CREATE UNIQUE INDEX') && !index.indexdef.includes('owner_id'),
-    ),
-  ).toBe(true);
+  expect(unique).toEqual([]);
 });

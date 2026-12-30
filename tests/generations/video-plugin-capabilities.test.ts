@@ -179,9 +179,9 @@ it('mounts generation paths, gates material capabilities and enforces the drama 
       const imageId = randomUUID();
       const videoId = randomUUID();
       await pool.query(
-        `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,
-          upstream_group_id,group_type,name,auth_status,state)
-          VALUES($1,$2,'onelink',$3,'onelink-volc-ark','group-20261130000000-Plgin','aigc','group','not_applicable','ready')`,
+        `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,
+          group_type,name,auth_status,state)
+          VALUES($1,$2,'onelink',$3,'aigc','group','not_applicable','ready')`,
         [groupId, actor.userId, randomUUID()],
       );
       for (const [id, type] of [

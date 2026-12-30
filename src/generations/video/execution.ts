@@ -92,7 +92,7 @@ export interface VideoCheckpoint {
 }
 
 export interface VideoMaterialPrep {
-  supplierId: string;
+  supplierId: string | null;
   deadlineAt: string;
   healedMaterialIds: string[];
 }

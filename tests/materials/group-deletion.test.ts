@@ -54,8 +54,10 @@ it('confirms the exact mapped group and cascades known, locally deleted, unseen 
   await f.service.sync(f.actor, target.groupId);
   await f.service.sync(f.actor, other.groupId);
   const members = await f.store.materials(f.actor.userId, target.groupId, 20);
-  const member = members.find((row) => row.upstream_asset_id === known)!;
-  const tombstone = members.find((row) => row.upstream_asset_id === hidden)!;
+  const memberId = await f.materialIdForUpstream(known);
+  const tombstoneId = await f.materialIdForUpstream(hidden);
+  const member = members.find((row) => row.id === memberId)!;
+  const tombstone = members.find((row) => row.id === tombstoneId)!;
   await f.service.remove(
     f.actor,
     'material',
@@ -111,7 +113,9 @@ it('confirms the exact mapped group and cascades known, locally deleted, unseen 
   expect(
     (
       await f.pool.query(
-        'SELECT id,upstream_asset_id,state,revision,deleted_at FROM mio_materials WHERE owner_id=$1 AND group_id=$2 ORDER BY upstream_asset_id',
+        `SELECT m.id,b.upstream_asset_id,m.state,m.revision,m.deleted_at
+         FROM mio_materials m JOIN mio_material_asset_bindings b ON b.material_id=m.id
+         WHERE m.owner_id=$1 AND m.group_id=$2 ORDER BY b.upstream_asset_id`,
         [f.actor.userId, target.groupId],
       )
     ).rows,
@@ -134,7 +138,9 @@ it('confirms the exact mapped group and cascades known, locally deleted, unseen 
   expect(
     (
       await f.pool.query(
-        'SELECT state,upstream_group_id,deleted_at FROM mio_material_groups WHERE id=$1',
+        `SELECT g.state,b.upstream_group_id,g.deleted_at FROM mio_material_groups g
+         LEFT JOIN mio_material_group_bindings b ON b.group_id=g.id AND b.supplier_id='33'
+         WHERE g.id=$1`,
         [target.groupId],
       )
     ).rows[0],
@@ -145,7 +151,6 @@ it('confirms the exact mapped group and cascades known, locally deleted, unseen 
   });
   expect((await f.store.materials(f.actor.userId, other.groupId, 20))[0]).toMatchObject({
     state: 'active',
-    upstream_asset_id: unrelated,
   });
   expect(await cascade(f, target, requestId)).toEqual(operation);
   expect(calls(f, before)).toHaveLength(2);
@@ -249,7 +254,9 @@ it('blocks confirmed deletion during live sync and never imports its late page a
     ]);
     const members = () =>
       f.pool.query(
-        'SELECT id,owner_id,upstream_asset_id,state,deleted_at,revision FROM mio_materials WHERE group_id=$1 ORDER BY id',
+        `SELECT m.id,m.owner_id,b.upstream_asset_id,m.state,m.deleted_at,m.revision
+         FROM mio_materials m JOIN mio_material_asset_bindings b ON b.material_id=m.id
+         WHERE m.group_id=$1 ORDER BY m.id`,
         [group.groupId],
       );
     const storedGroup = () =>
@@ -259,7 +266,6 @@ it('blocks confirmed deletion during live sync and never imports its late page a
     expect(deletedGroup).toMatchObject({
       state: 'deleted',
       owner_id: f.actor.userId,
-      upstream_group_id: group.upstreamId,
       deleted_at: expect.any(Date),
     });
     expect(afterDeletion).toHaveLength(2);
@@ -500,10 +506,9 @@ it.each([
       'GetAssetGroup',
       'DeleteAssetGroup',
     ]);
-    expect((await f.store.materials(f.actor.userId, group.groupId, 20))[0]).toMatchObject({
-      state: 'active',
-      upstream_asset_id: asset,
-    });
+    const retained = (await f.store.materials(f.actor.userId, group.groupId, 20))[0]!;
+    expect(retained).toMatchObject({ state: 'active' });
+    expect(await f.upstreamAsset(retained.id)).toBe(asset);
     expect(await f.service.group(f.actor, group.groupId)).toMatchObject({
       state: state === 'failed' ? 'ready' : 'unknown',
     });

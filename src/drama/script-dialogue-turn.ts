@@ -219,8 +219,7 @@ export function readDialogueTurn(
       appendCount,
       episodeCountSpecified:
         headerEpisodeCountSpecified ||
-        validSpecifiedCount ||
-        single ||
+        (scope.kind === 'draft' && (validSpecifiedCount || single)) ||
         (scope.kind === 'rewrite' && scope.episodeCount !== null),
     };
   };

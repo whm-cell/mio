@@ -376,7 +376,10 @@ export class DramaDialogue {
             episodeCount,
             episodeDurationSeconds: turn.settings.episodeDurationSeconds,
           };
+          const structure = await this.workspace.structure(client, projectId);
           if (
+            workspace.stage === 'dialogue' &&
+            structure?.data == null &&
             text === normalizeScriptText(workspace.text) &&
             dialogueSettings.episodeCount === workspace.dialogueSettings.episodeCount &&
             dialogueSettings.episodeDurationSeconds ===

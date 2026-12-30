@@ -721,6 +721,108 @@ it('keeps budgeted episode offsets aligned after removing a manuscript preamble'
   expect(orderedScriptEpisodes(text)[0]!.text).not.toContain('故事梗概');
 });
 
+it('bounds a very large CJK preamble after preserving summaries under a tight design budget', async () => {
+  const count = 7;
+  const titles = ['门前', '回声', '铁轨', '旧站', '证词', '夜行', '归家'];
+  const facts = Array.from({ length: count }, () => '线索'.repeat(3));
+  const summaryFor = (limit: number) =>
+    facts
+      .map(
+        (fact, index) =>
+          `第${index + 1}集 ${titles[index]}：${Array.from(fact).slice(0, limit).join('')}`,
+      )
+      .join('\n');
+  const minimumSummary = titles
+    .map((title, index) => `第${index + 1}集 ${title.padEnd(1, 'x')}：x`)
+    .join('\n');
+  const maxOutputTokens = 512;
+  const designTokens = (summary: string, preamble: string) => {
+    const built = scriptDesignSpec.buildInput({
+      sharedContext: [
+        formatDataBlock('episode_summaries', summary),
+        ...(preamble ? [formatDataBlock('script_preamble', preamble)] : []),
+      ].join('\n'),
+      verifiedSubjects: scriptBlueprint.subjects,
+    });
+    return (
+      estimateTokens(built.system) +
+      estimateTokens(built.sharedContext ?? '') +
+      estimateTokens(built.prompt) +
+      maxOutputTokens * 2 +
+      1024
+    );
+  };
+  const fullSummary = summaryFor(facts[0]!.length);
+  const preamblePrefix = (length: number) => '山'.repeat(length);
+  const preamble = preamblePrefix(2048);
+  const contextWindow = Math.max(
+    designTokens(fullSummary, ''),
+    designTokens(minimumSummary, preamblePrefix(64)),
+  );
+  expect(designTokens(minimumSummary, preamblePrefix(128))).toBeGreaterThan(contextWindow);
+  expect(designTokens(summaryFor(1), preamblePrefix(64))).toBeGreaterThan(contextWindow);
+  expect(designTokens(fullSummary, preamblePrefix(16))).toBeLessThanOrEqual(contextWindow);
+  const episodes = titles.map(
+    (title, index) => `## 第${index + 1}集：${title}\n阿青在山门前等候。`,
+  );
+  const text = preamble + '\n\n' + episodes.join('\n\n');
+  const plan: ScriptTaskPlan = {
+    action: 'script_confirm',
+    input: {
+      ...manuscript(text),
+      episodeBatchEnds: [count],
+    },
+  };
+  const batch = {
+    episodes: titles.map((title, index) => ({
+      episodeNumber: index + 1,
+      title,
+      keyPlotPoints: [facts[index]],
+      cliffhanger: '山路尽头传来回声。',
+    })),
+    subjects: [
+      {
+        ...scriptBlueprint.subjects[0],
+        episodeNumbers: Array.from({ length: count }, (_, index) => index + 1),
+      },
+    ],
+  };
+  const f = promptFixture('openai-chat', async (request) => {
+    const messages = promptMessages((await request.clone().json()) as Record<string, unknown>);
+    return protocolResponse(
+      request,
+      messages.at(-1)?.startsWith('仅提取第')
+        ? JSON.stringify(batch)
+        : JSON.stringify({ scriptDesign: scriptBlueprint.scriptDesign }),
+    );
+  });
+  try {
+    const { task, snapshot, runner } = scriptExecution(f, plan, {
+      contextWindow,
+      maxOutputTokens,
+    });
+    const result = await executeScriptTask(task, snapshot, runner);
+    expect(result).toMatchObject({ state: 'succeeded' });
+    const design = promptMessages(f.requests.at(-1)!.body);
+    const shared = design[1]!;
+    expect(shared).toContain(formatDataBlock('episode_summaries', fullSummary));
+    const marker = '<mio_material name="script_preamble">';
+    const markerIndex = shared.indexOf(marker);
+    expect(markerIndex).toBeGreaterThanOrEqual(0);
+    const start = markerIndex + marker.length;
+    const end = shared.indexOf('</mio_material>', start);
+    const sentPreamble = shared.slice(start, end);
+    expect(sentPreamble.length).toBeGreaterThan(0);
+    expect(sentPreamble.length).toBeLessThan(preamble.length);
+    expect(preamble.startsWith(sentPreamble)).toBe(true);
+    for (const body of f.requests.slice(0, -1).map(({ body }) => promptMessages(body)))
+      expect(body[1]).not.toContain('<mio_material name="script_preamble">');
+  } finally {
+    await f.runtime.close();
+    vi.unstubAllGlobals();
+  }
+});
+
 it('expands sparse references in a single synthetic 68-episode batch through design', async () => {
   const numbers = [1, 15, 40, 68];
   const text = batchEpisodes

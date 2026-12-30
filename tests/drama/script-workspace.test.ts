@@ -19,6 +19,7 @@ import { syncDramaReferences } from '../../src/drama/references.ts';
 import { transaction } from '../../src/generations/transaction.ts';
 import { DramaTaskRunner } from '../../src/drama/task-runner.ts';
 import { executeScriptTask } from '../../src/drama/script-task-runner.ts';
+import { readDialogueTurn } from '../../src/drama/script-dialogue-turn.ts';
 import { createDramaPromptRunner } from '../../src/drama/prompt-execution.ts';
 import { createPromptRuntime } from '../../src/prompts/runner.ts';
 import type { PromptModelCaller } from '../../src/prompts/contracts.ts';
@@ -57,6 +58,16 @@ async function json<T>(response: Response, status = 200): Promise<T> {
 async function error(response: Response, status: number, code: string) {
   expect(await json(response, status)).toMatchObject({ error: { code } });
 }
+
+it('does not mark a non-draft single-episode phrase as an explicit count', () => {
+  const turn = readDialogueTurn('换个单集剧本，讲一个新故事', {
+    episodeCount: 3,
+    episodeDurationSeconds: null,
+  }).initial;
+  expect(turn.scope.kind).not.toBe('draft');
+  expect(turn.settings.episodeCount).toBe(3);
+  expect(turn.episodeCountSpecified).toBe(false);
+});
 
 it('binds new ordinary and script conversations to the current platform default and keeps saved bindings', async () => {
   const before = f.modelRequests.length;
@@ -3456,6 +3467,83 @@ it('explicitly replaces a completed draft while keeping automatic adoption discu
   expect(
     await json<WorkspaceRow & { latestCompletedTurnRequestId: string | null }>(await call(path)),
   ).toMatchObject({ latestCompletedTurnRequestId: replacementTurnRequestId });
+});
+
+it('clears an edited structure when replace receives the unchanged dialogue text', async () => {
+  const source = [
+    '## 第1集：门前\n阿青在山门前捡到旧信。',
+    '## 第2集：追踪\n阿青沿铁路线追踪寄信人。',
+    '## 第3集：回家\n阿青带着答案回到山城。',
+  ].join('\n\n');
+  const p = await project(source);
+  const path = base(p.id) + '/script';
+  f.respond(
+    JSON.stringify({
+      episodes: episodeOutlines(3).episodes.map(
+        ({ episodeNumber, title, keyPlotPoints, cliffhanger }) => ({
+          episodeNumber,
+          title,
+          keyPlotPoints,
+          cliffhanger,
+        }),
+      ),
+      subjects: [{ ...scriptBlueprint.subjects[0], episodeNumbers: [1, 2, 3] }],
+    }),
+  );
+  f.respond(JSON.stringify({ scriptDesign: scriptBlueprint.scriptDesign }));
+  const accepted = await json<TaskRow>(
+    await call(path + '/confirm', {
+      requestId: randomUUID(),
+      baseRevision: 2,
+      modelRef: chat.modelRef,
+      episodeCount: 3,
+    }),
+    202,
+  );
+  expect((await task(p.id, accepted.id)).state).toBe('succeeded');
+  const structured = await json<WorkspaceRow>(await call(path));
+  const edited = await json<WorkspaceRow>(
+    await call(
+      path + '/structure',
+      {
+        requestId: randomUUID(),
+        baseRevision: structured.revision,
+        operations: [{ op: 'updateDesign', changes: { coreConflict: '已改写的核心冲突。' } }],
+      },
+      'PATCH',
+    ),
+  );
+  expect(edited.stage).toBe('structured');
+  const reopened = await json<WorkspaceRow>(
+    await call(path + '/reopen', { requestId: randomUUID(), baseRevision: edited.revision }),
+    201,
+  );
+  expect(reopened).toMatchObject({ stage: 'dialogue', text: structured.text });
+  const { conversationId } = await json<{ conversationId: string }>(
+    await call(path + '/dialogue', { modelRef: chat.modelRef }),
+    201,
+  );
+  const bound = await json<WorkspaceRow>(await call(path));
+  const turnRequestId = await completedScriptTurn(conversationId, '换个故事', reopened.text);
+  const replaced = await json<ScriptWorkspaceRow & { applied: boolean }>(
+    await call(path + '/adoptions', {
+      requestId: randomUUID(),
+      baseRevision: bound.revision,
+      conversationId,
+      turnRequestId,
+      mode: 'replace',
+    }),
+    201,
+  );
+  expect(replaced).toMatchObject({
+    applied: true,
+    revision: bound.revision + 1,
+    stage: 'dialogue',
+    text: reopened.text,
+  });
+  const cleared = await json<WorkspaceRow & { structure: { data: null } | null }>(await call(path));
+  expect(cleared.structure?.data ?? null).toBeNull();
+  await error(await call(path + '/structure'), 409, 'STRUCTURE_REQUIRED');
 });
 
 it('rejects explicit replacement for discussion and truncated turns before saving', async () => {

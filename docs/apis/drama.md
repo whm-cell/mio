@@ -568,7 +568,7 @@ GET Task 的 scriptProgress 可能包含 completedEpisodeNumbers、failedEpisode
 
 输入：`{requestId,baseRevision,conversationId,turnRequestId,mode?}`，turnRequestId 沿对话的 1–80 位字母/数字/下划线/连字符规则。mode 缺省为 `auto`，可选 `auto | replace`，其他值在入口返回 400 `BODY_INVALID`。
 
-成功：201 工作区及 applied。`auto` 保持现有范围判断，applied=true 对应一条 dialogue 修订，讨论、范围不明、响应未交付所需正文、重复结果或输出截断返回 applied=false，并保留当前正文、设定与 revision。`replace` 跳过自然语言范围判断，仅接受未截断且含 1–200 个连续集号、每集正文非空的完整剧本。通过后整稿替换正文，stage 置为 dialogue，source 置为 dialogue，structure 清空，applied=true。正文和设定均未变化时返回 applied=true 且不新增 revision。max-tokens 在 `replace` 下返回 409 `SCRIPT_TURN_TRUNCATED`。
+成功：201 工作区及 applied。`auto` 保持现有范围判断，applied=true 对应一条 dialogue 修订，讨论、范围不明、响应未交付所需正文、重复结果或输出截断返回 applied=false，并保留当前正文、设定与 revision。`replace` 跳过自然语言范围判断，仅接受未截断且含 1–200 个连续集号、每集正文非空的完整剧本。通过后整稿替换正文，stage 置为 dialogue，source 置为 dialogue，structure 清空，applied=true。正文和设定均未变化时，只有当前 workspace 已是 dialogue 且结构 data 为空才会快速返回并不新增 revision；结构化工作区会回退为 dialogue 并清空 structure。max-tokens 在 `replace` 下返回 409 `SCRIPT_TURN_TRUNCATED`。
 
 错误：`replace` 下截断正文返回 409 `SCRIPT_TURN_TRUNCATED`，缺少连续集号或空正文返回 409 `SCRIPT_DRAFT_REQUIRED`。其余错误为 409 SCRIPT_CONVERSATION_MISMATCH/SCRIPT_PUBLISHED；指定请求非 completed 为 409 CONVERSATION_TURN_NOT_COMPLETED，无持久输入关联为 409 CONVERSATION_TURN_CORRELATION_MISSING；原生日志中该轮缺失、未成功结束或无非空正文为 409 CONVERSATION_TURN_UNAVAILABLE；合并后的整篇正文规范化后超过 300,000 个 Unicode 码点返回 `413 SCRIPT_TOO_LARGE`，更新后的结构中任一单集正文超过 256 KiB 或整体结构超限返回 `413 STRUCTURE_TOO_LARGE`。归属或请求不存在沿对话 404，读取端口不可用为 503 CONVERSATION_TURN_UNAVAILABLE。
 

@@ -290,23 +290,19 @@ async function compileAuthoredEpisodes(
     ].join('\n'),
     verifiedSubjects,
   });
-  const minimumSummary = drafts
-    .map(({ title }, index) => `第${index + 1}集 ${title.padEnd(1, 'x')}：x`)
-    .join('\n');
-  const boundedPreamble = sourcePreamble
-    ? (compactPartFacts(
-        [sourcePreamble],
-        (preamble) =>
-          scriptPromptFits(snapshot, scriptDesignSpec, designInput(minimumSummary, preamble)),
-        () => '',
-      ) ?? '')
-    : '';
   const summary = compactPartFacts(
     drafts.map(({ summary }) => summary),
-    (text) => scriptPromptFits(snapshot, scriptDesignSpec, designInput(text, boundedPreamble)),
+    (text) => scriptPromptFits(snapshot, scriptDesignSpec, designInput(text, '')),
     (index) => `第${index + 1}集 ${drafts[index]!.title}：`,
   );
   if (summary === null) return { state: 'failed', error: 'MODEL_CONTEXT_BUDGET_INSUFFICIENT' };
+  const boundedPreamble = sourcePreamble
+    ? (compactPartFacts(
+        [sourcePreamble],
+        (preamble) => scriptPromptFits(snapshot, scriptDesignSpec, designInput(summary, preamble)),
+        () => '',
+      ) ?? '')
+    : '';
   const design = await runStage(
     run,
     scriptDesignSpec,

@@ -318,7 +318,7 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 
 成功：200 `{title,document,nodeStates}`。布局保留视口、节点和组位置、数值宽高、父组和连线，并使用本快照内的节点和边标识。节点状态为 `{nodeId,currentResultId,outputs}`，输出为选中批次内仍可公开的 `{resultId,index,text}` 或 `{resultId,index,assetId}`。没有选中结果的媒体节点可以展示直接保存在节点 `props.assetId` 的本人普通媒体。选中的结果无法公开时，该节点公开结果为空。
 
-剪辑节点（含空工程和组内节点）以 `free-canvas-node` 返回，`props.nodeType` 为 `clip`，按已有布局提供坐标、数值尺寸和快照内的父组编号。入边通过 `businessBindings` 给出快照内的来源节点、目标节点和顺序。节点状态为 `{nodeId,currentResultId:null,outputs:[]}`。不返回 `props.clip`、`referenceInputs`、源版本键、轨道或字幕，不授予工程读取、编辑或导出权限。
+剪辑节点（含空工程和组内节点）以 `free-canvas-node` 返回，`props.nodeType` 为 `clip`，按已有布局提供坐标、数值尺寸和快照内的父组编号。若节点缺少尺寸且剪辑保存了合法 `aspectRatio`，分享快照按保存的 `resolution`（缺省为 `1080p`）补齐 `width` 与 `height`。剪辑存在可见的首个图片片段时返回 `coverAssetId`，存在就绪的首个视频 `poster` 或 `thumbnail` 派生图时返回对应的 `coverAssetId`。首个片段带有裁剪构图时才返回白名单字段组成的 `coverTransform`，视频没有就绪派生图时不返回封面或构图。首个片段按 `start` 最小选择，同一时间按轨道编号更高者优先，并跳过隐藏片段和隐藏轨道。封面仅在片段源键仍与当前画布公开资产一致时投影。入边通过 `businessBindings` 给出快照内的来源节点、目标节点和顺序。节点状态为 `{nodeId,currentResultId:null,outputs:[]}`。不返回 `props.clip`、`referenceInputs`、源版本键、轨道或字幕，不授予工程读取、编辑或导出权限。
 
 错误：令牌不存在、已失效，或者源画布无法继续公开时返回 404 `SHARE_NOT_FOUND`。
 

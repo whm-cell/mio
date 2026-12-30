@@ -1,4 +1,6 @@
-import type { CanvasStore } from './store.ts';
+import type { transaction } from '../generations/transaction.ts';
+
+type Query = Pick<Parameters<typeof transaction>[0], 'query'>;
 
 export interface VideoDerivative {
   sourceId: string;
@@ -44,7 +46,7 @@ const computed = `UNION ALL
 /** Pass only already-authorized source IDs. First live file per role wins. Frozen copies have
  * their own holders and remain resolvable without a worker or the original job tables. */
 export async function videoDerivatives(
-  db: Pick<CanvasStore['pool'], 'query'>,
+  db: Query,
   ids: readonly string[],
 ): Promise<VideoDerivative[]> {
   if (!ids.length) return [];

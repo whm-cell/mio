@@ -207,6 +207,33 @@ it('returns the accepted request before current revision or permissions and pers
   }
 });
 
+it('deletes an empty failed group locally and keeps deleting groups not ready', async () => {
+  const f = await fixture();
+  const failed = await f.create('Failed');
+  await f.pool.query("UPDATE mio_material_groups SET state='failed' WHERE id=$1", [failed.groupId]);
+  await f.pool.query('DELETE FROM mio_material_group_bindings WHERE group_id=$1', [failed.groupId]);
+
+  const operation = await cascade(f, failed);
+  expect(operation).toMatchObject({ state: 'succeeded', resultLocalId: failed.groupId });
+  expect(
+    (
+      await f.pool.query('SELECT state,deleted_at FROM mio_material_groups WHERE id=$1', [
+        failed.groupId,
+      ])
+    ).rows[0],
+  ).toMatchObject({ state: 'deleted', deleted_at: expect.any(Date) });
+
+  const deleting = await f.create('Deleting');
+  await f.pool.query("UPDATE mio_material_groups SET state='deleting' WHERE id=$1", [
+    deleting.groupId,
+  ]);
+  await expect(cascade(f, deleting)).rejects.toMatchObject({
+    status: 409,
+    code: 'MATERIAL_GROUP_NOT_READY',
+    publicMessage: '当前素材组尚未就绪或不可用，请刷新素材库后重试',
+  });
+});
+
 it('blocks confirmed deletion during live sync and never imports its late page after cascade', async () => {
   const f = await fixture();
   const group = await f.create();

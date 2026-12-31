@@ -48,7 +48,7 @@ Seedance `full` 模式可以按[视频生成 HTTP 契约](compute.md#post-apiv1g
 
 输入：可选 `type=real|aigc`、不透明 `cursor`、`limit`（默认 20、1–100），参数不得重复。
 
-成功：200 `{items:GroupView[],nextCursor:string|null}`，按 createdAt/id 降序；本地已删除组不出现，分页游标保留数据库微秒精度。同步租约到期后，列表和详情立即按数据库时间报告 `lastSyncStatus=failed`、`lastSyncErrorCode=MATERIAL_SYNC_LEASE_EXPIRED`，保留最近成功的 `lastSyncedAt`。无需发起新的同步来结束旧状态。
+成功：200 `{items:GroupView[],nextCursor:string|null}`，按 createdAt/id 降序；列表仅返回 `ready` 与 `deleting` 分组，`creating`、`unknown`、`failed` 和本地已删除组不出现，`deleting` 组的 `coverMaterials` 为空。分页游标保留数据库微秒精度。未确认建组仍通过 `GET /api/v1/materials/operations/{id}` 恢复。同步租约到期后，列表和详情立即按数据库时间报告 `lastSyncStatus=failed`、`lastSyncErrorCode=MATERIAL_SYNC_LEASE_EXPIRED`，保留最近成功的 `lastSyncedAt`。无需发起新的同步来结束旧状态。
 
 错误：参数或游标非法 400；其余见共同约定。
 

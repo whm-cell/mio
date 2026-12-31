@@ -4,6 +4,7 @@ import { isUuidV4 } from '@mio/foundation/identifiers';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import {
   MaterialError,
+  MATERIAL_GROUP_NOT_READY_PUBLIC_MESSAGE,
   groupView,
   materialView,
   operationView,
@@ -112,6 +113,10 @@ const MATERIAL_PUBLIC_MESSAGES = {
   remoteOnlyCannotHandoff: '该认证素材缺少本地原件，无法自动跨线路同步，请重新上传原文件',
   prepUnknown: '跨线路同步认证素材结果未确认，请稍后刷新状态或重试',
 } as const;
+const groupNotReady = () =>
+  new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_GROUP_NOT_READY', undefined, {
+    publicMessage: MATERIAL_GROUP_NOT_READY_PUBLIC_MESSAGE,
+  });
 
 async function registrationSource(
   source: MaterialSource,
@@ -447,7 +452,7 @@ export function createMaterialService(
           group.state !== 'ready' ||
           (group.group_type === 'real' && group.auth_status !== 'verified')
         )
-          throw new MaterialError(409, 'MATERIAL_GROUP_NOT_READY');
+          throw groupNotReady();
         const snapshot = await credentials.snapshotAccount(owner);
         const { key, supplierId } = await currentLine(owner, snapshot);
         let frozen: MaterialSourceSnapshot;
@@ -464,6 +469,10 @@ export function createMaterialService(
           if (imageSlot) activeImages--;
         }
         const binding = await ensureAigcBinding(owner, group, supplierId, key);
+        if (binding.state !== 'ready' || !binding.upstream_group_id)
+          throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_BUSY', undefined, {
+            publicMessage: '素材组正在同步到当前线路，请稍后重试',
+          });
         const url = await assets.materialUrl(owner, { assetId, ...frozen }, stop.signal);
         stop.signal.throwIfAborted();
         const { operation: op, fresh } = await store.beginRegister(
@@ -544,8 +553,7 @@ export function createMaterialService(
         const snapshot = await credentials.snapshotAccount(owner);
         const { key, supplierId } = await currentLine(owner, snapshot);
         const binding = await store.groupBinding(owner, id, supplierId);
-        if (!binding?.upstream_group_id || binding.state !== 'ready')
-          throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_GROUP_NOT_READY');
+        if (!binding?.upstream_group_id || binding.state !== 'ready') throw groupNotReady();
         const { group, lease } = await store.claimGroup(
           owner,
           id,
@@ -595,8 +603,7 @@ export function createMaterialService(
         const assetBinding = await store.materialBinding(owner, id, supplierId);
         if (!assetBinding?.upstream_asset_id || ['registering'].includes(owned.state))
           throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_BUSY');
-        if (group.state !== 'ready' || !groupBinding?.upstream_group_id)
-          throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_GROUP_NOT_READY');
+        if (group.state !== 'ready' || !groupBinding?.upstream_group_id) throw groupNotReady();
         const material = await store.claimRefresh(owner, id, group.id, supplierId);
         stop.signal.throwIfAborted();
         await upstream.getGroup(key, groupBinding.upstream_group_id, stop.signal);
@@ -1135,7 +1142,7 @@ export function createMaterialService(
                 group.state !== 'ready' ||
                 binding?.upstream_group_id !== claim.protocol_snapshot.upstreamGroupId
               )
-                throw new MaterialError(409, 'MATERIAL_GROUP_NOT_READY');
+                throw groupNotReady();
               const upstreamGroupId = binding!.upstream_group_id!;
               await upstream.getGroup(key, upstreamGroupId, signal);
               const item = await upstream.getMaterial(
@@ -1155,7 +1162,7 @@ export function createMaterialService(
                 claim.protocol_snapshot.supplierId!,
               );
               const upstreamId = binding?.upstream_group_id ?? claim.protocol_snapshot.upstreamId;
-              if (!upstreamId) throw new MaterialError(409, 'MATERIAL_GROUP_NOT_READY');
+              if (!upstreamId) throw groupNotReady();
               await upstream.getGroup(key, upstreamId, signal);
               signal.throwIfAborted();
               await store.finishRecovery(owner, claim, true, null);
@@ -1171,8 +1178,7 @@ export function createMaterialService(
                 claim.target_group_id!,
                 claim.protocol_snapshot.supplierId!,
               );
-              if (!binding?.upstream_group_id)
-                throw new MaterialError(409, 'MATERIAL_GROUP_NOT_READY');
+              if (!binding?.upstream_group_id) throw groupNotReady();
               await upstream.getGroup(key, binding.upstream_group_id, signal);
               const upstreamGroupId = binding.upstream_group_id;
               exists = await upstreamExists(() =>

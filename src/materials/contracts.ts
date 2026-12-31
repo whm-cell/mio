@@ -1,6 +1,8 @@
 import { HttpError } from '@mio/foundation/errors';
 
 export class MaterialError extends HttpError {}
+export const MATERIAL_GROUP_NOT_READY_PUBLIC_MESSAGE =
+  '当前素材组尚未就绪或不可用，请刷新素材库后重试';
 export interface MaterialPrincipal {
   userId: string;
   sessionId: string;

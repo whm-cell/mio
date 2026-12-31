@@ -4,7 +4,12 @@ import { createId } from '@mio/foundation/identifiers';
 import { HttpError } from '@mio/foundation/errors';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { createLogger } from '@mio/foundation/logging';
-import { MATERIAL_SYNC_LEASE_EXPIRED, MaterialError, observedMaterialStatus } from './contracts.ts';
+import {
+  MATERIAL_GROUP_NOT_READY_PUBLIC_MESSAGE,
+  MATERIAL_SYNC_LEASE_EXPIRED,
+  MaterialError,
+  observedMaterialStatus,
+} from './contracts.ts';
 import type {
   CountedGroupRow,
   GroupBindingRow,
@@ -30,7 +35,15 @@ import { assertVideoMaterialsIdle, videoMaterialSources } from './video-referenc
 
 const log = createLogger('app', 'material-store');
 const missing = () => new MaterialError(HTTP_STATUS.NOT_FOUND, 'MATERIAL_NOT_FOUND');
-const conflict = (code = 'REVISION_CONFLICT') => new MaterialError(HTTP_STATUS.CONFLICT, code);
+const conflict = (code = 'REVISION_CONFLICT') =>
+  new MaterialError(
+    HTTP_STATUS.CONFLICT,
+    code,
+    undefined,
+    code === 'MATERIAL_GROUP_NOT_READY'
+      ? { publicMessage: MATERIAL_GROUP_NOT_READY_PUBLIC_MESSAGE }
+      : undefined,
+  );
 const syncExpired = `(last_sync_status IS NOT DISTINCT FROM 'running' AND
   (sync_lease_until IS NULL OR sync_lease_until<=statement_timestamp())) AS sync_expired`;
 const groupMaterialCount = `(SELECT count(*)::int FROM mio_materials m
@@ -456,7 +469,7 @@ export class MaterialStore {
         `SELECT g.*, ${syncExpired}, to_char(g.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_time,
            ${groupMaterialCount}, covers.cover_materials
          FROM (
-           SELECT g.* FROM mio_material_groups g WHERE g.owner_id=$1 AND g.state<>'deleted'${typeFilter}${cursorFilter}
+           SELECT g.* FROM mio_material_groups g WHERE g.owner_id=$1 AND g.state IN ('ready','deleting')${typeFilter}${cursorFilter}
            ORDER BY g.created_at DESC,g.id DESC LIMIT $${pageLimit}
          ) g ${groupCovers}
          ORDER BY g.created_at DESC,g.id DESC`,
@@ -1249,7 +1262,9 @@ export class MaterialStore {
   ) {
     return withMaterialTransaction(this.pool, async (client) => {
       const group = await this.group(client, owner, id, true);
-      this.assertMutable(group, revision);
+      if (group.revision !== revision) throw conflict();
+      if (group.state !== 'ready' && group.state !== 'failed')
+        throw conflict('MATERIAL_GROUP_NOT_READY');
       await this.assertIdle(client, owner, group);
       await assertVideoMaterialsIdle(client, owner, id);
       if (

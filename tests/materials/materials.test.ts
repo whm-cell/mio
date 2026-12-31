@@ -2142,3 +2142,47 @@ it('preserves a late known create response even after an expired operation was m
     f.transport.mock.calls.filter(([url]) => String(url).includes('Action=CreateAssetGroup')),
   ).toHaveLength(1);
 });
+
+it('reports a busy current-line group binding when concurrent registration sees its creating placeholder', async () => {
+  const f = await fixture();
+  const group = await f.create();
+  const assetId = randomUUID();
+  const prefix = Buffer.alloc(1024);
+  prefix.writeUInt32BE(20);
+  prefix.write('ftyp', 4);
+  prefix.write('isom', 8);
+  prefix.write('isom', 16);
+  const registeringService = createMaterialService(
+    f.store,
+    f.provider,
+    createMaterialUpstream(f.transport),
+    {
+      readMaterialSource: async (_owner, id) => ({
+        assetId: id,
+        rawKey: `mio/raw/${id}`,
+        rawEtag: 'etag',
+        size: prefix.length,
+        contentType: 'video/mp4' as const,
+        prefix,
+      }),
+      materialUrl: async () => 'https://cos.example/material',
+    },
+  );
+  await f.pool.query(
+    `UPDATE mio_material_group_bindings
+        SET state='creating',upstream_group_id=NULL,lease_id=$2,lease_until=clock_timestamp()+interval '60 seconds'
+      WHERE owner_id=$1 AND group_id=$3 AND supplier_id='33'`,
+    [f.actor.userId, randomUUID(), group.groupId],
+  );
+
+  await expect(
+    registeringService.register(f.actor, group.groupId, randomUUID(), assetId),
+  ).rejects.toMatchObject({
+    status: 409,
+    code: 'MATERIAL_BUSY',
+    publicMessage: '素材组正在同步到当前线路，请稍后重试',
+  });
+  expect(
+    f.transport.mock.calls.filter(([url]) => String(url).includes('Action=CreateAsset&')),
+  ).toHaveLength(0);
+});

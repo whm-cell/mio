@@ -23,6 +23,38 @@ async function pending(f: Awaited<ReturnType<typeof fixture>>) {
   return { result, token, row: await f.store.authentication.get(result.sessionId, f.actor.userId) };
 }
 
+it('returns a clear public message when authentication resumes after a supplier-line change', async () => {
+  const f = await fixture();
+  const p = await pending(f);
+  await f.pool.query('UPDATE mio_material_auth_sessions SET supplier_id=$2 WHERE id=$1', [
+    p.row.id,
+    '44',
+  ]);
+  const message = '真人认证期间账户供应商线路已切换，请重新发起真人认证';
+  await expect(f.authentication.complete(p.row.id, p.token, '10000')).rejects.toMatchObject({
+    code: 'MATERIAL_AUTH_SUPPLIER_CHANGED',
+    publicMessage: message,
+  });
+  expect(await f.authentication.get(f.actor, p.row.id)).toMatchObject({
+    state: 'unknown',
+    errorCode: 'MATERIAL_AUTH_SUPPLIER_CHANGED',
+    errorMessage: message,
+  });
+});
+
+it('returns a clear public message when authentication starts without a pinned supplier', async () => {
+  const f = await fixture();
+  f.authTransport.mockImplementationOnce(async () =>
+    Response.json({ asset_supplier_id: null, only_suppliers: {} }),
+  );
+  await expect(
+    f.authentication.create(f.actor, randomUUID(), 'materials', 'materials'),
+  ).rejects.toMatchObject({
+    code: 'MATERIAL_SUPPLIER_NOT_PINNED',
+    publicMessage: '当前账户未配置只用的素材供应商，请配置线路或关闭全局路由策略',
+  });
+});
+
 it('isolates session GCM purpose, owner, ID, key ID and ciphertext from existing credential envelopes', () => {
   const config = {
     databaseURL: 'postgresql://fixture/providers',

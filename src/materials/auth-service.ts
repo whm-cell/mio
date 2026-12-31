@@ -27,6 +27,10 @@ const publicMessage = (error: unknown) =>
   error instanceof MaterialError || error instanceof ProviderError
     ? (error.publicMessage ?? null)
     : null;
+const MATERIAL_SUPPLIER_NOT_PINNED_MESSAGE =
+  '当前账户未配置只用的素材供应商，请配置线路或关闭全局路由策略';
+const MATERIAL_AUTH_SUPPLIER_CHANGED_MESSAGE =
+  '真人认证期间账户供应商线路已切换，请重新发起真人认证';
 function auditRequestId(id: string | null, token?: string): string | null {
   return id && /^[A-Za-z0-9._-]{1,256}$/.test(id) && (token === undefined || !id.includes(token))
     ? id
@@ -89,7 +93,9 @@ export function createMaterialAuthService(
       const key = credentials.openAccountSnapshot(claimed.owner_id, snapshot);
       const suppliers = await upstream.getKeySuppliers(key, stop.signal);
       if (suppliers.assetSupplierId !== claimed.supplier_id)
-        throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_AUTH_SUPPLIER_CHANGED');
+        throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_AUTH_SUPPLIER_CHANGED', undefined, {
+          publicMessage: MATERIAL_AUTH_SUPPLIER_CHANGED_MESSAGE,
+        });
       const result = await upstream.result(key, token, stop.signal);
       resultRequestId = auditRequestId(result.requestId, token);
       const groupAuditId = await upstream.verifiedGroup(key, result.groupId, stop.signal);
@@ -133,7 +139,9 @@ export function createMaterialAuthService(
         const key = credentials.openAccountSnapshot(actor.userId, snapshot);
         const suppliers = await upstream.getKeySuppliers(key, stop.signal);
         if (suppliers.assetSupplierId === null)
-          throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_SUPPLIER_NOT_PINNED');
+          throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_SUPPLIER_NOT_PINNED', undefined, {
+            publicMessage: MATERIAL_SUPPLIER_NOT_PINNED_MESSAGE,
+          });
         const { session, fresh } = await store.begin(
           actor.userId,
           requestId,

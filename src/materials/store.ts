@@ -1095,9 +1095,9 @@ export class MaterialStore {
   ): Promise<GroupRow | MaterialRow> {
     return withMaterialTransaction(this.pool, async (client) => {
       await lockAssetOwner(client, owner);
-      const material = kind === 'material' ? await this.material(client, owner, id) : undefined;
-      const group = await this.group(client, owner, material?.group_id ?? id, true);
-      const row = material ? await this.material(client, owner, id, true) : group;
+      const materialRef = kind === 'material' ? await this.material(client, owner, id) : undefined;
+      const group = await this.group(client, owner, materialRef?.group_id ?? id, true);
+      const row = materialRef ? await this.material(client, owner, id, true) : group;
       if (row.state === 'deleted') return row;
       if (row.revision !== revision) throw conflict();
       if (
@@ -1105,42 +1105,96 @@ export class MaterialStore {
         ['creating', 'registering'].includes(row.state)
       )
         throw conflict('MATERIAL_BUSY');
-      await this.assertIdle(client, owner, group, material?.id);
-      await assertVideoMaterialsIdle(client, owner, group.id, material?.id);
-      if (kind === 'group' && !cascade) await this.assertEmpty(client, owner, id);
-      if (kind === 'group') {
-        if (cascade)
-          await client.query(
-            `UPDATE mio_materials SET state='deleted',error_message=NULL,revision=revision+1,
-             deleted_at=now(),updated_at=now()
-             WHERE owner_id=$1 AND group_id=$2 AND state<>'deleted'`,
-            [owner, id],
-          );
-        await client.query(
-          `UPDATE mio_material_asset_bindings SET state='deleted',deleted_at=now(),updated_at=now()
-           WHERE owner_id=$1 AND group_binding_id IN
-             (SELECT id FROM mio_material_group_bindings WHERE owner_id=$1 AND group_id=$2)
-             AND state<>'deleted'`,
-          [owner, id],
-        );
-        await client.query(
-          `UPDATE mio_material_group_bindings SET state='deleted',deleted_at=now(),updated_at=now()
-           WHERE owner_id=$1 AND group_id=$2 AND state<>'deleted'`,
-          [owner, id],
-        );
-      } else
-        await client.query(
-          `UPDATE mio_material_asset_bindings SET state='deleted',deleted_at=now(),updated_at=now()
-           WHERE owner_id=$1 AND material_id=$2 AND state<>'deleted'`,
-          [owner, id],
-        );
-      const table = kind === 'group' ? 'mio_material_groups' : 'mio_materials';
-      return (
-        await client.query<GroupRow | MaterialRow>(
-          `UPDATE ${table} SET state='deleted',${kind === 'material' ? 'error_message=NULL,' : ''}revision=revision+1,deleted_at=now(),updated_at=now() WHERE owner_id=$1 AND id=$2 RETURNING *`,
-          [owner, id],
+      await this.assertIdle(client, owner, group, materialRef?.id);
+      await assertVideoMaterialsIdle(client, owner, group.id, materialRef?.id);
+      return kind === 'group'
+        ? this.tombstoneGroup(client, owner, id, cascade, [group.state])
+        : this.tombstoneMaterial(client, owner, id, [row.state as MaterialRow['state']]);
+    });
+  }
+
+  async removeLocalWithOperation(
+    owner: string,
+    requestId: string,
+    inputHash: string,
+    kind: 'group' | 'material',
+    id: string,
+    revision: number,
+    credential?: Pick<AccountCredentialSnapshot, 'providerConfigId' | 'credentialVersion'>,
+    supplierId?: string,
+    confirmCascade = false,
+  ): Promise<OperationRow> {
+    return withMaterialTransaction(this.pool, async (client) => {
+      await lockAssetOwner(client, owner);
+      const operationKind: OperationKind =
+        kind === 'group' ? 'delete_group_upstream' : 'delete_material_upstream';
+      const previous = (
+        await client.query<OperationRow>(
+          'SELECT * FROM mio_material_operations WHERE owner_id=$1 AND kind=$2 AND request_id=$3',
+          [owner, operationKind, requestId],
+        )
+      ).rows[0];
+      if (previous) {
+        if (previous.input_hash !== inputHash) throw conflict('IDEMPOTENCY_CONFLICT');
+        return previous;
+      }
+
+      const materialRef = kind === 'material' ? await this.material(client, owner, id) : undefined;
+      const group = await this.group(client, owner, materialRef?.group_id ?? id, true);
+      const row = materialRef ? await this.material(client, owner, id, true) : group;
+      if (row.state === 'deleted') throw missing();
+      if (row.revision !== revision) throw conflict();
+      if (
+        ['unknown', 'deleting', 'creating', 'registering'].includes(group.state) ||
+        ['unknown', 'deleting', 'creating', 'registering'].includes(row.state)
+      )
+        throw conflict('MATERIAL_BUSY');
+      await this.assertIdle(client, owner, group, materialRef?.id);
+      await assertVideoMaterialsIdle(client, owner, group.id, materialRef?.id);
+
+      const providerConfigId = credential?.providerConfigId ?? group.provider_config_id;
+      const credentialVersion =
+        credential?.credentialVersion ?? materialRef?.registration_credential_version ?? 1;
+      const protocolSnapshot = {
+        version: 1 as const,
+        ...(supplierId ? { supplierId } : {}),
+        ...(kind === 'group' && confirmCascade ? { confirmCascade: true as const } : {}),
+      };
+      if (kind === 'group')
+        await this.tombstoneGroup(client, owner, id, confirmCascade, [group.state]);
+      else await this.tombstoneMaterial(client, owner, id, [row.state as MaterialRow['state']]);
+
+      const operation = (
+        await client.query<OperationRow>(
+          `INSERT INTO mio_material_operations(
+             id,owner_id,request_id,kind,input_hash,state,target_group_id,target_material_id,
+             provider_config_id,credential_version,protocol_snapshot,result_local_id)
+           VALUES($1,$2,$3,$4,$5,'succeeded',$6,$7,$8,$9,$10,$11)
+           ON CONFLICT(owner_id,kind,request_id) DO NOTHING RETURNING *`,
+          [
+            createId(),
+            owner,
+            requestId,
+            operationKind,
+            inputHash,
+            group.id,
+            kind === 'material' ? id : null,
+            providerConfigId,
+            credentialVersion,
+            protocolSnapshot,
+            id,
+          ],
+        )
+      ).rows[0];
+      if (operation) return operation;
+      const old = (
+        await client.query<OperationRow>(
+          'SELECT * FROM mio_material_operations WHERE owner_id=$1 AND kind=$2 AND request_id=$3',
+          [owner, operationKind, requestId],
         )
       ).rows[0]!;
+      if (old.input_hash !== inputHash) throw conflict('IDEMPOTENCY_CONFLICT');
+      return old;
     });
   }
 
@@ -1374,25 +1428,24 @@ export class MaterialStore {
 
   private async tombstoneGroup(
     client: PoolClient,
-    op: OperationRow,
+    owner: string,
+    id: string,
+    cascade: boolean,
     states: GroupRow['state'][],
-  ): Promise<void> {
-    const { owner_id: owner, target_group_id: id, protocol_snapshot: snapshot } = op;
-    const confirmed = snapshot.confirmCascade === true;
-    const parameters: unknown[] = [owner, id, states];
-    const saved = await client.query(
+  ): Promise<GroupRow> {
+    if (!cascade) await this.assertEmpty(client, owner, id);
+    const saved = await client.query<GroupRow>(
       `UPDATE mio_material_groups SET state='deleted',deleted_at=now(),revision=revision+1,updated_at=now()
-       WHERE owner_id=$1 AND id=$2 AND state=ANY($3::text[])`,
-      parameters,
+       WHERE owner_id=$1 AND id=$2 AND state=ANY($3::text[]) RETURNING *`,
+      [owner, id, states],
     );
     if (saved.rowCount !== 1) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
-    if (confirmed)
+    if (cascade)
       await client.query(
         `UPDATE mio_materials SET state='deleted',error_message=NULL,deleted_at=now(),revision=revision+1,updated_at=now()
          WHERE owner_id=$1 AND group_id=$2 AND state<>'deleted'`,
         [owner, id],
       );
-    else await this.assertEmpty(client, owner, id!);
     await client.query(
       `UPDATE mio_material_asset_bindings SET state='deleted',deleted_at=now(),updated_at=now()
        WHERE owner_id=$1 AND group_binding_id IN
@@ -1405,6 +1458,27 @@ export class MaterialStore {
        WHERE owner_id=$1 AND group_id=$2 AND state<>'deleted'`,
       [owner, id],
     );
+    return saved.rows[0]!;
+  }
+
+  private async tombstoneMaterial(
+    client: PoolClient,
+    owner: string,
+    id: string,
+    states: MaterialRow['state'][],
+  ): Promise<MaterialRow> {
+    const saved = await client.query<MaterialRow>(
+      `UPDATE mio_materials SET state='deleted',error_message=NULL,revision=revision+1,deleted_at=now(),updated_at=now()
+       WHERE owner_id=$1 AND id=$2 AND state=ANY($3::text[]) RETURNING *`,
+      [owner, id, states],
+    );
+    if (saved.rowCount !== 1) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
+    await client.query(
+      `UPDATE mio_material_asset_bindings SET state='deleted',deleted_at=now(),updated_at=now()
+       WHERE owner_id=$1 AND material_id=$2 AND state<>'deleted'`,
+      [owner, id],
+    );
+    return saved.rows[0]!;
   }
 
   async finishDelete(
@@ -1422,21 +1496,18 @@ export class MaterialStore {
         )
       ).rows[0];
       if (!claim) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
-      const id = claim.target_material_id ?? claim.target_group_id;
+      const id =
+        claim.kind === 'delete_group_upstream' ? claim.target_group_id : claim.target_material_id;
+      if (!id) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
       if (claim.kind === 'delete_group_upstream')
-        await this.tombstoneGroup(client, claim, ['deleting']);
-      else {
-        const saved = await client.query(
-          "UPDATE mio_materials SET state='deleted',error_message=NULL,deleted_at=now(),revision=revision+1,updated_at=now() WHERE owner_id=$1 AND id=$2 AND state='deleting'",
-          [owner, id],
+        await this.tombstoneGroup(
+          client,
+          owner,
+          id,
+          claim.protocol_snapshot.confirmCascade === true,
+          ['deleting'],
         );
-        if (saved.rowCount !== 1) throw conflict('MATERIAL_OPERATION_SUPERSEDED');
-        await client.query(
-          `UPDATE mio_material_asset_bindings SET state='deleted',deleted_at=now(),updated_at=now()
-           WHERE owner_id=$1 AND material_id=$2 AND state<>'deleted'`,
-          [owner, id],
-        );
-      }
+      else await this.tombstoneMaterial(client, owner, id, ['deleting']);
       const closed = await client.query(
         "UPDATE mio_material_operations SET state='succeeded',error_message=NULL,result_local_id=$2,upstream_request_id=$6,lease_id=NULL,lease_until=NULL,updated_at=now() WHERE owner_id=$1 AND id=$3 AND lease_id=$4 AND input_hash=$5 AND lease_until>clock_timestamp()",
         [owner, id, op.id, op.lease_id, op.input_hash, requestId],
@@ -1646,7 +1717,13 @@ export class MaterialStore {
         const id = current.target_material_id ?? current.target_group_id;
         const observation = material ? observedMaterialStatus(material.status) : undefined;
         if (current.kind === 'delete_group_upstream')
-          await this.tombstoneGroup(client, current, ['unknown', 'deleting']);
+          await this.tombstoneGroup(
+            client,
+            owner,
+            current.target_group_id!,
+            current.protocol_snapshot.confirmCascade === true,
+            ['unknown', 'deleting'],
+          );
         else {
           const saved =
             current.kind === 'register_material'

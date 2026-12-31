@@ -45,6 +45,12 @@ import {
 import type { VideoSubmissionReceipts } from './submission-receipts.ts';
 
 const log = createLogger('app', 'video-runner');
+const MATERIAL_MODEL_SUPPLIER_NOT_CONFIGURED_MESSAGE =
+  '当前账户未给该模型配置只用的供应商，请在 OneLink 为该模型指定与素材库一致的供应商线路';
+const MATERIAL_MODEL_SUPPLIER_MISMATCH_MESSAGE =
+  '当前模型配置的只用供应商与素材库线路不一致，请在 OneLink 统一为同一供应商线路';
+const MATERIAL_SUPPLIER_CHANGED_MESSAGE = '生成准备期间账户供应商线路已切换，请重新提交生成';
+const MATERIAL_PREP_TIMEOUT_MESSAGE = '跨线路同步认证素材超时，请稍后重试';
 const MATERIALIZATION_ERRORS = new Set([
   ...VIDEO_INVALID_OUTPUT_ERRORS,
   'VIDEO_CHECKPOINT_INVALID',
@@ -581,10 +587,14 @@ export function createVideoRunner(
             });
           }
           if (!Object.hasOwn(suppliers.onlySuppliers, modelId))
-            throw new MaterialError(409, 'MATERIAL_MODEL_SUPPLIER_NOT_CONFIGURED');
+            throw new MaterialError(409, 'MATERIAL_MODEL_SUPPLIER_NOT_CONFIGURED', undefined, {
+              publicMessage: MATERIAL_MODEL_SUPPLIER_NOT_CONFIGURED_MESSAGE,
+            });
           const allowed = suppliers.onlySuppliers[modelId]!;
           if (allowed.length !== 1 || allowed[0] !== suppliers.assetSupplierId)
-            throw new MaterialError(409, 'MATERIAL_MODEL_SUPPLIER_MISMATCH');
+            throw new MaterialError(409, 'MATERIAL_MODEL_SUPPLIER_MISMATCH', undefined, {
+              publicMessage: MATERIAL_MODEL_SUPPLIER_MISMATCH_MESSAGE,
+            });
           prep = {
             supplierId: suppliers.assetSupplierId,
             deadlineAt: row.material_prep?.deadlineAt ?? new Date(prepWindowDeadline).toISOString(),
@@ -618,14 +628,21 @@ export function createVideoRunner(
         }
         if (!prepared.ready) {
           if (Date.parse(prep.deadlineAt) <= epochMs()) {
-            await store.terminal(row, 'failed', 'MATERIAL_PREP_TIMEOUT', null);
+            await store.terminal(
+              row,
+              'failed',
+              'MATERIAL_PREP_TIMEOUT',
+              MATERIAL_PREP_TIMEOUT_MESSAGE,
+            );
           } else await store.release(row, 3000);
           return;
         }
         if (reusedPinnedPrep) {
           const currentSuppliers = await transports.materials.keySuppliers(key, bounded);
           if (currentSuppliers.assetSupplierId !== prep.supplierId)
-            throw new MaterialError(409, 'MATERIAL_SUPPLIER_CHANGED');
+            throw new MaterialError(409, 'MATERIAL_SUPPLIER_CHANGED', undefined, {
+              publicMessage: MATERIAL_SUPPLIER_CHANGED_MESSAGE,
+            });
         }
       } catch (error) {
         const retryAfter = error instanceof MaterialUpstreamError ? error.retryAfterMs : undefined;

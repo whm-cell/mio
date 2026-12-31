@@ -13,6 +13,44 @@ async function fixture() {
   fixtures.push(f);
   return f;
 }
+
+async function addLocalMaterial(f: MaterialFixture, groupId: string, name = 'Local source') {
+  const assetId = randomUUID();
+  const materialId = randomUUID();
+  const rawKey = `mio/raw/${assetId}/${randomUUID()}`;
+  await f.pool.query(
+    `INSERT INTO mio_assets(
+       id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,expires_at
+     ) VALUES($1,$2,$3,'image/png',1,$4,$5,'ready','etag-local',now()+interval '1 day')`,
+    [assetId, f.actor.userId, `${name}.png`, `mio/staging/${assetId}`, rawKey],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_materials(
+       id,owner_id,provider_type,group_id,source_asset_id,asset_type,name,state,raw_snapshot,
+       registration_credential_version,upstream_status
+     ) VALUES($1,$2,'onelink',$3,$4,'image',$5,'active',$6::jsonb,1,'Active')`,
+    [
+      materialId,
+      f.actor.userId,
+      groupId,
+      assetId,
+      name,
+      JSON.stringify({
+        version: 1,
+        rawKey,
+        rawEtag: 'etag-local',
+        size: 1,
+        contentType: 'image/png',
+      }),
+    ],
+  );
+  return materialId;
+}
+type VideoMaterialPreparation = {
+  supplierId: string | null;
+  deadlineAt: string;
+  healedMaterialIds: string[];
+};
 afterEach(async () => {
   vi.restoreAllMocks();
   await Promise.all(fixtures.splice(0).map((f) => f.close()));
@@ -711,6 +749,521 @@ it('keeps local deletion offline and rejects nonempty group deletion without imp
   expect(f.transport).toHaveBeenCalledTimes(before);
   expect(f.items.size).toBe(1);
   expect(f.groups.size).toBe(1);
+});
+
+it('settles cross-line group deletion locally as a succeeded operation and replays it idempotently', async () => {
+  const f = await fixture();
+  const group = await f.create();
+  f.add(group.upstreamId);
+  await f.service.sync(f.actor, group.groupId);
+  const member = (await f.store.materials(f.actor.userId, group.groupId, 20))[0]!;
+  const requestId = randomUUID();
+  const switchLine = () =>
+    f.transport.mockImplementationOnce(async () =>
+      Response.json({ asset_supplier_id: '44', only_suppliers: {} }),
+    );
+
+  switchLine();
+  await expect(
+    f.service.remove(f.actor, 'group', group.groupId, requestId, group.revision, 'upstream', false),
+  ).rejects.toMatchObject({ code: 'RESOURCE_IN_USE' });
+  expect(await f.service.group(f.actor, group.groupId)).toMatchObject({ state: 'ready' });
+  expect(
+    (
+      await f.pool.query(
+        `SELECT m.state,gb.state AS group_binding_state,ab.state AS asset_binding_state
+           FROM mio_materials m
+           JOIN mio_material_asset_bindings ab ON ab.material_id=m.id
+           JOIN mio_material_group_bindings gb ON gb.id=ab.group_binding_id
+          WHERE m.id=$1`,
+        [member.id],
+      )
+    ).rows[0],
+  ).toEqual({ state: 'active', group_binding_state: 'ready', asset_binding_state: 'active' });
+  const response = await f.service.remove(
+    f.actor,
+    'group',
+    group.groupId,
+    requestId,
+    group.revision,
+    'upstream',
+    true,
+  );
+  expect(response).toMatchObject({
+    operation: {
+      operationId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      kind: 'delete_group_upstream',
+      state: 'succeeded',
+      resultLocalId: group.groupId,
+    },
+  });
+  expect(
+    f.transport.mock.calls.filter(([url]) => String(url).includes('Action=DeleteAssetGroup')),
+  ).toHaveLength(0);
+  expect(
+    (
+      await f.pool.query(
+        `SELECT g.state AS group_state,m.state AS material_state,gb.state AS group_binding_state,
+                ab.state AS asset_binding_state,o.state AS operation_state,o.protocol_snapshot
+           FROM mio_material_groups g
+           JOIN mio_materials m ON m.group_id=g.id
+           JOIN mio_material_group_bindings gb ON gb.group_id=g.id
+           JOIN mio_material_asset_bindings ab ON ab.material_id=m.id
+           JOIN mio_material_operations o ON o.request_id=$2
+          WHERE g.id=$1`,
+        [group.groupId, requestId],
+      )
+    ).rows[0],
+  ).toMatchObject({
+    group_state: 'deleted',
+    material_state: 'deleted',
+    group_binding_state: 'deleted',
+    asset_binding_state: 'deleted',
+    operation_state: 'succeeded',
+    protocol_snapshot: { version: 1, supplierId: '44', confirmCascade: true },
+  });
+  expect(
+    await f.service.remove(
+      f.actor,
+      'group',
+      group.groupId,
+      requestId,
+      group.revision,
+      'upstream',
+      true,
+    ),
+  ).toEqual(response);
+});
+
+it('settles cross-line material deletion locally and converts a post-admission 401 into success', async () => {
+  const f = await fixture();
+  const group = await f.create();
+  f.add(group.upstreamId);
+  await f.service.sync(f.actor, group.groupId);
+  const material = (await f.store.materials(f.actor.userId, group.groupId, 20))[0]!;
+  const requestId = randomUUID();
+  f.transport.mockImplementationOnce(async () =>
+    Response.json({ asset_supplier_id: '44', only_suppliers: {} }),
+  );
+  const local = await f.service.remove(
+    f.actor,
+    'material',
+    material.id,
+    requestId,
+    material.revision,
+    'upstream',
+  );
+  expect(
+    f.transport.mock.calls.filter(([url]) => String(url).includes('Action=CreateAsset&')),
+  ).toHaveLength(0);
+  expect(
+    f.transport.mock.calls.filter(([url]) => String(url).includes('Action=DeleteAsset&')),
+  ).toHaveLength(0);
+  expect(local).toMatchObject({
+    operation: {
+      operationId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      kind: 'delete_material_upstream',
+      state: 'succeeded',
+      resultLocalId: material.id,
+    },
+  });
+  expect(
+    (
+      await f.pool.query(
+        `SELECT m.state,ab.state AS binding_state,o.state AS operation_state
+           FROM mio_materials m
+           JOIN mio_material_asset_bindings ab ON ab.material_id=m.id
+           JOIN mio_material_operations o ON o.request_id=$2
+          WHERE m.id=$1`,
+        [material.id, requestId],
+      )
+    ).rows[0],
+  ).toEqual({ state: 'deleted', binding_state: 'deleted', operation_state: 'succeeded' });
+  expect(
+    await f.service.remove(
+      f.actor,
+      'material',
+      material.id,
+      requestId,
+      material.revision,
+      'upstream',
+    ),
+  ).toEqual(local);
+
+  const secondGroup = await f.create('401 fallback');
+  f.add(secondGroup.upstreamId, 2);
+  await f.service.sync(f.actor, secondGroup.groupId);
+  const secondMaterial = (await f.store.materials(f.actor.userId, secondGroup.groupId, 20))[0]!;
+  const secondRequest = randomUUID();
+  f.override(async (action) =>
+    action === 'DeleteAsset' ? envelope(action, {}, 401, 'Unauthorized') : undefined,
+  );
+  const remoteFallback = await f.service.remove(
+    f.actor,
+    'material',
+    secondMaterial.id,
+    secondRequest,
+    secondMaterial.revision,
+    'upstream',
+  );
+  expect(remoteFallback).toMatchObject({
+    operation: {
+      operationId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      kind: 'delete_material_upstream',
+      state: 'succeeded',
+      resultLocalId: secondMaterial.id,
+    },
+  });
+  expect(
+    f.transport.mock.calls.filter(([url]) => String(url).includes('Action=DeleteAsset&')),
+  ).toHaveLength(1);
+  expect(
+    (await f.pool.query('SELECT state FROM mio_materials WHERE id=$1', [secondMaterial.id]))
+      .rows[0],
+  ).toEqual({ state: 'deleted' });
+
+  const thirdGroup = await f.create('supplier not pinned fallback');
+  f.add(thirdGroup.upstreamId, 3);
+  await f.service.sync(f.actor, thirdGroup.groupId);
+  const thirdMaterial = (await f.store.materials(f.actor.userId, thirdGroup.groupId, 20))[0]!;
+  const thirdRequest = randomUUID();
+  f.override(undefined);
+  f.transport.mockImplementationOnce(async () =>
+    Response.json({ asset_supplier_id: null, only_suppliers: {} }),
+  );
+  const unpinnedFallback = await f.service.remove(
+    f.actor,
+    'material',
+    thirdMaterial.id,
+    thirdRequest,
+    thirdMaterial.revision,
+    'upstream',
+  );
+  expect(unpinnedFallback).toMatchObject({
+    operation: {
+      kind: 'delete_material_upstream',
+      state: 'succeeded',
+      resultLocalId: thirdMaterial.id,
+    },
+  });
+  expect(
+    f.transport.mock.calls.filter(([url]) => String(url).includes('Action=DeleteAsset&')),
+  ).toHaveLength(1);
+
+  const fourthGroup = await f.create('supplier lookup 401 fallback');
+  f.add(fourthGroup.upstreamId, 4);
+  await f.service.sync(f.actor, fourthGroup.groupId);
+  const fourthMaterial = (await f.store.materials(f.actor.userId, fourthGroup.groupId, 20))[0]!;
+  const fourthRequest = randomUUID();
+  const deleteCallsBeforeLookupFailure = f.transport.mock.calls.filter(([url]) =>
+    String(url).includes('Action=DeleteAsset&'),
+  ).length;
+  f.transport.mockImplementationOnce(async () => new Response('{}', { status: 401 }));
+  const lookupFallback = await f.service.remove(
+    f.actor,
+    'material',
+    fourthMaterial.id,
+    fourthRequest,
+    fourthMaterial.revision,
+    'upstream',
+  );
+  expect(lookupFallback).toMatchObject({
+    operation: {
+      operationId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      kind: 'delete_material_upstream',
+      state: 'succeeded',
+      resultLocalId: fourthMaterial.id,
+    },
+  });
+  expect(
+    f.transport.mock.calls.filter(([url]) => String(url).includes('Action=DeleteAsset&')),
+  ).toHaveLength(deleteCallsBeforeLookupFailure);
+  expect(
+    (
+      await f.pool.query(
+        `SELECT m.state,ab.state AS binding_state,o.state AS operation_state
+           FROM mio_materials m
+           JOIN mio_material_asset_bindings ab ON ab.material_id=m.id
+           JOIN mio_material_operations o ON o.request_id=$2
+          WHERE m.id=$1`,
+        [fourthMaterial.id, fourthRequest],
+      )
+    ).rows[0],
+  ).toEqual({ state: 'deleted', binding_state: 'deleted', operation_state: 'succeeded' });
+});
+
+it.each([
+  [
+    'supplier not pinned',
+    async (f: MaterialFixture, materialId: string) =>
+      f.service.prepareVideoMaterials(
+        f.actor.userId,
+        'doubao-seedance-2-0-fast',
+        [{ materialId }],
+        {
+          supplierId: null,
+          deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+          healedMaterialIds: [],
+        },
+        'synthetic-material-private-key',
+        vi.fn(async () => 'https://cos.fixture/material'),
+        new AbortController().signal,
+      ),
+    'MATERIAL_SUPPLIER_NOT_PINNED',
+    '当前账户未配置只用的素材供应商，请配置线路或关闭全局路由策略',
+  ],
+  [
+    'remote-only handoff',
+    async (f: MaterialFixture, materialId: string) =>
+      f.service.prepareVideoMaterials(
+        f.actor.userId,
+        'doubao-seedance-2-0-fast',
+        [{ materialId }],
+        {
+          supplierId: '33',
+          deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+          healedMaterialIds: [],
+        },
+        'synthetic-material-private-key',
+        vi.fn(async () => 'https://cos.fixture/material'),
+        new AbortController().signal,
+      ),
+    'MATERIAL_REMOTE_ONLY_CANNOT_HANDOFF',
+    '该认证素材缺少本地原件，无法自动跨线路同步，请重新上传原文件',
+  ],
+] as const)('returns a clear public message for %s', async (_name, invoke, code, message) => {
+  const f = await fixture();
+  const group = await f.create();
+  f.add(group.upstreamId);
+  await f.service.sync(f.actor, group.groupId);
+  const material = (await f.store.materials(f.actor.userId, group.groupId, 20))[0]!;
+  await expect(invoke(f, material.id)).rejects.toMatchObject({ code, publicMessage: message });
+});
+
+it('coalesces concurrent cross-line preparation into one group and one asset upload', async () => {
+  const f = await fixture();
+  const group = await f.create();
+  const materialId = await addLocalMaterial(f, group.groupId);
+  const groupStarted = Promise.withResolvers<void>();
+  const releaseGroup = Promise.withResolvers<void>();
+  f.override(async (action) => {
+    if (action === 'CreateAssetGroup') {
+      groupStarted.resolve();
+      await releaseGroup.promise;
+    }
+    return undefined;
+  });
+  const prep: VideoMaterialPreparation = {
+    supplierId: '44',
+    deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+    healedMaterialIds: [],
+  };
+  const initialGroupCreates = f.transport.mock.calls.filter(([url]) =>
+    String(url).includes('Action=CreateAssetGroup'),
+  ).length;
+  const prepare = (current = prep) =>
+    f.service.prepareVideoMaterials(
+      f.actor.userId,
+      'doubao-seedance-2-0-fast',
+      [{ materialId }],
+      current,
+      'synthetic-material-private-key',
+      vi.fn(async () => 'https://cos.fixture/material'),
+      new AbortController().signal,
+    );
+  const prepareUntilReady = async () => {
+    let current = prep;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const result = await prepare(current);
+      if (result.ready) return result;
+      current = result.prep;
+      const row = (
+        await f.pool.query<{ upstream_asset_id: string }>(
+          `SELECT state,upstream_asset_id FROM mio_material_asset_bindings
+           WHERE material_id=$1 AND supplier_id='44' AND state IN ('certifying','processing')`,
+          [materialId],
+        )
+      ).rows[0];
+      if (row?.upstream_asset_id) {
+        f.items.get(row.upstream_asset_id)!.Status = 'Active';
+        await f.pool.query(
+          "UPDATE mio_material_asset_bindings SET next_query_at=NULL WHERE material_id=$1 AND supplier_id='44'",
+          [materialId],
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error('cross-line preparation did not become ready');
+  };
+  const first = prepareUntilReady();
+  await groupStarted.promise;
+  const second = prepareUntilReady();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  releaseGroup.resolve();
+  const [a, b] = await Promise.all([first, second]);
+  expect(a.ready).toBe(true);
+  expect(b.ready).toBe(true);
+  const actions = f.transport.mock.calls.map(([url]) =>
+    new URL(String(url)).searchParams.get('Action'),
+  );
+  expect(actions.filter((action) => action === 'CreateAssetGroup')).toHaveLength(
+    initialGroupCreates + 1,
+  );
+  expect(actions.filter((action) => action === 'CreateAsset')).toHaveLength(1);
+});
+
+it('throttles processing preparation polls for three seconds', async () => {
+  const f = await fixture();
+  const group = await f.create();
+  const materialId = await addLocalMaterial(f, group.groupId);
+  const prep: VideoMaterialPreparation = {
+    supplierId: '44',
+    deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+    healedMaterialIds: [],
+  };
+  const prepare = () =>
+    f.service.prepareVideoMaterials(
+      f.actor.userId,
+      'doubao-seedance-2-0-fast',
+      [{ materialId }],
+      prep,
+      'synthetic-material-private-key',
+      vi.fn(async () => 'https://cos.fixture/material'),
+      new AbortController().signal,
+    );
+  await expect(prepare()).resolves.toMatchObject({ ready: false });
+  const before = (
+    await f.pool.query<{ next_query_at: Date; upstream_asset_id: string }>(
+      `SELECT next_query_at,upstream_asset_id FROM mio_material_asset_bindings
+       WHERE material_id=$1 AND supplier_id='44' AND state='processing'`,
+      [materialId],
+    )
+  ).rows[0]!;
+  expect(before.next_query_at.getTime()).toBeGreaterThan(Date.now() + 2_000);
+  const calls = f.transport.mock.calls.length;
+  await expect(prepare()).resolves.toMatchObject({ ready: false });
+  expect(f.transport).toHaveBeenCalledTimes(calls);
+  const after = (
+    await f.pool.query<{ next_query_at: Date }>(
+      `SELECT next_query_at FROM mio_material_asset_bindings
+       WHERE material_id=$1 AND supplier_id='44' AND state='processing'`,
+      [materialId],
+    )
+  ).rows[0]!;
+  expect(after.next_query_at.getTime()).toBe(before.next_query_at.getTime());
+});
+
+it('rebuilds one missing remote asset once and fails quickly on its second 404', async () => {
+  const f = await fixture();
+  const group = await f.create();
+  const materialId = await addLocalMaterial(f, group.groupId);
+  const prep: VideoMaterialPreparation = {
+    supplierId: '44',
+    deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+    healedMaterialIds: [],
+  };
+  const materialUrl = vi.fn(async () => 'https://cos.fixture/material');
+  const prepare = (
+    current: VideoMaterialPreparation,
+    persistPrep?: (next: VideoMaterialPreparation) => Promise<boolean>,
+  ) =>
+    f.service.prepareVideoMaterials(
+      f.actor.userId,
+      'doubao-seedance-2-0-fast',
+      [{ materialId }],
+      current,
+      'synthetic-material-private-key',
+      materialUrl,
+      new AbortController().signal,
+      persistPrep,
+    );
+  await expect(prepare(prep)).resolves.toMatchObject({ ready: false });
+  const original = (
+    await f.pool.query<{ id: string; upstream_asset_id: string }>(
+      `SELECT id,upstream_asset_id FROM mio_material_asset_bindings
+       WHERE material_id=$1 AND supplier_id='44' AND state='processing'`,
+      [materialId],
+    )
+  ).rows[0]!;
+  f.items.delete(original.upstream_asset_id);
+  await f.pool.query(
+    `UPDATE mio_material_asset_bindings SET next_query_at=clock_timestamp()-interval '1 second'
+     WHERE id=$1`,
+    [original.id],
+  );
+  const persisted: VideoMaterialPreparation[] = [];
+  const rebuilt = await prepare(prep, async (next) => {
+    persisted.push(next);
+    return true;
+  });
+  expect(rebuilt).toMatchObject({ ready: false, prep: { healedMaterialIds: [materialId] } });
+  expect(persisted).toEqual([{ ...prep, healedMaterialIds: [materialId] }]);
+  expect(
+    f.transport.mock.calls.filter(([url]) => String(url).includes('Action=CreateAsset&')),
+  ).toHaveLength(2);
+  const replacement = (
+    await f.pool.query<{ id: string; upstream_asset_id: string }>(
+      `SELECT id,upstream_asset_id FROM mio_material_asset_bindings
+       WHERE material_id=$1 AND supplier_id='44' AND state='processing'
+       ORDER BY created_at DESC LIMIT 1`,
+      [materialId],
+    )
+  ).rows[0]!;
+  f.items.delete(replacement.upstream_asset_id);
+  await f.pool.query(
+    `UPDATE mio_material_asset_bindings SET next_query_at=clock_timestamp()-interval '1 second'
+     WHERE id=$1`,
+    [replacement.id],
+  );
+  await expect(prepare(rebuilt.prep)).rejects.toMatchObject({
+    code: 'MATERIAL_PREP_RESOURCE_NOT_FOUND',
+  });
+  expect(
+    f.transport.mock.calls.filter(([url]) => String(url).includes('Action=CreateAsset&')),
+  ).toHaveLength(2);
+});
+
+it('returns public messages for real-group line mismatch and unknown preparation', async () => {
+  const realFixture = await fixture();
+  const realGroup = await realFixture.create();
+  const realMaterial = await addLocalMaterial(realFixture, realGroup.groupId);
+  await realFixture.pool.query(
+    "UPDATE mio_material_groups SET group_type='real',auth_status='verified' WHERE id=$1",
+    [realGroup.groupId],
+  );
+  const prep = {
+    supplierId: '44',
+    deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+    healedMaterialIds: [],
+  };
+  const call = (f: MaterialFixture, materialId: string) =>
+    f.service.prepareVideoMaterials(
+      f.actor.userId,
+      'doubao-seedance-2-0-fast',
+      [{ materialId }],
+      prep,
+      'synthetic-material-private-key',
+      vi.fn(async () => 'https://cos.fixture/material'),
+      new AbortController().signal,
+    );
+  await expect(call(realFixture, realMaterial)).rejects.toMatchObject({
+    code: 'MATERIAL_REAL_GROUP_LINE_MISMATCH',
+    publicMessage: '真人认证素材组仅支持在原认证线路使用，请切回原线路或在当前线路重新完成真人认证',
+  });
+
+  const unknownFixture = await fixture();
+  const unknownGroup = await unknownFixture.create();
+  const unknownMaterial = await addLocalMaterial(unknownFixture, unknownGroup.groupId);
+  await unknownFixture.pool.query(
+    `INSERT INTO mio_material_group_bindings(
+       id,owner_id,provider_type,group_id,supplier_id,state
+     ) VALUES($1,$2,'onelink',$3,'44','unknown')`,
+    [randomUUID(), unknownFixture.actor.userId, unknownGroup.groupId],
+  );
+  await expect(call(unknownFixture, unknownMaterial)).rejects.toMatchObject({
+    code: 'MATERIAL_PREP_UNKNOWN',
+    publicMessage: '跨线路同步认证素材结果未确认，请稍后刷新状态或重试',
+  });
 });
 
 it.each([

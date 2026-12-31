@@ -105,6 +105,14 @@ function canFallbackToLocalDelete(error: unknown): boolean {
   );
 }
 
+const MATERIAL_PUBLIC_MESSAGES = {
+  supplierNotPinned: '当前账户未配置只用的素材供应商，请配置线路或关闭全局路由策略',
+  realGroupLineMismatch:
+    '真人认证素材组仅支持在原认证线路使用，请切回原线路或在当前线路重新完成真人认证',
+  remoteOnlyCannotHandoff: '该认证素材缺少本地原件，无法自动跨线路同步，请重新上传原文件',
+  prepUnknown: '跨线路同步认证素材结果未确认，请稍后刷新状态或重试',
+} as const;
+
 async function registrationSource(
   source: MaterialSource,
   signal: AbortSignal,
@@ -162,7 +170,9 @@ export function createMaterialService(
     const key = credentials.openAccountSnapshot(owner, snapshot);
     const suppliers = await upstream.getKeySuppliers(key, stop.signal);
     if (!suppliers.assetSupplierId)
-      throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_SUPPLIER_NOT_PINNED');
+      throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_SUPPLIER_NOT_PINNED', undefined, {
+        publicMessage: MATERIAL_PUBLIC_MESSAGES.supplierNotPinned,
+      });
     return { key, supplierId: suppliers.assetSupplierId };
   };
   const ensureAigcBinding = async (
@@ -175,13 +185,25 @@ export function createMaterialService(
     const existing = await store.groupBinding(owner, group.id, supplierId);
     if (existing?.state === 'ready' && existing.upstream_group_id) return existing;
     if (group.group_type === 'real')
-      throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_REAL_GROUP_LINE_MISMATCH');
+      throw new MaterialError(
+        HTTP_STATUS.CONFLICT,
+        'MATERIAL_REAL_GROUP_LINE_MISMATCH',
+        undefined,
+        { publicMessage: MATERIAL_PUBLIC_MESSAGES.realGroupLineMismatch },
+      );
     const reserved = await store.reserveGroupBinding(owner, group.id, supplierId);
     if (!reserved.acquired) {
       if (reserved.binding.state === 'ready' && reserved.binding.upstream_group_id)
         return reserved.binding;
       if (reserved.binding.state === 'unknown')
-        throw new MaterialError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'MATERIAL_PREP_UNKNOWN');
+        throw new MaterialError(
+          HTTP_STATUS.SERVICE_UNAVAILABLE,
+          'MATERIAL_PREP_UNKNOWN',
+          undefined,
+          {
+            publicMessage: MATERIAL_PUBLIC_MESSAGES.prepUnknown,
+          },
+        );
       return reserved.binding;
     }
     let upstreamId: string | undefined;
@@ -248,17 +270,28 @@ export function createMaterialService(
     const previous = () => store.previous(owner, 'delete_group_upstream', requestId, inputHash);
     const old = await previous();
     if (old) return operationResult(owner, old);
-    const localDelete = async () => {
-      const current = await store.ownedGroup(owner, id);
-      const row = await store.removeLocal(owner, 'group', id, current.revision, true);
-      if (!('group_type' in row)) throw new MaterialError(500, 'MATERIAL_OPERATION_SUPERSEDED');
-      return { group: groupView({ ...row, material_count: 0, cover_materials: [] }) };
+    const localDelete = async (
+      credential?: AccountCredentialSnapshot,
+      localSupplierId?: string,
+    ) => {
+      const operation = await store.removeLocalWithOperation(
+        owner,
+        requestId,
+        inputHash,
+        'group',
+        id,
+        revision,
+        credential,
+        localSupplierId,
+        confirmCascade,
+      );
+      return operationResult(owner, operation);
     };
 
     let target: Awaited<ReturnType<MaterialStore['precheckGroupDelete']>>;
-    let snapshot: Awaited<ReturnType<Credentials['snapshotAccount']>>;
+    let snapshot: Awaited<ReturnType<Credentials['snapshotAccount']>> | undefined;
     let key: string;
-    let supplierId: string;
+    let supplierId: string | undefined;
     let upstreamGroupId: string;
     let exists: boolean;
     try {
@@ -269,7 +302,7 @@ export function createMaterialService(
       key = line.key;
       supplierId = line.supplierId;
       target = await store.precheckGroupDelete(owner, id, revision, confirmCascade, supplierId);
-      if (!target.upstreamId) return localDelete();
+      if (!target.upstreamId) return localDelete(snapshot, supplierId);
       upstreamGroupId = target.upstreamId;
       stop.signal.throwIfAborted();
       exists = await upstreamExists(() => upstream.getGroup(key, upstreamGroupId, stop.signal));
@@ -278,7 +311,7 @@ export function createMaterialService(
     } catch (error) {
       const accepted = await previous();
       if (accepted) return operationResult(owner, accepted);
-      if (canFallbackToLocalDelete(error)) return localDelete();
+      if (canFallbackToLocalDelete(error)) return localDelete(snapshot, supplierId);
       throw error;
     }
     const { operation: op, fresh } = await store.beginDelete(
@@ -288,9 +321,9 @@ export function createMaterialService(
       'group',
       id,
       revision,
-      snapshot,
+      snapshot!,
       { upstreamId: upstreamGroupId, confirmCascade },
-      supplierId,
+      supplierId!,
     );
     if (!fresh) return operationResult(owner, op);
 
@@ -317,8 +350,8 @@ export function createMaterialService(
       await store.finishDelete(owner, op, upstreamRequestId);
     } catch (error) {
       if (canFallbackToLocalDelete(error)) {
-        await settleFailure(owner, op, error, returned, attempted).catch(() => {});
-        return localDelete();
+        await store.finishDelete(owner, op);
+        return operationResult(owner, op);
       }
       await settleFailure(owner, op, error, returned, attempted);
     }
@@ -616,7 +649,9 @@ export function createMaterialService(
     ) {
       return admit(async () => {
         if (!prep.supplierId)
-          throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_SUPPLIER_NOT_PINNED');
+          throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_SUPPLIER_NOT_PINNED', undefined, {
+            publicMessage: MATERIAL_PUBLIC_MESSAGES.supplierNotPinned,
+          });
         const supplierId = prep.supplierId;
         const healed = new Set(prep.healedMaterialIds);
         const recordHealed = async (materialId: string) => {
@@ -639,7 +674,12 @@ export function createMaterialService(
         // Source ownership and remote-only rejection happen before any group or asset mutation.
         for (const { material } of entries)
           if (!material.source_asset_id)
-            throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_REMOTE_ONLY_CANNOT_HANDOFF');
+            throw new MaterialError(
+              HTTP_STATUS.CONFLICT,
+              'MATERIAL_REMOTE_ONLY_CANNOT_HANDOFF',
+              undefined,
+              { publicMessage: MATERIAL_PUBLIC_MESSAGES.remoteOnlyCannotHandoff },
+            );
 
         const bindings = new Map<string, Awaited<ReturnType<MaterialStore['groupBinding']>>>();
         let pendingGroup = false;
@@ -651,9 +691,21 @@ export function createMaterialService(
             continue;
           }
           if (group.group_type === 'real')
-            throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_REAL_GROUP_LINE_MISMATCH');
+            throw new MaterialError(
+              HTTP_STATUS.CONFLICT,
+              'MATERIAL_REAL_GROUP_LINE_MISMATCH',
+              undefined,
+              { publicMessage: MATERIAL_PUBLIC_MESSAGES.realGroupLineMismatch },
+            );
           if (binding?.state === 'unknown')
-            throw new MaterialError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'MATERIAL_PREP_UNKNOWN');
+            throw new MaterialError(
+              HTTP_STATUS.SERVICE_UNAVAILABLE,
+              'MATERIAL_PREP_UNKNOWN',
+              undefined,
+              {
+                publicMessage: MATERIAL_PUBLIC_MESSAGES.prepUnknown,
+              },
+            );
           if (binding?.state === 'creating') {
             pendingGroup = true;
             bindings.set(group.id, binding);
@@ -661,7 +713,14 @@ export function createMaterialService(
           }
           binding = await ensureAigcBinding(owner, group, supplierId, key, signal);
           if (binding.state === 'unknown')
-            throw new MaterialError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'MATERIAL_PREP_UNKNOWN');
+            throw new MaterialError(
+              HTTP_STATUS.SERVICE_UNAVAILABLE,
+              'MATERIAL_PREP_UNKNOWN',
+              undefined,
+              {
+                publicMessage: MATERIAL_PUBLIC_MESSAGES.prepUnknown,
+              },
+            );
           if (binding.state !== 'ready' || !binding.upstream_group_id) pendingGroup = true;
           bindings.set(group.id, binding);
         }
@@ -682,7 +741,14 @@ export function createMaterialService(
             if (assetBinding.state === 'rejected' || assetBinding.state === 'failed')
               throw new MaterialError(HTTP_STATUS.CONFLICT, 'MATERIAL_ASSET_REJECTED');
             if (assetBinding.state === 'unknown' && !assetBinding.upstream_asset_id)
-              throw new MaterialError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'MATERIAL_PREP_UNKNOWN');
+              throw new MaterialError(
+                HTTP_STATUS.SERVICE_UNAVAILABLE,
+                'MATERIAL_PREP_UNKNOWN',
+                undefined,
+                {
+                  publicMessage: MATERIAL_PUBLIC_MESSAGES.prepUnknown,
+                },
+              );
             if (!assetBinding.upstream_asset_id) return 'needs';
             if (
               (assetBinding.state === 'processing' || assetBinding.state === 'unknown') &&
@@ -790,7 +856,14 @@ export function createMaterialService(
           assetBinding = claimed.binding;
           if (!claimed.acquired) {
             if (assetBinding.state === 'unknown' && !assetBinding.upstream_asset_id)
-              throw new MaterialError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'MATERIAL_PREP_UNKNOWN');
+              throw new MaterialError(
+                HTTP_STATUS.SERVICE_UNAVAILABLE,
+                'MATERIAL_PREP_UNKNOWN',
+                undefined,
+                {
+                  publicMessage: MATERIAL_PUBLIC_MESSAGES.prepUnknown,
+                },
+              );
             return;
           }
           const leaseId = assetBinding.lease_id!;
@@ -835,6 +908,8 @@ export function createMaterialService(
                     throw new MaterialError(
                       HTTP_STATUS.SERVICE_UNAVAILABLE,
                       'MATERIAL_PREP_UNKNOWN',
+                      undefined,
+                      { publicMessage: MATERIAL_PUBLIC_MESSAGES.prepUnknown },
                     );
                   return;
                 }
@@ -869,7 +944,14 @@ export function createMaterialService(
                   errorCode(error),
                 )
                 .catch(() => {});
-              throw new MaterialError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'MATERIAL_PREP_UNKNOWN');
+              throw new MaterialError(
+                HTTP_STATUS.SERVICE_UNAVAILABLE,
+                'MATERIAL_PREP_UNKNOWN',
+                undefined,
+                {
+                  publicMessage: MATERIAL_PUBLIC_MESSAGES.prepUnknown,
+                },
+              );
             }
             if (error instanceof MaterialUpstreamError && error.code === 'UPSTREAM_RATE_LIMITED') {
               await store.discardCertifyingAssetBinding(
@@ -939,15 +1021,25 @@ export function createMaterialService(
           store.previous(owner, 'delete_material_upstream', requestId, inputHash);
         const old = await previous();
         if (old) return operationResult(owner, old);
-        const localDelete = async () => {
-          const current = await store.ownedMaterial(owner, id);
-          const row = await store.removeLocal(owner, 'material', id, current.revision);
-          if ('group_type' in row) throw new MaterialError(500, 'MATERIAL_OPERATION_SUPERSEDED');
-          return { material: materialView(row) };
+        const localDelete = async (
+          credential?: AccountCredentialSnapshot,
+          localSupplierId?: string,
+        ) => {
+          const operation = await store.removeLocalWithOperation(
+            owner,
+            requestId,
+            inputHash,
+            'material',
+            id,
+            revision,
+            credential,
+            localSupplierId,
+          );
+          return operationResult(owner, operation);
         };
-        let snapshot: Awaited<ReturnType<Credentials['snapshotAccount']>>;
+        let snapshot: Awaited<ReturnType<Credentials['snapshotAccount']>> | undefined;
         let key: string;
-        let supplierId: string;
+        let supplierId: string | undefined;
         let upstreamGroupId: string;
         try {
           await store.precheckMaterialDelete(owner, id, revision);
@@ -960,12 +1052,12 @@ export function createMaterialService(
           const groupBinding = await store.groupBinding(owner, group.id, supplierId);
           const assetBinding = await store.materialBinding(owner, id, supplierId);
           if (!groupBinding?.upstream_group_id || !assetBinding?.upstream_asset_id)
-            return localDelete();
+            return localDelete(snapshot, supplierId);
           upstreamGroupId = groupBinding.upstream_group_id;
         } catch (error) {
           const accepted = await previous();
           if (accepted) return operationResult(owner, accepted);
-          if (canFallbackToLocalDelete(error)) return localDelete();
+          if (canFallbackToLocalDelete(error)) return localDelete(snapshot, supplierId);
           throw error;
         }
         const { operation: op, fresh } = await store.beginDelete(
@@ -975,9 +1067,9 @@ export function createMaterialService(
           kind,
           id,
           revision,
-          snapshot,
+          snapshot!,
           undefined,
-          supplierId,
+          supplierId!,
         );
         if (!fresh) return operationResult(owner, op);
         let returned = false;
@@ -999,8 +1091,8 @@ export function createMaterialService(
           await store.finishDelete(owner, op);
         } catch (error) {
           if (canFallbackToLocalDelete(error)) {
-            await settleFailure(owner, op, error, returned, attempted).catch(() => {});
-            return localDelete();
+            await store.finishDelete(owner, op);
+            return operationResult(owner, op);
           }
           await settleFailure(owner, op, error, returned, attempted);
         }

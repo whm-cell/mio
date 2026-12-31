@@ -4,6 +4,7 @@ import { sha256Bytes } from '@mio/foundation/hash';
 import { sourceEndDuration } from '@mio/compute-contracts';
 import { AssetError, waitForObjectHead } from '../assets/contracts.ts';
 import type { AssetObjectStore } from '../assets/contracts.ts';
+import type { PreparedDramaExport } from '../asset-library/project-files.ts';
 import type { JianyingExportFormat } from './composition-contracts.ts';
 import { DramaError } from './contracts.ts';
 import {
@@ -201,6 +202,30 @@ export async function buildJianyingExport(
         };
   const bytes = await writeJianyingZip(archive.files, MAX_ZIP_BYTES);
   return { filename: archive.filename, bytes, sha256: sha256Bytes(bytes) };
+}
+
+export async function archiveEtag(
+  objects: AssetObjectStore,
+  key: string,
+  archive: PreparedDramaExport,
+): Promise<string | null> {
+  const signal = AbortSignal.timeout(5000);
+  try {
+    const head = await waitForObjectHead(() => objects.head(key, signal), signal);
+    if (
+      head.size !== archive.sizeBytes ||
+      head.sha256 !== archive.sha256 ||
+      head.contentType !== ZIP_MIME ||
+      !head.etag
+    )
+      throw new DramaError(HTTP_STATUS.CONFLICT, 'JIANYING_ARCHIVE_MISMATCH');
+    return head.etag;
+  } catch (error) {
+    if (error && typeof error === 'object' && 'statusCode' in error && error.statusCode === 404)
+      return null;
+    if (error instanceof DramaError) throw error;
+    throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
+  }
 }
 
 export async function putJianyingExport(

@@ -67,6 +67,14 @@ type Route =
       methods: readonly ['POST'];
     }
   | { kind: 'lease' | 'waveform'; id: string; methods: readonly ['POST'] }
+  | { kind: 'clipExport'; id: string; format: 'mp4' | 'jypack'; methods: readonly ['POST'] }
+  | {
+      kind: 'clipJob';
+      id: string;
+      format: 'mp4' | 'jypack';
+      jobId: string;
+      methods: readonly ['GET'];
+    }
   | { kind: 'canvasOrder'; id: string; methods: readonly ['PUT'] }
   | { kind: 'share'; id: string; methods: readonly ['GET', 'PUT'] }
   | { kind: 'sharedCanvas'; token: string; methods: readonly ['GET'] }
@@ -133,6 +141,13 @@ function route(path: string): Route | undefined {
       return { kind: 'history', id, methods: ['GET'] };
   }
   if (resource !== 'canvases') return undefined;
+  if (area === 'clip-downloads' || area === 'clip-jianying-exports') {
+    const format = area === 'clip-downloads' ? 'mp4' : 'jypack';
+    if (parts.length === 6) return { kind: 'clipExport', id, format, methods: ['POST'] };
+    if (parts.length === 7 && segment && isUuidV4(segment))
+      return { kind: 'clipJob', id, format, jobId: segment, methods: ['GET'] };
+    return undefined;
+  }
   if (area === 'nodes' && parts.length === 8) {
     const nodeId = pathNodeId(segment);
     if (!nodeId) return undefined;
@@ -558,6 +573,8 @@ function read(
   }
   queryFields(params, []);
   if (target.kind === 'execution') return service.execution(owner, target.id, target.executionId);
+  if (target.kind === 'clipJob')
+    return service.clipExports().get(owner, target.id, target.format, target.jobId);
   if (target.kind === 'operation') return service.operation(owner, target.id);
   if (target.kind === 'share') return service.share(owner, target.id);
   if (target.kind === 'project') return service.project(owner, target.id);
@@ -575,6 +592,19 @@ function write(
   token: string | undefined,
 ) {
   switch (target.kind) {
+    case 'clipExport': {
+      const jianying = target.format === 'jypack';
+      const requestId = requestBody(
+        body,
+        jianying ? ['nodeId', 'baseRevision', 'format'] : ['nodeId', 'baseRevision'],
+      );
+      if (!isNodeId(body.nodeId) || (jianying && body.format !== 'jypack')) invalidBody();
+      return service.clipExports().create(owner, target.id, requestId, {
+        nodeId: body.nodeId,
+        baseRevision: version(body.baseRevision),
+        kind: target.format,
+      });
+    }
     case 'lease':
       return service.updateLease(owner, target.id, leaseInput(body));
     case 'waveform':
@@ -674,6 +704,8 @@ export function createCanvasHandler(
       const url = new URL(request.url ?? '', 'http://mio.invalid');
       const target = route(url.pathname);
       if (!target) return fail(HTTP_STATUS.NOT_FOUND, 'NOT_FOUND');
+      if (target.kind === 'clipExport' || target.kind === 'clipJob')
+        response.setHeader('Cache-Control', 'private, no-store');
       if (request.method === 'OPTIONS')
         return replyToPreflight(request, response, target.methods, fail, ['X-Canvas-Editor']);
       if (!allowRouteMethod(request, response, target.methods, fail)) return;
@@ -726,6 +758,7 @@ export function createCanvasHandler(
         (target.kind === 'waveform' && mediaTerminal(result as Pick<MediaJobRow, 'state'>))
           ? HTTP_STATUS.OK
           : target.kind === 'executions' ||
+              target.kind === 'clipExport' ||
               target.kind === 'waveform' ||
               target.kind === 'recovery' ||
               target.kind === 'cancel' ||

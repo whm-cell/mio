@@ -651,6 +651,7 @@ export async function checkSource(root: string, files: readonly string[], harnes
         'src/canvas/media-recovery.ts',
         'src/canvas/media-topology.ts',
         'src/canvas/execution-store.ts',
+        'src/canvas/clip-export-store.ts',
         'src/canvas/text-state.ts',
         'src/canvas/account-deletion.ts',
         'src/compute/transcode/store.ts',

@@ -536,6 +536,11 @@ function liveHolderConditions(tables: ReadonlySet<string>, audioSource: boolean)
     "j.state NOT IN ('succeeded','failed','cancelled')",
   );
   job(
+    'mio_canvas_clip_exports',
+    "'canvas_execution','clip_export_output'",
+    `j.status IN ('queued','processing') OR (j.status='succeeded' AND j.output_id IS NOT NULL)`,
+  );
+  job(
     'mio_canvas_executions',
     "'canvas_execution'",
     `j.status IN ('queued','running') OR (j.can_recover AND j.downstream_id IS NOT NULL
@@ -680,6 +685,55 @@ function freezePacks(files: readonly MediaPackFile[], ids: ReadonlySet<string>):
     }
   }
   return [...manifests];
+}
+
+/** The owner lock is held. Only retire private outputs, never the task's source holds. */
+export async function retireClipOutputs(
+  client: PoolClient,
+  owner: string,
+  jobs: readonly string[],
+) {
+  if (!jobs.length) return;
+  const { rows } = await client.query<RegisteredObject>(
+    `DELETE FROM mio_asset_holders h USING mio_assets a
+     WHERE h.owner_id=$1 AND h.holder_type='clip_export_output' AND h.holder_id=ANY($2::text[])
+       AND a.id=h.asset_id AND a.owner_id=h.owner_id AND a.storage_class='internal' AND a.asset_kind='derived'
+     RETURNING a.id,a.raw_key,a.storage_class,a.asset_kind,a.filename`,
+    [owner, jobs],
+  );
+  if (!rows.length) return;
+  const ids = new Set(rows.map((row) => row.id));
+  const keys = new Set<string>();
+  for (const row of rows) {
+    if (keys.has(row.raw_key)) continue;
+    if (originalKey(row)) {
+      keys.add(row.raw_key);
+      continue;
+    }
+    // A verified composition and its companion files share one manifest.
+    const files = await packFiles(client, owner, row.id);
+    const manifests = freezePacks(files, ids);
+    if (!manifests || !files.some((file) => file.raw_key === row.raw_key))
+      throw new Error('CLIP_EXPORT_UNVERIFIED');
+    for (const file of files)
+      if (file.raw_key && file.id && ids.has(file.id)) keys.add(file.raw_key);
+    for (const key of manifests) keys.add(key);
+  }
+  // The shared GC worker, with its separate opt-in deletion identity, handles physical removal.
+  await client.query(
+    `UPDATE mio_assets SET state='expired' WHERE owner_id=$1 AND id=ANY($2::uuid[])`,
+    [owner, [...ids]],
+  );
+  const exactKeys = [...keys].sort();
+  await client.query(
+    "SELECT pg_advisory_xact_lock(hashtextextended('mio:asset-gc:'||k,0)) FROM unnest($1::text[]) k ORDER BY k",
+    [exactKeys],
+  );
+  await client.query(
+    `INSERT INTO mio_asset_gc_objects(object_key,owner_id,state)
+     SELECT k,$2,'pending' FROM unnest($1::text[]) k ON CONFLICT DO NOTHING`,
+    [exactKeys, owner],
+  );
 }
 
 export async function isAssetGcUnavailable(

@@ -1,6 +1,7 @@
 import type { PoolClient } from 'pg';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { markHistorySourcesDeleted } from '../asset-library/history.ts';
+import { retireClipOutputs } from '../assets/gc.ts';
 import type { ManagedProject } from './edit-lease.ts';
 import { advanceCanvasOrder } from './project-store.ts';
 import { handoffAssetBootstrap } from '../asset-library/references.ts';
@@ -213,6 +214,8 @@ export async function purgeCanvasScope(
   const busy = await client.query(
     `SELECT 1 FROM mio_canvas_executions WHERE owner_id=$1 AND canvas_id=ANY($2::uuid[])
         AND (status IN ('queued','running') OR (can_recover AND (recovery_until IS NULL OR recovery_until>statement_timestamp())))
+       UNION ALL SELECT 1 FROM mio_canvas_clip_exports WHERE owner_id=$1 AND canvas_id=ANY($2::uuid[])
+         AND status IN ('queued','processing')
        UNION ALL SELECT 1 FROM mio_canvas_operations WHERE status='queued' AND (
          (owner_id=$1 AND ((input->>'kind'='canvasCopy' AND input->>'sourceId'=ANY($2::text[]))
           OR (input->>'kind'='projectCopy' AND input->>'sourceId'=$3)))
@@ -239,6 +242,16 @@ export async function purgeCanvasScope(
     [owner, ids],
   );
   await markHistorySourcesDeleted(client, owner, { projectId, contextType: 'canvas' }, ids);
+  const exports = await client.query<{ id: string }>(
+    `SELECT id FROM mio_canvas_clip_exports WHERE owner_id=$1 AND canvas_id=ANY($2::uuid[])
+      AND output_id IS NOT NULL`,
+    [owner, ids],
+  );
+  await retireClipOutputs(
+    client,
+    owner,
+    exports.rows.map((row) => row.id),
+  );
   for (const canvasId of ids) await purgeCanvasPositions(client, owner, canvasId);
   await client.query('DELETE FROM mio_canvases WHERE owner_id=$1 AND id=ANY($2::uuid[])', [
     owner,

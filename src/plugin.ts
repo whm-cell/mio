@@ -98,6 +98,7 @@ import { downloadName } from './asset-library/download-paths.ts';
 import { createPersonalLibraryHandler } from './personal-library/http.ts';
 import { createCanvasHandler } from './canvas/http.ts';
 import { createCanvasService } from './canvas/service.ts';
+import { startClipExports } from './canvas/clip-exports.ts';
 import { openCanvasStore } from './canvas/store.ts';
 import { withCanvasAssetResolution } from './canvas/resolve.ts';
 import { startCanvasDerivatives } from './canvas/derivatives.ts';
@@ -382,7 +383,9 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     let canvasMediaExecutions: ReturnType<typeof startCanvasMediaExecutions> | undefined;
     const wakeCanvasMedia = async (id: string) => canvasMediaExecutions?.wakeDownstream(id);
     let canvasMedia: CanvasMediaPorts = {};
+    let media: ReturnType<typeof createMediaService> | undefined;
     let canvasComputeMedia: CanvasMediaPorts['media'];
+    let clipExports: ReturnType<typeof startClipExports> | undefined;
     let canvasTextExecutions: ReturnType<typeof startCanvasTextExecutions> | undefined;
     let canvasText: CanvasTextPorts | undefined;
     let storage: Awaited<ReturnType<typeof createStorageAccounting>> | undefined;
@@ -487,6 +490,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
                 () => canvasDerivatives?.close(),
                 () => canvasExecutions?.close(),
                 () => canvasMediaExecutions?.close(),
+                () => clipExports?.close(),
                 () => canvasTextExecutions?.close(),
                 () => canvas?.close(),
                 () => library.close(),
@@ -496,6 +500,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             ),
         );
         if (canvas) {
+          clipExports = startClipExports(canvas, objects, () => media, process.env);
           const handler = createCanvasHandler(
             createCanvasService(
               canvas,
@@ -510,6 +515,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
               (id) => canvasTextExecutions?.cancelLocal(id),
               () => canvasMedia,
               () => providers,
+              clipExports,
             ),
             auth.identity,
             authConfig.origins,
@@ -614,7 +620,6 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         throw error;
       }
     }
-    let media: ReturnType<typeof createMediaService> | undefined;
     if (computeConfig && assetConfig && assetResources) {
       const store = await createMediaStore(
         assetConfig.databaseURL,
@@ -651,6 +656,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
             () => scheduler,
             () => canvasScheduler,
             () => canvasMediaExecutions?.close(),
+            () => clipExports?.close(),
             () => acquired.close(),
           );
         });

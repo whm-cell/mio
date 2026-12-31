@@ -7,6 +7,21 @@ export interface AssetConfig {
   sessionToken?: string;
 }
 
+export function readClipExportPolicy(env: NodeJS.ProcessEnv) {
+  const urlSeconds = Number(env.MIO_CLIP_EXPORT_URL_SECONDS ?? 300);
+  const retentionSeconds = Number(env.MIO_CLIP_EXPORT_RETENTION_SECONDS ?? 86400);
+  if (
+    !Number.isSafeInteger(urlSeconds) ||
+    urlSeconds < 1 ||
+    urlSeconds > 3600 ||
+    !Number.isSafeInteger(retentionSeconds) ||
+    retentionSeconds < 1 ||
+    retentionSeconds > 604800
+  )
+    throw new Error('CLIP_EXPORT_CONFIG: invalid download or retention duration');
+  return { urlSeconds, retentionSeconds };
+}
+
 export function readAssetDatabaseURL(env: NodeJS.ProcessEnv = process.env): string | undefined {
   const databaseURL = env.MIO_ASSETS_DATABASE_URL;
   if (databaseURL === undefined) return;

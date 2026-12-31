@@ -132,6 +132,21 @@ CREATE TABLE IF NOT EXISTS mio_canvas_operations (
 CREATE INDEX IF NOT EXISTS mio_canvas_operations_pending
   ON mio_canvas_operations(created_at,id) WHERE status='queued';
 CREATE INDEX IF NOT EXISTS mio_canvas_operations_owner ON mio_canvas_operations(owner_id,id);
+CREATE TABLE IF NOT EXISTS mio_canvas_clip_exports (
+  id uuid PRIMARY KEY, owner_id text NOT NULL, canvas_id uuid NOT NULL,
+  kind text NOT NULL CHECK(kind IN ('mp4','jypack')),
+  status text NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','processing','succeeded','failed')),
+  snapshot jsonb, prepared jsonb, output_id uuid, filename text, error_code text,
+  created_at timestamptz NOT NULL DEFAULT now(), run_after timestamptz DEFAULT now(), expires_at timestamptz,
+  FOREIGN KEY(owner_id,canvas_id) REFERENCES mio_canvases(owner_id,id) ON DELETE CASCADE,
+  CHECK((status IN ('queued','processing'))=(snapshot IS NOT NULL)),
+  CHECK((status='succeeded')=(expires_at IS NOT NULL)),
+  CHECK((status='failed')=(error_code IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS mio_canvas_clip_exports_due
+  ON mio_canvas_clip_exports(run_after,id) WHERE run_after IS NOT NULL;
+CREATE INDEX IF NOT EXISTS mio_canvas_clip_exports_canvas
+  ON mio_canvas_clip_exports(owner_id,canvas_id);
 CREATE TABLE IF NOT EXISTS mio_canvas_derivatives (
   owner_id text NOT NULL, asset_id uuid NOT NULL, request_id uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
   error_code text, next_attempt_at timestamptz NOT NULL DEFAULT now(),
@@ -188,6 +203,8 @@ const expectedColumns = {
     'id,owner_id,canvas_id,node_id,batch_id,output_index,text_body,asset_id,material_id,transcript,granted_asset_id',
   mio_canvas_requests: 'owner_id,scope,request_id,fingerprint,response',
   mio_canvas_operations: 'id,owner_id,input,status,result,error_code,created_at',
+  mio_canvas_clip_exports:
+    'id,owner_id,canvas_id,kind,status,snapshot,prepared,output_id,filename,error_code,created_at,run_after,expires_at',
   mio_canvas_derivatives: 'owner_id,asset_id,request_id,job_id,error_code,next_attempt_at',
   mio_canvas_executions:
     'id,owner_id,canvas_id,node_id,node_generation,result_node_id,expected_output_version,prepared,used_inputs,used_input_count,status,operation,downstream_id,can_recover,recovery_until,recovery_checkpoint,error_code,error_message,cancel_requested,text_abort_cause,model_observation,lease_id,lease_until,run_after,list_order,created_at,updated_at',

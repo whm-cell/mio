@@ -7,7 +7,6 @@ import { waitForObjectHead } from '../assets/contracts.ts';
 import type { AssetObjectStore } from '../assets/contracts.ts';
 import {
   discardDramaExportAsset,
-  dramaExportMimeType,
   readyDramaExportAsset,
   reserveDramaExportAsset,
 } from '../asset-library/project-files.ts';
@@ -18,6 +17,7 @@ import type { CompositionStore } from './composition-store.ts';
 import { DramaError } from './contracts.ts';
 import type { DramaDatabase } from './database.ts';
 import {
+  archiveEtag,
   buildJianyingExport,
   checkJianyingInputBudget,
   jianyingExportKey,
@@ -138,30 +138,6 @@ async function closeExport(
     await discardDramaExportAsset(client, row.ownerId, row.id);
   }
   if (state !== 'unknown' || result.rows[0]!.reserved) await holdExportInputs(client, row, true);
-}
-
-async function archiveEtag(
-  objects: AssetObjectStore,
-  key: string,
-  archive: PreparedDramaExport,
-): Promise<string | null> {
-  const signal = AbortSignal.timeout(5000);
-  try {
-    const head = await waitForObjectHead(() => objects.head(key, signal), signal);
-    if (
-      head.size !== archive.sizeBytes ||
-      head.sha256 !== archive.sha256 ||
-      head.contentType !== dramaExportMimeType ||
-      !head.etag
-    )
-      throw new DramaError(HTTP_STATUS.CONFLICT, 'JIANYING_ARCHIVE_MISMATCH');
-    return head.etag;
-  } catch (error) {
-    if (error && typeof error === 'object' && 'statusCode' in error && error.statusCode === 404)
-      return null;
-    if (error instanceof DramaError) throw error;
-    throw new DramaError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'ASSET_STORAGE_UNAVAILABLE');
-  }
 }
 
 async function start(db: DramaDatabase, session: PoolClient, row: ExportRow) {

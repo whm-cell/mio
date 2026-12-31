@@ -1008,12 +1008,14 @@ it('takes a published script through selected media, rendering and both playable
     expect(JSON.parse(inner.read('draft_meta_info.json').toString())).toMatchObject({
       tm_duration: 1_250_000,
     });
+    const mediaRoot = '##_draftpath_placeholder_0E685133-18CE-45ED-8CB8-2904A212EC80_##/materials/';
     expect(JSON.parse(content.toString())).toMatchObject({
+      id: registry.main_timeline_id,
       new_version: '185.0.0',
       duration: 1_250_000,
       materials: {
-        videos: [{ path: `materials/${video}.mp4`, has_audio: true }],
-        audios: [{ path: `materials/${voice}.wav` }],
+        videos: [{ path: mediaRoot + video + '.mp4', has_audio: true }],
+        audios: [{ path: mediaRoot + voice + '.wav' }],
         texts: [expect.objectContaining({ base_content: expect.stringContaining(caption) })],
       },
       tracks: [
@@ -1049,6 +1051,8 @@ it('takes a published script through selected media, rendering and both playable
     expect(() => inner.read(`materials/${excluded}.wav`)).toThrow();
     expect(outer.read(`${root}/字幕.srt`).toString()).toContain(caption);
     expect(outer.read(`${root}/分镜清单.csv`).toString()).toContain(`materials/${video}.mp4`);
+    expect(inner.read('字幕.srt')).toEqual(outer.read(`${root}/字幕.srt`));
+    expect(inner.read('分镜清单.csv')).toEqual(outer.read(`${root}/分镜清单.csv`));
     expect(outer.read(`${root}/导入说明.txt`).toString()).toContain('导入草稿');
     if (evidence) {
       await writeFile(join(evidence, `${output.source}.zip`), bytes);

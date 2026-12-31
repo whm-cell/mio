@@ -1,4 +1,8 @@
-import { compositionVideoWindowFits, mediaWindowFits } from '@mio/compute-contracts';
+import {
+  compositionDimensions,
+  compositionVideoWindowFits,
+  mediaWindowFits,
+} from '@mio/compute-contracts';
 import type {
   MediaParameters,
   MediaProbe,
@@ -9,7 +13,7 @@ import { sha256Utf8 } from '@mio/foundation/hash';
 import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { isUuidV4 } from '@mio/foundation/identifiers';
 import { mediaExtension } from '../assets/contracts.ts';
-import type { CompositionAspectRatio, JianyingExportFormat } from './composition-contracts.ts';
+import type { JianyingExportFormat } from './composition-contracts.ts';
 import { DramaError } from './contracts.ts';
 import {
   draftDefaults,
@@ -35,7 +39,7 @@ export interface JianyingShotListRow {
 export interface JianyingDraft {
   readonly name: string;
   readonly resolution: CompositionParameters['resolution'];
-  readonly aspectRatio: CompositionAspectRatio;
+  readonly aspectRatio: NonNullable<CompositionParameters['aspectRatio']>;
   readonly tracks: readonly TimelineTrack[];
   readonly items: readonly DraftItem[];
   readonly shotList?: readonly JianyingShotListRow[];
@@ -74,6 +78,8 @@ type Resource = Omit<JianyingAsset, 'width' | 'height'> & {
 const MAX_DRAFT_ITEMS = 4096;
 const MAX_DRAFT_JSON_BYTES = 2 * 1024 * 1024;
 const STILL_DURATION = 10_800_000_000; // Jianying's still-image duration in microseconds.
+// Literal expanded by Jianying to the imported draft's local folder, even after renaming.
+const NATIVE_DRAFT_ROOT = '##_draftpath_placeholder_0E685133-18CE-45ED-8CB8-2904A212EC80_##';
 
 export function jianyingDraftName(name: string): string {
   const cleaned = Array.from(
@@ -101,20 +107,22 @@ function itemTrack(item: DraftItem): string {
 }
 
 function draftCanvas(draft: JianyingDraft, first?: Resource) {
-  const dimensions = { '16:9': [16, 9], '9:16': [9, 16], '1:1': [1, 1] } as const;
   const { aspectRatio, resolution } = draft;
+  if (aspectRatio !== 'auto') {
+    return {
+      ...compositionDimensions(resolution, aspectRatio),
+      ratio: aspectRatio,
+      background: null,
+    };
+  }
   const [width, height] =
-    aspectRatio === 'auto'
-      ? first?.width && first.height
-        ? [first.width, first.height]
-        : dimensions['16:9']
-      : dimensions[aspectRatio];
+    first?.width && first.height ? ([first.width, first.height] as const) : ([16, 9] as const);
   const size = { '720p': 720, '1080p': 1080, '4k': 2160 }[resolution];
   const factor = size / Math.min(width, height);
   return {
     width: Math.round((width * factor) / 2) * 2,
     height: Math.round((height * factor) / 2) * 2,
-    ratio: aspectRatio === 'auto' ? 'original' : aspectRatio,
+    ratio: 'original',
     background: null,
   };
 }
@@ -317,6 +325,7 @@ export function prepareJianyingDraft(
 
   const metaMaterials = [...resources.values()].map((media) => {
     const name = media.filename;
+    const path = format === 'jypack' ? `${NATIVE_DRAFT_ROOT}/${media.path}` : media.path;
     const width = media.kind === 'music' ? 0 : media.width!;
     const height = media.kind === 'music' ? 0 : media.height!;
     const duration = media.duration;
@@ -328,7 +337,7 @@ export function prepareJianyingDraft(
         id: visualId,
         local_material_id: localId,
         type: media.kind,
-        path: media.path,
+        path,
         media_path: '',
         material_name: name,
         duration,
@@ -355,7 +364,7 @@ export function prepareJianyingDraft(
         id: audioId,
         local_material_id: localId,
         type: media.kind === 'video' ? 'video_original_sound' : 'extract_music',
-        path: media.path,
+        path,
         name,
         duration: microseconds(media.sourceRanges!.audio!.end),
         category_name: 'local',
@@ -365,7 +374,7 @@ export function prepareJianyingDraft(
       });
     return {
       id: localId,
-      file_Path: media.path,
+      file_Path: path,
       metetype: media.kind,
       extra_info: name,
       duration,
@@ -400,16 +409,15 @@ export function prepareJianyingDraft(
       segments,
     })),
   };
+  const totalBytes = [...resources.values()].reduce((sum, asset) => sum + asset.sizeBytes, 0);
   const meta = {
     draft_id: id,
     draft_name: name,
     draft_fold_path: '',
     draft_json_file: '',
     draft_root_path: '',
-    draft_timeline_materials_size: [...resources.values()].reduce(
-      (sum, asset) => sum + asset.sizeBytes,
-      0,
-    ),
+    draft_timeline_materials_size: totalBytes,
+    ...(format === 'jypack' ? { draft_timeline_materials_size_: totalBytes } : {}),
     tm_draft_create: created,
     tm_draft_modified: created,
     tm_duration: duration,

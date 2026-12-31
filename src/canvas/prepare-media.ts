@@ -434,7 +434,8 @@ async function clipBindings(
     ORDER BY s.ord`,
     [owner, canvasId, ids, ids.map(topLevelInputPositionId)],
   );
-  if (rows.length !== sources.length) throw new Error('CLIP_SOURCE_NOT_RESOLVED');
+  if (rows.length !== sources.length)
+    throw new CanvasError(HTTP_STATUS.CONFLICT, 'CLIP_SOURCE_UNAVAILABLE');
   for (const [index, row] of rows.entries()) {
     const { sourceId, key } = sources[index]!;
     requireProcessableCanvasMedia(row.granted);
@@ -458,6 +459,36 @@ async function clipBindings(
   return { assets, usedInputs };
 }
 
+/** Resolve the saved inputs once under the owner lock, independent of the export destination. */
+export async function clipSnapshot(
+  client: PoolClient,
+  owner: string,
+  canvas: CanvasRow,
+  executionId: string,
+  nodeId: string,
+  targetNodeId?: string,
+) {
+  const { records: layouts, occupied } = (
+    await client.query<{ records: CanvasRecord[]; occupied: boolean }>(
+      `SELECT document->'records' AS records,
+      EXISTS(SELECT FROM mio_canvas_nodes WHERE owner_id=$1 AND canvas_id=$2 AND node_id=$3)
+      OR EXISTS(SELECT FROM mio_canvas_executions WHERE owner_id=$1 AND canvas_id=$2
+        AND result_node_id=$3 AND (status IN ('queued','running') OR can_recover)) AS occupied
+    FROM mio_canvases WHERE owner_id=$1 AND id=$2`,
+      [owner, canvas.id, targetNodeId ?? null],
+    )
+  ).rows[0]!;
+  const records = new Map(layouts.map((record) => [record.id, record]));
+  if (targetNodeId && (occupied || records.has(targetNodeId)))
+    throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_NODE_EXISTS');
+  const source = records.get(nodeId);
+  if (!source || source.props.nodeType !== 'clip' || !source.props.clip) invalidBody();
+  const clip = source.props.clip as ClipProject;
+  const { assets, usedInputs } = await clipBindings(client, owner, canvas.id, clip, records);
+  const request = clipRenderRequest(clip, assets, executionId);
+  return { records, source, request, usedInputs };
+}
+
 export async function prepareClip(
   client: PoolClient,
   owner: string,
@@ -466,22 +497,14 @@ export async function prepareClip(
   input: Extract<MediaExecutionInput, { operation: 'clip.render' }>,
 ) {
   const { targetNodeId } = input.parameters;
-  // The owner and canvas are already locked and the saved revision was checked in executionTarget.
-  const { records: layouts, occupied } = (
-    await client.query<{ records: CanvasRecord[]; occupied: boolean }>(
-      `SELECT document->'records' AS records,
-      EXISTS(SELECT FROM mio_canvas_nodes WHERE owner_id=$1 AND canvas_id=$2 AND node_id=$3)
-      OR EXISTS(SELECT FROM mio_canvas_executions WHERE owner_id=$1 AND canvas_id=$2
-        AND result_node_id=$3 AND (status IN ('queued','running') OR can_recover)) AS occupied
-    FROM mio_canvases WHERE owner_id=$1 AND id=$2`,
-      [owner, canvas.id, targetNodeId],
-    )
-  ).rows[0]!;
-  const records = new Map(layouts.map((record) => [record.id, record]));
-  if (occupied || records.has(targetNodeId))
-    throw new CanvasError(HTTP_STATUS.CONFLICT, 'CANVAS_NODE_EXISTS');
-  const source = records.get(input.nodeId)!;
-  const clip = source.props.clip as ClipProject;
+  const { records, source, request, usedInputs } = await clipSnapshot(
+    client,
+    owner,
+    canvas,
+    executionId,
+    input.nodeId,
+    targetNodeId,
+  );
   // Store a root-relative position so later deletion of the source or its group is immaterial.
   let { x, y } = source;
   let parent = source.props.parentId;
@@ -493,8 +516,6 @@ export async function prepareClip(
   }
   // A sum of finite offsets can overflow. JSON would silently turn it into a null coordinate.
   if (!Number.isFinite(x) || !Number.isFinite(y)) invalidBody();
-  const { assets, usedInputs } = await clipBindings(client, owner, canvas.id, clip, records);
-  const request = clipRenderRequest(clip, assets, executionId);
   const prepared: PreparedMediaExecution = {
     operation: input.operation,
     business: {

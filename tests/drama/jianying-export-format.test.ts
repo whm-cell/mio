@@ -235,6 +235,39 @@ describe('Jianying draft archive', () => {
     }
   });
 
+  it('keeps the native timeline readable when Jianying rebuilds its index from the content ID', async () => {
+    const file = await buildJianyingExport(
+      videoDraft,
+      [videoAsset],
+      storage(),
+      signal,
+      identity,
+      'jypack',
+    );
+    const zip = openZip(openZip(file.bytes).read('第一集_剪映工程包/第一集.jypack'));
+    const content = zip.read('draft_content.json');
+    const { id } = JSON.parse(content.toString()) as { id: string };
+    expect(id).toBe(identity.id);
+    expect(JSON.parse(zip.read('Timelines/project.json').toString())).toMatchObject({
+      main_timeline_id: id,
+      timelines: [{ id }],
+    });
+    expect(zip.read(`Timelines/${id}/draft_info.json`)).toEqual(content);
+    expect(zip.read(`Timelines/${id}/draft_content.json`)).toEqual(content);
+    expect(JSON.parse(zip.read('draft_meta_info.json').toString())).toMatchObject({
+      draft_timeline_materials_size_: video.length,
+    });
+    const retry = await buildJianyingExport(
+      videoDraft,
+      [videoAsset],
+      storage(),
+      signal,
+      identity,
+      'jypack',
+    );
+    expect(retry.sha256).toBe(file.sha256);
+  });
+
   it('bounds unique media bytes and expanded JSON before reading any original', async () => {
     const objects = storage();
     const oversize = { ...videoAsset, sizeBytes: 128 * 1024 ** 2 };
@@ -386,8 +419,13 @@ describe('Jianying draft archive', () => {
       const prefix = native ? '' : '第一集/';
       const bytes = zip.read(prefix + 'draft_content.json');
       if (native) expect(zip.read('draft_info.json')).toEqual(bytes);
-      const path = `${native ? 'materials' : 'Resources'}/${asset.assetId}.mp4`;
-      expect(zip.read(prefix + path)).toEqual(video);
+      const entry = `${native ? 'materials' : 'Resources'}/${asset.assetId}.mp4`;
+      expect(zip.read(prefix + entry)).toEqual(video);
+      const path = native
+        ? `##_draftpath_placeholder_0E685133-18CE-45ED-8CB8-2904A212EC80_##/${entry}`
+        : entry;
+      const meta = JSON.parse(zip.read(prefix + 'draft_meta_info.json').toString());
+      expect(meta.draft_materials[0].value).toMatchObject([{ file_Path: path }]);
       expect(objects.readMedia).toHaveBeenCalledTimes(1);
       const full = { start: 0, duration: 6_080_000 };
       expect(JSON.parse(bytes.toString())).toMatchObject({

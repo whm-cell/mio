@@ -38,11 +38,12 @@ function assetMetadata(asset: JianyingAsset, probe: MediaProbe, etag: string): J
 
 /** Shared immutable source key and native result permit reuse across render/export requests. */
 export async function prepareExportMedia(
-  media: DramaMedia | undefined,
+  media: Pick<DramaMedia, 'sourceProbes' | 'createForBusiness' | 'findForBusiness'> | undefined,
   ownerId: string,
   exportId: string,
   assets: readonly JianyingAsset[],
   signal: AbortSignal,
+  source: 'canvas' | 'drama' = 'drama',
 ): Promise<JianyingAsset[] | null> {
   signal.throwIfAborted();
   const timed = assets.filter((asset) => !asset.contentType.toLowerCase().startsWith('image/'));
@@ -83,7 +84,7 @@ export async function prepareExportMedia(
             inputs: [{ assetId: asset.assetId }],
             parameters: { sourceRanges: true },
           },
-          { output: null },
+          { output: null, ...(source === 'canvas' ? { clipExportId: exportId } : {}) },
         );
       } catch (error) {
         signal.throwIfAborted();

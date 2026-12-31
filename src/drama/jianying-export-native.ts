@@ -1,4 +1,3 @@
-import { sha256Utf8 } from '@mio/foundation/hash';
 import type { JianyingDraft, JianyingIdentity } from './jianying-export-draft.ts';
 import { jianyingZipLayout } from './jianying-export-zip.ts';
 import type { JianyingZipFile } from './jianying-export-zip.ts';
@@ -25,10 +24,12 @@ export function checkJianyingNativeBudget(
   maxBytes: number,
 ) {
   const root = `${name}_剪映工程包`;
-  const minimalEntries = [...rootFiles, ...timelineFiles('0'.repeat(36))].map((path) => ({
-    path,
-    sizeBytes: 0,
-  }));
+  const minimalEntries = [...rootFiles, ...timelineFiles('0'.repeat(36)), sidecars[0]].map(
+    (path) => ({
+      path,
+      sizeBytes: 0,
+    }),
+  );
   const innerSize = jianyingZipLayout([...minimalEntries, ...resources], maxBytes).total;
   jianyingZipLayout(
     [
@@ -135,8 +136,9 @@ export function jianyingNativeFiles(
   { contentJson, metaJson }: { readonly contentJson: Buffer; readonly metaJson: Buffer },
   maxBytes: number,
 ) {
-  const seed = sha256Utf8(`${identity.id}:timeline`).toUpperCase();
-  const timeline = `${seed.slice(0, 8)}-${seed.slice(8, 12)}-4${seed.slice(13, 16)}-8${seed.slice(17, 20)}-${seed.slice(20, 32)}`;
+  // Jianying rebuilds the index from draft_content.id on import. Both platform
+  // filenames must already be present under that exact timeline directory.
+  const timeline = identity.id;
   const micros = identity.createdAt.getTime() * 1000;
   const seconds = Math.floor(micros / 1_000_000);
   const settings = `[General]\ndraft_create_time=${seconds}\ndraft_last_edit_time=${seconds}\nreal_edit_keys=0\nreal_edit_seconds=0\n`;
@@ -164,6 +166,12 @@ export function jianyingNativeFiles(
     ],
   });
   const [project, timelineContent, timelineInfo] = timelineFiles(timeline);
+  // The web app saves the native file directly. Keep the supplementary files
+  // available there and in the existing ZIP for clients that unpack it.
+  const attachments = [blob(sidecars[0], subtitles(draft))];
+  // An explicit empty list denotes a canvas edit with no storyboard metadata.
+  const includeShots = draft.shotList?.length !== 0;
+  if (includeShots) attachments.push(blob(sidecars[1], shotList(draft, names)));
   const inner = [
     blob(rootFiles[0], contentJson),
     blob(rootFiles[1], contentJson),
@@ -173,6 +181,7 @@ export function jianyingNativeFiles(
     blob(timelineContent, contentJson),
     blob(timelineInfo, contentJson),
     ...resources,
+    ...attachments,
   ];
   const packageName = `${name}.jypack`;
   const root = `${name}_剪映工程包`;
@@ -182,12 +191,13 @@ export function jianyingNativeFiles(
       sizeBytes: jianyingZipLayout(inner, maxBytes).total,
       entries: inner,
     },
-    blob(`${root}/${sidecars[0]}`, subtitles(draft)),
-    blob(`${root}/${sidecars[1]}`, shotList(draft, names)),
+    ...attachments.map((file) => ({ ...file, path: `${root}/${file.path}` })),
     blob(
       `${root}/${sidecars[2]}`,
       `解压外部 ZIP 后，双击 ${packageName}，或在剪映专业版选择“导入草稿”。\n` +
-        '草稿包含已选素材和时间线。字幕.srt 可单独导入，分镜清单.csv 可用于核对镜号与时长。\n',
+        '导入完成后，在首页「本地草稿」打开新导入的工程。无需解压 .jypack 或单独导入素材。\n' +
+        '草稿包含已选素材和时间线。字幕.srt 可单独导入' +
+        (includeShots ? '，分镜清单.csv 可用于核对镜号与时长。\n' : '。\n'),
     ),
   ];
   return { filename: `${root}.zip`, files };

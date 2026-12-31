@@ -736,7 +736,7 @@ it('binds inpaint by enabled image route alone and reports missing and disabled 
   expect(items.find((item) => item.sceneKey === 'image.inpaint')).toMatchObject({
     label: '局部涂抹重绘',
     consumerStatus: 'active',
-    description: '带 PNG 遮罩的局部重绘专用模型与降级链',
+    description: '局部重绘与消除笔的单图语义编辑模型及降级链',
     revision: 0,
   });
   for (const [rawModelId, code] of [

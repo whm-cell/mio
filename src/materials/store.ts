@@ -1146,7 +1146,7 @@ export class MaterialStore {
       if (row.revision !== revision) throw conflict();
       if (
         ['unknown', 'deleting', 'creating', 'registering'].includes(group.state) ||
-        ['unknown', 'deleting', 'creating', 'registering'].includes(row.state)
+        (kind === 'material' && ['deleting', 'creating', 'registering'].includes(row.state))
       )
         throw conflict('MATERIAL_BUSY');
       await this.assertIdle(client, owner, group, materialRef?.id);
@@ -1279,9 +1279,11 @@ export class MaterialStore {
 
   async precheckMaterialDelete(owner: string, id: string, revision: number): Promise<void> {
     await withMaterialTransaction(this.pool, async (client) => {
+      await lockAssetOwner(client, owner);
+      const materialRef = await this.material(client, owner, id);
+      const group = await this.group(client, owner, materialRef.group_id, true);
       const material = await this.material(client, owner, id, true);
-      const group = await this.group(client, owner, material.group_id, true);
-      this.assertMutable(group, revision);
+      this.assertMutable(group);
       if (material.revision !== revision) throw conflict();
       await this.assertIdle(client, owner, group, id);
       await assertVideoMaterialsIdle(client, owner, group.id, id);

@@ -329,9 +329,9 @@ export function createMaterialService(
 
     let attempted = false;
     let returned = !exists;
+    let upstreamRequestId: string | null = null;
     try {
       stop.signal.throwIfAborted();
-      let upstreamRequestId = null;
       if (exists) {
         if (op.protocol_snapshot.confirmCascade !== true)
           throw new MaterialError(HTTP_STATUS.CONFLICT, 'RESOURCE_IN_USE');
@@ -350,7 +350,11 @@ export function createMaterialService(
       await store.finishDelete(owner, op, upstreamRequestId);
     } catch (error) {
       if (canFallbackToLocalDelete(error)) {
-        await store.finishDelete(owner, op);
+        try {
+          await store.finishDelete(owner, op, upstreamRequestId);
+        } catch (finishError) {
+          await settleFailure(owner, op, finishError, returned, attempted);
+        }
         return operationResult(owner, op);
       }
       await settleFailure(owner, op, error, returned, attempted);
@@ -1091,7 +1095,11 @@ export function createMaterialService(
           await store.finishDelete(owner, op);
         } catch (error) {
           if (canFallbackToLocalDelete(error)) {
-            await store.finishDelete(owner, op);
+            try {
+              await store.finishDelete(owner, op);
+            } catch (finishError) {
+              await settleFailure(owner, op, finishError, returned, attempted);
+            }
             return operationResult(owner, op);
           }
           await settleFailure(owner, op, error, returned, attempted);

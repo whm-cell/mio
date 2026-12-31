@@ -992,6 +992,184 @@ it('settles cross-line material deletion locally and converts a post-admission 4
   ).toEqual({ state: 'deleted', binding_state: 'deleted', operation_state: 'succeeded' });
 });
 
+it('deletes a material after its group revision changes independently', async () => {
+  const f = await fixture();
+  const group = await f.create('revision mismatch');
+  f.add(group.upstreamId);
+  await f.service.sync(f.actor, group.groupId);
+  const material = (await f.store.materials(f.actor.userId, group.groupId, 20))[0]!;
+  const renamed = await f.service.rename(f.actor, group.groupId, group.revision, 'Renamed group');
+  expect(renamed.revision).toBeGreaterThan(material.revision);
+  const requestId = randomUUID();
+  f.transport.mockImplementationOnce(async () =>
+    Response.json({ asset_supplier_id: '44', only_suppliers: {} }),
+  );
+  const result = await f.service.remove(
+    f.actor,
+    'material',
+    material.id,
+    requestId,
+    material.revision,
+    'upstream',
+  );
+  expect(result).toMatchObject({
+    operation: {
+      operationId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      kind: 'delete_material_upstream',
+      state: 'succeeded',
+      resultLocalId: material.id,
+    },
+  });
+  expect(
+    (
+      await f.pool.query(
+        `SELECT m.state,ab.state AS binding_state,o.state AS operation_state
+           FROM mio_materials m
+           JOIN mio_material_asset_bindings ab ON ab.material_id=m.id
+           JOIN mio_material_operations o ON o.request_id=$2
+          WHERE m.id=$1`,
+        [material.id, requestId],
+      )
+    ).rows[0],
+  ).toEqual({ state: 'deleted', binding_state: 'deleted', operation_state: 'succeeded' });
+});
+
+it('settles a post-admission 401 when the delete lease expires before local fallback', async () => {
+  const f = await fixture();
+  const group = await f.create('expired delete lease');
+  f.add(group.upstreamId);
+  await f.service.sync(f.actor, group.groupId);
+  const material = (await f.store.materials(f.actor.userId, group.groupId, 20))[0]!;
+  const requestId = randomUUID();
+  f.override(async (action) => {
+    if (action !== 'DeleteAsset') return;
+    await f.pool.query(
+      "UPDATE mio_material_operations SET lease_until=clock_timestamp()-interval '1 second' WHERE request_id=$1",
+      [requestId],
+    );
+    return envelope(action, {}, 401, 'Unauthorized');
+  });
+  const result = await f.service.remove(
+    f.actor,
+    'material',
+    material.id,
+    requestId,
+    material.revision,
+    'upstream',
+  );
+  expect(result).toMatchObject({
+    operation: {
+      operationId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      kind: 'delete_material_upstream',
+      state: 'unknown',
+      errorCode: 'MATERIAL_OPERATION_SUPERSEDED',
+    },
+  });
+  expect(
+    (
+      await f.pool.query(
+        `SELECT m.state,ab.state AS binding_state,o.state AS operation_state
+           FROM mio_materials m
+           JOIN mio_material_asset_bindings ab ON ab.material_id=m.id
+           JOIN mio_material_operations o ON o.request_id=$2
+          WHERE m.id=$1`,
+        [material.id, requestId],
+      )
+    ).rows[0],
+  ).toEqual({ state: 'unknown', binding_state: 'active', operation_state: 'unknown' });
+  expect(
+    (
+      await f.pool.query("SELECT state FROM mio_materials WHERE id=$1 AND state='deleting'", [
+        material.id,
+      ])
+    ).rowCount,
+  ).toBe(0);
+});
+
+it('allows a settled unknown material to fall back to local deletion', async () => {
+  const f = await fixture();
+  const group = await f.create('settled unknown material');
+  f.add(group.upstreamId);
+  await f.service.sync(f.actor, group.groupId);
+  const material = (await f.store.materials(f.actor.userId, group.groupId, 20))[0]!;
+  await f.pool.query(
+    "UPDATE mio_materials SET state='unknown',error_code='UPSTREAM_RESULT_UNKNOWN' WHERE id=$1",
+    [material.id],
+  );
+  const requestId = randomUUID();
+  f.transport.mockImplementationOnce(async () =>
+    Response.json({ asset_supplier_id: '44', only_suppliers: {} }),
+  );
+  const result = await f.service.remove(
+    f.actor,
+    'material',
+    material.id,
+    requestId,
+    material.revision,
+    'upstream',
+  );
+  expect(result).toMatchObject({
+    operation: {
+      operationId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      kind: 'delete_material_upstream',
+      state: 'succeeded',
+      resultLocalId: material.id,
+    },
+  });
+  expect(
+    (
+      await f.pool.query(
+        `SELECT m.state,ab.state AS binding_state,o.state AS operation_state
+           FROM mio_materials m
+           JOIN mio_material_asset_bindings ab ON ab.material_id=m.id
+           JOIN mio_material_operations o ON o.request_id=$2
+          WHERE m.id=$1`,
+        [material.id, requestId],
+      )
+    ).rows[0],
+  ).toEqual({ state: 'deleted', binding_state: 'deleted', operation_state: 'succeeded' });
+});
+
+it('preserves local material state and the 403 operation error', async () => {
+  const f = await fixture();
+  const group = await f.create('forbidden material delete');
+  f.add(group.upstreamId);
+  await f.service.sync(f.actor, group.groupId);
+  const material = (await f.store.materials(f.actor.userId, group.groupId, 20))[0]!;
+  const requestId = randomUUID();
+  f.override(async (action) =>
+    action === 'DeleteAsset' ? envelope(action, {}, 403, 'Forbidden') : undefined,
+  );
+  const result = await f.service.remove(
+    f.actor,
+    'material',
+    material.id,
+    requestId,
+    material.revision,
+    'upstream',
+  );
+  expect(result).toMatchObject({
+    operation: {
+      operationId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      kind: 'delete_material_upstream',
+      state: 'failed',
+      errorCode: 'PROVIDER_RESOURCE_FORBIDDEN',
+    },
+  });
+  expect(
+    (
+      await f.pool.query(
+        `SELECT m.state,ab.state AS binding_state,o.state AS operation_state
+           FROM mio_materials m
+           JOIN mio_material_asset_bindings ab ON ab.material_id=m.id
+           JOIN mio_material_operations o ON o.request_id=$2
+          WHERE m.id=$1`,
+        [material.id, requestId],
+      )
+    ).rows[0],
+  ).toEqual({ state: 'active', binding_state: 'active', operation_state: 'failed' });
+});
+
 it.each([
   [
     'supplier not pinned',

@@ -490,6 +490,7 @@ const requiredMediaFeatures = {
     'amix',
     'afade',
     'loudnorm',
+    'alimiter',
   ],
   muxers: ['hls', 'mpegts', 'segment'],
   demuxers: ['concat'],

@@ -310,9 +310,9 @@ function audioTimeline(clips: Clip[], duration: number) {
     );
     labels.push(label);
   }
-  // Preserve the composition's default normalized mix with a silent timing input.
+  // Preserve the silent timing input while keeping configured gains additive and peak-limited.
   filters.push(
-    `${labels.join('')}amix=inputs=${labels.length}:duration=first:dropout_transition=0[composed]`,
+    `${labels.join('')}amix=inputs=${labels.length}:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95:level=disabled:latency=true[composed]`,
   );
   return { args, filter: filters.join(';') };
 }

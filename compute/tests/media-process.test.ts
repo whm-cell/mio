@@ -56,7 +56,7 @@ afterEach(() => {
 });
 describe('media process/files adapter with real FFmpeg', () => {
   it.each([
-    ...['asetnsamples', 'astats', 'atrim', 'ametadata', 'ass', 'loudnorm'].map(
+    ...['asetnsamples', 'astats', 'atrim', 'ametadata', 'ass', 'loudnorm', 'alimiter'].map(
       (name) => ['filters', name] as const,
     ),
     ['encoders', 'libx264'],

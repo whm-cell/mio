@@ -68,7 +68,7 @@ export function mediaIdentity(value: unknown): string {
 }
 export function mediaPlanRevision(command: MediaCommand): string {
   // The shared probe arguments are part of the persisted step identity in every plan.
-  if (command.operation === 'composition.render') return 'composition-v2';
+  if (command.operation === 'composition.render') return 'composition-v3';
   return 'probe-v2';
 }
 

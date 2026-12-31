@@ -39,6 +39,7 @@ const image = join(root, 'image.png');
 const cut = join(root, 'cut.mp4');
 const voice = join(root, 'voice.mp4');
 const corrupt = join(root, 'invalid');
+const loud3db = join(root, 'loud-3db.wav');
 const frequencies = [513, 637, 781, 907, 1123, 1291];
 const voices = frequencies.map((frequency) => join(root, `sine-${frequency}.wav`));
 
@@ -138,7 +139,28 @@ beforeAll(() => {
     voice,
   );
   for (const [index, frequency] of frequencies.entries())
-    ffmpeg('-f', 'lavfi', '-i', `sine=frequency=${frequency}:duration=2`, voices[index]!);
+    ffmpeg(
+      '-f',
+      'lavfi',
+      '-i',
+      `sine=frequency=${frequency}:duration=2`,
+      '-ac',
+      '2',
+      voices[index]!,
+    );
+  ffmpeg(
+    '-f',
+    'lavfi',
+    '-i',
+    'sine=frequency=1000:sample_rate=44100:duration=1',
+    '-af',
+    'volume=8',
+    '-ac',
+    '2',
+    '-c:a',
+    'pcm_s16le',
+    loud3db,
+  );
   writeFileSync(corrupt, 'invalid fixture');
 }, 30000);
 
@@ -160,7 +182,191 @@ function tracks(kind: TimelineTrack['kind']): TimelineTrack[] {
   return Array.from({ length: 6 }, (_, index) => ({ kind, index, locked: index === 5 }));
 }
 
+function decodedAudio(file: string, startSeconds: number, durationSeconds: number): Float32Array {
+  const bytes = ffmpeg(
+    ...(startSeconds > 0 ? ['-ss', String(startSeconds)] : []),
+    '-i',
+    file,
+    '-t',
+    String(durationSeconds),
+    '-map',
+    '0:a:0',
+    '-ac',
+    '2',
+    '-ar',
+    '44100',
+    '-f',
+    'f32le',
+    '-',
+  );
+  const samples = new Float32Array(Math.floor(bytes.length / Float32Array.BYTES_PER_ELEMENT));
+  for (let index = 0; index < samples.length; index++)
+    samples[index] = bytes.readFloatLE(index * 4);
+  return samples;
+}
+
+function audioRms(file: string, startSeconds: number, durationSeconds: number): number {
+  const samples = decodedAudio(file, startSeconds, durationSeconds);
+  let sum = 0;
+  for (const sample of samples) sum += sample * sample;
+  return Math.sqrt(sum / samples.length);
+}
+
+function audioPeak(file: string, startSeconds: number, durationSeconds: number): number {
+  const samples = decodedAudio(file, startSeconds, durationSeconds);
+  let peak = 0;
+  for (const sample of samples) peak = Math.max(peak, Math.abs(sample));
+  return peak;
+}
+
+function decibels(value: number): number {
+  return 20 * Math.log10(Math.max(value, Number.EPSILON));
+}
+
+function firstAudioSample(file: string, durationSeconds: number, threshold = 0.01): number {
+  const samples = decodedAudio(file, 0, durationSeconds);
+  const sampleIndex = samples.findIndex((sample) => Math.abs(sample) > threshold);
+  return Math.floor(sampleIndex / 2) / 44100;
+}
+
 describe('M4 real media through the process, journal, and file adapters', () => {
+  it('keeps a single audio track RMS within 0.5 dB of its source', async () => {
+    const setup = renderFixture(
+      root,
+      journal,
+      'composition.render',
+      {
+        resolution: '720p',
+        durationSeconds: 1,
+        tracks: [{ kind: 'audio', index: 0 }],
+        items: [{ kind: 'audio', track: 0, inputIndex: 0, startSeconds: 0, durationSeconds: 1 }],
+      },
+      [voices[0]!],
+    );
+    const result = await renderComposition(setup.command, setup.context());
+    const output = setup.files.path(result.files[0]!.name);
+    expect(
+      Math.abs(decibels(audioRms(output, 0.25, 0.5)) - decibels(audioRms(voices[0]!, 0.25, 0.5))),
+    ).toBeLessThan(0.5);
+  }, 45000);
+
+  it('keeps the first and last RMS equal across five sequential non-overlapping tracks', async () => {
+    const durationSeconds = 5;
+    const setup = renderFixture(
+      root,
+      journal,
+      'composition.render',
+      {
+        resolution: '720p',
+        durationSeconds,
+        tracks: [{ kind: 'audio', index: 0 }],
+        items: voices.slice(0, 5).map((_, inputIndex) => ({
+          kind: 'audio' as const,
+          track: 0,
+          inputIndex,
+          startSeconds: inputIndex,
+          durationSeconds: 1,
+        })),
+      },
+      voices.slice(0, 5),
+    );
+    const result = await renderComposition(setup.command, setup.context());
+    const output = setup.files.path(result.files[0]!.name);
+    const sourceLevels = [
+      decibels(audioRms(voices[0]!, 0.25, 0.5)),
+      decibels(audioRms(voices[4]!, 0.25, 0.5)),
+    ];
+    const outputLevels = [
+      decibels(audioRms(output, 0.25, 0.5)),
+      decibels(audioRms(output, 4.25, 0.5)),
+    ];
+    for (const [actual, expected] of outputLevels.map(
+      (level, index) => [level, sourceLevels[index]!] as const,
+    ))
+      expect(Math.abs(actual - expected)).toBeLessThan(0.5);
+    expect(Math.abs(outputLevels[0]! - outputLevels[1]!)).toBeLessThan(0.5);
+  }, 60000);
+
+  it('limits simultaneous -3 dBFS tracks and a single volume-2 track without hard clipping', async () => {
+    const compose = (tracks: TimelineTrack[], items: TimelineItem[]) =>
+      renderFixture(
+        root,
+        journal,
+        'composition.render',
+        { resolution: '720p', durationSeconds: 1, tracks, items },
+        tracks.map(() => loud3db),
+      );
+    const simultaneous = compose(
+      [
+        { kind: 'audio', index: 0 },
+        { kind: 'audio', index: 1 },
+      ],
+      [
+        { kind: 'audio', track: 0, inputIndex: 0, startSeconds: 0, durationSeconds: 1 },
+        { kind: 'audio', track: 1, inputIndex: 1, startSeconds: 0, durationSeconds: 1 },
+      ],
+    );
+    const single = compose(
+      [{ kind: 'audio', index: 0 }],
+      [{ kind: 'audio', track: 0, inputIndex: 0, startSeconds: 0, durationSeconds: 1, volume: 2 }],
+    );
+    expect(decibels(audioPeak(loud3db, 0, 1))).toBeCloseTo(-3, 1);
+    const [simultaneousResult, singleResult] = await Promise.all([
+      renderComposition(simultaneous.command, simultaneous.context()),
+      renderComposition(single.command, single.context()),
+    ]);
+    for (const [fixture, result] of [
+      [simultaneous, simultaneousResult],
+      [single, singleResult],
+    ] as const) {
+      const output = fixture.files.path(result.files[0]!.name);
+      expect(audioPeak(output, 0, 1)).toBeLessThanOrEqual(1);
+      expect(decibels(audioRms(output, 0.2, 0.5))).toBeGreaterThan(-7);
+    }
+  }, 60000);
+
+  it('exports a legal-duration silent track for pure pictures and preserves delayed audio timing', async () => {
+    const silent = renderFixture(
+      root,
+      journal,
+      'composition.render',
+      {
+        resolution: '720p',
+        durationSeconds: 0.4,
+        tracks: [{ kind: 'video', index: 0 }],
+        items: [{ kind: 'image', track: 0, inputIndex: 0, startSeconds: 0, durationSeconds: 0.4 }],
+      },
+      [image],
+    );
+    const silentResult = await renderComposition(silent.command, silent.context());
+    const silentOutput = silent.files.path(silentResult.files[0]!.name);
+    expect(
+      (await probeFile(silentResult.files[0]!.name, 'measure-silent', silent.context()))
+        .durationSeconds,
+    ).toBeCloseTo(0.4, 2);
+    expect(audioRms(silentOutput, 0.05, 0.25)).toBeLessThan(0.001);
+
+    const delayed = renderFixture(
+      root,
+      journal,
+      'composition.render',
+      {
+        resolution: '720p',
+        durationSeconds: 0.8,
+        tracks: [{ kind: 'audio', index: 0 }],
+        items: [
+          { kind: 'audio', track: 0, inputIndex: 0, startSeconds: 0.2, durationSeconds: 0.5 },
+        ],
+      },
+      [voices[0]!],
+    );
+    const delayedResult = await renderComposition(delayed.command, delayed.context());
+    const delayedOutput = delayed.files.path(delayedResult.files[0]!.name);
+    const expectedFrame = Math.round(0.2 * 44100);
+    const actualFrame = Math.round(firstAudioSample(delayedOutput, 0.8) * 44100);
+    expect(Math.abs(actualFrame - expectedFrame)).toBeLessThanOrEqual(88);
+  }, 60000);
+
   it('extracts silent, square-pixel H.264 slices at a non-keyframe display timestamp', async () => {
     const task = renderFixture(
       root,

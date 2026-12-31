@@ -7,6 +7,11 @@
       "path": "docs/tasks/canvas-integration/prd.md"
     },
     {
+      "identity": "docs/tasks/canvas-integration/changes/canvas-clip-downloads/change.md",
+      "kind": "change",
+      "path": "docs/tasks/canvas-integration/changes/canvas-clip-downloads/change.md"
+    },
+    {
       "identity": "docs/tasks/canvas-integration/changes/canvas-generation-latency-debloat/change.md",
       "kind": "change",
       "path": "docs/tasks/canvas-integration/changes/canvas-generation-latency-debloat/change.md"

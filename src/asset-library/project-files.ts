@@ -234,11 +234,12 @@ export async function reserveDramaExportAsset(
   id: string,
   key: string,
   archive: PreparedDramaExport,
+  storageClass: 'content' | 'internal' = 'content',
 ): Promise<void> {
   await client.query(
     `INSERT INTO mio_assets(id,owner_id,filename,content_type,size_bytes,raw_key,state,asset_kind,
-      expires_at,staging_deleted_at) VALUES($1,$2,$3,$4,$5,$6,'pending','derived',now(),now())`,
-    [id, ownerId, archive.filename, dramaExportMimeType, archive.sizeBytes, key],
+      expires_at,staging_deleted_at,storage_class) VALUES($1,$2,$3,$4,$5,$6,'pending','derived',now(),now(),$7)`,
+    [id, ownerId, archive.filename, dramaExportMimeType, archive.sizeBytes, key, storageClass],
   );
 }
 

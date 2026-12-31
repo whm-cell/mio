@@ -181,6 +181,8 @@ export class AssetStore {
         `SELECT a.*, a.expires_at<=now() AS upload_expired,
           EXISTS(SELECT 1 FROM mio_personal_uploads u WHERE u.asset_id=a.id) AS personal_upload
          FROM mio_assets a WHERE a.id=$1 AND a.owner_id=$2
+          AND NOT EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=a.owner_id
+            AND h.asset_id=a.id AND h.holder_type='clip_export_output')
           AND NOT EXISTS(SELECT 1 FROM mio_asset_gc_objects g WHERE g.object_key=a.raw_key
             AND g.state IN ('pending','deleting','deleted'))`,
         [id, owner],

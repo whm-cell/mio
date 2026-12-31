@@ -31,7 +31,7 @@ export function createProviderHandler(
       const url = new URL(request.url ?? '', 'http://mio.invalid');
       const methods: Record<string, string[]> = {
         [BASE]: ['GET', 'PATCH'],
-        [`${BASE}/credential`]: ['PUT'],
+        [`${BASE}/credential`]: ['GET', 'PUT'],
         [`${BASE}/test`]: ['POST'],
         [`${BASE}/models`]: ['GET', 'PATCH'],
       };
@@ -95,7 +95,9 @@ export function createProviderHandler(
       };
       if (request.method === 'GET')
         return send(
-          models ? await service.catalog(actor, category ?? undefined) : await service.get(actor),
+          models
+            ? await service.catalog(actor, category ?? undefined)
+            : await service.get(actor, { includeKeyHint: credential }),
         );
       if (test) return send(await service.discover(actor));
       if (

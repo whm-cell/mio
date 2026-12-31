@@ -44,11 +44,12 @@ interface PublishedMediaContext {
 
 export type MediaBusinessContext =
   | PublishedMediaContext
-  | { readonly context?: HistoryContext; readonly output: null }
+  | { readonly context?: HistoryContext; readonly output: null; readonly clipExportId?: string }
   // The owning video job publishes its final file with the original request and measurements.
   | {
       readonly context?: never;
       readonly publish: false;
+      readonly clipExportId?: string;
       readonly subtitleParentId?: string;
       readonly settleInvalidManifest?: true;
       readonly output: { readonly role: 'primary' };

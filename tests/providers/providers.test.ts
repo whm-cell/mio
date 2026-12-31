@@ -261,16 +261,26 @@ it('returns visible platform chat, image and video models to a logged-in user wi
 
 it('stores only ciphertext, keeps both real users isolated and rejects body identity/service tokens', async () => {
   expect(await (await call(base)).json()).toBeNull();
+  const credential = `${base}/credential`;
+  expect(await (await call(credential)).json()).toBeNull();
+  expect((await call(credential, 'GET', undefined, 0, { cookie: '' })).status).toBe(401);
+  expect((await call(`${credential}?ownerId=other`)).status).toBe(400);
   for (let index = 0; index < 2; index++) {
     const response = await save(keys[index]!, index);
     expect(response.status).toBe(200);
     const value = await response.text();
     expect(value).not.toContain(keys[index]!);
+    const masked = index === 0 ? 'owne********-123' : 'owne********-789';
     expect(JSON.parse(value)).toMatchObject({
       credentialVersion: 1,
-      masked: '********',
+      masked,
       discovery: null,
     });
+    const metadata = await current(index);
+    expect(metadata.masked).toBe('********');
+    const preview = await call(credential, 'GET', undefined, index);
+    expect(preview.headers.get('cache-control')).toBe('no-store');
+    expect(await preview.json()).toEqual({ ...metadata, masked });
   }
   expect((await current()).id).not.toBe((await current(1)).id);
   const rows = (await pool.query('SELECT * FROM mio_provider_configs')).rows;
@@ -478,6 +488,8 @@ it('fails closed on database ciphertext tampering without decrypting metadata re
     old.owner_id,
   ]);
   expect((await call(base, 'GET', undefined, 1)).status).toBe(200);
+  const preview = await call(`${base}/credential`, 'GET', undefined, 1);
+  expect(await preview.json()).toEqual(await current(1));
   const response = await call(`${base}/test`, 'POST', {}, 1);
   expect(response.status).toBe(503);
   expect(await response.json()).toMatchObject({
@@ -935,6 +947,23 @@ it('rejects a missing route primary key during startup check until providerSchem
   } finally {
     await isolatedService.close();
   }
+});
+
+it('updates the hint on rotation without revealing a complete short key or contacting OneLink', async () => {
+  const requestCount = outbound.length;
+  for (const [key, masked] of [
+    ['abcd-hidden-wxyz', 'abcd********wxyz'],
+    ['1234X6789', '1234********6789'],
+    ['12345678', '********'],
+    ['short', '********'],
+  ] as const) {
+    const saved = await save(key, 1);
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toMatchObject({ masked });
+    const preview = await call(`${base}/credential`, 'GET', undefined, 1);
+    expect(await preview.json()).toEqual({ ...(await current(1)), masked });
+  }
+  expect(outbound).toHaveLength(requestCount);
 });
 
 it('rejects keys that cannot form Node Headers before replacing the working credential', async () => {

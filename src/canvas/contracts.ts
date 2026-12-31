@@ -146,6 +146,9 @@ export interface SelectResult {
 }
 
 export class CanvasError extends HttpError<
+  | 'CLIP_EXPORT_NOT_FOUND'
+  | 'CLIP_EXPORT_EXPIRED'
+  | 'CLIP_SOURCE_UNAVAILABLE'
   | 'CANVAS_NOT_FOUND'
   | 'CANVAS_EDIT_LOST'
   | 'CANVAS_EDIT_OCCUPIED'

@@ -1,11 +1,12 @@
 import { compositionDimensions } from '@mio/compute-contracts';
+import { HTTP_STATUS } from '@mio/foundation/http-status';
 import { compileComposition, pixelTransform, subtitleStyle } from '../compute/media/composition.ts';
 import type {
   CompositionTimelineItem,
   CompositionTrackSettings,
 } from '../compute/media/composition.ts';
 import { parseMediaEditRequest } from './media-input.ts';
-import { invalidBody } from './contracts.ts';
+import { CanvasError, invalidBody } from './contracts.ts';
 import type { ClipProject } from './contracts.ts';
 
 const lanes = { V: 'video', A: 'audio', S: 'subtitle' } as const;
@@ -36,7 +37,12 @@ export function clipRenderRequest(
         ...(segment.style === undefined ? {} : { style: subtitleStyle(segment.style) }),
       };
     const assetId = assetBySource.get(segment.sourceId);
-    if (assetId === undefined) throw new Error('CLIP_SOURCE_NOT_RESOLVED');
+    if (assetId === undefined)
+      throw new CanvasError(
+        HTTP_STATUS.CONFLICT,
+        'CLIP_SOURCE_UNAVAILABLE',
+        'CLIP_SOURCE_NOT_RESOLVED',
+      );
     if (segment.visualTransform && !size) {
       try {
         size = compositionDimensions(resolution, aspectRatio);

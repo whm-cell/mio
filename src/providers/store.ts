@@ -23,7 +23,7 @@ import type {
 } from './contracts.ts';
 import type { ProviderConfig } from './config.ts';
 import type { DiscoveredModel } from '../integrations/onelink/models.ts';
-import { encryptCredential } from './credentials.ts';
+import { decryptCredential, encryptCredential } from './credentials.ts';
 import { checkProviderSchema } from './schema.ts';
 import {
   providerModelStateSQL,
@@ -62,6 +62,10 @@ import { findDynamicSceneDefinition, sceneOperationDeclarationError } from './sc
 import { resolveProviderAudioRoute, selectAudioModel } from './audio-admission.ts';
 
 const log = createLogger('app', 'provider-store');
+
+function maskCredential(apiKey: string): ProviderView['masked'] {
+  return apiKey.length > 8 ? `${apiKey.slice(0, 4)}********${apiKey.slice(-4)}` : '********';
+}
 
 function modelStateParameters(owner: string, ref: string) {
   const legacy = legacyReference(ref);
@@ -250,9 +254,24 @@ export class ProviderStore {
       ).rows[0] ?? null
     );
   }
-  async get(owner: string): Promise<ProviderView | null> {
+  async get(owner: string, includeKeyHint = false): Promise<ProviderView | null> {
     const row = await this.current(owner);
-    return row ? providerView(row) : null;
+    if (!row) return null;
+    const view = providerView(row);
+    if (!includeKeyHint) return view;
+    try {
+      const apiKey = decryptCredential(
+        row,
+        { ownerId: owner, providerId: row.id, credentialVersion: row.credential_version },
+        this.config,
+      );
+      view.masked = maskCredential(apiKey);
+    } catch (error) {
+      // Keep the configuration editable so the owner can replace an unreadable key.
+      if (!(error instanceof ProviderError && error.code === 'PROVIDER_CREDENTIAL_UNAVAILABLE'))
+        throw error;
+    }
+    return view;
   }
   async enabledInputTypes() {
     const { rows } = await this.pool.query<{ mime: string }>(`
@@ -343,7 +362,7 @@ export class ProviderStore {
           [id],
         );
       }
-      return providerView(result.rows[0]);
+      return { ...providerView(result.rows[0]), masked: maskCredential(apiKey) };
     });
   }
   async settings(owner: string, expected: number, patch: SettingsPatch): Promise<ProviderView> {

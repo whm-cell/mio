@@ -726,9 +726,9 @@ export function createProviderService(
       assertOpen();
       return store.deleteRoutes(rawModelId, actor, operation);
     },
-    get(actor: ProviderPrincipal) {
+    get(actor: ProviderPrincipal, { includeKeyHint = false } = {}) {
       assertOpen();
-      return store.get(actor.userId);
+      return store.get(actor.userId, includeKeyHint);
     },
     save(actor: ProviderPrincipal, expected: number, apiKey: string) {
       assertOpen();

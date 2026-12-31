@@ -35,6 +35,7 @@ import type { CanvasMediaPorts } from './media-worker.ts';
 import { appendManualResult, readNodeResults, selectCurrentResult } from './results.ts';
 import { ownedCanvas, requireActive } from './store.ts';
 import type { CanvasStore } from './store.ts';
+import type { startClipExports } from './clip-exports.ts';
 import type { ExecutionView } from './execution-store.ts';
 import type { BrowserTransformProof } from '../assets/browser-image.ts';
 import { textActor } from './text-prompt.ts';
@@ -61,6 +62,7 @@ export function createCanvasService(
   cancelLocalText: (id: string) => void = () => {},
   media: () => CanvasMediaPorts = () => ({}),
   providers: () => SceneRouteProvider | undefined = () => undefined,
+  clipExports?: ReturnType<typeof startClipExports>,
 ) {
   const available = (operation: CanvasOperation) =>
     mediaOperations.some((entry) => entry === operation)
@@ -69,6 +71,11 @@ export function createCanvasService(
         ? Boolean(text())
         : operation === 'image.transform' || imageAvailable();
   return {
+    clipExports() {
+      if (!clipExports)
+        throw new CanvasError(HTTP_STATUS.SERVICE_UNAVAILABLE, 'CANVAS_MEDIA_UNAVAILABLE');
+      return clipExports;
+    },
     createProject(owner: string, requestId: string, name: string) {
       return store.write(owner, 'POST projects', requestId, fingerprint(name), (client) =>
         store.createProject(client, owner, name),

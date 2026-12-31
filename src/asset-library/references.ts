@@ -67,6 +67,8 @@ function lockReadyAssets(
   return client.query<{ id: string; raw_key: string; content_type: string }>(
     `SELECT id,raw_key,content_type FROM mio_assets a WHERE owner_id=$1 AND id=ANY($2::uuid[])
       AND state='ready' AND raw_key IS NOT NULL
+      AND NOT EXISTS(SELECT 1 FROM mio_asset_holders h WHERE h.owner_id=a.owner_id
+        AND h.asset_id=a.id AND h.holder_type='clip_export_output')
       AND (staging_key IS DISTINCT FROM raw_key OR expires_at<=created_at OR source_etag IS NULL
         OR raw_key NOT LIKE 'mio/raw/'||a.id::text||'/%'
         -- In-flight task inputs must not block reattaching a fresh original after draft removal.

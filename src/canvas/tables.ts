@@ -11,4 +11,5 @@ export const canvasTables = [
   'mio_canvas_operations',
   'mio_canvas_derivatives',
   'mio_canvas_executions',
+  'mio_canvas_clip_exports',
 ] as const;

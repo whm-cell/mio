@@ -7,6 +7,11 @@
       "path": "docs/tasks/onelink-integration/prd.md"
     },
     {
+      "identity": "docs/tasks/onelink-integration/changes/onelink-credential-hint/change.md",
+      "kind": "change",
+      "path": "docs/tasks/onelink-integration/changes/onelink-credential-hint/change.md"
+    },
+    {
       "identity": "docs/tasks/onelink-integration/changes/onelink-model-management/change.md",
       "kind": "change",
       "path": "docs/tasks/onelink-integration/changes/onelink-model-management/change.md"

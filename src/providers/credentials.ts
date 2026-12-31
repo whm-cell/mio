@@ -44,7 +44,7 @@ export function encryptCredential(
   };
 }
 
-/** Used only by an explicit authorized outbound action; metadata reads never decrypt. */
+/** Only authorized outbound actions and the owner's credential hint may open the key. */
 export function decryptCredential(
   envelope: CredentialEnvelope,
   binding: CredentialBinding,

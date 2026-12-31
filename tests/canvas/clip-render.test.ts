@@ -1,58 +1,11 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
-import type { CanvasDocument, CanvasRecord, ClipSegment } from '../../src/canvas/contracts.ts';
+import type { CanvasRecord, ClipSegment } from '../../src/canvas/contracts.ts';
 import { uploadSamples } from '../asset-library/uploads-fixture.ts';
-import { clipMediaFixture } from './clip-media-fixture.ts';
+import { photo, caption, json, draft, project, editor } from './clip-media-fixture.ts';
 import { document, node } from './fixture.ts';
 
-const photo = {
-  id: 'one',
-  sourceId: 'photo',
-  type: 'image',
-  track: 'V1',
-  start: 0,
-  duration: 0.4,
-} as const;
-const caption = {
-  id: 'caption',
-  sourceId: null,
-  type: 'subtitle',
-  track: 'S1',
-  start: 0,
-  duration: 0.8,
-  text: 'Title',
-} as const;
-function draft(
-  inputs: [CanvasRecord, string][],
-  segments: readonly ClipSegment[],
-  aspectRatio: '5:4' | '1:1' = '5:4',
-): CanvasDocument {
-  const sources = inputs.map(([{ id }, key]) => ({ sourceId: id, key }));
-  return {
-    ...document([
-      ...inputs.map(([record]) => record),
-      node('cut', 'clip', {
-        clip: { sources, segments, aspectRatio, resolution: '720p' },
-        referenceInputs: sources.map(({ sourceId }, slot) => ({ sourceId, slot })),
-      }),
-    ]),
-    businessBindings: inputs.map(([{ id, props }], order) => ({
-      id,
-      fromId: id,
-      toId: 'cut',
-      order,
-      enabled: true,
-      role: props.nodeType === 'text' ? 'prompt' : 'reference',
-    })),
-  };
-}
-
-async function json(pending: Promise<Response>, status = 200) {
-  const response = await pending;
-  expect(response.status, await response.clone().text()).toBe(status);
-  return response.json();
-}
 const render = (baseRevision: number, targetNodeId: string) => ({
   requestId: randomUUID(),
   baseRevision,
@@ -61,44 +14,6 @@ const render = (baseRevision: number, targetNodeId: string) => ({
   operation: 'clip.render',
   parameters: { targetNodeId },
 });
-
-type ClipFixture = Awaited<ReturnType<typeof clipMediaFixture>>['f'];
-async function editor(f: ClipFixture, firstCanvasId: string, owner: string) {
-  const canvas = '/api/v1/canvases/' + firstCanvasId;
-  const token = randomUUID();
-  expect(await json(f.api(canvas + '/edit-lease', { action: 'acquire', token }, owner))).toEqual({
-    granted: true,
-  });
-  const read = (path = '') => json(f.api(canvas + path, undefined, owner));
-  const write = (path: string, body: unknown, method = 'POST') =>
-    f.api(canvas + path, body, owner, method, { 'X-Canvas-Editor': token });
-  const patch = (baseRevision: number, doc: CanvasDocument) =>
-    json(write('', { requestId: randomUUID(), baseRevision, document: doc }, 'PATCH'));
-  return { canvas, read, write, patch };
-}
-
-async function project() {
-  const { f, worker } = await clipMediaFixture();
-  const owner = f.owner.cookie;
-  const { projectId, firstCanvasId } = await json(
-    f.api('/api/v1/canvas-projects', { requestId: randomUUID(), name: '剪辑' }, owner),
-    201,
-  );
-  const renders = () =>
-    f.mediaCommands.filter((command) => command.operation === 'composition.render');
-  const png = (await uploadSamples())[2]!;
-  const assetId = await f.uploadOriginal(png.filename, png.contentType, png.bytes);
-  return {
-    f,
-    worker,
-    owner,
-    projectId,
-    firstCanvasId,
-    renders,
-    assetId,
-    ...(await editor(f, firstCanvasId, owner)),
-  };
-}
 
 it('renders two independent videos and recovers a frozen edit after deleting the clip and all its sources', async () => {
   const { f, worker, projectId, firstCanvasId, read, write, patch, renders, assetId } =
@@ -425,7 +340,7 @@ it('rejects malformed requests, obsolete edits and unavailable sources before ad
 }, 45000);
 
 it('rejects both direct and selected read-only assets after public import', async () => {
-  const { f, patch, write, assetId, renders } = await project();
+  const { f, patch, write, assetId, renders } = await project(true);
   await patch(0, document([node('direct', 'image', { assetId }), node('selected', 'image')]));
   await json(
     write('/nodes/selected/results', {
@@ -471,8 +386,19 @@ it('rejects both direct and selected read-only assets after public import', asyn
       409,
       'CANVAS_GRANTED_MEDIA_READ_ONLY',
     );
+    await rejected(
+      recipient.write('/clip-jianying-exports', {
+        requestId: randomUUID(),
+        nodeId: 'cut',
+        baseRevision: revision + 1,
+        format: 'jypack',
+      }),
+      409,
+      'CANVAS_GRANTED_MEDIA_READ_ONLY',
+    );
   }
   expect((await recipient.read('/executions')).items).toEqual([]);
+  expect(f.archiveTransport).not.toHaveBeenCalled();
   expect(renders()).toHaveLength(0);
 }, 45000);
 

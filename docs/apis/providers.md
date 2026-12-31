@@ -207,6 +207,18 @@ OpenAI Images 模板默认 `1K`，声明 `generate`、`edit` 和同步 `outpaint
 
 副作用：只读，不解密或联网。
 
+## GET /api/v1/providers/onelink/credential
+
+身份：当前登录用户。
+
+输入：无查询参数。
+
+成功：200 本人 ProviderView，未配置时返回 null。全局 API 配置中的 `masked` 显示前四位、八个星号和后四位。长度不超过八位或凭据无法解密时返回 `********`，保留更换密钥的入口。普通配置和模型目录的 `masked` 仍为 `********`。
+
+错误：见共同约定。
+
+副作用：只在服务端内存中解密本人当前凭据以生成提示，不修改版本或联系上游。
+
 ## PUT /api/v1/providers/onelink/credential
 
 身份：当前登录用户。
@@ -217,7 +229,7 @@ OpenAI Images 模板默认 `1K`，声明 `generate`、`edit` 和同步 `outpaint
 
 错误：400 PROVIDER_KEY_INVALID，409 PROVIDER_REVISION_CONFLICT。
 
-副作用：事务替换当前 AEAD 密文，不联网，无历史 Key 查询/删除入口。
+副作用：事务替换当前 AEAD 密文，不联网，无历史 Key 查询或删除入口。响应中的 `masked` 按上方凭据读取规则从本次提交的 Key 生成。
 
 ## PATCH /api/v1/providers/onelink
 

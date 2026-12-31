@@ -52,6 +52,8 @@
 
 ### 部署与迁移
 
+启用剪辑下载前先运行下方画布迁移，新增任务表 `mio_canvas_clip_exports` 及调度索引，再重启服务。需要媒体计算与私有 COS，剪映导出还需要原件读取与 ZIP 写入。下载域名须允许应用来源跨域 GET、HEAD，读取文件名时暴露 `Content-Disposition`，参见 [COS 接入](../integrations/cos.md)。
+
 升级到支持执行错误说明的版本时，重启前先在 Provider 库完成音频任务迁移（`pnpm providers:migrate --apply`），在 Media 库完成生成任务迁移（`pnpm generations:migrate --apply`）及下述画布迁移。四张表新增的 `error_message text` 允许为空，历史行不回填。启动检查会拒绝已安装但缺列的表。
 
 先完成 [资产库迁移](../integrations/postgres.md)，再从服务工作区运行下列命令。命令使用已在进程环境中提供的 `MIO_ASSETS_DATABASE_URL`。
@@ -471,6 +473,42 @@ node --input-type=module -e 'const { migrateCanvasSchema } = await import("./src
 2. 仅字幕或无媒体返回 409 `COMPOSITION_MEDIA_REQUIRED`。来源换版、只读授权、认证素材及目标编号占用分别返回 409 `UPSTREAM_RESULT_CHANGED`、`CANVAS_GRANTED_MEDIA_READ_ONLY`、`CANVAS_VIDEO_MATERIAL_UNSUPPORTED`、`CANVAS_NODE_EXISTS`。修订冲突返回 409 `REVISION_CONFLICT`。非法参数返回 400 `BODY_INVALID`。已选上游正文合计超过 2 MiB 或编译后的原生请求超过 256 KiB 返回 413 `CANVAS_EXECUTION_SNAPSHOT_TOO_LARGE`。
 3. 202 表示受理。查询执行列表和详情时按 `executionId` 跟进，`nodeId` 仍指原剪辑。受理未知时核对原请求，禁止自动换号重发。`canRecover:true` 时由持有编辑权的用户明确请求恢复原执行。退出工作台只保存。
 4. 成功结算时在最新画布新增独立、无连线的普通视频节点，登记当前结果、画布生成历史和派生视频任务。删除剪辑或其上游不会中止已冻结的导出。客户端重新读取画布及结果，无需另建节点或再次保存。不同版本使用不同请求号和目标编号。失败不建空卡，目标被抢占或文档已达上限时保留现有布局，执行分别报告 `CANVAS_MEDIA_TARGET_CHANGED` 或 `CANVAS_MEDIA_DOCUMENT_LIMIT`。
+
+### 剪辑临时下载
+
+| 用途     | 创建任务                                           | 查询与续签                                                |
+| -------- | -------------------------------------------------- | --------------------------------------------------------- |
+| 本地 MP4 | `POST /api/v1/canvases/{id}/clip-downloads`        | `GET /api/v1/canvases/{id}/clip-downloads/{jobId}`        |
+| 剪映工程 | `POST /api/v1/canvases/{id}/clip-jianying-exports` | `GET /api/v1/canvases/{id}/clip-jianying-exports/{jobId}` |
+
+四个接口都使用本人登录 Cookie，要求画布和所属项目未归档。无需 `X-Canvas-Editor`。先保存画布，再提交已保存的 `baseRevision`。POST 仅接受下列 JSON 字段，最多 8 KiB。MP4 示例为
+
+```json
+{
+  "requestId": "a9ee6bd9-475b-49fc-88f9-bf90c5ad3bc3",
+  "nodeId": "cut",
+  "baseRevision": 7
+}
+```
+
+剪映请求须另传 `"format":"jypack"` 并使用独立的 UUIDv4 请求号。同一用户、画布、请求号和参数重放返回原任务的当前状态。更换节点、版本或导出类型须换号，否则返回 409 `REQUEST_CONFLICT`。GET 只接受对应类型的任务编号，无查询参数。
+
+POST 返回 202，GET 返回 200。响应字段均在顶层，排队时为 `{"jobId":"44ee10a4-3d9a-4a09-8d6d-cbf5e04e1de7","status":"queued"}`。处理中为 `processing`。成功为 `succeeded` 并附 `filename`、`downloadUrl`，下载响应采用附件模式，类型分别为 `video/mp4` 和 `application/zip`。失败为 `failed` 并附 `error.code` 和 `error.message`，例如 `CLIP_RENDER_FAILED`、`JIANYING_ASSET_UNAVAILABLE`、`JIANYING_SOURCE_WINDOW_INVALID`。查询超时或下载中断时继续查询原编号，明确失败后可用新号重新导出。
+
+请求错误沿用 `error.code/message/requestId`。画布、节点、任务不存在或不可见分别返回 404 `CANVAS_NOT_FOUND`、`NODE_NOT_FOUND`、`CLIP_EXPORT_NOT_FOUND`，应与未部署的 `NOT_FOUND` 区分。未登录返回 401，格式错误返回 400，版本、上游换版、无媒体、只读授权或认证素材冲突沿用[剪辑异步导出](#剪辑异步导出)的 409。原件不可用返回 409 `CLIP_SOURCE_UNAVAILABLE`，预检超限返回 413 `JIANYING_EXPORT_TOO_LARGE`。文件已清理或过期返回 410 `CLIP_EXPORT_EXPIRED`，须重新导出。存储暂时不可用时查询返回 503，可重查原任务。
+
+受理时冻结已保存的时间线与实际引用的原件，结束后释放输入。修改或删除剪辑、关闭页面均不取消任务。导出不改变画布版本、节点、连线或结果，不写故事板、个人库、生成历史或画布执行列表，失败不另行导出到画布。主文件和附属文件都只供临时下载。每次成功查询均核验文件并重新签名，响应禁止缓存。
+
+| 配置                                | 默认秒数 | 允许范围 | 生效规则                           |
+| ----------------------------------- | -------: | -------- | ---------------------------------- |
+| `MIO_CLIP_EXPORT_URL_SECONDS`       |      300 | 1–3600   | 链接有效期不超过文件剩余完整秒数   |
+| `MIO_CLIP_EXPORT_RETENTION_SECONDS` |    86400 | 1–604800 | 从任务成功时计时，重签不延长保留期 |
+
+过期后停止签名，撤销下载持有并将临时对象交给共享媒体 GC。物理删除另需 `MIO_ASSETS_MEDIA_GC_DELETE_ENABLED=true` 和独立删除身份，详见 [COS 接入](../integrations/cos.md)。原素材沿用原有持有与回收规则。
+
+剪映包复用[故事板打包器](drama.md#post-apiv1drama-episodesepisodeidjianying-exports)的原件检测、源窗口和压缩限制。保存的[剪辑工程](#剪辑工程)每类最多 6 轨，共 256 个片段、64 份不同媒体、3600 秒。外层 ZIP 最多 128 MiB，两个主 JSON 合计最多 2 MiB。包内含导入说明、字幕文件和 `.jypack`，无分镜清单。网页直接保存 `.jypack`，其中包含字幕和所用原件。同一视频的多个片段引用包内同一份原件，导入后从剪映「本地草稿」打开。
+
+保留可编辑的多轨、时间位置、裁剪、变速、静音与音量、画面变换、字幕及样式。按工程像素尺寸输出，支持非预设比例。字幕字体沿用合成映射，`serif` 和 `Noto Serif CJK SC` 采用衬线字体，其余采用无衬线字体。编辑器主轨与磁吸设置不改变已保存的位置。具体客户端的导入兼容性单独验收。
 
 ## GET /api/v1/canvases/{id}/executions
 

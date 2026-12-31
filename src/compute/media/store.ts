@@ -595,9 +595,11 @@ async function insertMedia(
       ownerLocked: true,
       source: automatic
         ? 'frozen-media'
-        : business?.context?.contextType === 'canvas'
-          ? `canvas_execution:${request.requestId}`
-          : undefined,
+        : business && 'clipExportId' in business && business.clipExportId
+          ? `canvas_execution:${business.clipExportId}`
+          : business?.context?.contextType === 'canvas'
+            ? `canvas_execution:${request.requestId}`
+            : undefined,
     },
   );
   await enqueueMedia(client, job);
@@ -687,6 +689,8 @@ async function registerFiles(
   await lockAssetOwner(client, job.owner_id);
   const ids = manifest.files.map(() => createId());
   const business = job.business_context;
+  // A download owns every file in its manifest. Even the primary stays private on replay.
+  const clipExportId = business && 'publish' in business && business.clipExportId;
   const published = business?.output && !('publish' in business) ? business : undefined;
   const sourceLabel =
     business === null ? historySources[job.operation] : (published?.sourceLabel ?? null);
@@ -706,6 +710,7 @@ async function registerFiles(
       etags = manifest.files.map((f) => f.etag);
     const types = manifest.files.map((f) => f.contentType);
     const storageClasses = manifest.files.map((f) =>
+      clipExportId ||
       ['preview', 'poster', 'hls'].includes(f.role) ||
       (f.role === 'segment' && job.operation !== 'video.split')
         ? 'internal'
@@ -802,9 +807,9 @@ async function registerFiles(
         SELECT $1,id,$4,$2 FROM unnest($3::uuid[]) id`,
       [
         job.owner_id,
-        parent ? parent : job.id,
+        clipExportId || parent || job.id,
         retainedIds,
-        parent ? 'video_input' : 'media:result',
+        clipExportId ? 'clip_export_output' : parent ? 'video_input' : 'media:result',
       ],
     );
   }

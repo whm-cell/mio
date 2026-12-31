@@ -357,6 +357,8 @@ it.each([
   ['src/personal-library/store-extra.ts', 1],
   ['src/personal-library-extra/store.ts', 1],
   ['src/compute/transcode/store.ts', 0],
+  ['src/canvas/clip-export-store.ts', 0],
+  ['src/canvas/clip-exports.ts', 1],
   ['src/compute/store.ts', 1],
   ['src/compute/schema.ts', 0],
   ['src/compute/media/schema.ts', 0],

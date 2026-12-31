@@ -1442,7 +1442,11 @@ D3 文本 action 为 subject_extract/subject_fields。新提取任务记 `drama.
 
 输入：`{requestId,compositionId?,baseRevision?,format?:'jypack'}`。工程须在本分集，若传 revision 则必须匹配所选草稿或当前分镜版本。指定工程时按保存的时间线、素材和字幕导出。省略工程时按当前镜头顺序优先使用定稿视频、其次定稿图，每句只采用与当前原文、有效音色和语速匹配的最新配音。单有配音也能导出。直出的视频段取镜头配置与实际占用时长的较短值。
 
-成功：202 导出记录，结构同导出 GET。省略 format 时为既有目录 ZIP，含 `draft_content.json`、`draft_meta_info.json` 和 `Resources/`，沿用 `version=360000`、`new_version="114.0.0"`。`format:'jypack'` 使用旧端原生布局和版本，外 ZIP 内含 `.jypack`、`字幕.srt`、`分镜清单.csv`、`导入说明.txt`。内层原生包带相同内容的 `draft_content.json` 和 `draft_info.json`、元信息、`draft_settings`、`Timelines/` 以及相对路径 `materials/` 的实际原件。分镜直出以实际片段占用为字幕时间，清单保留原镜号和画面。编辑工程的 SRT 来自可见字幕轨。外包最多 128 MiB，两个主 JSON 合计最多 2 MiB，时间线最多 4,096 项。
+成功：202 导出记录，结构同导出 GET。省略 format 时为既有目录 ZIP，含 `draft_content.json`、`draft_meta_info.json` 和 `Resources/`，沿用 `version=360000`、`new_version="114.0.0"`。
+
+指定 `format:'jypack'` 时，接口仍提供包含 `.jypack`、`字幕.srt`、`分镜清单.csv` 和 `导入说明.txt` 的 ZIP。解压后双击 `.jypack` 导入工程。导入完成后，在剪映专业版首页的「本地草稿」中打开工程。
+
+原生包的主时间线 ID 与 `draft_content.json` 的 `id` 一致。根目录和 `Timelines/<id>/` 中各有内容一致的 `draft_content.json` 和 `draft_info.json`。视频、图片和音频原件按素材去重存入 `materials/`，时间线和素材元信息使用剪映的草稿目录占位符引用包内文件。原生包也保留 SRT 和 CSV。分镜直出以实际片段占用为字幕时间，清单保留原镜号和画面。编辑工程的 SRT 来自可见字幕轨。外包最多 128 MiB，两个主 JSON 合计最多 2 MiB，时间线最多 4,096 项。
 
 指定工程时，两种格式均沿用 [成片渲染](compute.md#通用媒体处理) 的视频尾差规则。源窗口须包含真实画面，起点在视频流结束前，按倍速换算的源终点最多超出视频流末尾 150 毫秒（含），且同一文件的实测音频流末尾和容器时长均须覆盖该终点。成片延展末帧，工程包保留原件、倍速和时间线位置，分离原声仍按实际音频流范围校验。
 

@@ -1278,14 +1278,15 @@ export class MaterialStore {
       )
         throw conflict('RESOURCE_IN_USE');
       if (!confirmCascade) await this.assertEmpty(client, owner, id);
-      const binding = supplierId
-        ? await client.query<GroupBindingRow>(
-            `SELECT * FROM mio_material_group_bindings
+      const binding =
+        supplierId && group.state !== 'failed'
+          ? await client.query<GroupBindingRow>(
+              `SELECT * FROM mio_material_group_bindings
              WHERE owner_id=$1 AND group_id=$2 AND supplier_id=$3
                AND state NOT IN ('invalidated','deleted') FOR UPDATE`,
-            [owner, id, supplierId],
-          )
-        : { rows: [] as GroupBindingRow[] };
+              [owner, id, supplierId],
+            )
+          : { rows: [] as GroupBindingRow[] };
       return {
         upstreamId: binding.rows[0]?.upstream_group_id ?? null,
       };

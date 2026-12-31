@@ -234,6 +234,87 @@ it('deletes an empty failed group locally and keeps deleting groups not ready', 
   });
 });
 
+it('locally deletes failed groups with retained bindings without upstream calls', async () => {
+  const f = await fixture();
+  const empty = await f.create('Failed empty with binding');
+  const nonempty = await f.create('Failed nonempty with binding');
+  const upstreamAsset = f.add(nonempty.upstreamId, 1);
+  await f.service.sync(f.actor, nonempty.groupId);
+  const materialId = await f.materialIdForUpstream(upstreamAsset);
+  expect(materialId).toBeDefined();
+  await f.pool.query("UPDATE mio_material_groups SET state='failed' WHERE id=ANY($1::uuid[])", [
+    [empty.groupId, nonempty.groupId],
+  ]);
+  const revisions = (
+    await f.pool.query<{ id: string; revision: number }>(
+      'SELECT id,revision FROM mio_material_groups WHERE id=ANY($1::uuid[])',
+      [[empty.groupId, nonempty.groupId]],
+    )
+  ).rows;
+  const revision = (id: string) => revisions.find((row) => row.id === id)!.revision;
+  const before = f.transport.mock.calls.length;
+
+  const emptyOperation = await cascade(f, { ...empty, revision: revision(empty.groupId) });
+  const nonemptyOperation = await cascade(f, {
+    ...nonempty,
+    revision: revision(nonempty.groupId),
+  });
+
+  expect(emptyOperation).toMatchObject({ state: 'succeeded', resultLocalId: empty.groupId });
+  expect(nonemptyOperation).toMatchObject({
+    state: 'succeeded',
+    resultLocalId: nonempty.groupId,
+  });
+  expect(calls(f, before)).toEqual([]);
+  for (const groupId of [empty.groupId, nonempty.groupId])
+    expect(
+      (
+        await f.pool.query('SELECT state,deleted_at FROM mio_material_groups WHERE id=$1', [
+          groupId,
+        ])
+      ).rows[0],
+    ).toMatchObject({ state: 'deleted', deleted_at: expect.any(Date) });
+  expect(
+    (
+      await f.pool.query(
+        `SELECT group_id,state,deleted_at FROM mio_material_group_bindings
+         WHERE group_id=ANY($1::uuid[]) ORDER BY group_id`,
+        [[empty.groupId, nonempty.groupId]],
+      )
+    ).rows,
+  ).toEqual([
+    {
+      group_id: expect.any(String),
+      state: 'deleted',
+      deleted_at: expect.any(Date),
+    },
+    {
+      group_id: expect.any(String),
+      state: 'deleted',
+      deleted_at: expect.any(Date),
+    },
+  ]);
+  expect(
+    (
+      await f.pool.query(
+        `SELECT m.state AS material_state,m.deleted_at AS material_deleted_at,
+                b.state AS binding_state,b.deleted_at AS binding_deleted_at
+         FROM mio_materials m
+         JOIN mio_material_asset_bindings b ON b.material_id=m.id
+         WHERE m.group_id=$1`,
+        [nonempty.groupId],
+      )
+    ).rows,
+  ).toEqual([
+    {
+      material_state: 'deleted',
+      material_deleted_at: expect.any(Date),
+      binding_state: 'deleted',
+      binding_deleted_at: expect.any(Date),
+    },
+  ]);
+});
+
 it('blocks confirmed deletion during live sync and never imports its late page after cascade', async () => {
   const f = await fixture();
   const group = await f.create();

@@ -41,13 +41,6 @@ DO $$ BEGIN
     ALTER TABLE mio_material_groups DROP CONSTRAINT IF EXISTS mio_material_groups_state_check;
     ALTER TABLE mio_material_groups ADD CONSTRAINT mio_material_groups_state_check
       CHECK(state IN ('creating','ready','unknown','deleting','deleted','failed'));
-    UPDATE mio_material_groups g
-      SET state='deleted', deleted_at=COALESCE(g.deleted_at, now()), updated_at=now()
-      WHERE g.state='failed'
-        AND NOT EXISTS (
-          SELECT 1 FROM mio_materials m
-          WHERE m.owner_id=g.owner_id AND m.group_id=g.id AND m.state<>'deleted'
-        );
   END IF;
   IF to_regclass('mio_materials') IS NOT NULL THEN
     DROP INDEX IF EXISTS mio_materials_upstream_unique;
@@ -208,7 +201,17 @@ ${accountClosureSchemaSQL([
   ['mio_materials', 'owner_id'],
   ['mio_material_group_bindings', 'owner_id'],
   ['mio_material_groups', 'owner_id'],
-])}`;
+])}
+UPDATE mio_material_groups g
+  SET state='deleted', deleted_at=COALESCE(g.deleted_at, now()), updated_at=now()
+  WHERE g.state='failed'
+    AND NOT EXISTS (
+      SELECT 1 FROM mio_materials m
+      WHERE m.owner_id=g.owner_id AND m.group_id=g.id AND m.state<>'deleted'
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM mio_closed_accounts c WHERE c.user_id=g.owner_id
+    );`;
 
 /** Kept as a separate migration entry for callers that apply video support explicitly. */
 export const materialVideoSchemaSQL = `

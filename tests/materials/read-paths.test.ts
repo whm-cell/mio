@@ -350,6 +350,14 @@ it('settles failed empty groups during the idempotent schema migration only', as
   const f = await fixture();
   const empty = await f.create('Failed empty');
   const active = await f.create('Failed with material');
+  const closedOwner = randomUUID();
+  const closedGroupId = randomUUID();
+  const providerConfigId = (
+    await f.pool.query<{ provider_config_id: string }>(
+      'SELECT provider_config_id FROM mio_material_groups WHERE id=$1',
+      [empty.groupId],
+    )
+  ).rows[0]!.provider_config_id;
   await f.pool.query("UPDATE mio_material_groups SET state='failed' WHERE id=ANY($1::uuid[])", [
     [empty.groupId, active.groupId],
   ]);
@@ -359,6 +367,15 @@ it('settles failed empty groups during the idempotent schema migration only', as
      ) VALUES($1,$2,'onelink',$3,'image','Active','active','{}',1)`,
     [randomUUID(), f.actor.userId, active.groupId],
   );
+  await f.pool.query(
+    `INSERT INTO mio_material_groups(
+       id,owner_id,provider_type,provider_config_id,group_type,name,auth_status,state
+     ) VALUES($1,$2,'onelink',$3,'aigc','Closed failed','not_applicable','failed')`,
+    [closedGroupId, closedOwner, providerConfigId],
+  );
+  await f.pool.query('INSERT INTO mio_closed_accounts(user_id,finalized_at) VALUES($1,now())', [
+    closedOwner,
+  ]);
 
   await f.pool.query(materialSchemaSQL);
   await f.pool.query(materialSchemaSQL);
@@ -374,6 +391,13 @@ it('settles failed empty groups during the idempotent schema migration only', as
     (
       await f.pool.query('SELECT state,deleted_at FROM mio_material_groups WHERE id=$1', [
         active.groupId,
+      ])
+    ).rows[0],
+  ).toEqual({ state: 'failed', deleted_at: null });
+  expect(
+    (
+      await f.pool.query('SELECT state,deleted_at FROM mio_material_groups WHERE id=$1', [
+        closedGroupId,
       ])
     ).rows[0],
   ).toEqual({ state: 'failed', deleted_at: null });

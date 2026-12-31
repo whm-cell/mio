@@ -108,7 +108,7 @@ export interface ProviderView {
   type: 'onelink';
   enabled: boolean;
   hasKey: true;
-  masked: '********';
+  masked: `${string}********${string}`;
   credentialVersion: number;
   revision: number;
   defaultImageWatermark: boolean;

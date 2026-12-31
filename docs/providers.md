@@ -120,7 +120,7 @@ OneLink 只允许在明确失败的 `429`、`5xx` 或确认型号不存在的 `4
 
 ## 凭据与资源
 
-Key 仅由凭据写入口接收。AES-256-GCM 使用随机 12 字节 nonce、16 字节 tag，AAD 绑定格式、owner、配置、credentialVersion 和主密钥 ID。元数据查询只返回 hasKey 和固定 mask，不解密。明文、密文、源异常均不得进入 HTTP、日志、Session 或工具参数。
+Key 仅由凭据写入口接收。AES-256-GCM 使用随机 12 字节 nonce、16 字节 tag，AAD 绑定格式、owner、配置、credentialVersion 和主密钥 ID。普通元数据查询只返回 hasKey 和固定 mask，不解密。只有[本人凭据读写接口](apis/providers.md#get-apiv1providersonelinkcredential)返回首尾各四位的提示。读取时在内存中解密本人当前凭据，写入时使用本次提交的 Key。长度不超过八位或解密失败时全部遮蔽。提示不落库，完整 Key、密文、源异常均不得进入 HTTP 响应、日志、Session 或工具参数。
 
 轮换原位替换密文并递增 credentialVersion，保留启停、水印、模型身份和偏好。旧成员转为 historical，已实测状态失效。chat、image 和 video 可立即按新 Key、平台上架、路由就绪和本人偏好取得资格。voice 须等待新 Key 的成功发现。当前只保存当前密文，不提供历史 Key 平台。重启须注入同一主密钥和 ID；缺失在配置阶段拒绝，错误密钥/篡改在解密时拒绝，不回退。
 

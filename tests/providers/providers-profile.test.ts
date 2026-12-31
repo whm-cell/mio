@@ -74,7 +74,7 @@ it('saves and reads configuration through packed production routes and persists 
     credentialVersion: 1,
     revision: 1,
     discovery: null,
-    masked: '********',
+    masked: 'pack********-key',
   });
   expect(
     (
@@ -87,8 +87,10 @@ it('saves and reads configuration through packed production routes and persists 
   ).toBe(409);
   await runtime.stop();
   await runtime.start('database');
+  expect(await (await call(`${base}/credential`)).json()).toEqual(first);
   expect(await (await call(base)).json()).toMatchObject({
     id: first.id,
+    masked: '********',
     credentialVersion: 1,
     revision: 1,
     discovery: null,

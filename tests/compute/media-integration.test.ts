@@ -569,7 +569,7 @@ it('publishes core and render operations through real HTTP, PostgreSQL, RabbitMQ
         }
         if (operation === 'composition.render') {
           expect(manifest.files.map((file) => file.role)).toEqual(['primary', 'poster']);
-          expect(attempt.planRevision).toBe('composition-v2');
+          expect(attempt.planRevision).toBe('composition-v3');
         }
         if (operation === 'media.probe')
           expect(job.data.probe).toMatchObject({

@@ -70,6 +70,13 @@ export async function materialFixture(
   let override:
     ((action: string, body: Record<string, unknown>) => Promise<Response | undefined>) | undefined;
   const transport = vi.fn<ModelTransport>(async (input, init) => {
+    if (new URL(String(input)).pathname === '/v1/key/suppliers') {
+      transport.mock.calls.pop();
+      return new Response(JSON.stringify({ asset_supplier_id: '33', only_suppliers: {} }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
     const action = new URL(String(input)).searchParams.get('Action')!;
     const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
     const special = await override?.(action, body);
@@ -132,8 +139,15 @@ export async function materialFixture(
     const result = await service.createGroup(actor, randomUUID(), name);
     if (!('group' in result)) throw new Error(`Group failed: ${result.operation.errorCode}`);
     const group = result.group!;
-    const row = await store.ownedGroup(actor.userId, group.groupId);
-    return { ...group, upstreamId: row.upstream_group_id! };
+    const binding = (
+      await pool.query<{ upstream_group_id: string }>(
+        `SELECT upstream_group_id FROM mio_material_group_bindings
+         WHERE owner_id=$1 AND group_id=$2 AND supplier_id='33' AND state='ready'`,
+        [actor.userId, group.groupId],
+      )
+    ).rows[0];
+    if (!binding?.upstream_group_id) throw new Error('fixture group binding missing');
+    return { ...group, upstreamId: binding.upstream_group_id };
   };
   const add = (
     groupId: string,
@@ -165,6 +179,36 @@ export async function materialFixture(
     service,
     transport,
     create,
+    async upstreamGroup(groupId: string, owner = actor.userId) {
+      return (
+        await pool.query<{ upstream_group_id: string }>(
+          `SELECT upstream_group_id FROM mio_material_group_bindings
+           WHERE owner_id=$1 AND group_id=$2 AND supplier_id='33'
+             AND state NOT IN ('invalidated','deleted') ORDER BY created_at DESC LIMIT 1`,
+          [owner, groupId],
+        )
+      ).rows[0]?.upstream_group_id;
+    },
+    async upstreamAsset(materialId: string, owner = actor.userId) {
+      return (
+        await pool.query<{ upstream_asset_id: string }>(
+          `SELECT upstream_asset_id FROM mio_material_asset_bindings
+           WHERE owner_id=$1 AND material_id=$2 AND supplier_id='33'
+             AND state NOT IN ('invalidated','deleted') ORDER BY created_at DESC LIMIT 1`,
+          [owner, materialId],
+        )
+      ).rows[0]?.upstream_asset_id;
+    },
+    async materialIdForUpstream(upstreamAssetId: string, owner = actor.userId) {
+      return (
+        await pool.query<{ id: string }>(
+          `SELECT m.id FROM mio_materials m
+           JOIN mio_material_asset_bindings b ON b.owner_id=m.owner_id AND b.material_id=m.id
+           WHERE m.owner_id=$1 AND b.upstream_asset_id=$2 ORDER BY m.created_at DESC LIMIT 1`,
+          [owner, upstreamAssetId],
+        )
+      ).rows[0]?.id;
+    },
     add,
     override(value: typeof override) {
       override = value;

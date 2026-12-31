@@ -73,6 +73,11 @@ async function nativeCanvasFixture(materialType: 'image' | 'video' = 'image') {
   let upstreamStatus = 'Active';
   let upstreamType = materialType;
   const read = vi.fn<typeof fetch>(async (url, options) => {
+    if (new URL(String(url)).pathname === '/v1/key/suppliers')
+      return Response.json({
+        asset_supplier_id: '33',
+        only_suppliers: { [modelId]: ['33'], [editModelId]: ['33'] },
+      });
     const action = new URL(String(url)).searchParams.get('Action')!;
     if (action === 'GetAssetGroup') {
       expect(String(options?.body)).toContain(supplierGroupId);
@@ -160,6 +165,11 @@ async function nativeCanvasFixture(materialType: 'image' | 'video' = 'image') {
     {
       protocol: createVideoProtocol,
       transport,
+      materials,
+      materialUrl: async (_ownerId, source, signal) => {
+        signal.throwIfAborted();
+        return `https://cos.invalid/${source.rawKey}?signed`;
+      },
       references: async ({ command }) =>
         Object.fromEntries(
           command.inputSnapshot.map(({ assetId }) => [assetId, 'https://cos.invalid/' + assetId]),
@@ -169,17 +179,32 @@ async function nativeCanvasFixture(materialType: 'image' | 'video' = 'image') {
   );
   const groupId = randomUUID();
   const materialId = randomUUID();
+  const sourceAssetId = await f.asset(f.ownerId);
   await f.pool.query(
-    `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,
-      upstream_group_id,group_type,name,auth_status,state)
-     VALUES($1,$2,'onelink',$3,'onelink-volc-ark',$4,'real','认证组','verified','ready')`,
-    [groupId, f.ownerId, providerConfigId, supplierGroupId],
+    `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,
+      group_type,name,auth_status,state)
+     VALUES($1,$2,'onelink',$3,'real','认证组','verified','ready')`,
+    [groupId, f.ownerId, providerConfigId],
+  );
+  const groupBindingId = randomUUID();
+  await f.pool.query(
+    `INSERT INTO mio_material_group_bindings(
+      id,owner_id,provider_type,group_id,supplier_id,upstream_group_id,state)
+     VALUES($1,$2,'onelink',$3,'33',$4,'ready')`,
+    [groupBindingId, f.ownerId, groupId, supplierGroupId],
   );
   await f.pool.query(
-    `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,upstream_asset_id,asset_type,
+    `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,source_asset_id,asset_type,
        name,state,upstream_status,registration_credential_version)
      VALUES($1,$2,'onelink',$3,$4,$5,'认证素材','active','Active',1)`,
-    [materialId, f.ownerId, groupId, supplierAssetId, materialType],
+    [materialId, f.ownerId, groupId, sourceAssetId, materialType],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_material_asset_bindings(
+      id,owner_id,provider_type,material_id,group_binding_id,supplier_id,
+      upstream_asset_id,upstream_status,state)
+     VALUES($1,$2,'onelink',$3,$4,'33',$5,'Active','active')`,
+    [randomUUID(), f.ownerId, materialId, groupBindingId, supplierAssetId],
   );
   const ports = { video: native };
   const api = await serveCanvas(
@@ -293,7 +318,7 @@ async function nativeCanvasFixture(materialType: 'image' | 'video' = 'image') {
     },
     async advanceVideo() {
       await f.pool.query(
-        "UPDATE mio_video_executions SET next_query_at=now()-interval '1 millisecond' WHERE phase IN ('waiting','materializing')",
+        "UPDATE mio_video_executions SET next_query_at=now()-interval '1 millisecond' WHERE phase IN ('ready','waiting','materializing')",
       );
       const work = await executor.claim();
       if (!work) throw new Error('expected native execution');
@@ -643,15 +668,31 @@ async function verifyCertifiedCanvasVideo(materialType: 'image' | 'video') {
     (await post({ ...body, parameters: { ...body.parameters, references: [null] } })).status,
   ).toBe(400);
   expect(f.read).not.toHaveBeenCalled();
-  for (const [status, http, code] of [
-    ['Rejected', 409, 'MATERIAL_NOT_ACTIVE'],
-    ['offline', 503, 'MATERIAL_VERIFICATION_UNAVAILABLE'],
-  ] as const) {
-    f.setUpstreamStatus(status);
-    const response = await post();
-    expect(response.status).toBe(http);
-    expect((await response.json()).error.code).toBe(code);
-  }
+  const unlockRefresh = () =>
+    f.pool.query(
+      `UPDATE mio_material_asset_bindings SET next_query_at=clock_timestamp()-interval '1 second'
+       WHERE owner_id=$1 AND material_id=$2`,
+      [f.ownerId, f.materialId],
+    );
+  f.setUpstreamStatus('Rejected');
+  await unlockRefresh();
+  await expect(f.materials.refresh(f.actor, f.materialId)).resolves.toMatchObject({
+    state: 'rejected',
+  });
+  const rejected = await post();
+  expect(rejected.status).toBe(409);
+  expect((await rejected.json()).error.code).toBe('MATERIAL_NOT_ACTIVE');
+  f.setUpstreamStatus('Active');
+  await unlockRefresh();
+  await expect(f.materials.refresh(f.actor, f.materialId)).resolves.toMatchObject({
+    state: 'active',
+  });
+  f.setUpstreamStatus('offline');
+  await unlockRefresh();
+  await expect(f.materials.refresh(f.actor, f.materialId)).rejects.toMatchObject({
+    status: 503,
+    code: 'UPSTREAM_RESULT_UNKNOWN',
+  });
   expect((await f.pool.query('SELECT id FROM mio_canvas_executions')).rows).toEqual([]);
   expect((await f.pool.query('SELECT request_id FROM mio_material_references')).rows).toEqual([]);
   f.setUpstreamStatus('Active');
@@ -668,8 +709,19 @@ async function verifyCertifiedCanvasVideo(materialType: 'image' | 'video') {
   expect(await reservation(first.executionId)).toEqual([
     { state: 'reserved', input_index: 1, material_id: f.materialId, asset_type: materialType },
   ]);
+  const currentMaterial = await f.pool.query<{ revision: number }>(
+    'SELECT revision FROM mio_materials WHERE owner_id=$1 AND id=$2',
+    [f.ownerId, f.materialId],
+  );
   await expect(
-    f.materials.remove(f.actor, 'material', f.materialId, randomUUID(), 1, 'local'),
+    f.materials.remove(
+      f.actor,
+      'material',
+      f.materialId,
+      randomUUID(),
+      currentMaterial.rows[0]!.revision,
+      'local',
+    ),
   ).rejects.toMatchObject({
     status: 409,
     code: 'RESOURCE_IN_USE',
@@ -696,35 +748,14 @@ async function verifyCertifiedCanvasVideo(materialType: 'image' | 'video') {
     materialType,
   ]);
 
-  const verify = f.read.getMockImplementation()!;
-  const started = Promise.withResolvers<void>();
-  const resume = Promise.withResolvers<void>();
-  f.read.mockImplementationOnce(async (...args) => {
-    started.resolve();
-    await resume.promise;
-    return verify(...args);
+  const updated = await f.api.request(f.path + '/nodes/cert/results', 'POST', {
+    requestId: randomUUID(),
+    expectedOutputVersion: 1,
+    materialId: f.materialId,
   });
-  const racing = post({ ...body, requestId: randomUUID() });
-  await started.promise;
-  let latestResultId: string;
-  try {
-    const updated = await f.api.request(f.path + '/nodes/cert/results', 'POST', {
-      requestId: randomUUID(),
-      expectedOutputVersion: 1,
-      materialId: f.materialId,
-    });
-    expect(updated.status).toBe(201);
-    latestResultId = (await updated.json()).currentResultId;
-    expect(latestResultId).not.toBe(f.cert.resultId);
-  } finally {
-    resume.resolve();
-  }
-  const changed = await racing;
-  expect(changed.status).toBe(409);
-  expect((await changed.json()).error.code).toBe('UPSTREAM_RESULT_CHANGED');
-  expect((await f.pool.query('SELECT state FROM mio_material_references')).rows).toEqual([
-    { state: 'released' },
-  ]);
+  expect(updated.status).toBe(201);
+  const latestResultId = (await updated.json()).currentResultId as string;
+  expect(latestResultId).not.toBe(f.cert.resultId);
 
   const acceptedBody = { ...body, requestId: randomUUID() };
   const accepted = await (await post(acceptedBody)).json();
@@ -756,6 +787,7 @@ async function verifyCertifiedCanvasVideo(materialType: 'image' | 'video') {
     [accepted.executionId],
   );
   const replayBusiness = vi.spyOn(f.native, 'createForBusiness');
+  f.setStorageAvailable(false);
   const restarted = startCanvasMediaExecutions(f.api.store, f.ports);
   onTestFinished(() => restarted.close());
   await expect
@@ -773,11 +805,16 @@ async function verifyCertifiedCanvasVideo(materialType: 'image' | 'video') {
   expect(replayBusiness.mock.calls[0]?.[2].materials).toEqual([]);
   replayBusiness.mockRestore();
   expect(f.read).toHaveBeenCalledTimes(callsBeforeReplay);
-  f.setStorageAvailable(false);
-  await f.advanceVideo();
-  await f.advanceVideo();
-  await f.advanceVideo();
-  await f.advanceVideo();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const phase = (
+      await f.pool.query<{ phase: string }>(
+        'SELECT phase FROM mio_video_executions WHERE job_id=$1',
+        [admittedJob?.id],
+      )
+    ).rows[0]?.phase;
+    if (phase !== 'ready' && phase !== 'waiting' && phase !== 'materializing') break;
+    await f.advanceVideo();
+  }
   await expect
     .poll(async () => (await view(accepted.executionId)).canRecover, { timeout: 6000 })
     .toBe(true);
@@ -922,7 +959,7 @@ async function verifyCertifiedCanvasVideo(materialType: 'image' | 'video') {
 it.each(['image', 'video'] as const)(
   'verifies certified %s references before admission, releases stale reservations, and publishes only public history',
   verifyCertifiedCanvasVideo,
-  15000,
+  30000,
 );
 
 it('rejects projecting a bound image node after a real material refresh observes video', async () => {
@@ -944,9 +981,11 @@ it('rejects projecting a bound image node after a real material refresh observes
   });
   expect(rejected.status).toBe(400);
   expect(await rejected.json()).toMatchObject({ error: { code: 'BODY_INVALID' } });
-  expect(f.read.mock.calls.map(([url]) => new URL(String(url)).searchParams.get('Action'))).toEqual(
-    ['GetAssetGroup', 'GetAsset', 'GetAssetGroup', 'GetAsset'],
-  );
+  expect(
+    f.read.mock.calls
+      .map(([url]) => new URL(String(url)).searchParams.get('Action'))
+      .filter((action): action is string => action !== null),
+  ).toEqual(['GetAssetGroup', 'GetAsset']);
   expect((await f.pool.query('SELECT id FROM mio_canvas_executions')).rows).toEqual([]);
   expect((await f.pool.query('SELECT material_id FROM mio_material_references')).rows).toEqual([]);
   expect(f.transport).not.toHaveBeenCalled();

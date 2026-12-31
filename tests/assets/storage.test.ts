@@ -712,8 +712,8 @@ it('keeps import and copied positions even after purge and refuses missing live 
   const group = randomUUID(),
     material = randomUUID();
   await f.pool.query(
-    `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,group_type,name,auth_status,state)
-    VALUES($1,$2,'onelink',$3,'onelink-volc-ark','aigc','group','not_applicable','ready')`,
+    `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,group_type,name,auth_status,state)
+    VALUES($1,$2,'onelink',$3,'aigc','group','not_applicable','ready')`,
     [group, user, randomUUID()],
   );
   await f.pool.query(
@@ -873,8 +873,8 @@ it('keeps a local materials.source_asset_id hold transactionally until deletion,
     group = randomUUID(),
     material = randomUUID();
   await pool.query(
-    `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,group_type,name,auth_status,state)
-    VALUES($1,$2,'onelink',$3,'onelink-volc-ark','aigc','group','not_applicable','ready')`,
+    `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,group_type,name,auth_status,state)
+    VALUES($1,$2,'onelink',$3,'aigc','group','not_applicable','ready')`,
     [group, owner, randomUUID()],
   );
   await pool.query(

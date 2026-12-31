@@ -1108,9 +1108,19 @@ it('S04: real material registration from a saved asset keeps authentication asso
   );
   expect(imported.operation.state).toBe('succeeded');
   const materialId = imported.material!.materialId;
-  const row = await materialStore.ownedMaterial(f.ownerId, materialId);
-  provider.items.get(row.upstream_asset_id!)!.Status = 'Active';
-  await f.pool.query('UPDATE mio_materials SET next_query_at=NULL WHERE id=$1', [materialId]);
+  const upstreamAssetId = (
+    await f.pool.query<{ upstream_asset_id: string }>(
+      `SELECT upstream_asset_id FROM mio_material_asset_bindings
+       WHERE material_id=$1 AND supplier_id='33' AND state NOT IN ('invalidated','deleted')`,
+      [materialId],
+    )
+  ).rows[0]?.upstream_asset_id;
+  if (!upstreamAssetId) throw new Error('fixture asset binding missing');
+  provider.items.get(upstreamAssetId)!.Status = 'Active';
+  await f.pool.query(
+    'UPDATE mio_material_asset_bindings SET next_query_at=NULL WHERE material_id=$1',
+    [materialId],
+  );
   expect((await materials.refresh(f.actor, materialId)).state).toBe('active');
   await success<OperationResult>(operate(f, 'deletions', [selectedItem(one)]));
   await success<unknown>(

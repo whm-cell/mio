@@ -165,19 +165,33 @@ it('cleans actual independently pooled online domains and A files, keeps public/
       [audioJob, actor.userId, randomUUID(), Buffer.from('private audio'), randomUUID(), audioKey],
     );
     const group = randomUUID();
+    const material = randomUUID();
+    const groupBinding = randomUUID();
     await media.query(
-      `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,group_type,name,auth_status,state)
-      VALUES($1,$2,'onelink',$3,'onelink-volc-ark','aigc','private group','not_applicable','ready')`,
+      `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,group_type,name,auth_status,state)
+      VALUES($1,$2,'onelink',$3,'aigc','private group','not_applicable','ready')`,
       [group, actor.userId, provider],
+    );
+    await media.query(
+      `INSERT INTO mio_material_group_bindings(
+        id,owner_id,provider_type,group_id,supplier_id,upstream_group_id,state)
+       VALUES($1,$2,'onelink',$3,'33','private-upstream-group','ready')`,
+      [groupBinding, actor.userId, group],
     );
     await media.query(
       `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,source_asset_id,asset_type,name,state,registration_credential_version)
       VALUES($1,$2,'onelink',$3,$4,'image','private material','active',1)`,
-      [randomUUID(), actor.userId, group, id],
+      [material, actor.userId, group, id],
     );
     await media.query(
-      `INSERT INTO mio_material_auth_sessions(id,owner_id,provider_type,provider_config_id,credential_version,request_id,input_hash,state,protocol_snapshot,return_target,group_id,expires_at)
-      SELECT gen_random_uuid(),$1,'onelink',$2,1,gen_random_uuid(),repeat('a',64),'completed',
+      `INSERT INTO mio_material_asset_bindings(
+        id,owner_id,provider_type,material_id,group_binding_id,supplier_id,upstream_asset_id,state)
+       VALUES($1,$2,'onelink',$3,$4,'33','private-upstream-asset','active')`,
+      [randomUUID(), actor.userId, material, groupBinding],
+    );
+    await media.query(
+      `INSERT INTO mio_material_auth_sessions(id,owner_id,provider_type,supplier_id,provider_config_id,credential_version,request_id,input_hash,state,protocol_snapshot,return_target,group_id,expires_at)
+      SELECT gen_random_uuid(),$1,'onelink','33',$2,1,gen_random_uuid(),repeat('a',64),'completed',
         '{"version":1}','materials',$3,now()+interval '20 minutes' FROM generate_series(1,101)`,
       [actor.userId, provider, group],
     );

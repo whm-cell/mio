@@ -6,7 +6,7 @@
 
 ## 本域共同约定
 
-显式设置 `MIO_MATERIALS_ENABLED=true`，配置认证、供应商和 `MIO_ASSETS_DATABASE_URL`，先迁移 assets，再执行 `pnpm materials:migrate --apply`（本地 `pnpm migrate:dev materials --apply`）。素材域独立持池；仅素材管理且所有 COS 字段缺省时不注册资产 HTTP；任一 COS 字段出现则沿既有资产完整配置校验，部分配置失败。同一素材迁移建立 `mio_material_references` 并升级既有图片库，保留存量图片和在途引用。启动只读核查各表、确切全局上游唯一索引和 `image`／`video` 类型约束。缺结构或约束时启动报告错误。未启用时不注册本域。真人认证使用[管理配置](admin.md#get-apiv1adminsettingsmaterial-auth)，无管理记录时才使用部署值 `MIO_MATERIALS_PUBLIC_BASE_URL`（可达 HTTPS origin，可含非默认端口，无用户信息、路径、query 或 fragment）。未开放管理路由的实例在启动时检查供应商库是否已有管理配置表，有表时同样读取管理配置。无管理配置表且无部署入口时不注册认证端点。不得从请求 Host 或既有生产认证域推导。执行当前 `materials:migrate` 显式增量建立会话表、审计列、公网入口列和可空的 `error_message` 列。已有会话的错误说明默认为空。已有管理配置表或指定部署入口时，启动只读核验该表的列、owner/requestId 唯一约束、owner/group 复合 FK 及到期清理索引。已有会话表时，素材服务的到期清理也覆盖关闭认证入口的运行环境。
+显式设置 `MIO_MATERIALS_ENABLED=true`，配置认证、供应商和 `MIO_ASSETS_DATABASE_URL`，先迁移 assets，再执行 `pnpm materials:migrate --apply`（本地 `pnpm migrate:dev materials --apply`）。素材域独立持池；仅素材管理且所有 COS 字段缺省时不注册资产 HTTP；任一 COS 字段出现则沿既有资产完整配置校验，部分配置失败。同一素材迁移建立 `mio_material_references` 并升级既有图片库，保留存量图片和在途引用。启动只读核查各表、绑定表的精确部分唯一索引和 `image`／`video` 类型约束。缺结构或约束时启动报告错误。未启用时不注册本域。真人认证使用[管理配置](admin.md#get-apiv1adminsettingsmaterial-auth)，无管理记录时才使用部署值 `MIO_MATERIALS_PUBLIC_BASE_URL`（可达 HTTPS origin，可含非默认端口，无用户信息、路径、query 或 fragment）。未开放管理路由的实例在启动时检查供应商库是否已有管理配置表，有表时同样读取管理配置。无管理配置表且无部署入口时不注册认证端点。不得从请求 Host 或既有生产认证域推导。执行当前 `materials:migrate` 显式增量建立会话表、审计列、公网入口列和可空的 `error_message` 列。已有会话的错误说明默认为空。已有管理配置表或指定部署入口时，启动只读核验该表的列、owner/requestId 唯一约束、owner/group 复合 FK 及到期清理索引。已有会话表时，素材服务的到期清理也覆盖关闭认证入口的运行环境。
 
 身份仅来自登录 Cookie，资源按 owner 查询；服务 Bearer 不授予用户身份。写入要求允许的精确 Origin 和 `application/json`，GET 提供 Origin 时也须匹配；OPTIONS 无需登录但须允许 Origin。JSON 为对象、8192 字节、10 秒，拒绝额外字段，读取正文前完成单次会话鉴权。响应均 `no-store`、`X-Request-Id`；错误 `{error:{code,message,requestId}}`。常见错误为 400 BODY_INVALID/QUERY_INVALID/CURSOR_INVALID、401 UNAUTHORIZED、403 ORIGIN_DENIED/ORIGIN_REQUIRED/PROVIDER_RESOURCE_FORBIDDEN、404 NOT_FOUND/MATERIAL_NOT_FOUND、405 METHOD_NOT_ALLOWED、408 BODY_TIMEOUT、413 BODY_TOO_LARGE、415 JSON_REQUIRED、409 REVISION_CONFLICT/IDEMPOTENCY_CONFLICT/MATERIAL_BUSY/MATERIAL_GROUP_NOT_READY/RESOURCE_IN_USE/PROVIDER_UNAVAILABLE/UPSTREAM_RESOURCE_COLLISION、429 MATERIAL_QUERY_LIMITED（`Retry-After: 4`）、503 MATERIAL_UNAVAILABLE/PROVIDER_UNAVAILABLE/UPSTREAM_RESULT_UNKNOWN/UPSTREAM_RESPONSE_INVALID/UPSTREAM_REJECTED/UPSTREAM_RATE_LIMITED。
 
@@ -18,11 +18,15 @@
 
 `coverMaterials` 为只读数组，每项仅含本地 `materialId` 和 `assetType`（`image` 或 `video`）。`ready` 组先按 `created_at DESC, id DESC` 取最近两条未删除素材，再按原顺序保留其中 `active` 的项，不用更早的素材补足。其他组状态均返回 `[]`。`materialCount` 仍统计组内所有未删除素材。
 
-本地 PG 是组归属唯一权威，严禁枚举上游共享组池或按名称认领。非空 `(provider_type,upstream_group_id)` 与 `(provider_type,upstream_asset_id)` 全局唯一，墓碑保留唯一身份。只对本人已知组执行组内同步；凭据轮换保留归属和历史，新出站使用 owner 当前启用且非 rejected 的账号级凭据，不依赖目录或模型。资源 403 不拒绝整个 provider，也不删除资源；仅匹配的 OpenAPI 信封中 HTTP 404 与 `ResourceNotFound` 同时成立才表示上游资源不存在。网关直接返回的 404 按 503 UPSTREAM_REJECTED 处理，不能据此删除本地资源。
+本地 PG 是组归属唯一权威，严禁枚举上游共享组池或按名称认领。逻辑组和素材只保存本地身份与 `source_asset_id`，线路身份及上游 ID 只保存在线路绑定表。组绑定的状态为 creating/ready/unknown/invalidated/deleted，资产绑定的状态为 certifying/processing/active/rejected/failed/unknown/invalidated/deleted。绑定只按 `(group_id,supplier_id)` 或 `(material_id,supplier_id)` 保持一个未失效实例，并按供应商和上游 ID 做部分唯一约束。凭据轮换保留本地归属和绑定历史，当前 Key 的 `asset_supplier_id` 决定新出站线路；同线换 Key 不改变本地素材身份。资源 403 不拒绝整个 provider，也不删除资源。`GetAsset` 和 `DeleteAsset` 只有带 `ResourceNotFound` 或 `NotFound.asset_id` 的精确 404 才表示资产不存在，`GetAssetGroup`、`DeleteAssetGroup` 和 `CreateAsset` 只有带 `ResourceNotFound` 或 `NotFound.group_id` 的精确 404 才表示组不存在。网关直接返回的裸 404 或不匹配 Action 的 404 按 503 `UPSTREAM_REJECTED` 处理，不能据此删除本地素材。
 
 ### 视频生成中的认证素材引用
 
-Seedance `full` 模式可以按[视频生成 HTTP 契约](compute.md#post-apiv1generationsvideos)引用本人有效的认证图片和视频。提交前按确切 ID 核验组和素材权限、真实类型及审核状态。精确确认失效时返回 409 MATERIAL_NOT_ACTIVE。响应保持本地 materialId，上游引用由后端组装。漫剧角色主体仅允许 `active` 的图片素材。素材同步或刷新纠正已有肖像的类型后，新的镜头生成仍按所选模型的认证能力和输入限额核验。素材预检通过后，若肖像是视频，返回 409 MATERIAL_NOT_ACTIVE。主体和项目的新复制也以现行 active 图片绑定为前提，绑定失效或类型不符时返回 409 MATERIAL_NOT_ACTIVE。已经受理的项目复制对冻结绑定再次核对，失效时记录 failed / MATERIAL_NOT_ACTIVE 并释放这次副本预留的持有。角色与项目复制的绑定核验只读同库，不调用上游。画布在节点绑定和复制有效结果时核对素材类型与节点类型。新生成按所选模型核验引用，在素材预检通过后核对真实类型与来源节点。
+Seedance `full` 模式可以按[视频生成 HTTP 契约](compute.md#post-apiv1generationsvideos)引用本人有效的认证图片和视频。受理阶段只核验 owner、本地 active 状态、真实组认证状态、模式能力和输入限额，并写入三列全空的在途引用，不读取旧线路 ID，也不因 `source_asset_id` 为空而拒绝本地 remote-only 引用。执行器在 `ready` 阶段首次读取一次 `/v1/key/suppliers`，严格冻结单一 `supplierId` 和 60 秒图片准备窗或 120 秒视频准备窗。缺少线路配置、选中自营 `-1`、线路不支持素材库、模型线路不一致或真人组没有目标线路 ready 绑定时，任务直接 failed 并释放引用。
+
+准备阶段按 materialId 去重并行处理缺口。已有 active 绑定只做一次 GetAsset 探活，processing 或带上游 ID 的 unknown 绑定按 PostgreSQL `next_query_at` 做 3 秒单飞节流。精确 404 只允许一次自愈，失效绑定标记 invalidated 后在同一准备窗内重建目标线路组和资产。缺少本地原件的 remote-only 素材返回 MATERIAL_REMOTE_ONLY_CANNOT_HANDOFF。certifying 占位使用 75 秒租约，CreateAsset 未取得 ID 前的失败清理占位，发包后不确定结果保留 unknown，禁止盲目重发。未就绪时以 3 秒延迟退槽，准备窗超时以 MATERIAL_PREP_TIMEOUT failed。
+
+准备完成后，提交事务重新锁定 active 绑定，回填 `mio_material_references` 的 `(supplier_id,upstream_group_id,upstream_asset_id)` 和 `command.certifiedImages`，随后才进入 submitting。`material_prep` 只存执行行，不写 checkpoint。漫剧角色主体仍只允许 active 图片，画布和复制继续按本地素材类型与节点类型核验。
 
 直接受理在任务事务中建立在途引用。画布与漫剧先按同一请求身份预留，原生视频任务接管后由确定终态释放。已确认未提交的任务也会释放，回执或上游终态未知时继续持有。素材删除及确认为级联的组删除遇到在途引用时返回 409 RESOURCE_IN_USE。释放后，已完成的视频资产和历史沿各自位置持有。
 
@@ -44,7 +48,7 @@ Seedance `full` 模式可以按[视频生成 HTTP 契约](compute.md#post-apiv1g
 
 输入：可选 `type=real|aigc`、不透明 `cursor`、`limit`（默认 20、1–100），参数不得重复。
 
-成功：200 `{items:GroupView[],nextCursor:string|null}`，按 createdAt/id 降序；本地已删除组不出现，分页游标保留数据库微秒精度。同步租约到期后，列表和详情立即按数据库时间报告 `lastSyncStatus=failed`、`lastSyncErrorCode=MATERIAL_SYNC_LEASE_EXPIRED`，保留最近成功的 `lastSyncedAt`。无需发起新的同步来结束旧状态。
+成功：200 `{items:GroupView[],nextCursor:string|null}`，按 createdAt/id 降序；列表仅返回 `ready` 与 `deleting` 分组，`creating`、`unknown`、`failed` 和本地已删除组不出现，`deleting` 组的 `coverMaterials` 为空。分页游标保留数据库微秒精度。未确认建组仍通过 `GET /api/v1/materials/operations/{id}` 恢复。同步租约到期后，列表和详情立即按数据库时间报告 `lastSyncStatus=failed`、`lastSyncErrorCode=MATERIAL_SYNC_LEASE_EXPIRED`，保留最近成功的 `lastSyncedAt`。无需发起新的同步来结束旧状态。
 
 错误：参数或游标非法 400；其余见共同约定。
 
@@ -148,7 +152,7 @@ Seedance `full` 模式可以按[视频生成 HTTP 契约](compute.md#post-apiv1g
 
 错误：旧 revision 409 REVISION_CONFLICT；在途登记/删除/组租约或未收束操作 409 MATERIAL_BUSY；同远端删除 requestId 异输入 409 IDEMPOTENCY_CONFLICT；其余见共同约定。
 
-副作用：local 仅留本地墓碑、不联网；upstream 先写操作和 deleting 事实，再核验单资源权限及调用 DeleteAsset，一次不自动重发；确定成功后同事务提交墓碑与操作终态，超时保持 unknown。两种 scope 均不删除 COS。
+副作用：local 不调用 OneLink，在同一事务保留本地墓碑，将该素材的所有线路资产绑定标记 deleted，并释放本地 `source_asset_id` 持有。upstream 先写操作事实，再使用当前 Key 的 supplier 绑定核验单资源权限并调用 DeleteAsset，一次不自动重发；确定成功后同事务提交墓碑与操作终态，超时保持 unknown。当前 Key 未配置、已禁用、返回 401 或没有当前线路绑定时，直接完成本地全线墓碑并释放原件。403、429、503、超时和其他未确认结果保留本地素材并返回显式错误。
 
 ## POST /api/v1/materials/groups/{id}/delete
 
@@ -160,7 +164,7 @@ Seedance `full` 模式可以按[视频生成 HTTP 契约](compute.md#post-apiv1g
 
 错误：未确认的 upstream 在本地有未删除成员或远端组仍存在时返回 409 RESOURCE_IN_USE，local 在本地有未删除成员时同样拒绝。在途操作、租约、组状态及 revision 校验对确认删除同样适用。首次组查询、组权限或凭据错误直接返回对应错误。同一远端删除 requestId 改组、revision 或确认意图返回 409 IDEMPOTENCY_CONFLICT。其他见共同约定。
 
-副作用：local 仅留本地墓碑。upstream 以本地映射的原组 ID 做精确 `GetAssetGroup`。未确认请求须通过本地空组检查，且该查询精确返回 HTTP 404 `ResourceNotFound`，才受理并落本地组墓碑。精确不存在回执须符合固定信封且缺省 Result 或带空 Result。明确提交 `confirmCascade:true` 授权永久删除指定远端组及供应商执行时的全部成员，包括本地未同步、已本地移除及确认后并发新增的成员。已确认删除复核本人组、账号配置绑定与当前 Key 权限，在出站前持久化操作意图、目标、凭据版本和输入摘要。若组仍存在，仅对目标发一次 `DeleteAssetGroup`。回执 `Result.Id` 须与目标相符，回执 `Result:{}` 则仅在精确查询目标确认不存在后收束。超时、身份不符、协议不明或本地提交失败都保留 unknown。确认成功后，在一个事务中更新目标组、本地已知成员墓碑与操作终态。现有墓碑及历史、其他组和 COS 原件保留。撤销真人授权须经第三方平台单独办理。
+副作用：local 仅在本地空组条件满足时留组墓碑，不调用 OneLink。upstream 以当前 supplier 绑定的组 ID 做精确 `GetAssetGroup`。未确认请求须通过本地空组检查，且该查询精确返回 HTTP 404 `ResourceNotFound`，才受理并落本地组墓碑。精确不存在回执须符合固定信封且缺省 Result 或带空 Result。明确提交 `confirmCascade:true` 授权永久删除指定远端组及供应商执行时的全部成员，包括本地未同步、已本地移除及确认后并发新增的成员。已确认删除在出站前持久化操作意图、目标、凭据版本和输入摘要。若组仍存在，仅对目标发一次 `DeleteAssetGroup`。回执 `Result.Id` 须与目标相符，回执 `Result:{}` 则仅在精确查询目标确认不存在后收束。当前 Key 未配置、已禁用、返回 401 或没有当前线路绑定时，直接完成本地全线墓碑并释放原件。403、429、503、超时、身份不符、协议不明或本地提交失败都保留组和成员并返回显式错误或 unknown。确认成功后，在一个事务中更新目标组、本地已知成员墓碑、所有线路绑定和操作终态。现有墓碑及历史、其他组和 COS 原件保留。撤销真人授权须经第三方平台单独办理。
 
 ## GET /api/v1/materials/operations/{id}
 
@@ -172,7 +176,7 @@ Seedance `full` 模式可以按[视频生成 HTTP 契约](compute.md#post-apiv1g
 
 错误：他人操作统一 404 MATERIAL_NOT_FOUND；其余见共同约定。
 
-副作用：本地读取并收敛到期操作；CreateAssetGroup/CreateAsset 已返回合法 ID 但提交失败时，fallback 将 ID/RequestId 仅保留于受限操作快照/审计；fallback 也不可用时披露人工核对。已知建组/素材登记或远端删除的 unknown 由 5 秒持久冷却、操作/组双租约认领，最多执行本次必要的 GetAssetGroup/GetAsset 复核。已知建组确认存在才同事务发布 ready/succeeded；已知素材登记经当前组和 GetAsset 核验后按真实上游状态发布素材并收束 succeeded（跨 owner 全局冲突拒绝且不读回他人）。远端删除须精确查询原资源收到 HTTP 404 `ResourceNotFound` 才收束 deleted/succeeded。组操作按受理时的确认意图处理成员墓碑，历史未确认操作继续依赖本地空组检查。建组 403/404、删除仍存在或状态未知继续 unknown。恢复只查询原资源。
+副作用：本地读取并收敛到期操作；CreateAssetGroup/CreateAsset 已返回合法 ID 但提交失败时，ID/RequestId 只保留于受限操作快照和审计，不能重发。已知建组/素材登记或远端删除的 unknown 由 5 秒持久冷却、操作/组双租约认领，最多执行本次必要的 GetAssetGroup/GetAsset 复核。恢复前重新读取当前 Key 的 supplier，并要求等于 protocol_snapshot.supplierId。已知建组确认存在才同事务发布 ready/succeeded；已知素材登记经当前组和 GetAsset 核验后按真实上游状态发布素材并收束 succeeded。远端删除须精确查询原资源收到 HTTP 404 `ResourceNotFound` 才收束 deleted/succeeded。准备态 `material_prep` 不进入 checkpoint，也不参与视频恢复。组操作按受理时的确认意图处理成员墓碑，历史未确认操作继续依赖本地空组检查。建组 403/404、删除仍存在或状态未知继续 unknown。恢复只查询原资源。
 
 ## POST /api/v1/materials/auth-sessions
 
@@ -187,6 +191,8 @@ Seedance `full` 模式可以按[视频生成 HTTP 契约](compute.md#post-apiv1g
 错误：管理域启用但未配置或明确关闭时，新建返回 409 MATERIAL_AUTH_DISABLED，不发起上游调用。读取配置失败返回 503 MATERIAL_UNAVAILABLE，不回退至环境值；出站前账号凭据不可用时返回 409 PROVIDER_UNAVAILABLE。OneLink 网关返回 401 时，已创建的会话记录 PROVIDER_UNAVAILABLE，同步调用返回 503 PROVIDER_UNAVAILABLE。其余见共同约定。创建已发后超时/PG 失败保留 unknown，无自动第二次 Create；若有效返回证明已获得，fallback 保存原会话可恢复密文，fallback 同样失败或未得 token 则人工核对，不伪造恢复。
 
 副作用：按本人 requestId 恢复已有会话；新建时读取一次公网入口，与 creating 意图、owner、凭据版本、固定协议和 20 分钟期限一并持久化，再单次 CreateVisualValidateSession。二维码与回跳使用同一快照。会话独立于 operations 表；H5Link 与 BytedToken 用 provider 同部署主密钥 AES-256-GCM 五元组加密，AAD 固定材料会话用途+owner/session/keyId，与旧凭据用途隔离；另保留 SHA-256 token_digest。经校验的上游 RequestId 在会话表中单独记录，用于单次动作审计，会话仍以本地 id 和原 token 摘要关联。返回/日志不含上游 H5 链接、token、密文或 PII，不创建真人组直到服务端复核通过。
+
+真人会话同时冻结 `supplier_id`。创建和回调核验都读取当前 Key 的 `/v1/key/suppliers`，若 `asset_supplier_id` 改变则返回 MATERIAL_AUTH_SUPPLIER_CHANGED，不把回调结果写入另一条线路。账号注销按认证会话、素材操作、视频引用、资产绑定、逻辑素材、组绑定、逻辑组的顺序分批删除，并以剩余行数决定是否继续。
 
 ## GET /api/v1/materials/auth-sessions/{id}
 

@@ -21,6 +21,7 @@ import { createAssetLibraryService } from '../../src/asset-library/service.ts';
 import { createCreationHandler } from '../../src/creation-sessions/http.ts';
 import { createCreationService } from '../../src/creation-sessions/service.ts';
 import { HistoryStore } from '../../src/asset-library/history-store.ts';
+import { createAssetService } from '../../src/assets/service.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { createAssetStore } from '../../src/assets/store.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
@@ -277,13 +278,6 @@ async function startAssetHttpFixture(
   await pool.query(assetSchemaSQL);
   await migrateGenerations(pool, database);
   const assets = await createAssetStore(database.url);
-  let assetsClosed = false;
-  const closeAssets = async () => {
-    if (assetsClosed) return;
-    await assets.close();
-    assetsClosed = true;
-  };
-  cleanups.push(closeAssets);
   const store = new VideoGenerationStore(pool);
   const execution = store.executorStore();
   cleanups.push(() => execution.close());
@@ -347,6 +341,14 @@ async function startAssetHttpFixture(
       },
     ),
   } satisfies AssetObjectStore;
+  const assetService = createAssetService(assets, objects);
+  let assetsClosed = false;
+  const closeAssets = async () => {
+    if (assetsClosed) return;
+    await assetService.close();
+    assetsClosed = true;
+  };
+  cleanups.push(closeAssets);
   const inputs = createVideoInputResolver(assets, objects);
   const capabilitiesVersion = 'asset-http-capabilities';
   const route: VideoRouteConfig = alternate?.route ?? {
@@ -487,53 +489,81 @@ async function startAssetHttpFixture(
     };
   });
   const materialize = await createVideoMaterializer(objects, directory, probe, download);
-  const transports: VideoTransports = {
-    protocol: createVideoProtocol,
-    transport: upstream,
-    references: (row, signal) =>
-      inputs.resolve(row.owner_id, row.command.inputSnapshot, signal, row.command.inputObjects),
-  };
-  const run = createVideoRunner(
-    execution,
-    () => provider,
-    materialize,
-    stop.signal,
-    transports,
-    receipts,
-  );
-  const worker = withExecutor
-    ? await createVideoExecutor(store, () => provider, materialize, transports, directory)
-    : undefined;
-  if (worker)
-    cleanups.push(async () => {
-      const workerClose = worker.close();
-      resumeClaim.resolve();
-      await workerClose;
-    });
-  const wake = vi.fn(() => worker?.wake());
+  let materials: ReturnType<typeof createMaterialService> | undefined;
+  const wake = vi.fn();
   const materialId = randomUUID();
   const upstreamAssetId = 'asset-20261130000000-W1Fix';
   const upstreamGroupId = 'group-20261130000000-W1Fix';
   const materialLookups: string[] = [];
   let materialStatus = 'Active';
+  let assetSupplierId: string | null = '33';
+  let onlySuppliers: Record<string, string[]> = { [modelId]: ['33'] };
+  let keySupplierFailure: { status: 429 | 503; retryAfter?: string } | undefined;
   let materialCredentialAvailable = true;
-  let materials: ReturnType<typeof createMaterialService> | undefined;
   if (withCertifiedMaterial) {
     const groupId = randomUUID();
+    const sourceAssetId = randomUUID();
+    const sourceKey = `mio/raw/${sourceAssetId}/${randomUUID()}`;
+    const sourceContentType = certifiedMaterialType === 'video' ? 'video/mp4' : 'image/png';
+    const sourceHead = { size: png.byteLength, etag: '"raw-etag"', contentType: sourceContentType };
+    heads.set(sourceKey, sourceHead);
+    inputBytes.set(sourceKey, png);
     await pool.query(materialSchemaSQL);
     await pool.query(
-      `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,
-        upstream_group_id,group_type,name,auth_status,state)
-        VALUES($1,$2,'onelink',$3,'onelink-volc-ark',$4,'aigc','group','not_applicable','ready')`,
-      [groupId, actor.userId, providerConfigId, upstreamGroupId],
+      `INSERT INTO mio_assets(
+        id,owner_id,filename,content_type,size_bytes,staging_key,raw_key,state,source_etag,
+        expires_at,staging_deleted_at,asset_kind,storage_class)
+       VALUES($1,$2,'fixture',$3,$4,$5,$6,'ready',$7,now(),now(),'original','content')`,
+      [
+        sourceAssetId,
+        actor.userId,
+        sourceContentType,
+        sourceHead.size,
+        `mio/staging/${sourceAssetId}`,
+        sourceKey,
+        sourceHead.etag,
+      ],
+    );
+    const groupBindingId = randomUUID();
+    await pool.query(
+      `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,
+        group_type,name,auth_status,state)
+        VALUES($1,$2,'onelink',$3,'aigc','group','not_applicable','ready')`,
+      [groupId, actor.userId, providerConfigId],
     );
     await pool.query(
-      `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,upstream_asset_id,asset_type,
+      `INSERT INTO mio_material_group_bindings(
+        id,owner_id,provider_type,group_id,supplier_id,upstream_group_id,state)
+       VALUES($1,$2,'onelink',$3,'33',$4,'ready')`,
+      [groupBindingId, actor.userId, groupId, upstreamGroupId],
+    );
+    await pool.query(
+      `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,source_asset_id,asset_type,
         name,state,upstream_status,registration_credential_version)
         VALUES($1,$2,'onelink',$3,$4,$5,'material','active','Active',1)`,
-      [materialId, actor.userId, groupId, upstreamAssetId, certifiedMaterialType],
+      [materialId, actor.userId, groupId, sourceAssetId, certifiedMaterialType],
+    );
+    await pool.query(
+      `INSERT INTO mio_material_asset_bindings(
+        id,owner_id,provider_type,material_id,group_binding_id,supplier_id,upstream_asset_id,
+        upstream_status,state)
+       VALUES($1,$2,'onelink',$3,$4,'33',$5,'Active','active')`,
+      [randomUUID(), actor.userId, materialId, groupBindingId, upstreamAssetId],
     );
     const materialUpstream = createMaterialUpstream(async (url) => {
+      if (new URL(String(url)).pathname === '/v1/key/suppliers') {
+        if (keySupplierFailure)
+          return new Response('', {
+            status: keySupplierFailure.status,
+            headers: keySupplierFailure.retryAfter
+              ? { 'Retry-After': keySupplierFailure.retryAfter }
+              : {},
+          });
+        return Response.json({
+          asset_supplier_id: assetSupplierId,
+          only_suppliers: onlySuppliers,
+        });
+      }
       const action = new URL(String(url)).searchParams.get('Action')!;
       materialLookups.push(action);
       const metadata = { Action: action, Version: '2024-01-01', Service: 'ark' };
@@ -570,6 +600,31 @@ async function startAssetHttpFixture(
     );
     cleanups.push(materials.close);
   }
+  const transports: VideoTransports = {
+    protocol: createVideoProtocol,
+    transport: upstream,
+    ...(materials ? { materials, materialUrl: assetService.materialUrl } : {}),
+    references: (row, signal) =>
+      inputs.resolve(row.owner_id, row.command.inputSnapshot, signal, row.command.inputObjects),
+  };
+  const run = createVideoRunner(
+    execution,
+    () => provider,
+    materialize,
+    stop.signal,
+    transports,
+    receipts,
+  );
+  const worker = withExecutor
+    ? await createVideoExecutor(store, () => provider, materialize, transports, directory)
+    : undefined;
+  wake.mockImplementation(() => worker?.wake());
+  if (worker)
+    cleanups.push(async () => {
+      const workerClose = worker.close();
+      resumeClaim.resolve();
+      await workerClose;
+    });
   const service = createVideoGenerationService(
     store,
     () => provider,
@@ -637,6 +692,22 @@ async function startAssetHttpFixture(
     materialLookups,
     setMaterialStatus: (status: string) => {
       materialStatus = status;
+    },
+    setAssetSupplierId: (supplierId: string | null) => {
+      assetSupplierId = supplierId;
+    },
+    setKeySuppliers: (
+      supplierId: string | null,
+      suppliers: Readonly<Record<string, readonly string[]>>,
+    ) => {
+      assetSupplierId = supplierId;
+      onlySuppliers = Object.fromEntries(
+        Object.entries(suppliers).map(([model, values]) => [model, [...values]]),
+      );
+      keySupplierFailure = undefined;
+    },
+    setKeySupplierFailure: (status: 429 | 503, retryAfter?: string) => {
+      keySupplierFailure = retryAfter === undefined ? { status } : { status, retryAfter };
     },
     disableMaterialCredential: (disabled: boolean) => {
       materialCredentialAvailable = !disabled;
@@ -1030,6 +1101,195 @@ it('attaches a video certification through the generations HTTP path, counts it 
   }
 });
 
+it('rechecks a pinned material supplier after release and rejects a cross-line recovery', async () => {
+  const f = await assetHttpFixture({ withCertifiedMaterial: true });
+  try {
+    const raw = f.request([]);
+    const request = {
+      ...raw,
+      parameters: { ...raw.parameters, references: [{ materialId: f.materialId }] },
+    };
+    const accepted = await f.postRequest(request);
+    expect(accepted.status, await accepted.clone().text()).toBe(202);
+    const job: VideoJobView = await accepted.json();
+
+    f.setMaterialStatus('Processing');
+    await f.pool.query(
+      `UPDATE mio_material_asset_bindings
+          SET state='processing',upstream_status='Processing',next_query_at=now()
+        WHERE material_id=$1`,
+      [f.materialId],
+    );
+    await f.runNext();
+    expect(
+      (
+        await f.pool.query<{ supplierId: string; deadlineAt: string }>(
+          `SELECT material_prep->>'supplierId' AS "supplierId",
+                  material_prep->>'deadlineAt' AS "deadlineAt"
+             FROM mio_video_executions WHERE job_id=$1`,
+          [job.id],
+        )
+      ).rows,
+    ).toEqual([{ supplierId: '33', deadlineAt: expect.any(String) }]);
+
+    f.setMaterialStatus('Active');
+    f.setAssetSupplierId('44');
+    await f.pool.query(`UPDATE mio_video_executions SET next_query_at=now() WHERE job_id=$1`, [
+      job.id,
+    ]);
+    await f.pool.query(
+      `UPDATE mio_material_asset_bindings SET next_query_at=now() WHERE material_id=$1`,
+      [f.materialId],
+    );
+    await f.runNext();
+
+    expect(
+      (
+        await f.pool.query(
+          `SELECT j.state,j.error_code,e.checkpoint
+             FROM mio_video_jobs j
+             JOIN mio_video_executions e ON e.job_id=j.id
+            WHERE j.id=$1`,
+          [job.id],
+        )
+      ).rows,
+    ).toEqual([{ state: 'failed', error_code: 'MATERIAL_SUPPLIER_CHANGED', checkpoint: null }]);
+    expect(
+      (
+        await f.pool.query('SELECT state FROM mio_material_references WHERE video_job_id=$1', [
+          job.id,
+        ])
+      ).rows,
+    ).toEqual([{ state: 'released' }]);
+  } finally {
+    await f.close();
+  }
+});
+
+it.each([
+  ['missing asset supplier', null, {}, 'MATERIAL_SUPPLIER_NOT_PINNED'],
+  [
+    'self-operated supplier',
+    null,
+    { 'doubao-seedance-2-0-fast': ['-1'] },
+    'MATERIAL_SELF_OPERATED_UNSUPPORTED',
+  ],
+  [
+    'asset supplier unsupported',
+    null,
+    { 'doubao-seedance-2-0-fast': ['33'] },
+    'MATERIAL_SUPPLIER_ASSET_UNSUPPORTED',
+  ],
+  ['model supplier missing', '33', {}, 'MATERIAL_MODEL_SUPPLIER_NOT_CONFIGURED'],
+  [
+    'model supplier mismatch',
+    '33',
+    { 'doubao-seedance-2-0-fast': ['44', '55'] },
+    'MATERIAL_MODEL_SUPPLIER_MISMATCH',
+  ],
+] as const)(
+  'persists the three null-supplier and model-line guards for %s',
+  async (_name, supplierId, suppliers, code) => {
+    const f = await assetHttpFixture({ withCertifiedMaterial: true });
+    try {
+      f.setKeySuppliers(supplierId, suppliers);
+      const raw = f.request([]);
+      const request = {
+        ...raw,
+        parameters: { ...raw.parameters, references: [{ materialId: f.materialId }] },
+      };
+      const accepted = await f.postRequest(request);
+      expect(accepted.status, await accepted.clone().text()).toBe(202);
+      const job: VideoJobView = await accepted.json();
+      await f.runNext();
+      expect(
+        (
+          await f.pool.query(
+            `SELECT j.state,j.error_code,e.checkpoint
+             FROM mio_video_jobs j
+             JOIN mio_video_executions e ON e.job_id=j.id
+            WHERE j.id=$1`,
+            [job.id],
+          )
+        ).rows,
+      ).toEqual([{ state: 'failed', error_code: code, checkpoint: null }]);
+      expect(
+        (
+          await f.pool.query('SELECT state FROM mio_material_references WHERE video_job_id=$1', [
+            job.id,
+          ])
+        ).rows,
+      ).toEqual([{ state: 'released' }]);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+it('persists a null-supplier 429 backoff, heals it on recovery, and times out without a checkpoint', async () => {
+  const f = await assetHttpFixture({ withCertifiedMaterial: true });
+  try {
+    const raw = f.request([]);
+    const request = {
+      ...raw,
+      parameters: { ...raw.parameters, references: [{ materialId: f.materialId }] },
+    };
+    const accepted = await f.postRequest(request);
+    expect(accepted.status, await accepted.clone().text()).toBe(202);
+    const job: VideoJobView = await accepted.json();
+
+    f.setKeySupplierFailure(429, '1');
+    await f.runNext();
+    expect(
+      (
+        await f.pool.query(
+          `SELECT material_prep->>'supplierId' AS "supplierId",
+                  material_prep->>'deadlineAt' AS "deadlineAt",
+                  phase FROM mio_video_executions WHERE job_id=$1`,
+          [job.id],
+        )
+      ).rows,
+    ).toEqual([{ supplierId: null, deadlineAt: expect.any(String), phase: 'ready' }]);
+
+    await f.pool.query(
+      `UPDATE mio_video_executions
+          SET material_prep=jsonb_set(material_prep,'{deadlineAt}',to_jsonb((clock_timestamp()-interval '1 second')::text)),
+              next_query_at=now()
+        WHERE job_id=$1`,
+      [job.id],
+    );
+    await f.pool.query(
+      `UPDATE mio_material_asset_bindings
+          SET state='processing',upstream_status='Processing',next_query_at=clock_timestamp()+interval '1 hour'
+        WHERE material_id=$1`,
+      [f.materialId],
+    );
+    f.setKeySuppliers('33', { 'doubao-seedance-2-0-fast': ['33'] });
+    await f.runNext();
+
+    expect(
+      (
+        await f.pool.query(
+          `SELECT j.state,j.error_code,e.checkpoint
+             FROM mio_video_jobs j
+             JOIN mio_video_executions e ON e.job_id=j.id
+            WHERE j.id=$1`,
+          [job.id],
+        )
+      ).rows,
+    ).toEqual([{ state: 'failed', error_code: 'MATERIAL_PREP_TIMEOUT', checkpoint: null }]);
+    expect(
+      (
+        await f.pool.query('SELECT state FROM mio_material_references WHERE video_job_id=$1', [
+          job.id,
+        ])
+      ).rows,
+    ).toEqual([{ state: 'released' }]);
+  } finally {
+    await f.close();
+  }
+});
+
 it('verifies public certified material live, attaches it atomically and preserves reference audio in output history', async () => {
   const f = await assetHttpFixture({ withCertifiedMaterial: true });
   try {
@@ -1067,25 +1327,10 @@ it('verifies public certified material live, attaches it atomically and preserve
       expect(denied.status).toBe(status);
       expect(await denied.json()).toMatchObject({ error: { code } });
     }
-    for (const [state, status, code] of [
-      ['Rejected', 409, 'MATERIAL_NOT_ACTIVE'],
-      ['offline', 503, 'MATERIAL_VERIFICATION_UNAVAILABLE'],
-    ] as const) {
-      f.setMaterialStatus(state);
-      const denied = await f.postRequest(request);
-      expect(denied.status).toBe(status);
-      expect(await denied.json()).toMatchObject({ error: { code } });
-    }
+    f.setMaterialStatus('Rejected');
+    f.disableMaterialCredential(true);
     expect((await f.pool.query('SELECT id FROM mio_video_jobs')).rowCount).toBe(0);
     expect((await f.pool.query('SELECT 1 FROM mio_material_references')).rowCount).toBe(0);
-    f.setMaterialStatus('Active');
-    f.disableMaterialCredential(true);
-    const unavailable = await f.postRequest(request);
-    expect(unavailable.status).toBe(503);
-    expect(await unavailable.json()).toMatchObject({
-      error: { code: 'MATERIAL_VERIFICATION_UNAVAILABLE' },
-    });
-    f.disableMaterialCredential(false);
     const accepted = await f.postRequest(request);
     expect(accepted.status, await accepted.clone().text()).toBe(202);
     const view: VideoJobView = await accepted.json();
@@ -1110,16 +1355,11 @@ it('verifies public certified material live, attaches it atomically and preserve
         })
       ).status,
     ).toBe(409);
-    expect(f.materialLookups).toEqual([
-      'GetAssetGroup',
-      'GetAsset',
-      'GetAssetGroup',
-      'GetAsset',
-      'GetAssetGroup',
-      'GetAsset',
-    ]);
+    expect(f.materialLookups).toEqual([]);
 
+    f.setMaterialStatus('Active');
     const row = await f.runNext();
+    expect(f.materialLookups).toEqual(['GetAsset']);
     expect(row.command.providerPrompt).toBeUndefined();
     const payload = JSON.parse(String(f.upstream.mock.calls[0]![1]?.body));
     expect(payload.content).toMatchObject([
@@ -1198,54 +1438,24 @@ it('verifies public certified material live, attaches it atomically and preserve
   }
 });
 
-it('replays a concurrent certified video admission if its own upstream verification times out', async () => {
-  const firstEntered = Promise.withResolvers<void>();
-  const secondEntered = Promise.withResolvers<void>();
-  const finishFirst = Promise.withResolvers<void>();
-  const finishSecond = Promise.withResolvers<void>();
-  const beforeGetMaterial = vi
-    .fn<() => Promise<void>>()
-    .mockImplementationOnce(async () => {
-      firstEntered.resolve();
-      await finishFirst.promise;
-    })
-    .mockImplementationOnce(async () => {
-      secondEntered.resolve();
-      await finishSecond.promise;
-      throw new DOMException('fixture material verification timed out', 'TimeoutError');
-    });
-  const f = await assetHttpFixture({ withCertifiedMaterial: true, beforeGetMaterial });
+it('replays a concurrent certified video admission without upstream material verification', async () => {
+  const f = await assetHttpFixture({ withCertifiedMaterial: true });
   const ordinary = f.request([]);
   const request = {
     ...ordinary,
     parameters: { ...ordinary.parameters, references: [{ materialId: f.materialId }] },
   };
   const first = f.postRequest(request);
-  let second: Promise<Response> | undefined;
   try {
-    await Promise.race([
-      firstEntered.promise,
-      first.then(() => {
-        throw new Error('first verification did not block');
-      }),
-    ]);
-    second = f.postRequest(request);
-    await Promise.race([
-      secondEntered.promise,
-      second.then(() => {
-        throw new Error('second verification did not block');
-      }),
-    ]);
-
-    finishFirst.resolve();
-    const accepted = await first;
-    expect(accepted.status).toBe(202);
-    const job: VideoJobView = await accepted.json();
-    finishSecond.resolve();
-    const replayed = await second;
-    expect(replayed.status).toBe(200);
-    expect(await replayed.json()).toEqual(job);
-    expect(f.materialLookups.filter((action) => action === 'GetAsset')).toHaveLength(2);
+    const second = f.postRequest(request);
+    const responses = await Promise.all([first, second]);
+    const accepted = responses.find((response) => response.status === 202);
+    const replayed = responses.find((response) => response.status === 200);
+    expect(accepted).toBeDefined();
+    expect(replayed).toBeDefined();
+    const job: VideoJobView = await accepted!.json();
+    expect(await replayed!.json()).toEqual(job);
+    expect(f.materialLookups).toEqual([]);
     expect(f.wake).toHaveBeenCalledOnce();
     expect((await f.pool.query('SELECT id FROM mio_video_jobs')).rows).toEqual([{ id: job.id }]);
     expect(
@@ -1253,9 +1463,7 @@ it('replays a concurrent certified video admission if its own upstream verificat
         .rows,
     ).toEqual([{ material_id: f.materialId, video_job_id: job.id, state: 'attached' }]);
   } finally {
-    finishFirst.resolve();
-    finishSecond.resolve();
-    await Promise.allSettled([first, second]);
+    await Promise.allSettled([first]);
     await f.close();
   }
 });

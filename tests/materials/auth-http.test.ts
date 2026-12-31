@@ -273,9 +273,17 @@ it('accepts supplier extras while binding public completion to the original sess
     items: [{ groupId: view.groupId, type: 'real', authStatus: 'verified' }],
   });
   expect(await f.store.ownedGroup(f.actor.userId, view.groupId)).toMatchObject({
-    upstream_group_id: upstream.group,
     source_session_id: sessionId,
   });
+  expect(
+    (
+      await f.pool.query(
+        `SELECT upstream_group_id FROM mio_material_group_bindings
+         WHERE owner_id=$1 AND group_id=$2 AND supplier_id=$3 AND state='ready'`,
+        [f.actor.userId, view.groupId, '33'],
+      )
+    ).rows,
+  ).toEqual([{ upstream_group_id: upstream.group }]);
   expect(await f.store.authentication.get(sessionId, f.actor.userId)).toMatchObject({
     cipher_format: null,
     master_key_id: null,

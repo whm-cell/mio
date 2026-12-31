@@ -12,6 +12,7 @@ import type { AssetObjectStore } from '../../src/assets/contracts.ts';
 import { assetSchemaSQL } from '../../src/assets/schema.ts';
 import { AssetStore } from '../../src/assets/store.ts';
 import { generationSchemaSQL } from '../../src/generations/schema.ts';
+import { materialSchemaSQL } from '../../src/materials/schema.ts';
 import { createGenerationStore } from '../../src/generations/image/store.ts';
 import { createVideoExecutor } from '../../src/generations/video/executor.ts';
 import { createVideoInputResolver } from '../../src/generations/video/inputs.ts';
@@ -19,6 +20,7 @@ import { VideoSubmissionReceipts } from '../../src/generations/video/submission-
 import { VideoGenerationStore } from '../../src/generations/video/store.ts';
 import { createVideoRunner } from '../../src/generations/video/runner.ts';
 import type { VideoExecutorProvider, VideoTransports } from '../../src/generations/video/runner.ts';
+import type { KeySuppliers } from '../../src/materials/contracts.ts';
 import type {
   VideoExecution,
   VideoJobCommand,
@@ -263,6 +265,106 @@ async function fixture(reference?: 'frozen' | 'legacy', family: keyof typeof que
 }
 
 describe('durable video execution', () => {
+  const crossLinePreparationCases: Array<
+    [
+      string,
+      KeySuppliers,
+      { supplierId: string; deadlineAt: string; healedMaterialIds: string[] } | null,
+      string,
+      string,
+    ]
+  > = [
+    [
+      'model supplier missing',
+      { assetSupplierId: '33', onlySuppliers: {} },
+      null,
+      'MATERIAL_MODEL_SUPPLIER_NOT_CONFIGURED',
+      '当前账户未给该模型配置只用的供应商，请在 OneLink 为该模型指定与素材库一致的供应商线路',
+    ],
+    [
+      'model supplier mismatch',
+      { assetSupplierId: '33', onlySuppliers: { 'doubao-seedance-1.5-pro': ['44'] } },
+      null,
+      'MATERIAL_MODEL_SUPPLIER_MISMATCH',
+      '当前模型配置的只用供应商与素材库线路不一致，请在 OneLink 统一为同一供应商线路',
+    ],
+    [
+      'preparation timeout',
+      { assetSupplierId: '33', onlySuppliers: { 'doubao-seedance-1.5-pro': ['33'] } },
+      null,
+      'MATERIAL_PREP_TIMEOUT',
+      '跨线路同步认证素材超时，请稍后重试',
+    ],
+    [
+      'supplier changed after a pinned preparation',
+      { assetSupplierId: '44', onlySuppliers: {} },
+      {
+        supplierId: '33',
+        deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+        healedMaterialIds: [],
+      },
+      'MATERIAL_SUPPLIER_CHANGED',
+      '生成准备期间账户供应商线路已切换，请重新提交生成',
+    ],
+  ];
+  it.each(crossLinePreparationCases)(
+    'persists the cross-line preparation reason and public message for %s',
+    async (_name, suppliers, pinnedPrep, code, message) => {
+      const f = await fixture();
+      await f.pool.query(
+        `UPDATE mio_video_jobs SET command=jsonb_set(
+          command,'{certifiedImages}',$2::jsonb)
+         WHERE id=$1`,
+        [
+          f.job.jobId,
+          JSON.stringify([{ index: 0, materialId: randomUUID(), upstreamAssetId: null }]),
+        ],
+      );
+      if (pinnedPrep)
+        await f.pool.query(
+          'UPDATE mio_video_executions SET material_prep=$2::jsonb WHERE job_id=$1',
+          [f.job.jobId, JSON.stringify(pinnedPrep)],
+        );
+      if (code === 'MATERIAL_PREP_TIMEOUT')
+        await f.pool.query(
+          'UPDATE mio_video_executions SET material_prep=$2::jsonb WHERE job_id=$1',
+          [
+            f.job.jobId,
+            JSON.stringify({
+              supplierId: '33',
+              deadlineAt: new Date(Date.now() - 1).toISOString(),
+              healedMaterialIds: [],
+            }),
+          ],
+        );
+      await f.pool.query(materialSchemaSQL);
+      const prepared = vi.fn<NonNullable<VideoTransports['materials']>['prepareVideoMaterials']>(
+        async (_owner, _modelId, _slots, prep) => ({
+          ready: true,
+          prep,
+        }),
+      );
+      if (code === 'MATERIAL_PREP_TIMEOUT')
+        prepared.mockImplementationOnce(async (_owner, _modelId, _slots, prep) => ({
+          ready: false,
+          prep,
+        }));
+      const run = f.runner({
+        materials: {
+          keySuppliers: vi.fn(async () => suppliers),
+          prepareVideoMaterials: prepared,
+        },
+        materialUrl: vi.fn(async () => 'https://cos.fixture/material'),
+      });
+      await run(await f.next());
+      expect(await f.durableState()).toMatchObject({
+        state: 'failed',
+        error_code: code,
+        error_message: message,
+      });
+    },
+  );
+
   it('settles a legacy unconstructible video after a rolled-back terminal write without reclaiming it', async () => {
     const f = await fixture();
     // A previous release could admit this exact catalog ID before trying to construct the driver.

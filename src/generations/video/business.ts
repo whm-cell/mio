@@ -61,7 +61,8 @@ interface TypedVideoMaterialSlot extends CertifiedVideoSlot {
 }
 
 export interface CertifiedVideoMaterial extends TypedVideoMaterialSlot {
-  readonly upstreamAssetId: string;
+  /** Filled during the executor's cross-line preparation transaction. */
+  readonly upstreamAssetId: string | null;
 }
 
 export function decodeBusinessVideo(input: VideoBusinessCreateRequest) {

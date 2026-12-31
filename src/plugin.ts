@@ -1105,6 +1105,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
                   row.command.inputObjects,
                 );
               },
+              ...(materials && assets ? { materials, materialUrl: assets.materialUrl } : {}),
             },
             generationConfig.dataDirectory,
           );

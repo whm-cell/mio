@@ -115,7 +115,7 @@ function videoMaterialSlots(references: readonly VideoMaterialReference[]) {
   return references.map(({ index, material }) => ({
     index,
     materialId: material.materialId,
-    upstreamAssetId: material.upstreamAssetId,
+    upstreamAssetId: null,
     mediaType: material.assetType,
   }));
 }
@@ -406,14 +406,6 @@ export function createVideoGenerationService(
     const references = business
       ? businessVideoReservations([business.input], business.preflight)
       : (attached ?? []);
-    if (
-      business &&
-      references.some(({ material }) => material.providerConfigId !== snapshot.providerConfigId)
-    )
-      throw new GenerationError(
-        HTTP_STATUS.SERVICE_UNAVAILABLE,
-        'MATERIAL_VERIFICATION_UNAVAILABLE',
-      );
     const frozenMaterials = videoMaterialSlots(references);
     const submission = business
       ? videoBusinessParameters(snapshot.route, request.parameters, business.input.providerPrompt)

@@ -10,8 +10,16 @@ export async function materialAuthFixture() {
   let override:
     ((action: string, body: Record<string, unknown>) => Promise<Response | undefined>) | undefined;
   let seq = 0;
-  const transport = vi.fn<ModelTransport>(async (input, init) => {
-    const action = new URL(String(input)).searchParams.get('Action')!;
+  const authTransport = vi.fn<ModelTransport>(async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/v1/key/suppliers') {
+      authTransport.mock.calls.pop();
+      return new Response(JSON.stringify({ asset_supplier_id: '33', only_suppliers: {} }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    const action = url.searchParams.get('Action')!;
     const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
     const special = await override?.(action, body);
     if (special) return special;
@@ -37,6 +45,7 @@ export async function materialAuthFixture() {
       return envelope(action, { Id: body.Id, GroupType: 'LivenessFace' });
     throw new Error('FORBIDDEN_AUTH_ACTION');
   });
+  const transport: ModelTransport = (input, init) => authTransport(input, init);
   const origin = 'https://materials.example.test:8443';
   const authentication = createMaterialAuthService(
     f.store.authentication,
@@ -48,7 +57,7 @@ export async function materialAuthFixture() {
     ...f,
     authentication,
     tokens,
-    authTransport: transport,
+    authTransport,
     origin,
     authOverride(value: typeof override) {
       override = value;

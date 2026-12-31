@@ -136,8 +136,8 @@ it('ranks selected batches across canvases, then active material and granted inp
   const materialId = randomUUID();
   await f.pool.query(
     `WITH groups AS (
-      INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,group_type,name,auth_status,state)
-      VALUES(gen_random_uuid(),$1,'onelink',gen_random_uuid(),'onelink-volc-ark','aigc','demo','not_applicable','ready') RETURNING id
+      INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,group_type,name,auth_status,state)
+      VALUES(gen_random_uuid(),$1,'onelink',gen_random_uuid(),'aigc','demo','not_applicable','ready') RETURNING id
     )
     INSERT INTO mio_materials(id,owner_id,provider_type,group_id,source_asset_id,asset_type,name,state,registration_credential_version)
     SELECT $2,$1,'onelink',id,$3,'image','demo','active',1 FROM groups`,

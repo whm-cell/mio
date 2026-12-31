@@ -21,18 +21,25 @@ it.each([false, true])(
         otherGroup = randomUUID();
       if (grouped)
         await pool.query(
-          `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,group_type,name,auth_status,state)
-        VALUES($1,'old','onelink',$3,'onelink-volc-ark','real','old','verified','ready'),
-        ($2,'other','onelink',$3,'onelink-volc-ark','real','other','verified','ready')`,
+          `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,group_type,name,auth_status,state)
+        VALUES($1,'old','onelink',$3,'real','old','verified','ready'),
+        ($2,'other','onelink',$3,'real','other','verified','ready')`,
           [group, otherGroup, provider],
+        );
+      if (grouped)
+        await pool.query(
+          `INSERT INTO mio_material_group_bindings(id,owner_id,provider_type,group_id,supplier_id,upstream_group_id,state)
+           VALUES($1,'old','onelink',$2,'33','group-old','ready'),
+           ($3,'other','onelink',$4,'33','group-other','ready')`,
+          [randomUUID(), group, randomUUID(), otherGroup],
         );
       for (const [owner, count, groupId] of [
         ['old', 101, group],
         ['other', 1, otherGroup],
       ] as const)
         await pool.query(
-          `INSERT INTO mio_material_auth_sessions(id,owner_id,provider_type,provider_config_id,credential_version,request_id,input_hash,state,protocol_snapshot,return_target,group_id,expires_at)
-        SELECT gen_random_uuid(),$1,'onelink',$2,1,gen_random_uuid(),repeat('a',64),
+          `INSERT INTO mio_material_auth_sessions(id,owner_id,provider_type,supplier_id,provider_config_id,credential_version,request_id,input_hash,state,protocol_snapshot,return_target,group_id,expires_at)
+        SELECT gen_random_uuid(),$1,'onelink','33',$2,1,gen_random_uuid(),repeat('a',64),
           CASE WHEN $3 THEN 'completed' WHEN n%2=0 THEN 'failed' ELSE 'expired' END,
           '{"version":1}','materials',$4,now()+interval '20 minutes' FROM generate_series(1,$5) n`,
           [owner, provider, grouped, grouped ? groupId : null, count],

@@ -45,6 +45,7 @@ function ark(
   for (const [index, ref] of (input.references ?? []).entries()) {
     const media = ref.mediaType ?? 'image';
     const upstreamAssetId = certified.get(index);
+    if (upstreamAssetId === null) throw new Error('VIDEO_MATERIAL_NOT_READY');
     content.push({
       type: media + '_url',
       [media + '_url']: {

@@ -452,10 +452,9 @@ export async function auditNativeDomains(
     target.media,
     'materialGroup',
     'mio_material_groups',
-    'owner_id,provider_config_id,upstream_group_id,group_type,auth_status,state',
+    'owner_id,provider_config_id,group_type,auth_status,state',
     own(plan.materialGroups, (row) => ({
       provider_config_id: row.providerConfigId,
-      upstream_group_id: row.upstreamGroupId,
       group_type: row.groupType,
       auth_status: row.authStatus,
       state: 'ready',
@@ -463,16 +462,46 @@ export async function auditNativeDomains(
   );
   await check(
     target.media,
+    'materialGroupBinding',
+    'mio_material_group_bindings',
+    'owner_id,supplier_id,upstream_group_id,state',
+    plan.materialGroups.map((row) =>
+      expected(row, {
+        owner_id: owner(row.ownerId),
+        supplier_id: 'onelink-volc-ark',
+        upstream_group_id: row.upstreamGroupId,
+        state: 'ready',
+      }),
+    ),
+    'group_id',
+  );
+  await check(
+    target.media,
     'material',
     'mio_materials',
-    'owner_id,source_asset_id,group_id,upstream_asset_id,asset_type,state',
+    'owner_id,source_asset_id,group_id,asset_type,state',
     own(plan.materials, (row) => ({
       source_asset_id: row.sourceAssetId,
       group_id: row.groupId,
-      upstream_asset_id: row.upstreamAssetId,
       asset_type: 'image',
       state: row.state,
     })),
+  );
+  await check(
+    target.media,
+    'materialAssetBinding',
+    'mio_material_asset_bindings',
+    'owner_id,supplier_id,upstream_asset_id,upstream_status,state',
+    plan.materials.map((row) =>
+      expected(row, {
+        owner_id: owner(row.ownerId),
+        supplier_id: 'onelink-volc-ark',
+        upstream_asset_id: row.upstreamAssetId,
+        upstream_status: row.upstreamStatus,
+        state: row.state,
+      }),
+    ),
+    'material_id',
   );
   await check(
     target.media,

@@ -787,6 +787,18 @@ it('projects certified video only for Seedance full with a positive video and to
   );
 });
 
+it.each([
+  'doubao-seedance-2-5-flash-261115',
+  'doubao-seedance-2-6-261215',
+  'doubao-seedance-2-6-flash-261215',
+])('keeps Seedance v25+ reference media enabled without the v2 duration cap for %s', (model) => {
+  const seed = 'doubao-seedance-2-5-260628';
+  const ark = route(seed);
+  const capabilities = videoBusinessCapabilities(ark, model, 'full');
+  expect(capabilities).toMatchObject({ certifiedImages: true, certifiedVideos: true });
+  expect(capabilities.referenceAudioLimits).not.toHaveProperty('maxTotalDurationMs');
+});
+
 it('only applies upscale admission to the two known video upscale scenes', () => {
   const hd = 'video.smart_upscale_1080p';
   expect(upscaleTarget(hd)).toBe('1080p');

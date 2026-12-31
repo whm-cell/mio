@@ -158,16 +158,18 @@ export class MaterialAuthStore {
     inputHash: string,
     credential: AccountCredentialSnapshot,
     publicOrigin: string,
+    supplierId: string,
   ): Promise<{ session: CreationClaim; fresh: boolean }> {
     return withMaterialTransaction(this.pool, async (client) => {
       const session = (
         await client.query<CreationClaim>(
-          `INSERT INTO mio_material_auth_sessions(id,owner_id,provider_type,provider_config_id,credential_version,request_id,input_hash,state,protocol_snapshot,return_target,lease_id,lease_until,expires_at,public_origin)
-        VALUES($1,$2,'onelink',$3,$4,$5,$6,'creating','{"version":1}','materials',$7,clock_timestamp()+interval '60 seconds',now()+interval '20 minutes',$8)
+          `INSERT INTO mio_material_auth_sessions(id,owner_id,provider_type,supplier_id,provider_config_id,credential_version,request_id,input_hash,state,protocol_snapshot,return_target,lease_id,lease_until,expires_at,public_origin)
+        VALUES($1,$2,'onelink',$3,$4,$5,$6,$7,'creating','{"version":1}','materials',$8,clock_timestamp()+interval '60 seconds',now()+interval '20 minutes',$9)
         ON CONFLICT(owner_id,request_id) DO NOTHING RETURNING ${creationFields}`,
           [
             createId(),
             owner,
+            supplierId,
             credential.providerConfigId,
             credential.credentialVersion,
             request,
@@ -284,9 +286,14 @@ export class MaterialAuthStore {
       if (!current) throw superseded();
       const groupId = createId();
       await client.query(
-        `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,upstream_group_id,group_type,name,auth_status,state,source_session_id)
-        VALUES($1,$2,'onelink',$3,'onelink-volc-ark',$4,'real','真人素材','verified','ready',$5)`,
-        [groupId, row.owner_id, row.provider_config_id, upstreamId, row.id],
+        `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,group_type,name,auth_status,state,source_session_id)
+        VALUES($1,$2,'onelink',$3,'real','真人素材','verified','ready',$4)`,
+        [groupId, row.owner_id, row.provider_config_id, row.id],
+      );
+      await client.query(
+        `INSERT INTO mio_material_group_bindings(id,owner_id,provider_type,group_id,supplier_id,upstream_group_id,state)
+         VALUES($1,$2,'onelink',$3,$4,$5,'ready')`,
+        [createId(), row.owner_id, groupId, row.supplier_id, upstreamId],
       );
       const result = (
         await client.query<MaterialAuthRow>(

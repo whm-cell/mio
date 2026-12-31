@@ -95,7 +95,13 @@ export async function nativeShotVideoFixture(
     };
     const reads: string[] = [];
     const upstream = createMaterialUpstream(async (url) => {
-      const action = new URL(String(url)).searchParams.get('Action')!;
+      const requestUrl = new URL(String(url));
+      if (requestUrl.pathname === '/v1/key/suppliers')
+        return Response.json({
+          asset_supplier_id: '33',
+          only_suppliers: { [rawModelId]: ['33'] },
+        });
+      const action = requestUrl.searchParams.get('Action')!;
       reads.push(action);
       if (materialState.offline) throw new Error('synthetic network interruption');
       if (action === 'GetAssetGroup') return envelope(action, { Id: groupId, Name: 'fixture' });
@@ -240,7 +246,12 @@ export async function nativeShotVideoFixture(
       {
         protocol: createVideoProtocol,
         transport,
+        materials,
         ...(media && { media }),
+        materialUrl: async (_ownerId, source, signal) => {
+          signal.throwIfAborted();
+          return `https://cos.invalid/${source.rawKey}?signed`;
+        },
         references: (row, signal) =>
           resolver.resolve(
             row.owner_id,
@@ -267,15 +278,30 @@ export async function nativeShotVideoFixture(
     async function material() {
       const id = randomUUID();
       const group = randomUUID();
+      const groupBinding = randomUUID();
+      const sourceAssetId = await f.asset(actor.userId);
       await f.pool.query(
-        `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,upstream_group_id,group_type,name,auth_status,state)
-        VALUES($1,$2,'onelink',$3,'onelink-volc-ark',$4,'aigc','test','not_applicable','ready')`,
-        [group, actor.userId, providerConfigId, groupId],
+        `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,group_type,name,auth_status,state)
+        VALUES($1,$2,'onelink',$3,'aigc','test','not_applicable','ready')`,
+        [group, actor.userId, providerConfigId],
       );
       await f.pool.query(
-        `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,asset_type,name,state,registration_credential_version,upstream_asset_id)
-        VALUES($1,$2,'onelink',$3,'image','character','active',1,$4)`,
-        [id, actor.userId, group, supplierAssetId],
+        `INSERT INTO mio_material_group_bindings(
+          id,owner_id,provider_type,group_id,supplier_id,upstream_group_id,state)
+         VALUES($1,$2,'onelink',$3,'33',$4,'ready')`,
+        [groupBinding, actor.userId, group, groupId],
+      );
+      await f.pool.query(
+        `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,source_asset_id,asset_type,name,state,registration_credential_version)
+        VALUES($1,$2,'onelink',$3,$4,'image','character','active',1)`,
+        [id, actor.userId, group, sourceAssetId],
+      );
+      await f.pool.query(
+        `INSERT INTO mio_material_asset_bindings(
+          id,owner_id,provider_type,material_id,group_binding_id,supplier_id,
+          upstream_asset_id,upstream_status,state)
+         VALUES($1,$2,'onelink',$3,$4,'33',$5,'Active','active')`,
+        [randomUUID(), actor.userId, id, groupBinding, supplierAssetId],
       );
       return id;
     }

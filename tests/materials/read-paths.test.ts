@@ -35,6 +35,8 @@ it.each(['creating', 'deleting', 'unknown'])(
         material.id,
         material.revision,
         await f.provider.snapshotAccount(f.actor.userId),
+        undefined,
+        '33',
       ),
     ).rejects.toMatchObject({ code: 'MATERIAL_BUSY' });
     expect(await f.store.ownedMaterial(f.actor.userId, material.id)).toMatchObject({
@@ -189,7 +191,56 @@ it('selects the newest two non-deleted members before filtering covers by activi
   await f.pool.query("UPDATE mio_materials SET state='processing' WHERE id=$1", [latest]);
   expect((await read()).coverMaterials).toEqual([{ materialId: second, assetType: 'image' }]);
   await f.pool.query("UPDATE mio_material_groups SET state='unknown' WHERE id=$1", [ready.groupId]);
-  expect(await read()).toMatchObject({ materialCount: 3, coverMaterials: [] });
+  await expect(f.service.groups(f.actor, undefined, 10)).resolves.toEqual({
+    items: [],
+    nextCursor: null,
+  });
+  expect(await f.service.group(f.actor, ready.groupId)).toMatchObject({
+    state: 'unknown',
+    materialCount: 3,
+    coverMaterials: [],
+  });
+});
+
+it('lists only ready and deleting groups while details retain other live states', async () => {
+  const f = await fixture();
+  const ready = await f.create('Ready');
+  const deleting = await f.create('Deleting');
+  const creating = await f.create('Creating');
+  const unknown = await f.create('Unknown');
+  const failed = await f.create('Failed');
+  await f.pool.query(
+    "UPDATE mio_material_groups SET state=CASE id WHEN $2 THEN 'deleting' WHEN $3 THEN 'creating' WHEN $4 THEN 'unknown' WHEN $5 THEN 'failed' ELSE 'ready' END WHERE id=ANY($1::uuid[])",
+    [
+      [ready.groupId, deleting.groupId, creating.groupId, unknown.groupId, failed.groupId],
+      deleting.groupId,
+      creating.groupId,
+      unknown.groupId,
+      failed.groupId,
+    ],
+  );
+  for (let n = 0; n < 3; n++)
+    await f.pool.query(
+      `INSERT INTO mio_materials(
+         id,owner_id,provider_type,group_id,asset_type,name,state,raw_snapshot,registration_credential_version
+       ) VALUES($1,$2,'onelink',$3,'image',$4,'active','{}',1)`,
+      [randomUUID(), f.actor.userId, unknown.groupId, `Unknown ${n}`],
+    );
+
+  const listed = await f.service.groups(f.actor, undefined, 20);
+  expect(listed.items.map((item) => item.groupId).sort()).toEqual(
+    [ready.groupId, deleting.groupId].sort(),
+  );
+  expect(listed.items.find((item) => item.groupId === deleting.groupId)).toMatchObject({
+    state: 'deleting',
+    coverMaterials: [],
+  });
+  expect(await f.service.group(f.actor, unknown.groupId)).toMatchObject({
+    state: 'unknown',
+    materialCount: 3,
+    coverMaterials: [],
+  });
+  expect(await f.service.group(f.actor, failed.groupId)).toMatchObject({ state: 'failed' });
 });
 
 it('counts the selected group page in the same snapshot when a material commits during the count', async () => {
@@ -292,11 +343,62 @@ it('adds five access-path indexes idempotently to existing tables without changi
       "SELECT indexdef FROM pg_indexes WHERE schemaname=current_schema() AND indexname IN ('mio_materials_upstream_unique','mio_material_groups_upstream_unique') ORDER BY indexname",
     )
   ).rows;
-  expect(unique).toHaveLength(2);
+  expect(unique).toEqual([]);
+});
+
+it('settles failed empty groups during the idempotent schema migration only', async () => {
+  const f = await fixture();
+  const empty = await f.create('Failed empty');
+  const active = await f.create('Failed with material');
+  const closedOwner = randomUUID();
+  const closedGroupId = randomUUID();
+  const providerConfigId = (
+    await f.pool.query<{ provider_config_id: string }>(
+      'SELECT provider_config_id FROM mio_material_groups WHERE id=$1',
+      [empty.groupId],
+    )
+  ).rows[0]!.provider_config_id;
+  await f.pool.query("UPDATE mio_material_groups SET state='failed' WHERE id=ANY($1::uuid[])", [
+    [empty.groupId, active.groupId],
+  ]);
+  await f.pool.query(
+    `INSERT INTO mio_materials(
+       id,owner_id,provider_type,group_id,asset_type,name,state,raw_snapshot,registration_credential_version
+     ) VALUES($1,$2,'onelink',$3,'image','Active','active','{}',1)`,
+    [randomUUID(), f.actor.userId, active.groupId],
+  );
+  await f.pool.query(
+    `INSERT INTO mio_material_groups(
+       id,owner_id,provider_type,provider_config_id,group_type,name,auth_status,state
+     ) VALUES($1,$2,'onelink',$3,'aigc','Closed failed','not_applicable','failed')`,
+    [closedGroupId, closedOwner, providerConfigId],
+  );
+  await f.pool.query('INSERT INTO mio_closed_accounts(user_id,finalized_at) VALUES($1,now())', [
+    closedOwner,
+  ]);
+
+  await f.pool.query(materialSchemaSQL);
+  await f.pool.query(materialSchemaSQL);
+
   expect(
-    unique.every(
-      (index) =>
-        index.indexdef.startsWith('CREATE UNIQUE INDEX') && !index.indexdef.includes('owner_id'),
-    ),
-  ).toBe(true);
+    (
+      await f.pool.query('SELECT state,deleted_at FROM mio_material_groups WHERE id=$1', [
+        empty.groupId,
+      ])
+    ).rows[0],
+  ).toMatchObject({ state: 'deleted', deleted_at: expect.any(Date) });
+  expect(
+    (
+      await f.pool.query('SELECT state,deleted_at FROM mio_material_groups WHERE id=$1', [
+        active.groupId,
+      ])
+    ).rows[0],
+  ).toEqual({ state: 'failed', deleted_at: null });
+  expect(
+    (
+      await f.pool.query('SELECT state,deleted_at FROM mio_material_groups WHERE id=$1', [
+        closedGroupId,
+      ])
+    ).rows[0],
+  ).toEqual({ state: 'failed', deleted_at: null });
 });

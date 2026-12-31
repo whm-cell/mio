@@ -4,6 +4,7 @@ import type { Pool, PoolClient } from 'pg';
 import { createId } from '@mio/foundation/identifiers';
 import { utcISOString } from '@mio/foundation/time';
 import { GenerationError } from '../errors.ts';
+import { MaterialError } from '../../materials/contracts.ts';
 import { transaction } from '../transaction.ts';
 import { enqueueVideoDerivativeIntents } from '../../assets/media-ready.ts';
 import { canonicalStoredMime } from '../../assets/media-formats.ts';
@@ -72,7 +73,7 @@ const videoHistoryScalars = new Set([
 ]);
 const executionSelection = `SELECT j.id,j.parent_job_id,j.owner_id,j.error_code,j.command,j.admitted,j.route_snapshot,
   e.phase,e.claim_id,e.snapshot,e.upstream_task_id,e.query_attempt,e.async_max_queries,
-  e.async_deadline,e.checkpoint FROM mio_video_jobs j`;
+  e.async_deadline,e.material_prep,e.checkpoint FROM mio_video_jobs j`;
 const runnable = `NOT EXISTS(SELECT 1 FROM mio_video_jobs closed_job JOIN mio_closed_accounts c ON c.user_id=closed_job.owner_id WHERE closed_job.id=e.job_id) AND e.claim_id IS NULL AND e.phase IN ('ready','submitting','waiting','materializing')
   AND (e.next_query_at IS NULL OR e.next_query_at<=statement_timestamp()
     OR (e.phase='waiting' AND (e.async_deadline<=statement_timestamp()
@@ -304,18 +305,34 @@ export class VideoExecutionStore {
     );
   }
 
-  async release(row: VideoClaim): Promise<void> {
+  async release(row: VideoClaim, delayMs = 1000): Promise<void> {
     const release = {
       text: `UPDATE mio_video_executions SET claim_id=NULL,
       phase=CASE WHEN phase='querying' THEN 'waiting' ELSE phase END,
-      next_query_at=GREATEST(next_query_at,CASE WHEN phase='querying'
-        THEN clock_timestamp()+$3*interval '1 millisecond'
-        ELSE statement_timestamp()+interval '1 second' END),updated_at=now()
+      next_query_at=GREATEST(COALESCE(next_query_at,'-infinity'::timestamptz),
+        statement_timestamp()+GREATEST($3,CASE WHEN phase='querying' THEN 5000 ELSE 1 END)*interval '1 millisecond'),updated_at=now()
       WHERE job_id=$1 AND claim_id=$2`,
-      values: [row.id, row.claim_id, VIDEO_EXECUTOR_QUERY_INTERVAL_MS],
+      values: [row.id, row.claim_id, Math.max(1, Math.floor(delayMs))],
       query_timeout: CLAIM_SETTLEMENT_TIMEOUT_MS,
     };
     await this.pool.query(release);
+  }
+
+  async saveMaterialPrep(
+    row: VideoExecution,
+    prep: VideoExecution['material_prep'],
+  ): Promise<boolean> {
+    if (!prep) throw new MaterialError(409, 'MATERIAL_PREP_INVALID');
+    const result = await this.pool.query(
+      `UPDATE mio_video_executions SET material_prep=$3::jsonb,updated_at=now()
+       WHERE job_id=$1 AND claim_id=$2 AND phase='ready'
+         AND (material_prep IS NULL OR
+           ((material_prep->>'supplierId' IS NULL OR material_prep->>'supplierId'=$4::text)
+            AND material_prep->>'deadlineAt'=$5))`,
+      [row.id, row.claim_id, JSON.stringify(prep), prep.supplierId, prep.deadlineAt],
+    );
+    if (result.rowCount) row.material_prep = prep;
+    return Boolean(result.rowCount);
   }
 
   async hasMediaRecovery(jobId: string) {
@@ -381,8 +398,8 @@ export class VideoExecutionStore {
   }
 
   async submitting(row: VideoExecution): Promise<boolean> {
-    const persist = async (client: Pick<Pool, 'query'>) =>
-      Boolean(
+    const persist = async (client: Pick<Pool, 'query'>, command?: unknown) => {
+      const saved = Boolean(
         (
           await client.query(
             `UPDATE mio_video_executions
@@ -393,6 +410,13 @@ export class VideoExecutionStore {
           )
         ).rowCount,
       );
+      if (saved && command !== undefined)
+        await client.query('UPDATE mio_video_jobs SET command=$2,updated_at=now() WHERE id=$1', [
+          row.id,
+          JSON.stringify(command),
+        ]);
+      return saved;
+    };
     const materials = row.command.certifiedImages;
     if (row.command.upscale) {
       return transaction(this.pool, async (client) => {
@@ -406,8 +430,60 @@ export class VideoExecutionStore {
     }
     if (!materials?.length) return persist(this.pool);
     return transaction(this.pool, async (client) => {
+      if (!(await persist(client))) return false;
       await assertAttachedVideoMaterials(client, row.owner_id, row.id, materials.length);
-      return persist(client);
+      const supplierId = row.material_prep?.supplierId;
+      if (!supplierId) throw new MaterialError(409, 'MATERIAL_SUPPLIER_NOT_PINNED');
+      const { rows } = await client.query<{
+        index: number;
+        materialId: string;
+        assetType: 'image' | 'video';
+        sourceAssetId: string | null;
+        upstreamAssetId: string;
+        upstreamGroupId: string;
+      }>(
+        `SELECT r.input_index AS index,r.material_id AS "materialId",r.asset_type AS "assetType",
+          r.source_asset_id AS "sourceAssetId",ab.upstream_asset_id AS "upstreamAssetId",
+          gb.upstream_group_id AS "upstreamGroupId"
+         FROM mio_material_references r
+         JOIN mio_materials m ON m.owner_id=r.owner_id AND m.id=r.material_id AND m.state='active'
+         JOIN mio_material_asset_bindings ab ON ab.owner_id=r.owner_id AND ab.material_id=r.material_id
+           AND ab.supplier_id=$3 AND ab.state='active' AND ab.upstream_asset_id IS NOT NULL
+         JOIN mio_material_group_bindings gb ON gb.id=ab.group_binding_id
+           AND gb.owner_id=r.owner_id AND gb.supplier_id=$3 AND gb.state='ready' AND gb.upstream_group_id IS NOT NULL
+         WHERE r.owner_id=$1 AND r.video_job_id=$2 AND r.state='attached'
+         ORDER BY r.input_index FOR UPDATE OF r,m,ab,gb`,
+        [row.owner_id, row.id, supplierId],
+      );
+      if (rows.length !== materials.length) throw new MaterialError(409, 'MATERIAL_NOT_ACTIVE');
+      const byIndex = new Map(rows.map((item) => [item.index, item]));
+      const command = {
+        ...row.command,
+        certifiedImages: materials.map((material) => {
+          const current = byIndex.get(material.index);
+          if (!current || current.materialId !== material.materialId)
+            throw new MaterialError(409, 'MATERIAL_NOT_ACTIVE');
+          return {
+            ...material,
+            upstreamAssetId: current.upstreamAssetId,
+          };
+        }),
+      };
+      await client.query(
+        `UPDATE mio_material_references r SET supplier_id=$3,upstream_asset_id=ab.upstream_asset_id,
+          upstream_group_id=gb.upstream_group_id
+         FROM mio_material_asset_bindings ab JOIN mio_material_group_bindings gb ON gb.id=ab.group_binding_id
+         WHERE r.owner_id=$1 AND r.video_job_id=$2 AND r.state='attached'
+           AND ab.owner_id=r.owner_id AND ab.material_id=r.material_id AND ab.supplier_id=$3
+           AND ab.state='active' AND gb.state='ready'`,
+        [row.owner_id, row.id, supplierId],
+      );
+      await client.query('UPDATE mio_video_jobs SET command=$2,updated_at=now() WHERE id=$1', [
+        row.id,
+        JSON.stringify(command),
+      ]);
+      row.command = command;
+      return true;
     });
   }
 

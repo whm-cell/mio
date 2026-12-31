@@ -91,9 +91,20 @@ CREATE TABLE IF NOT EXISTS mio_video_executions (
   async_max_queries integer CHECK (async_max_queries IS NULL OR async_max_queries > 0),
   async_deadline timestamptz,
   next_query_at timestamptz,
+  material_prep jsonb,
   checkpoint jsonb,
   storage_failed boolean NOT NULL DEFAULT false,
   updated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE mio_video_executions ADD COLUMN IF NOT EXISTS material_prep jsonb;
+ALTER TABLE mio_video_executions DROP CONSTRAINT IF EXISTS mio_video_executions_material_prep_check;
+ALTER TABLE mio_video_executions ADD CONSTRAINT mio_video_executions_material_prep_check CHECK(
+  material_prep IS NULL OR (
+    jsonb_typeof(material_prep)='object' AND
+    jsonb_typeof(material_prep->'supplierId') IN ('string','null') AND
+    jsonb_typeof(material_prep->'deadlineAt')='string' AND
+    jsonb_typeof(material_prep->'healedMaterialIds')='array'
+  )
 );
 CREATE INDEX IF NOT EXISTS mio_video_executions_pending ON mio_video_executions(phase,next_query_at)
   WHERE phase <> 'done';
@@ -142,8 +153,18 @@ export async function checkGenerationSchema(database: Pick<Pool, 'query'>): Prom
     'SELECT id,parent_job_id,owner_id,request_id,input_hash,command,admitted,route_snapshot,state,error_code,error_message,cancellation_requested,cancellation_supported,cancellation_status,created_at,updated_at,completed_at FROM mio_video_jobs LIMIT 0',
   );
   await database.query(
-    'SELECT job_id,phase,claim_id,snapshot,upstream_task_id,query_attempt,async_max_queries,async_deadline,next_query_at,checkpoint,storage_failed,updated_at FROM mio_video_executions LIMIT 0',
+    'SELECT job_id,phase,claim_id,snapshot,upstream_task_id,query_attempt,async_max_queries,async_deadline,next_query_at,material_prep,checkpoint,storage_failed,updated_at FROM mio_video_executions LIMIT 0',
   );
+  const materialPrep = await database.query<{ valid: boolean }>(
+    `SELECT EXISTS(
+      SELECT 1 FROM pg_constraint
+      WHERE conrelid='mio_video_executions'::regclass
+        AND conname='mio_video_executions_material_prep_check'
+        AND contype='c' AND convalidated
+    ) AS valid`,
+  );
+  if (!materialPrep.rows[0]?.valid)
+    throw new Error('GENERATION_VIDEO_SCHEMA_MATERIAL_PREP_INVALID');
   await database.query(
     'SELECT job_id,output_index,asset_id,phase,error_code,content_type,size_bytes,sha256,width,height,duration_ms,has_audio FROM mio_video_outputs LIMIT 0',
   );

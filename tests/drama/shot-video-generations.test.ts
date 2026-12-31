@@ -492,7 +492,7 @@ it('rejects a certified project portrait on the next shot after a real refresh c
     );
     expect(response.status, await response.clone().text()).toBe(409);
     expect(await response.json()).toMatchObject({ error: { code: 'MATERIAL_NOT_ACTIVE' } });
-    expect(v.reads).toEqual(['GetAssetGroup', 'GetAsset', 'GetAssetGroup', 'GetAsset']);
+    expect(v.reads).toEqual(['GetAssetGroup', 'GetAsset']);
     expect(v.submissions).toEqual([]);
     expect((await f.pool.query('SELECT material_id FROM mio_material_references')).rows).toEqual(
       [],
@@ -625,15 +625,37 @@ it('freezes suitable references, verifies certified material before admission an
     };
     const submit = () => f.api(shotPath(shot.id) + '/video-generations', request, v.owner.cookie);
     v.materialState.status = 'Failed';
+    await f.pool.query(
+      `UPDATE mio_material_asset_bindings SET next_query_at=clock_timestamp()-interval '1 second'
+       WHERE owner_id=$1 AND material_id=$2`,
+      [userId, materialId],
+    );
+    await expect(v.materials.refresh(v.actor, materialId)).resolves.toMatchObject({
+      state: 'failed',
+      errorCode: 'UPSTREAM_MATERIAL_FAILED',
+    });
     const expired = await submit();
     expect(expired.status, await expired.clone().text()).toBe(409);
     expect(await expired.json()).toMatchObject({ error: { code: 'MATERIAL_NOT_ACTIVE' } });
     v.materialState.status = 'Active';
+    await f.pool.query(
+      `UPDATE mio_material_asset_bindings SET next_query_at=clock_timestamp()-interval '1 second'
+       WHERE owner_id=$1 AND material_id=$2`,
+      [userId, materialId],
+    );
+    await expect(v.materials.refresh(v.actor, materialId)).resolves.toMatchObject({
+      state: 'active',
+      errorCode: null,
+    });
     v.materialState.offline = true;
-    const offline = await submit();
-    expect(offline.status, await offline.clone().text()).toBe(503);
-    expect(await offline.json()).toMatchObject({
-      error: { code: 'MATERIAL_VERIFICATION_UNAVAILABLE' },
+    await f.pool.query(
+      `UPDATE mio_material_asset_bindings SET next_query_at=clock_timestamp()-interval '1 second'
+       WHERE owner_id=$1 AND material_id=$2`,
+      [userId, materialId],
+    );
+    await expect(v.materials.refresh(v.actor, materialId)).rejects.toMatchObject({
+      status: 503,
+      code: 'UPSTREAM_RESULT_UNKNOWN',
     });
     expect(v.submissions).toEqual([]);
     v.materialState.offline = false;
@@ -647,24 +669,29 @@ it('freezes suitable references, verifies certified material before admission an
     const response = await submit();
     expect(response.status, await response.clone().text()).toBe(202);
     const admitted = (await response.json()) as PublicTask;
-    expect(v.reads).toEqual(['GetAssetGroup', 'GetAsset']);
+    expect(v.reads).toEqual([]);
     expect(await (await submit()).json()).toMatchObject({ id: admitted.id });
-    expect(v.reads).toEqual(['GetAssetGroup', 'GetAsset']);
+    expect(v.reads).toEqual([]);
     const references = await f.pool.query(
       'SELECT state,request_id FROM mio_material_references WHERE owner_id=$1',
       [userId],
     );
     expect(references.rows).toMatchObject([{ state: 'reserved', request_id: expect.any(String) }]);
-    const deleteMaterial = () =>
-      f.api(
+    const deleteMaterial = async () => {
+      const current = await f.pool.query<{ revision: number }>(
+        'SELECT revision FROM mio_materials WHERE owner_id=$1 AND id=$2',
+        [userId, materialId],
+      );
+      return f.api(
         `/api/v1/materials/items/${materialId}/delete`,
         {
           requestId: randomUUID(),
-          revision: 1,
+          revision: current.rows[0]!.revision,
           scope: 'local',
         },
         v.owner.cookie,
       );
+    };
     const busy = await deleteMaterial();
     expect(busy.status, await busy.clone().text()).toBe(409);
     expect(await busy.json()).toMatchObject({ error: { code: 'RESOURCE_IN_USE' } });

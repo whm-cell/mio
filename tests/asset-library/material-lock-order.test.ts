@@ -15,10 +15,15 @@ it.each(['history-first', 'registration-first'] as const)(
     const groupId = randomUUID(),
       providerId = randomUUID();
     await f.pool.query(
-      `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,
-        upstream_group_id,group_type,name,auth_status,state)
-        VALUES($1,$2,'onelink',$3,'onelink-volc-ark','group-fixture','aigc','group','not_applicable','ready')`,
+      `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,
+        group_type,name,auth_status,state)
+        VALUES($1,$2,'onelink',$3,'aigc','group','not_applicable','ready')`,
       [groupId, f.ownerId, providerId],
+    );
+    await f.pool.query(
+      `INSERT INTO mio_material_group_bindings(id,owner_id,provider_type,group_id,supplier_id,upstream_group_id,state)
+       VALUES($1,$2,'onelink',$3,'33','group-fixture','ready')`,
+      [randomUUID(), f.ownerId, groupId],
     );
     const registrationName = `${f.database.applicationName}_register`;
     const registrationURL = new URL(f.database.url);
@@ -88,6 +93,7 @@ it.each(['history-first', 'registration-first'] as const)(
         'source',
         source,
         credential,
+        '33',
       );
     const recycle = () =>
       f.service.deleteHistory(f.actor, {

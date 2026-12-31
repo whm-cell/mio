@@ -9,6 +9,82 @@ const group = 'group-20261120000000-abcde';
 const asset = 'asset-20261120000000-abcde';
 const signal = () => new AbortController().signal;
 
+it('reads the flat key-supplier contract without forwarding site headers or parsing error bodies first', async () => {
+  const transport = vi.fn<typeof fetch>().mockResolvedValue(new Response('', { status: 401 }));
+  const upstream = createMaterialUpstream(transport);
+  await expect(upstream.getKeySuppliers(key, signal())).rejects.toMatchObject({
+    code: 'PROVIDER_UNAVAILABLE',
+  });
+  expect(transport).toHaveBeenCalledWith(
+    'https://api.onelinkai.cloud/v1/key/suppliers',
+    expect.objectContaining({
+      method: 'GET',
+      redirect: 'error',
+      headers: { authorization: `Bearer ${key}`, accept: 'application/json' },
+    }),
+  );
+});
+
+it.each([
+  [10, 10_000],
+  [0, 1_000],
+] as const)(
+  'propagates Retry-After %s as a bounded millisecond delay',
+  async (seconds, expected) => {
+    const transport = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(
+        new Response('', { status: 429, headers: { 'Retry-After': String(seconds) } }),
+      );
+    await expect(
+      createMaterialUpstream(transport).getKeySuppliers(key, signal()),
+    ).rejects.toMatchObject({
+      code: 'UPSTREAM_RATE_LIMITED',
+      retryAfterMs: expected,
+    });
+  },
+);
+
+it('surfaces the key supplier IP restriction without treating it as an unavailable key', async () => {
+  const transport = vi.fn<typeof fetch>().mockResolvedValue(new Response('', { status: 403 }));
+  await expect(
+    createMaterialUpstream(transport).getKeySuppliers(key, signal()),
+  ).rejects.toMatchObject({
+    status: 403,
+    code: 'PROVIDER_IP_FORBIDDEN',
+  });
+});
+
+it('accepts a key with no selected asset supplier for the runner guard', async () => {
+  const transport = vi
+    .fn<typeof fetch>()
+    .mockResolvedValue(
+      Response.json({ asset_supplier_id: null, only_suppliers: { 'doubao-seedance-2-0': ['33'] } }),
+    );
+  await expect(createMaterialUpstream(transport).getKeySuppliers(key, signal())).resolves.toEqual({
+    assetSupplierId: null,
+    onlySuppliers: { 'doubao-seedance-2-0': ['33'] },
+  });
+});
+
+it('validates the unwrapped key-supplier body and rejects key echoes', async () => {
+  const invalid = [
+    { asset_supplier_id: '33', only_suppliers: { model: [] } },
+    { code: 0, data: { asset_supplier_id: '33', only_suppliers: { model: ['33'] } } },
+    { asset_supplier_id: '33', only_suppliers: { model: ['33', '33'] } },
+    { asset_supplier_id: '33', only_suppliers: { model: [key] } },
+    { asset_supplier_id: '33', only_suppliers: { model: ['33'] }, extra: true },
+  ];
+  for (const body of invalid) {
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json(body));
+    await expect(
+      createMaterialUpstream(transport).getKeySuppliers(key, signal()),
+    ).rejects.toMatchObject({
+      code: 'UPSTREAM_RESPONSE_INVALID',
+    });
+  }
+});
+
 it.each(['20261226060718-02gvpufdh', 'Z_9-', 'a'.repeat(128)])(
   'preserves opaque IDs across group creation, registration, listing, lookup and auth #%#',
   async (suffix) => {
@@ -118,17 +194,38 @@ it('uses the exact fixed endpoint, plural nonempty group filter, one-based page 
 it.each([
   [403, 'ResourceNotFound', 'PROVIDER_RESOURCE_FORBIDDEN'],
   [404, 'ResourceNotFound', 'UPSTREAM_RESOURCE_NOT_FOUND'],
+  [404, 'NotFound.asset_id', 'UPSTREAM_RESOURCE_NOT_FOUND'],
+  [404, 'NotFound.group_id', 'UPSTREAM_REJECTED'],
+  [404, 'NotFound', 'UPSTREAM_REJECTED'],
   [404, 'Other', 'UPSTREAM_REJECTED'],
   [401, 'AuthRejected', 'PROVIDER_UNAVAILABLE'],
   [429, 'RateLimit', 'UPSTREAM_RATE_LIMITED'],
-])('keeps exact resource error classification for %s/%s', async (status, code, expected) => {
-  const upstream = createMaterialUpstream(async () =>
-    envelope('GetAsset', {}, Number(status), String(code)),
-  );
-  await expect(upstream.getMaterial(key, asset, group, signal())).rejects.toMatchObject({
-    code: expected,
-  });
-});
+])(
+  'keeps exact resource error classification for asset lookup %s/%s',
+  async (status, code, expected) => {
+    const upstream = createMaterialUpstream(async () =>
+      envelope('GetAsset', {}, Number(status), String(code)),
+    );
+    await expect(upstream.getMaterial(key, asset, group, signal())).rejects.toMatchObject({
+      code: expected,
+    });
+  },
+);
+
+it.each([
+  [404, 'ResourceNotFound', 'UPSTREAM_RESOURCE_NOT_FOUND'],
+  [404, 'NotFound.group_id', 'UPSTREAM_RESOURCE_NOT_FOUND'],
+  [404, 'NotFound.asset_id', 'UPSTREAM_REJECTED'],
+  [404, 'NotFound', 'UPSTREAM_REJECTED'],
+])(
+  'keeps exact resource error classification for group lookup %s/%s',
+  async (status, code, expected) => {
+    const upstream = createMaterialUpstream(async () =>
+      envelope('GetAssetGroup', {}, Number(status), String(code)),
+    );
+    await expect(upstream.getGroup(key, group, signal())).rejects.toMatchObject({ code: expected });
+  },
+);
 
 it.each([
   [400, 503, 'UPSTREAM_REJECTED', false],

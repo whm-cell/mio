@@ -510,14 +510,14 @@ export async function dramaFixture(
         const groupId = randomUUID(),
           id = randomUUID();
         await pool.query(
-          `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,upstream_scope,upstream_group_id,group_type,name,auth_status,state)
-          VALUES($1,$2,'onelink',$3,'onelink-volc-ark',$4,'aigc','fixture','not_applicable','ready')`,
-          [groupId, ownerId, randomUUID(), randomUUID()],
+          `INSERT INTO mio_material_groups(id,owner_id,provider_type,provider_config_id,group_type,name,auth_status,state)
+          VALUES($1,$2,'onelink',$3,'aigc','fixture','not_applicable','ready')`,
+          [groupId, ownerId, randomUUID()],
         );
         await pool.query(
-          `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,asset_type,name,state,registration_credential_version,upstream_asset_id)
-          VALUES($1,$2,'onelink',$3,'image','fixture',$4,1,$5)`,
-          [id, ownerId, groupId, state, 'private-supplier-' + id],
+          `INSERT INTO mio_materials(id,owner_id,provider_type,group_id,asset_type,name,state,registration_credential_version)
+          VALUES($1,$2,'onelink',$3,'image','fixture',$4,1)`,
+          [id, ownerId, groupId, state],
         );
         return id;
       },

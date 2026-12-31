@@ -150,8 +150,13 @@ it('registers one owned ready immutable original, persists summaries but no sign
     ['Rejected', 'rejected', null],
     ['unexpected', 'unknown', null],
   ] as const) {
-    f.items.get(row.upstream_asset_id!)!.Status = status;
-    await f.pool.query('UPDATE mio_materials SET next_query_at=NULL WHERE id=$1', [id]);
+    const upstreamAssetId = await f.upstreamAsset(id);
+    if (!upstreamAssetId) throw new Error('fixture asset binding missing');
+    f.items.get(upstreamAssetId)!.Status = status;
+    await f.pool.query(
+      'UPDATE mio_material_asset_bindings SET next_query_at=NULL WHERE material_id=$1',
+      [id],
+    );
     expect(await f.service.refresh(f.actor, id)).toMatchObject({ state, errorCode });
   }
   expect(
@@ -214,9 +219,11 @@ it.each([
       AssetType: 'Video',
       Name: format,
     });
-    f.items.get(row.upstream_asset_id!)!.Status = 'Active';
+    const upstreamAssetId = await f.upstreamAsset(id);
+    if (!upstreamAssetId) throw new Error('fixture asset binding missing');
+    f.items.get(upstreamAssetId)!.Status = 'Active';
     await f.pool.query(
-      "UPDATE mio_materials SET asset_type='image',next_query_at=NULL WHERE id=$1",
+      'UPDATE mio_material_asset_bindings SET next_query_at=NULL WHERE material_id=$1',
       [id],
     );
     await expect(f.service.refresh(f.actor, id)).resolves.toMatchObject({
@@ -443,7 +450,7 @@ it('recovers known registration identity across restart with exact GetAsset and 
     "CREATE FUNCTION reject_material_mapping() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.upstream_asset_id IS NOT NULL THEN RAISE EXCEPTION 'fixture mapping failure'; END IF; RETURN NEW; END $$",
   );
   await f.pool.query(
-    'CREATE TRIGGER reject_material BEFORE UPDATE ON mio_materials FOR EACH ROW EXECUTE FUNCTION reject_material_mapping()',
+    'CREATE TRIGGER reject_material BEFORE INSERT OR UPDATE ON mio_material_asset_bindings FOR EACH ROW EXECUTE FUNCTION reject_material_mapping()',
   );
   const known = await f.service.register(f.actor, group.groupId, randomUUID(), asset.id);
   expect(known.operation.state).toBe('unknown');
@@ -453,7 +460,7 @@ it('recovers known registration identity across restart with exact GetAsset and 
     upstreamGroupId: group.upstreamId,
   });
   f.items.get(original.protocol_snapshot.upstreamId!)!.Status = 'Failed';
-  await f.pool.query('DROP TRIGGER reject_material ON mio_materials');
+  await f.pool.query('DROP TRIGGER reject_material ON mio_material_asset_bindings');
   const restarted = createMaterialService(
     await createMaterialStore(f.database.url),
     f.provider,
@@ -517,12 +524,9 @@ it.each([403, 404])(
       errorCode: status === 403 ? 'PROVIDER_RESOURCE_FORBIDDEN' : 'UPSTREAM_RESOURCE_NOT_FOUND',
     });
     expect(
-      (
-        await f.pool.query('SELECT upstream_asset_id,state FROM mio_materials WHERE id=$1', [
-          op.target_material_id,
-        ])
-      ).rows[0],
-    ).toEqual({ upstream_asset_id: null, state: 'unknown' });
+      (await f.pool.query('SELECT state FROM mio_materials WHERE id=$1', [op.target_material_id]))
+        .rows[0],
+    ).toEqual({ state: 'unknown' });
   },
 );
 
@@ -533,8 +537,10 @@ it('rejects a global remote material collision without rebinding and allows a so
     asset = await f.asset();
   const first = await f.service.register(f.actor, one.groupId, randomUUID(), asset.id);
   const material = await f.store.ownedMaterial(f.actor.userId, first.material!.materialId);
+  const firstUpstreamAsset = await f.upstreamAsset(material.id);
+  if (!firstUpstreamAsset) throw new Error('fixture asset binding missing');
   f.override(async (action) =>
-    action === 'CreateAsset' ? envelope(action, { Id: material.upstream_asset_id }) : undefined,
+    action === 'CreateAsset' ? envelope(action, { Id: firstUpstreamAsset }) : undefined,
   );
   const collision = await f.service.register(f.actor, two.groupId, randomUUID(), asset.id);
   expect(collision.operation).toMatchObject({
@@ -543,9 +549,12 @@ it('rejects a global remote material collision without rebinding and allows a so
   });
   expect(
     (
-      await f.pool.query('SELECT group_id FROM mio_materials WHERE upstream_asset_id=$1', [
-        material.upstream_asset_id,
-      ])
+      await f.pool.query(
+        `SELECT m.group_id FROM mio_materials m
+         JOIN mio_material_asset_bindings b ON b.material_id=m.id
+         WHERE b.upstream_asset_id=$1`,
+        [firstUpstreamAsset],
+      )
     ).rows,
   ).toEqual([{ group_id: one.groupId }]);
   expect(f.bytes.get(asset.key)).toBe(asset.data);
@@ -621,11 +630,12 @@ it('freezes the original raw ETag across verification and signing instead of usi
     group = await f.create(),
     asset = await f.asset();
   const create = f.transport.mock.calls.length;
-  f.override(async (action) => {
-    if (action === 'GetAssetGroup') {
-      f.bytes.set(asset.key, Buffer.from(asset.data).fill(0));
-    }
-    return;
+  const readImplementation = f.read.getMockImplementation();
+  if (!readImplementation) throw new Error('read fixture implementation missing');
+  f.read.mockImplementationOnce(async (...args) => {
+    const data = await readImplementation(...args);
+    f.bytes.set(asset.key, Buffer.from(asset.data).fill(0));
+    return data;
   });
   await expect(
     f.service.register(f.actor, group.groupId, randomUUID(), asset.id),
@@ -662,7 +672,7 @@ it.each(['real', 'aigc'])(
         creating.resolve();
         await release.promise;
       }
-      if (action === 'GetAsset' && body.Id === one!.upstream_asset_id) {
+      if (action === 'GetAsset' && body.Id === (await f.upstreamAsset(one!.id))) {
         polling.resolve();
         await release.promise;
       }
@@ -717,7 +727,8 @@ it('completes a second owner upload on the same service while the first CreateAs
   );
   const imageA = await f.asset(undefined, a.userId),
     imageB = await f.asset(undefined, b.userId);
-  const remoteA = (await f.store.ownedGroup(a.userId, groupA.groupId)).upstream_group_id;
+  const remoteA = await f.upstreamGroup(groupA.groupId, a.userId);
+  if (!remoteA) throw new Error('fixture group binding missing');
   const entered = Promise.withResolvers<void>(),
     release = Promise.withResolvers<void>();
   f.override(async (action, body) => {
@@ -736,7 +747,7 @@ it('completes a second owner upload on the same service while the first CreateAs
     second = await f.service.register(b, groupB.groupId, request, imageB.id);
     expect(second.operation.state).toBe('succeeded');
     expect(await f.store.materials(a.userId, groupA.groupId, 10)).toMatchObject([
-      { state: 'registering', source_asset_id: imageA.id, upstream_asset_id: null },
+      { state: 'registering', source_asset_id: imageA.id },
     ]);
   } finally {
     release.resolve();
@@ -756,9 +767,10 @@ it('completes a second owner upload on the same service while the first CreateAs
       source_asset_id: image.id,
       state: 'processing',
     });
-    expect(f.items.get(row.upstream_asset_id!)!.GroupId).toBe(
-      (await f.store.ownedGroup(owner.userId, group.groupId)).upstream_group_id,
-    );
+    const upstreamAssetId = await f.upstreamAsset(id, owner.userId);
+    const upstreamGroupId = await f.upstreamGroup(group.groupId, owner.userId);
+    if (!upstreamAssetId || !upstreamGroupId) throw new Error('fixture binding missing');
+    expect(f.items.get(upstreamAssetId)!.GroupId).toBe(upstreamGroupId);
     await expect(f.service.material(other, id)).rejects.toMatchObject({
       status: 404,
       code: 'MATERIAL_NOT_FOUND',
@@ -843,6 +855,7 @@ it('checks same-request operation inside the group lock before admission across 
       '',
       { ...material.raw_snapshot, assetType: 'image' },
       await f.provider.snapshotAccount(f.actor.userId),
+      '33',
     );
     expect(fresh).toBe(false);
     expect(operation.id).toBe(op.id);
@@ -905,7 +918,7 @@ it('does not erase a registering entity locally or publish a late remote ID afte
   release.resolve();
   const result = await pending;
   expect(result.operation.state).toBe('unknown');
-  expect((await f.store.ownedMaterial(f.actor.userId, row.id)).upstream_asset_id).toBeNull();
+  expect(await f.upstreamAsset(row.id)).toBeUndefined();
   expect(await f.service.operation(f.actor, result.operation.operationId)).toHaveProperty(
     'state',
     'succeeded',
@@ -1019,11 +1032,11 @@ it('blocks sync from importing an unknown pending registration as a second remot
     "CREATE FUNCTION fail_registered_mapping() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.upstream_asset_id IS NOT NULL THEN RAISE EXCEPTION 'mapping'; END IF; RETURN NEW; END $$",
   );
   await f.pool.query(
-    'CREATE TRIGGER fail_mapping BEFORE UPDATE ON mio_materials FOR EACH ROW EXECUTE FUNCTION fail_registered_mapping()',
+    'CREATE TRIGGER fail_mapping BEFORE INSERT OR UPDATE ON mio_material_asset_bindings FOR EACH ROW EXECUTE FUNCTION fail_registered_mapping()',
   );
   const result = await f.service.register(f.actor, group.groupId, randomUUID(), asset.id);
   expect(result.operation.state).toBe('unknown');
-  await f.pool.query('DROP TRIGGER fail_mapping ON mio_materials');
+  await f.pool.query('DROP TRIGGER fail_mapping ON mio_material_asset_bindings');
   const calls = f.transport.mock.calls.length;
   await expect(f.service.sync(f.actor, group.groupId)).rejects.toMatchObject({
     code: 'MATERIAL_BUSY',
